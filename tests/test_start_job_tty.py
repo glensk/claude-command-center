@@ -401,6 +401,29 @@ def test_start_job_no_grant_refuses_an_untrusted_cwd(
     store.close()
 
 
+def test_start_job_no_grant_refuses_an_untrusted_relay_draft_with_relay_advice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A relay successor draft (``handed_off_from``) gets the relay wording, trusts nothing."""
+    from command_center import cli
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    store = _make_draft(tmp_path, monkeypatch, cwd=str(repo), trusted=False)
+    store.update_fields("job-tty", handed_off_from="src-session")
+    _a_tty(monkeypatch)
+    seen = _exec_stub(monkeypatch)
+    rc = cli.cmd_start_job(
+        argparse.Namespace(session_id="job-tty", force=True, auto=False, no_grant=True)
+    )
+    err = capsys.readouterr().err
+    assert rc == 1 and not seen
+    assert "re-run `ccc continue-session start`" in err
+    assert "ccc open-job" not in err and "launch toggle" not in err
+    assert _claude_json() == {}
+    store.close()
+
+
 def test_start_job_no_grant_passes_a_trusted_cwd_without_writing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

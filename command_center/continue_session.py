@@ -413,12 +413,14 @@ def _drain_seconds(value: str) -> int:
 
 
 def _launch(target_session: str, *, timeout: float) -> str:
-    """Open the successor's tab (``ccc start-job <id>``); the launcher rung or ``""``.
+    """Open the successor's tab (``ccc start-job --no-grant <id>``); the launcher rung or ``""``.
 
-    *timeout* bounds the AppleScript rung (:func:`_launch_timeout`)."""
+    The tab only CHECKS folder trust, never grants it (tp#1512: trust is granted at
+    registration, by :func:`_preflight`). *timeout* bounds the AppleScript rung
+    (:func:`_launch_timeout`)."""
     from . import terminal
 
-    return terminal.start_job_launch(target_session, timeout=timeout)
+    return terminal.start_job_launch(target_session, timeout=timeout, no_grant=True)
 
 
 def _launch_timeout(deadline: float) -> float:
@@ -1378,7 +1380,7 @@ def _driven_text(chosen: _Chosen, text: str) -> str:
         return text
 
 
-def _open_target(  # pylint: disable=too-many-arguments
+def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statements
     store: Store,
     transfer: Any,
     src: Source,
@@ -1415,6 +1417,9 @@ def _open_target(  # pylint: disable=too-many-arguments
     target_row = store.get(transfer.target_session)
     if target_row is None or not target_row.draft:
         return None
+    untrusted = _untrusted_folder(transfer)
+    if untrusted:  # the tab's `start-job --no-grant` gate stays authoritative
+        return _profile_refused(store, transfer, StartRefused(untrusted))
     shared_on = _shared_on()
     if shared_on:  # tp#2372 F3b2: the thread reservation before the launch can race
         refused = _reserve_before_launch(store, transfer)
@@ -1440,6 +1445,22 @@ def _open_target(  # pylint: disable=too-many-arguments
             f"({launcher}); waiting for it to accept transfer {transfer.transfer_id}"
         )
     return None
+
+
+def _untrusted_folder(transfer: Any) -> str:
+    """Why the successor's tab would be refused by ``start-job --no-grant``, or ``""``.
+
+    The same predicate as that gate (``is_trusted`` with ancestors) on the transfer's
+    stored account and folder, so a relay never opens a tab that parks or refuses."""
+    from . import accounts
+
+    if accounts.is_trusted(transfer.target_config_dir, transfer.cwd, ancestors=True):
+        return ""
+    return (
+        f"launch: folder {transfer.cwd} is not trusted for {transfer.target_label} — "
+        "a relay successor never trusts a folder; the source session stays authoritative; "
+        "re-run start"
+    )
 
 
 def _profile_refused(store: Store, transfer: Any, exc: StartRefused) -> int | None:

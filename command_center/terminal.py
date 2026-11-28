@@ -856,8 +856,8 @@ def start_job_in_new_tab(
     (used by the TUI after its own ConfirmScreen already asked). *auto* passes
     ``--auto`` (unattended dispatch, e.g. the daemon's parked-prompt fire): guards
     are never bypassed — a tripped one disarms the job instead of asking. *no_grant*
-    passes ``--no-grant`` (the futuresync launch toggle, tp#1528): folder trust is only
-    checked, never granted.
+    passes ``--no-grant`` (the futuresync launch toggle, tp#1528, and the continue-session
+    successor launch, tp#1534): folder trust is only checked, never granted.
     """
     return bool(start_job_launch(session_id, force=force, auto=auto, no_grant=no_grant))
 

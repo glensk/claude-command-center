@@ -8,6 +8,7 @@ import argparse
 import dataclasses
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -194,8 +195,8 @@ class _Harness:  # pylint: disable=too-many-instance-attributes  # + the fake cl
         monkeypatch.setattr(config, "claude_account_email_map", dict)
         emails = {str(self.private): "p@example.org", str(self.work): "w@example.org"}
         monkeypatch.setattr(accounts, "account_email", lambda d: emails.get(str(d)))
-        monkeypatch.setattr(accounts, "ensure_trusted", lambda *_a: True)
-        monkeypatch.setattr(accounts, "is_trusted", lambda *_a: True)
+        monkeypatch.setattr(accounts, "ensure_trusted", lambda *_a, **_k: True)
+        monkeypatch.setattr(accounts, "is_trusted", lambda *_a, **_k: True)
         monkeypatch.setattr(accounts, "env_config_dir", lambda: str(self.work))
         monkeypatch.setattr(terminal, "ps_table", dict)
         monkeypatch.setattr(claude_adapter, "_children_map", dict)
@@ -2242,6 +2243,65 @@ def test_start_relaunch_after_draft_never_started(
         job = store.get(first.target_session)
         assert job is not None and job.archived  # the never-started draft is archived
     assert "finalized:" in capsys.readouterr().out
+
+
+def test_launch_passes_no_grant_to_the_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real ``_launch`` makes the successor tab check-only (tp#1534): ``--no-grant``."""
+    from command_center import terminal
+
+    seen: dict[str, Any] = {}
+
+    def _record(session_id: str, **kwargs: Any) -> str:
+        seen.update(kwargs, session_id=session_id)
+        return "iterm_api"
+
+    monkeypatch.setattr(terminal, "start_job_launch", _record)
+    assert continue_session._launch("abc", timeout=5.0) == "iterm_api"  # pylint: disable=W0212
+    assert seen["no_grant"] is True and seen["session_id"] == "abc"
+
+
+def _trust_only_exact(monkeypatch: pytest.MonkeyPatch, ancestors_ok: Callable[[], bool]) -> None:
+    """``is_trusted``: True for the exact key (``_preflight``), *ancestors_ok()* for the walk."""
+    from command_center import accounts
+
+    def _is_trusted(*_a: Any, ancestors: bool = False, **_k: Any) -> bool:
+        return ancestors_ok() if ancestors else True
+
+    monkeypatch.setattr(accounts, "is_trusted", _is_trusted)
+
+
+def test_start_refuses_on_the_source_side_when_the_folder_is_untrusted(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _trust_only_exact(monkeypatch, lambda: False)
+    assert harness.start() != 0
+    err = capsys.readouterr().err
+    assert harness.launches == []
+    (transfer,) = _transfers()
+    assert transfer.state == "failed"
+    assert transfer.failure.startswith("launch:") and "not trusted" in transfer.failure
+    with Store() as store:
+        job = store.get(transfer.target_session)
+        assert job is not None and job.archived
+    assert "not trusted" in err and "re-run start" in err and "error:" in err
+
+
+def test_start_relaunch_refuses_when_trust_vanished_before_it(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted = {"ok": True}
+    _trust_only_exact(monkeypatch, lambda: trusted["ok"])
+
+    def script(w: _World) -> None:
+        if len(w.harness.launches) == 1:
+            trusted["ok"] = False  # revoked while the first successor never started
+
+    world.script = script
+    assert world.harness.start() != 0
+    assert len(world.harness.launches) == 1
+    failures = sorted(t.failure for t in _transfers())  # the relaunch never opened (opened_at 0)
+    assert len(failures) == 2 and failures[0] == "aborted: successor dead: never-started"
+    assert failures[1].startswith("launch:") and "not trusted" in failures[1]
 
 
 def test_start_no_registry_entry_within_start_grace_no_abort(world: _World) -> None:

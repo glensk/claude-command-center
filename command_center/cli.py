@@ -4074,7 +4074,13 @@ def has_terminal() -> bool:
 
 
 def _start_job_trust_refusal(
-    session_id: str, config_dir: str, cwd: str, registered_cwd: str, *, mode: str
+    session_id: str,
+    config_dir: str,
+    cwd: str,
+    registered_cwd: str,
+    *,
+    mode: str,
+    relay: bool = False,
 ) -> str:
     """The trust gate of ``start-job`` (tp#1512): an error line, or ``""`` to launch.
 
@@ -4106,6 +4112,12 @@ def _start_job_trust_refusal(
             f"error: auto-fire blocked — job {session_id}'s folder {folder} is not trusted "
             f"for account `{label}`; job disarmed (kept as draft) — start it manually with "
             f"`ccc open-job {session_id}`, which trusts the folder"
+        )
+    if mode == "no_grant" and relay:
+        return (
+            f"error: job {session_id}: folder {folder} is not trusted for account `{label}` "
+            "— a relay successor never trusts a folder; re-run "
+            "`ccc continue-session start` in the source session"
         )
     if mode == "no_grant":
         return (
@@ -4350,7 +4362,12 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
         else:
             trust_mode = "manual"
         refusal = _start_job_trust_refusal(
-            args.session_id, config_dir, cwd, registered_cwd, mode=trust_mode
+            args.session_id,
+            config_dir,
+            cwd,
+            registered_cwd,
+            mode=trust_mode,
+            relay=bool(session.handed_off_from),
         )
         if refusal:
             if trust_mode == "auto":
@@ -8324,8 +8341,8 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "-G",
         "--no-grant",
         action="store_true",
-        help="check folder trust, never grant it (the futuresync launch toggle); every "
-        "other guard behaves as a manual start",
+        help="check folder trust, never grant it (the futuresync launch toggle and the "
+        "continue-session successor launch); every other guard behaves as a manual start",
     )
     p_startjob.set_defaults(func=cmd_start_job)
 

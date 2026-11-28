@@ -181,6 +181,7 @@ def test_enforce_refuses_park(repo: Path, monkeypatch: pytest.MonkeyPatch) -> No
         lambda sid: terminal.start_job_in_new_tab(sid, force=True),  # the TUI's `r`
         lambda sid: terminal.start_job_in_new_tab(sid, auto=True),  # daemon / park
         lambda sid: terminal.start_job_in_new_tab(sid, force=True, no_grant=True),  # toggle
+        lambda sid: terminal.start_job_launch(sid, no_grant=True),  # continue-session successor
     ],
 )
 def test_enforce_in_process_seam_opens_nothing(

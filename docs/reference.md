@@ -1003,7 +1003,9 @@ prints `launch secret check: armed` or `launch secret check: disarmed`, and the
 
 **The toggle never trusts a folder.** Folder trust is granted when a job is registered with
 `ccc new-job` (a sync import from a job file or the pad grants nothing) and by a human launch (`ccc open-job`, the TUI's `r`, a plain `ccc start-job`); automatic launches
-(`start-job -u/--auto`) and the `launch: true` toggle only check it. The toggle's tab runs
+(`start-job -u/--auto`), the `launch: true` toggle and the `continue-session` successor tab
+(`start-job --no-grant`, after a source-side trust pre-check that refuses with the source
+session still authoritative) only check it. The toggle's tab runs
 `ccc start-job --force --no-grant <id>` (`-G/--no-grant`: check folder trust, never grant it;
 every other guard behaves as a manual start), and before it spawns that tab the sync refuses a job
 whose folder is not trusted for its account: nothing is spawned and the file gets the callout
