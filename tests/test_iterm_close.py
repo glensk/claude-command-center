@@ -10,67 +10,24 @@ frame received`` on every channel probe. No real iTerm is reached.
 from __future__ import annotations
 
 import asyncio
-import threading
-from collections.abc import Iterator
+import time
 from typing import Any
 
 import iterm2
 import pytest
-import websockets.legacy.client
-from websockets.exceptions import ConnectionClosed
-from websockets.sync.server import ServerConnection, serve
+from conftest import _FakeIterm
 
 from command_center import iterm_conn, terminal
-
-
-class _FakeIterm:
-    """A websocket server that answers nothing and records how each client left."""
-
-    def __init__(self) -> None:
-        self.closes: list[int | None] = []
-        self.done = threading.Event()
-        self._server = serve(self._handler, "127.0.0.1", 0)
-        self.port = int(self._server.socket.getsockname()[1])
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def _handler(self, ws: ServerConnection) -> None:
-        try:
-            for _message in ws:
-                pass
-        except ConnectionClosed:
-            pass
-        self.closes.append(ws.close_code)
-        self.done.set()
-
-    def stop(self) -> None:
-        self._server.shutdown()
-        self._thread.join(timeout=5)
-
-
-@pytest.fixture(name="fake_iterm")
-def fake_iterm_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeIterm]:
-    """``iterm2.Connection.async_create`` connects to the fake server, as the package does."""
-    server = _FakeIterm()
-
-    async def async_create() -> Any:
-        connection = iterm2.Connection()
-        connection.websocket = await websockets.legacy.client.connect(
-            f"ws://127.0.0.1:{server.port}", ping_interval=None, close_timeout=0
-        )
-        loop = asyncio.get_running_loop()
-        reader = asyncio.ensure_future(connection._async_dispatch_forever(connection, loop))
-        setattr(connection, iterm_conn.DISPATCH_ATTR, reader)
-        return connection
-
-    monkeypatch.setattr(iterm2.Connection, "async_create", staticmethod(async_create))
-    yield server
-    server.stop()
 
 
 def test_the_package_still_names_its_reader_task() -> None:
     """``close_connection`` reaches the reader by the package's private name; pin it."""
     assert hasattr(iterm2.Connection(), iterm_conn.DISPATCH_ATTR)
+
+
+def test_the_package_still_names_its_receivers() -> None:
+    """``close_connection`` fails pending replies by the package's private name; pin it."""
+    assert isinstance(getattr(iterm2.Connection(), iterm_conn.RECEIVERS_ATTR), list)
 
 
 @pytest.mark.real_channel_probe
@@ -141,3 +98,45 @@ def test_close_connection_tolerates_a_bare_fake() -> None:
         await iterm_conn.close_connection(type("Conn", (), {"websocket": None})())
 
     asyncio.run(_go())
+
+
+def test_close_connection_fails_a_pending_reply(fake_iterm: _FakeIterm) -> None:
+    """An RPC waiting on the closed connection raises instead of hanging (tp#1876 B1)."""
+    raised: list[BaseException] = []
+
+    async def _go() -> None:
+        conn = await iterm2.Connection.async_create()
+        waiter = asyncio.ensure_future(conn.async_dispatch_until_id(4711))
+        await asyncio.sleep(0)  # the waiter registers its reply future
+        assert getattr(conn, iterm_conn.RECEIVERS_ATTR)
+        await iterm_conn.close_connection(conn)
+        try:
+            await asyncio.wait_for(waiter, 2)
+        except ConnectionError as exc:
+            raised.append(exc)
+
+    asyncio.run(_go())
+    assert len(raised) == 1 and "closed" in str(raised[0])
+    assert fake_iterm.done.wait(5)
+
+
+def test_close_connection_bounds_a_hung_close() -> None:
+    """A ``close()`` that never returns is cut off at CLOSE_TIMEOUT_SEC; the transport aborts."""
+    aborted: list[bool] = []
+
+    class _Transport:
+        def abort(self) -> None:
+            aborted.append(True)
+
+    class _Socket:
+        close_timeout = 0.0
+        transport = _Transport()
+
+        async def close(self) -> None:
+            await asyncio.Event().wait()  # iTerm never answers
+
+    conn = type("Conn", (), {"websocket": _Socket()})()
+    started = time.monotonic()
+    asyncio.run(iterm_conn.close_connection(conn))
+    assert time.monotonic() - started < iterm_conn.CLOSE_TIMEOUT_SEC + 0.5
+    assert aborted == [True]

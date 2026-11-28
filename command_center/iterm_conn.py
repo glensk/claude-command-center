@@ -31,6 +31,9 @@ from typing import Any
 CLOSE_TIMEOUT_SEC = 1.0
 #: The package's private name for the reader task ``Connection.async_create`` starts.
 DISPATCH_ATTR = "_Connection__dispatch_forever_future"
+#: The package's private name for its pending-reply list: ``(match_func, future)`` pairs
+#: that only the reader resolves (``Connection.async_dispatch_until_id``).
+RECEIVERS_ATTR = "_Connection__receivers"
 
 
 async def close_connection(connection: Any) -> None:
@@ -41,9 +44,11 @@ async def close_connection(connection: Any) -> None:
     package prints as a traceback. So the reader is cancelled and awaited first (the
     package swallows its ``CancelledError``; ``asyncio.wait`` never re-raises it into the
     caller), a reader that already died has its exception retrieved (no "never retrieved"
-    log), and only then is the socket closed, with :data:`CLOSE_TIMEOUT_SEC` for iTerm's
-    close frame. A connection without these attributes (a test fake) is closed as far as
-    it has them.
+    log), every reply future still pending fails with :class:`ConnectionError` (only the
+    reader resolves them, so a concurrent RPC would hang), and only then is the socket
+    closed, bounded by :data:`CLOSE_TIMEOUT_SEC` as a whole (a legacy ``close()`` can take
+    several close timeouts); on a timeout or error the transport is aborted. A connection
+    without these attributes (a test fake) is closed as far as it has them.
     """
     reader = getattr(connection, DISPATCH_ATTR, None)
     if isinstance(reader, asyncio.Future):
@@ -52,13 +57,34 @@ async def close_connection(connection: Any) -> None:
             await asyncio.wait({reader})
         if not reader.cancelled():
             reader.exception()
+    _fail_receivers(connection)
     websocket = getattr(connection, "websocket", None)
     if websocket is None:
         return
-    with contextlib.suppress(Exception):
+    try:
         if hasattr(websocket, "close_timeout"):
             websocket.close_timeout = CLOSE_TIMEOUT_SEC
-        await websocket.close()
+        await asyncio.wait_for(websocket.close(), CLOSE_TIMEOUT_SEC)
+    except Exception:  # pylint: disable=broad-exception-caught  # a close never raises
+        transport = getattr(websocket, "transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.abort()
+
+
+def _fail_receivers(connection: Any) -> None:
+    """Fail every reply future still waiting on *connection*'s (now stopped) reader.
+
+    Only the reader resolves them, so a coroutine awaiting an RPC on a closed connection
+    would otherwise hang forever; it gets a :class:`ConnectionError` instead.
+    """
+    receivers = getattr(connection, RECEIVERS_ATTR, None)
+    if not isinstance(receivers, list):
+        return
+    for entry in list(receivers):
+        future = entry[1] if isinstance(entry, tuple) and len(entry) == 2 else None
+        if isinstance(future, asyncio.Future) and not future.done():
+            future.set_exception(ConnectionError("iTerm2 connection closed"))
 
 
 @contextlib.asynccontextmanager

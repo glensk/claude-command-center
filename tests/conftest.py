@@ -26,19 +26,25 @@ purpose (``test_tabsymbol``, ``test_tui``) still point the cache at their own
 # pylint: disable=too-many-lines  # the suite-wide isolation fixtures live in this one file
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import types
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
+import websockets.legacy.client
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.server import ServerConnection, serve
 
 # The iTerm Python API guard (tp#1793 B2) stubs this package's shared Connection class.
 _iterm2: types.ModuleType | None
@@ -996,3 +1002,55 @@ def three_seats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SeatFixture:
     usage._codex_cache.clear()  # noqa: SLF001
     usage._codex_email_cache.clear()  # noqa: SLF001
     return fixture
+
+
+# --------------------------------------------------------------------------- #
+# A fake iTerm2 websocket server for the real ``iterm2.Connection`` (tp#1875, shared since
+# tp#1876 B1). No real iTerm is reached.
+# --------------------------------------------------------------------------- #
+class _FakeIterm:
+    """A websocket server that answers nothing and records how each client left."""
+
+    def __init__(self) -> None:
+        self.closes: list[int | None] = []
+        self.done = threading.Event()
+        self._server = serve(self._handler, "127.0.0.1", 0)
+        self.port = int(self._server.socket.getsockname()[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def _handler(self, ws: ServerConnection) -> None:
+        try:
+            for _message in ws:
+                pass
+        except ConnectionClosed:
+            pass
+        self.closes.append(ws.close_code)
+        self.done.set()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._thread.join(timeout=5)
+
+
+@pytest.fixture(name="fake_iterm")
+def fake_iterm_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeIterm]:
+    """``iterm2.Connection.async_create`` connects to the fake server, as the package does."""
+    from command_center import iterm_conn  # pylint: disable=import-outside-toplevel
+
+    assert _iterm2 is not None
+    server = _FakeIterm()
+
+    async def async_create() -> Any:
+        connection = _iterm2.Connection()
+        connection.websocket = await websockets.legacy.client.connect(
+            f"ws://127.0.0.1:{server.port}", ping_interval=None, close_timeout=0
+        )
+        loop = asyncio.get_running_loop()
+        reader = asyncio.ensure_future(connection._async_dispatch_forever(connection, loop))
+        setattr(connection, iterm_conn.DISPATCH_ATTR, reader)
+        return connection
+
+    monkeypatch.setattr(_iterm2.Connection, "async_create", staticmethod(async_create))
+    yield server
+    server.stop()
