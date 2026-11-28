@@ -4028,6 +4028,41 @@ def test_an_observed_source_model_wins_over_the_source_row(harness: _Harness) ->
     assert job is not None and job.llm_overseer == "fable-5.2" and job.llm_exec == "fable-5.2"
 
 
+def _split_row() -> None:
+    with Store() as store:
+        store.update_fields(SID, model="sonnet-5", llm_overseer="sonnet-5", llm_exec="haiku-4.5")
+
+
+def test_a_split_source_row_keeps_its_executor(harness: _Harness) -> None:
+    """tp#1513: overseer sonnet / executor haiku survives an observed model."""
+    _split_row()
+    assert harness.start() == 0
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and (job.llm_overseer, job.llm_exec) == ("sonnet-5", "haiku-4.5")
+
+
+def test_an_explicit_executor_wins_over_the_split(harness: _Harness) -> None:
+    """tp#1513: -E still overrides the configured split."""
+    _split_row()
+    assert harness.start("-E", "opus-5.5") == 0
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and (job.llm_overseer, job.llm_exec) == ("sonnet-5", "opus-5.5")
+
+
+def test_an_explicit_overseer_sets_both_despite_the_split(harness: _Harness) -> None:
+    """tp#1513: -O sets both roles even on a split row."""
+    _split_row()
+    assert harness.start("-O", "fable-5.2") == 0
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and (job.llm_overseer, job.llm_exec) == ("fable-5.2", "fable-5.2")
+
+
 @pytest.mark.parametrize(
     ("explicit", "model_id"),
     [("sonnet-5", "claude-sonnet-5"), ("claude-brand-new-9", "claude-brand-new-9")],

@@ -681,10 +681,15 @@ def _candidate(  # pylint: disable=too-many-arguments,too-many-positional-argume
         getattr(args, "overseer", None),
         (session.llm_overseer if session else "") or "",
     )
+    row_exec = (session.llm_exec if session else "") or ""
+    explicit_exec = getattr(args, "executor", None) or getattr(args, "overseer", None)
+    # tp#1513: a deliberately split job (executor != overseer on the row) keeps its executor;
+    # an observed model must not collapse the split. Plain sessions (both equal) are unchanged.
+    split = bool(row_exec) and session is not None and row_exec != (session.llm_overseer or "")
     executor = _job_model(
-        src.model,
-        getattr(args, "executor", None) or getattr(args, "overseer", None),
-        (session.llm_exec if session else "") or "",
+        "" if split and not explicit_exec else src.model,
+        explicit_exec,
+        row_exec,
     )
     if not getattr(args, "overseer", None):  # an explicit -O sets both: nothing inherited
         _notice_unknown_model(src.model, overseer, executor)
