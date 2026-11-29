@@ -2230,6 +2230,34 @@ def cmd_order(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
     return EX_OK
 
 
+def cmd_unused(args: argparse.Namespace) -> int:
+    """``unused [-w N] [-j]`` — each seat's weekly allowance that expired unused (tp#2904 B5).
+
+    Reads ``codex-week-close.jsonl`` (written on every usage refresh that finds the stored
+    week's reset passed): per seat and closed week of the last *N* weeks
+    ``expired unused ≤ X % (last reading H h before reset)`` and the ``override`` verdict
+    rows of that week. ``X`` is an upper bound — usage after the last reading is unseen.
+    No row → ``no data yet``. Always exit 0.
+    """
+    from . import codex_unused  # pylint: disable=import-outside-toplevel
+
+    weeks = max(1, int(getattr(args, "weeks", 4) or 4))
+    rows = codex_unused.unused_report(weeks)
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = {"weeks": weeks, "rows": rows}
+        if not rows:
+            payload["message"] = codex_unused.NO_DATA
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    if not rows:
+        print(codex_unused.NO_DATA)
+        return 0
+    for entry in rows:
+        label = f"{weekly_reset_local(int(entry['week_reset_at']))} {_SWISS_ZONE}"
+        print(codex_unused.format_unused_line(entry, label))
+    return 0
+
+
 def cmd_policy(args: argparse.Namespace) -> int:
     """``policy [fill|order] [-j]`` — show or set HOW the Codex seats are ranked.
 
@@ -8432,6 +8460,24 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
     )
     p_policy.add_argument("-j", "--json", action="store_true", help="machine-readable: {policy}")
     p_policy.set_defaults(func=cmd_policy)
+
+    p_unused = sub.add_parser(
+        "unused",
+        help="per seat and closed week: weekly allowance that expired unused",
+        description=(
+            "Per seat and closed week: `expired unused ≤ X % (last reading H h before "
+            "reset)` and the count of `override` debate-verdict rows that week. Weeks are "
+            "closed by every usage refresh that finds the stored weekly reset passed "
+            "(codex-week-close.jsonl). No row = `no data yet`."
+        ),
+    )
+    p_unused.add_argument(
+        "-w", "--weeks", type=int, default=4, help="closed weeks to show (default 4)"
+    )
+    p_unused.add_argument(
+        "-j", "--json", action="store_true", help="machine-readable: {weeks, rows[, message]}"
+    )
+    p_unused.set_defaults(func=cmd_unused)
 
     p_rota = sub.add_parser(
         "rota",

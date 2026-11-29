@@ -1488,7 +1488,8 @@ def _write_codex_usage(
     so the two stay separate fields. *other_windows* (a windowless body's non-5h/7d
     windows, tp#2574 D5) is written only when non-empty, so a 5h/7d payload is unchanged.
     The whole file is rewritten, so a windowless write drops an older 5h/7d reading: it
-    is no longer the seat's newest truth. Never raises.
+    is no longer the seat's newest truth. The stored reading is first offered to the
+    weekly unused ledger (:func:`_close_codex_week`). Never raises.
     """
     payload: dict[str, Any] = {
         "captured_at": snap.captured_at,
@@ -1507,8 +1508,28 @@ def _write_codex_usage(
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with _flock(path.with_name(path.name + ".lock")):
+            _close_codex_week(home, path, now)
             _atomic_write_json(path, payload)
     except OSError:
+        pass
+
+
+def _close_codex_week(home: Path, path: Path, now: int) -> None:
+    """Close *home*'s stored week into the unused ledger before the cache is replaced.
+
+    tp#2904 B5: the reading about to be overwritten may be the old week's last one, so
+    :func:`codex_unused.close_week_if_due` sees it first. A payload written for another
+    home is ignored. Never raises.
+    """
+    try:
+        from . import codex_unused  # pylint: disable=import-outside-toplevel  # refresh path only
+
+        stored = _load_json_dict(path)
+        stored_home = stored.get("home") if stored else None
+        if isinstance(stored_home, str) and stored_home != str(home.expanduser().resolve()):
+            return
+        codex_unused.close_week_if_due(home, stored, now)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         pass
 
 

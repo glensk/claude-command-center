@@ -54,6 +54,7 @@ codex-in-claude.py debate-seat [-j] [-t strict|default] [-r category/repo]  # ma
 codex-in-claude.py debate-seat -c <seat> [-p tool|human] [-x <seat>]…      # may a RUNNING debate keep its seat (tp#620)
 codex-in-claude.py debate-seat --last [-r category/repo] [-j]              # newest debate verdict log row; asks no seat
 codex-in-claude.py debate-seat --record <state> [-r category/repo] [-R <reason>]  # append a kind=codex-review row; asks no seat
+codex-in-claude.py unused [-w N] [-j]                        # per seat and closed week: weekly allowance that expired unused
 codex-in-claude.py delegate [--write] [--scout] -C <repo> "<task>"  # one round; prints model first
 codex-in-claude.py home                                      # which CODEX_HOME (account) Codex bills now
 codex-in-claude.py home -j                                   # machine-readable: {home, source, label, email, until, order, candidates, pin_active}
@@ -574,6 +575,27 @@ asking any seat (`-j`: the row, or `null`); exit 0, 3 when there is no row.
 (`-a`) is the CLI writer for non-Python callers: it appends one `kind=codex-review` row and
 asks no seat; exit 0 = written, 1 = write failed (`-j`: `{"recorded": true|false}`).
 `-R` / `-s` without `-a`, and `-a` with `-l` or `-c`, are usage errors (exit 2).
+
+#### Weekly unused ledger — `codex-week-close.jsonl` (tp#2904)
+
+ccc keeps only each seat's newest usage reading, so every usage refresh first offers
+the STORED reading to the ledger before overwriting it. A seat's week closes only when
+`now >= stored seven_day.resets_at` AND the stored reading was captured before that
+reset; then one row is appended to `<app_home>/codex-week-close.jsonl` (0600, `flock`,
+atomic, newest 5000 rows), at most once per seat + `week_reset_at`:
+
+```json
+{"seat":"private","week_reset_at":1764583320,"last_used_percent":62.5,"reading_at":1764576120,"home":"~/.codex-private"}
+```
+
+An unused weekly window's `resets_at` slides (capture + 7 days), so a seat refreshed on
+schedule never sees `now` past its stored reset and never closes a week by that slide.
+`codex-in-claude unused [-w N] [-j]` (default 4 weeks) prints per seat and closed week
+`expired unused ≤ X % (last reading H h before reset), overrides: K`: `X = 100 - last
+used %` is an upper bound (usage after the last reading is unseen) and `K` counts the
+verdict-log rows in state `override` during that week. No row: `no data yet`. `-j`:
+`{"weeks": N, "rows": [{seat, week_reset_at, last_used_percent, unused_percent,
+reading_at, hours_before_reset, overrides}], "message"?}`; exit 0.
 
 ### `codex-in-claude run` — the machine entry point
 
