@@ -1,0 +1,216 @@
+"""Tests for the debate verdict log (tp#2904 B3): ``debate-seat-verdicts.jsonl``.
+
+One ``{ts, kind, tier, repo, state, seat, reason}`` row per ``debate-seat`` start verdict,
+``debate-seat -c`` continue verdict and runner ``all_seats_unavailable`` / ``disabled``
+result; ``newest_debate_verdict`` and ``debate-seat --last`` read the newest row. A write
+failure is one stderr line and never changes a verdict.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from command_center import codex_in_claude as cic
+
+_KEYS = {"ts", "kind", "tier", "repo", "state", "seat", "reason"}
+
+
+def _rows() -> list[dict[str, Any]]:
+    text = cic.debate_verdict_log_path().read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def test_append_writes_one_row_0600() -> None:
+    assert cic.record_debate_verdict(
+        kind="start",
+        state="allowed",
+        tier="default",
+        repo="home/tp",
+        seat="private",
+        reason="5h 12 %\n  < cap",
+        now=1000,
+    )
+    assert cic.record_debate_verdict(kind="runner", state="disabled", now=1001)
+    rows = _rows()
+    assert rows[0] == {
+        "ts": 1000,
+        "kind": "start",
+        "tier": "default",
+        "repo": "home/tp",
+        "state": "allowed",
+        "seat": "private",
+        "reason": "5h 12 % < cap",
+    }
+    assert set(rows[1]) == _KEYS and rows[1]["repo"] == "" and rows[1]["kind"] == "runner"
+    mode = stat.S_IMODE(os.stat(cic.debate_verdict_log_path()).st_mode)
+    assert mode == 0o600
+
+
+def test_long_reason_is_capped() -> None:
+    cic.record_debate_verdict(kind="start", state="capped", reason="x" * 1000, now=1)
+    assert len(_rows()[0]["reason"]) == 300
+
+
+def test_trim_keeps_newest_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cic, "DEBATE_VERDICT_LOG_MAX_ROWS", 5)
+    path = cic.debate_verdict_log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not json\n", encoding="utf-8")
+    for i in range(8):
+        cic.record_debate_verdict(kind="start", state="allowed", seat=f"s{i}", now=100 + i)
+    rows = _rows()
+    assert [row["seat"] for row in rows] == ["s3", "s4", "s5", "s6", "s7"]
+
+
+def test_unreadable_file_fails_soft(capsys: pytest.CaptureFixture[str]) -> None:
+    path = cic.debate_verdict_log_path()
+    path.mkdir(parents=True)  # a directory where the file belongs: read and write fail
+    assert cic.record_debate_verdict(kind="start", state="allowed") is False
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "debate verdict log not written" in err
+    assert cic.newest_debate_verdict("home/tp") is None
+
+
+def test_missing_file_reads_none() -> None:
+    assert cic.newest_debate_verdict("home/tp") is None
+
+
+def test_newest_per_repo() -> None:
+    cic.record_debate_verdict(kind="start", state="capped", repo="home/tp", now=100)
+    cic.record_debate_verdict(kind="start", state="allowed", repo="llms/other", now=200)
+    row = cic.newest_debate_verdict("home/tp", now=300)
+    assert row is not None and row["state"] == "capped" and row["repo"] == "home/tp"
+    other = cic.newest_debate_verdict("llms/other", now=300)
+    assert other is not None and other["state"] == "allowed"
+    anyrow = cic.newest_debate_verdict("", now=300)
+    assert anyrow is not None and anyrow["repo"] == "llms/other"
+    # A repo-less runner row is global evidence for every repo.
+    cic.record_debate_verdict(kind="runner", state="all_seats_unavailable", now=250)
+    global_row = cic.newest_debate_verdict("home/tp", now=300)
+    assert global_row is not None and global_row["kind"] == "runner"
+
+
+def test_within_s_drops_old_rows() -> None:
+    cic.record_debate_verdict(kind="start", state="capped", repo="home/tp", now=1000)
+    assert cic.newest_debate_verdict("home/tp", within_s=3600, now=1000 + 3600) is not None
+    assert cic.newest_debate_verdict("home/tp", within_s=3600, now=1000 + 3601) is None
+
+
+def test_newer_allowed_row_wins() -> None:
+    cic.record_debate_verdict(kind="continue", state="paused", repo="home/tp", now=100)
+    cic.record_debate_verdict(kind="start", state="allowed", repo="home/tp", now=200)
+    row = cic.newest_debate_verdict("home/tp", within_s=3600, now=300)
+    assert row is not None and row["state"] == "allowed"
+    # Same second: the later line wins.
+    cic.record_debate_verdict(kind="start", state="capped", repo="home/tp", now=200)
+    cic.record_debate_verdict(kind="start", state="allowed", repo="home/tp", now=200)
+    row = cic.newest_debate_verdict("home/tp", now=300)
+    assert row is not None and row["state"] == "allowed"
+
+
+def _args(**extra: Any) -> argparse.Namespace:
+    base: dict[str, Any] = {"json": True, "tier": "default", "repo": "home/tp"}
+    base.update(extra)
+    return argparse.Namespace(**base)
+
+
+def test_start_verdict_is_logged(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    verdict = cic._debate_result(  # noqa: SLF001
+        "capped", "default", "every seat at its cap", seat="private"
+    )
+    monkeypatch.setattr(cic, "debate_seat_verdict", lambda **_kw: verdict)
+    assert cic.cmd_debate_seat(_args()) == 1
+    assert json.loads(capsys.readouterr().out)["state"] == "capped"
+    (row,) = _rows()
+    assert row["kind"] == "start" and row["state"] == "capped" and row["seat"] == "private"
+    assert row["repo"] == "home/tp" and row["tier"] == "default"
+
+
+def test_write_failure_never_changes_verdict(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    verdict = cic._debate_result("allowed", "default", "ok", seat="de")  # noqa: SLF001
+    monkeypatch.setattr(cic, "debate_seat_verdict", lambda **_kw: verdict)
+    cic.debate_verdict_log_path().mkdir(parents=True)
+    assert cic.cmd_debate_seat(_args()) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["state"] == "allowed"
+    assert "debate verdict log not written" in captured.err
+
+
+def test_continue_verdict_is_logged(monkeypatch: pytest.MonkeyPatch) -> None:
+    verdict = cic._debate_result(  # noqa: SLF001
+        "paused", "strict", "five-hour 81 % >= pause point", seat="private"
+    )
+    monkeypatch.setattr(cic, "debate_continue_verdict", lambda *_a, **_kw: verdict)
+    rc = cic.cmd_debate_seat(
+        _args(tier="strict", continue_from="private", pin=None, exclude=[], json=True)
+    )
+    assert rc == 1
+    (row,) = _rows()
+    assert row["kind"] == "continue" and row["state"] == "paused" and row["tier"] == "strict"
+
+
+def test_runner_disabled_is_logged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CCC_NO_CODEX", "1")
+    result = cic.run_with_fallback(
+        prompt="p",
+        build_cmd=lambda *_a, **_kw: [],
+        write=False,
+        workdir=str(tmp_path),
+        total_timeout=10,
+        idle_timeout=10,
+        purpose="debate",
+        model="m",
+        effort="low",
+        heartbeat_meta={},
+    )
+    assert result.error_kind == "disabled"
+    (row,) = _rows()
+    assert row["kind"] == "runner" and row["state"] == "disabled" and row["repo"] == ""
+
+
+def test_runner_other_results_not_logged() -> None:
+    result = cic.RunResult()
+    result.error_kind = "codex_failed"
+    cic.record_runner_verdict(result)
+    assert not cic.debate_verdict_log_path().exists()
+    result.error_kind = "all_seats_unavailable"
+    result.error_message = "no Codex seat is eligible right now:\n  a: capped"
+    cic.record_runner_verdict(result)
+    (row,) = _rows()
+    assert row["state"] == "all_seats_unavailable"
+    assert row["reason"] == "no Codex seat is eligible right now: a: capped"
+
+
+def test_last_prints_newest_without_asking_a_seat(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _boom(**_kw: Any) -> dict[str, Any]:
+        raise AssertionError("--last must not ask a seat")
+
+    monkeypatch.setattr(cic, "debate_seat_verdict", _boom)
+    assert cic.main(["debate-seat", "--last", "-r", "home/tp", "-j"]) == 3
+    assert capsys.readouterr().out.strip() == "null"
+    cic.record_debate_verdict(kind="start", state="capped", repo="home/tp", seat="de", now=5)
+    assert cic.main(["debate-seat", "-l", "-r", "home/tp", "-j"]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "capped"
+    assert cic.main(["debate-seat", "--last", "-r", "home/tp"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("last debate verdict: CAPPED [start] seat de repo home/tp")
+    assert len(_rows()) == 1  # --last records nothing
+
+
+def test_last_with_continue_is_usage_error() -> None:
+    with pytest.raises(SystemExit) as exc:
+        cic.main(["debate-seat", "--last", "-c", "private"])
+    assert exc.value.code == 2

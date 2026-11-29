@@ -5051,6 +5051,212 @@ def _judged_model(args: argparse.Namespace, for_command: str | None) -> str:
         return ""
 
 
+# --------------------------------------------------------------------------- #
+# Debate verdict log (tp#2904 B3)
+#
+# One JSON row per debate-seat verdict and per runner "no seat" result, the evidence
+# tp, the Agent spawn guard and codex-review.py read to tell whether Codex was out
+# (contract: docs/codex.md "Debate verdict log"). Best-effort: a write failure prints
+# one stderr line and never changes a verdict or an exit code.
+# --------------------------------------------------------------------------- #
+DEBATE_VERDICT_LOG_NAME = "debate-seat-verdicts.jsonl"
+DEBATE_VERDICT_LOG_MAX_ROWS = 2000
+DEBATE_VERDICT_KINDS = ("start", "continue", "runner", "codex-review")
+_DEBATE_VERDICT_REASON_MAX = 300
+# Runner results that are debate evidence: no seat could run, or Codex is switched off.
+_RUNNER_VERDICT_KINDS = ("all_seats_unavailable", "disabled")
+
+
+def debate_verdict_log_path() -> Path:
+    """``<app_home>/debate-seat-verdicts.jsonl`` (``~/.claude/command-center/`` by default)."""
+    from . import config  # pylint: disable=import-outside-toplevel  # cheap, per-call
+
+    return config.app_home() / DEBATE_VERDICT_LOG_NAME
+
+
+def _verdict_reason(reason: str) -> str:
+    """*reason* on one line (whitespace collapsed), at most 300 characters."""
+    flat = " ".join(str(reason or "").split())
+    if len(flat) > _DEBATE_VERDICT_REASON_MAX:
+        flat = flat[: _DEBATE_VERDICT_REASON_MAX - 1] + "…"
+    return flat
+
+
+def record_debate_verdict(  # pylint: disable=too-many-arguments
+    *,
+    kind: str,
+    state: str,
+    tier: str = "",
+    repo: str = "",
+    seat: str = "",
+    reason: str = "",
+    now: int | None = None,
+) -> bool:
+    """Append one ``{ts, kind, tier, repo, state, seat, reason}`` row to the verdict log.
+
+    The file is 0600, written under an exclusive ``flock`` on a sibling ``.lock`` and
+    replaced atomically, keeping only the newest :data:`DEBATE_VERDICT_LOG_MAX_ROWS` rows
+    (unparsable lines are dropped on the way). Never raises: any failure prints ONE
+    stderr line and returns False — the caller's verdict stays what it was.
+    """
+    row = {
+        "ts": int(time.time()) if now is None else int(now),
+        "kind": str(kind),
+        "tier": str(tier or ""),
+        "repo": str(repo or ""),
+        "state": str(state),
+        "seat": str(seat or ""),
+        "reason": _verdict_reason(reason),
+    }
+    try:
+        target = debate_verdict_log_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = target.with_name(target.name + ".lock")
+        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                old_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            except FileNotFoundError:
+                old_lines = []
+            kept = [line for line in old_lines if _verdict_row(line) is not None]
+            kept = kept[-(DEBATE_VERDICT_LOG_MAX_ROWS - 1) :]
+            kept.append(json.dumps(row, separators=(",", ":"), ensure_ascii=False))
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+            )
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+                    handle.write("\n".join(kept) + "\n")
+                os.chmod(tmp, 0o600)
+                tmp.replace(target)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        return True
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        print(
+            f"codex-in-claude: debate verdict log not written ({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
+        return False
+
+
+def _verdict_row(line: str) -> dict[str, Any] | None:
+    """One parsed verdict-log row, or None for a blank, malformed or ts-less line."""
+    try:
+        row = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(row, dict) or not isinstance(row.get("ts"), (int, float)):
+        return None
+    return row
+
+
+def newest_debate_verdict(
+    repo: str = "", within_s: float | None = None, now: int | None = None
+) -> dict[str, Any] | None:
+    """The newest verdict-log row for *repo*, or None (no row, too old, unreadable log).
+
+    *repo* ``""`` matches every row; a non-empty *repo* matches rows for that repo AND
+    repo-less rows (a runner result or a ``debate-seat`` without ``-r``: seat state is
+    global). *within_s* drops rows older than that many seconds. Newest = highest ``ts``,
+    the later line on a tie — so a newer ``allowed`` row cancels an older refusal.
+    Never raises.
+    """
+    try:
+        text = debate_verdict_log_path().read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    now_ts = int(time.time()) if now is None else int(now)
+    best: dict[str, Any] | None = None
+    best_ts = 0.0
+    for line in text.splitlines():
+        row = _verdict_row(line)
+        if row is None:
+            continue
+        row_repo = str(row.get("repo") or "")
+        if repo and row_repo not in ("", repo):
+            continue
+        if within_s is not None and row["ts"] < now_ts - within_s:
+            continue
+        if best is None or row["ts"] >= best_ts:
+            best, best_ts = row, float(row["ts"])
+    return best
+
+
+def record_runner_verdict(result: RunResult) -> None:
+    """Log a runner result that says Codex was out (``all_seats_unavailable`` / ``disabled``)."""
+    if result.error_kind not in _RUNNER_VERDICT_KINDS:
+        return
+    seat = result.seat
+    record_debate_verdict(
+        kind="runner",
+        state=result.error_kind,
+        seat=seat.label if isinstance(seat, SeatCandidate) else str(seat or ""),
+        reason=result.error_message,
+    )
+
+
+def _debate_usage_error(
+    current: str | None, pin: str | None, exclude: list[str], last: bool
+) -> str:
+    """The ``debate-seat`` flag combination error, or ``""`` when the flags fit together."""
+    if current is None and (pin is not None or exclude):
+        return "-p/--pin and -x/--exclude need -c/--continue"
+    if last and current is not None:
+        return "-l/--last and -c/--continue are mutually exclusive"
+    return ""
+
+
+def _record_verdict_row(kind: str, verdict: dict[str, Any], args: argparse.Namespace) -> None:
+    """Log one ``debate-seat`` verdict (``start`` / ``continue``); never raises."""
+    try:
+        record_debate_verdict(
+            kind=kind,
+            state=str(verdict.get("state") or ""),
+            tier=str(verdict.get("tier") or getattr(args, "tier", "") or ""),
+            repo=str(getattr(args, "repo", "") or ""),
+            seat=str(verdict.get("seat") or ""),
+            reason=str(verdict.get("reason") or ""),
+        )
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        pass  # the writer already never raises; a bad verdict dict must not either
+
+
+def _cmd_debate_last(args: argparse.Namespace) -> int:
+    """``debate-seat --last``: the newest verdict-log row; asks no seat. Exit 0, 3 = none."""
+    row = newest_debate_verdict(args.repo or "")
+    if args.json:
+        print(json.dumps(row))
+        return 0 if row else 3
+    if row is None:
+        scope = f" for {args.repo}" if args.repo else ""
+        print(f"debate verdict log: no row{scope} ({debate_verdict_log_path()})")
+        return 3
+    ts = int(row["ts"])
+    age = max(0, int(time.time()) - ts) // 60
+    parts = [f"last debate verdict: {str(row.get('state') or '').upper()}"]
+    parts.append(f"[{row.get('kind') or '?'}]")
+    if row.get("seat"):
+        parts.append(f"seat {row['seat']}")
+    if row.get("repo"):
+        parts.append(f"repo {row['repo']}")
+    if row.get("tier"):
+        parts.append(f"tier {row['tier']}")
+    try:
+        moment = datetime.fromtimestamp(ts, ZoneInfo(_SWISS_ZONE))
+    except (ZoneInfoNotFoundError, ValueError, OSError):  # pragma: no cover - no tzdata
+        moment = datetime.fromtimestamp(ts)
+    parts.append(f"at {moment:%Y-%m-%d %H:%M} {_SWISS_ZONE} ({age} min ago)")
+    line = " ".join(parts)
+    if row.get("reason"):
+        line += f" — {row['reason']}"
+    print(line)
+    return 0
+
+
 def cmd_debate_seat(args: argparse.Namespace) -> int:
     """Report which seat a Codex debate may start on (tp#619); exit 0 / 1 / 3.
 
@@ -5063,13 +5269,16 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
     current = getattr(args, "continue_from", None)
     pin = getattr(args, "pin", None)
     exclude = list(getattr(args, "exclude", None) or [])
-    if current is None and (pin is not None or exclude):
-        message = "-p/--pin and -x/--exclude need -c/--continue"
+    last = bool(getattr(args, "last", False))
+    message = _debate_usage_error(current, pin, exclude, last)
+    if message:
         parser = getattr(args, "debate_parser", None)
         if parser is not None:
             parser.error(message)  # exits 2
         print(f"codex-in-claude debate-seat: error: {message}", file=sys.stderr)
         return 2
+    if last:
+        return _cmd_debate_last(args)
     if current is not None:
         return _cmd_debate_continue(args, current, pin or "tool", exclude)
     try:
@@ -5078,6 +5287,7 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
         )
     except Exception as exc:  # pylint: disable=broad-exception-caught  # any crash = unknown
         verdict = _debate_result("unknown", args.tier, f"{type(exc).__name__}: {exc}")
+    _record_verdict_row("start", verdict, args)
     if args.json:
         print(json.dumps(verdict))
     else:
@@ -5141,6 +5351,7 @@ def _cmd_debate_continue(
             retry_at=None,
             retry_seat="",
         )
+    _record_verdict_row("continue", verdict, args)
     state = str(verdict["state"])
     if args.json:
         print(json.dumps(verdict))
@@ -6336,6 +6547,7 @@ def run_with_fallback(**kwargs: Any) -> RunResult:
             "debate_round": debate_round,
         },
     )
+    record_runner_verdict(result)
     workdir = kwargs.get("workdir", "")
     codex_ledger.record_result(
         result,
@@ -8066,6 +8278,15 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         default=[],
         metavar="LABEL",
         help="with -c: never continue on / fail over to LABEL (repeatable; may be the -c seat)",
+    )
+    p_debate.add_argument(
+        "-l",
+        "--last",
+        action="store_true",
+        help=(
+            "print the newest row of the debate verdict log (-r: that repo plus repo-less "
+            "rows) and ask no seat; exit 0, 3 = no row (tp#2904 B3)"
+        ),
     )
     p_debate.set_defaults(func=cmd_debate_seat, debate_parser=p_debate)
 

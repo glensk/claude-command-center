@@ -52,6 +52,7 @@ codex-in-claude.py usage [--json]                            # Codex 5h + weekly
 codex-in-claude.py headroom [--json]                         # learned optional-offload reserve
 codex-in-claude.py debate-seat [-j] [-t strict|default] [-r category/repo]  # may a DEBATE start now, and on which seat
 codex-in-claude.py debate-seat -c <seat> [-p tool|human] [-x <seat>]…      # may a RUNNING debate keep its seat (tp#620)
+codex-in-claude.py debate-seat --last [-r category/repo] [-j]              # newest debate verdict log row; asks no seat
 codex-in-claude.py delegate [--write] [--scout] -C <repo> "<task>"  # one round; prints model first
 codex-in-claude.py home                                      # which CODEX_HOME (account) Codex bills now
 codex-in-claude.py home -j                                   # machine-readable: {home, source, label, email, until, order, candidates, pin_active}
@@ -537,6 +538,37 @@ P95-derived point, `null` below 10 samples), `pause_samples`, `retry_at` and `re
 plus a `role` (`current | candidate | excluded`) on every `seats[]` entry. `seat`/`cap_percent`/… name
 the current seat (its `cap_percent` = the pause point) for continue / paused / unknown and
 the target (its start cap) for failover.
+
+#### Debate verdict log — `debate-seat-verdicts.jsonl` (tp#2904)
+
+Every `debate-seat` verdict and every runner result that says Codex was out appends one
+JSON row to `<app_home>/debate-seat-verdicts.jsonl` (`~/.claude/command-center/` by
+default). This row format is the contract tp (`tp debated`), the Agent spawn guard and
+`codex-review.py` read to tell whether a Codex seat was free; keys are only ever added.
+
+```json
+{"ts":1764410520,"kind":"start","tier":"default","repo":"home/tp","state":"allowed","seat":"private","reason":"5h 12 % < cap 60 %"}
+```
+
+| Key | Meaning |
+| :-- | :-- |
+| `ts` | Unix seconds when the verdict was computed. |
+| `kind` | `start` (`debate-seat`), `continue` (`debate-seat -c`), `runner` (a `codex-in-claude run` / delegate round that ended `all_seats_unavailable` or `disabled`); `codex-review` is reserved for `codex-review.py`. |
+| `tier` | `default` / `strict`; empty for `runner`. |
+| `repo` | `category/repo` from `-r`; empty for `runner` rows and a `debate-seat` without `-r` (seat state is global, so readers treat an empty repo as matching every repo). |
+| `state` | The verdict's `state`: start `allowed / capped / not_allowed / blocked / disabled / unknown`; continue `continue / failover / paused / disabled / unknown`; runner `all_seats_unavailable / disabled`. |
+| `seat` | The verdict's seat label (empty when none). |
+| `reason` | The verdict's reason on one line, at most 300 characters. |
+
+The file is 0600, rewritten atomically under an exclusive `flock` on
+`debate-seat-verdicts.jsonl.lock` and trimmed to the newest 2000 rows. Logging is
+best-effort: a write failure prints one stderr line and never changes a verdict or an
+exit code. Readers take the NEWEST row (highest `ts`, the later line on a tie) for the
+repo, so a newer `allowed` row cancels an older refusal; Python callers use
+`codex_in_claude.newest_debate_verdict(repo, within_s)` (None when there is no row in
+the window or the log is unreadable) and `record_debate_verdict(kind=…, state=…, …)`.
+`codex-in-claude debate-seat --last [-r <repo>] [-j]` prints that newest row without
+asking any seat (`-j`: the row, or `null`); exit 0, 3 when there is no row.
 
 ### `codex-in-claude run` — the machine entry point
 
