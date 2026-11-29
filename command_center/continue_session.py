@@ -91,7 +91,7 @@ def resolve_source(
     registry/store and no process ancestry is ignored.
     """
     from . import accounts
-    from .models import current_model
+    from .models import current_model, model_label
 
     if outside and not explicit:
         return None
@@ -112,8 +112,12 @@ def resolve_source(
         else ((live.config_dir if live else "") or (stored.config_dir if stored else ""))
     )
     cwd = (live.cwd if live else "") or (stored.cwd if stored else "") or os.getcwd()
-    # tp#2032: a superseded observed model (opus-5) is never carried into the successor.
-    model = current_model((stored.model if stored else "") or (getattr(live, "model", "") or ""))
+    transcript = adapter.transcript_path(cwd, sid, config_dir or None)
+    # tp#1513: the transcript's last real model (fresher than the store: a young session or a
+    # `/model` switch has not been reconciled yet); the store is the fallback. tp#2032: a
+    # superseded observed model (opus-5) is never carried into the successor.
+    observed = _transcript_model(transcript)
+    model = current_model(model_label(observed) or (stored.model if stored else "") or "")
     ignore = _own_ancestry() if inside else frozenset()
     return Source(
         session_id=sid,
@@ -122,10 +126,25 @@ def resolve_source(
         label=accounts.account_label(config_dir) if config_dir else "",
         pid=live.pid if live else 0,
         inside=inside,
-        transcript=adapter.transcript_path(cwd, sid, config_dir or None),
+        transcript=transcript,
         ignore=ignore,
         model=model,
     )
+
+
+def _transcript_model(path: object) -> str:
+    """The last real ``message.model`` of transcript *path*; ``""`` on a miss or a read error.
+
+    A read failure is not the fact "no model" (as in ``core._observed_model``): it yields
+    ``""`` so the caller falls back to the stored value."""
+    if not isinstance(path, Path):
+        return ""
+    from .adapters import claude as claude_adapter
+
+    try:
+        return claude_adapter.last_model_in_file(path) or ""
+    except OSError:
+        return ""
 
 
 def _own_ancestry() -> frozenset[int]:
@@ -445,7 +464,7 @@ def _job_model(observed: str, explicit: str | None, configured: str = "") -> str
     """Q1: an explicit ``-O``/``-E`` wins; else the observed model when launchable; else default.
 
     *observed* (and *explicit*) may be a ccc label (``fable-5.2``) or a raw ``claude
-    --model`` id (``claude-fable-5-2``, the live-entry fallback): a known id resolves to
+    --model`` id (``claude-fable-5-2``, a raw id from the transcript): a known id resolves to
     its label (tp#2330), a retired one to its replacement, and an id ccc has no row for
     (a newer model) passes through unchanged (tp#2335). Nothing observed takes
     *configured*, the source row's ``llm_overseer``/``llm_exec`` (tp#2339), before the

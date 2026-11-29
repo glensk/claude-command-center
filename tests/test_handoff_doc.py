@@ -653,3 +653,10 @@ def test_overseen_facts_only_add_their_own_lines(level: int) -> None:
         kept = [ln for ln in lines if ln not in ours and not ln.startswith("- tp#2")]
         assert kept == plain[title], title
     assert not any(handoff_doc.OVERSEEN_HEADER in ln for v in plain.values() for ln in v)
+
+
+def test_an_empty_session_model_renders_unknown() -> None:
+    """tp#1513: no observed model reads ``model unknown``, never a dangling ``model``."""
+    fact = _session_fact()
+    fact["fields"]["model"] = ""
+    assert "model unknown" in "\n".join(handoff_doc._session_lines(fact))  # pylint: disable=W0212

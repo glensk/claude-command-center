@@ -189,6 +189,7 @@ class _Harness:  # pylint: disable=too-many-instance-attributes  # + the fake cl
         from command_center import accounts, config, terminal
 
         self.tmp = tmp_path
+        self.adapter = adapter
         self.private, self.work = tmp_path / "private", tmp_path / "work"
         dirs = {"private": self.private, "work": self.work}
         monkeypatch.setattr(config, "claude_config_dirs", lambda: dirs)
@@ -4121,6 +4122,108 @@ def test_an_explicit_overseer_sets_both_despite_the_split(harness: _Harness) -> 
     with Store() as store:
         job = store.get(target)
     assert job is not None and (job.llm_overseer, job.llm_exec) == ("fable-5.2", "fable-5.2")
+
+
+def _model_transcript(harness: _Harness, *models: str) -> None:
+    """Point the source transcript at one assistant record per model (the last one wins)."""
+    path = harness.tmp / "models.jsonl"
+    lines = [
+        json.dumps({"type": "assistant", "message": {"model": model, "content": "x"}})
+        for model in models
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    harness.adapter.transcript = path
+
+
+def test_the_transcript_model_reaches_a_facts_only_successor(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """tp#1513: a row that has not persisted its model still relays the transcript's one."""
+    _source_model("")
+    _model_transcript(harness, "claude-haiku-5-5")
+    assert cli.main(["continue-session", "start", "--facts-only", "-A", "private", "-s", SID]) == 0
+    assert "notice: source model" not in capsys.readouterr().err
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and job.llm_overseer == job.llm_exec == "claude-haiku-5-5"
+    assert _model_flag(_successor_argv(monkeypatch, target)) == "claude-haiku-5-5"
+
+
+def test_the_transcript_model_wins_over_the_store(harness: _Harness) -> None:
+    """tp#1513: a `/model` switch since the last pass: the transcript is the fresher fact."""
+    _source_model("fable-5.2")
+    _model_transcript(harness, "claude-haiku-5-5")
+    assert harness.start() == 0
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and job.llm_overseer == "claude-haiku-5-5"
+
+
+def test_an_unreadable_transcript_keeps_the_stored_model(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tp#1513: a read failure is not "no model": the stored value stays."""
+
+    def boom(_path: Path) -> str:
+        raise OSError("unreadable")
+
+    _source_model("fable-5.2")
+    monkeypatch.setattr(claude_adapter, "last_model_in_file", boom)
+    assert harness.start() == 0
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and job.llm_overseer == "fable-5.2"
+
+
+def test_a_synthetic_only_transcript_keeps_the_stored_model(harness: _Harness) -> None:
+    """tp#1513: ``<synthetic>`` records are no observation; the stored value stays."""
+    _source_model("fable-5.2")
+    _model_transcript(harness, "<synthetic>")
+    assert harness.start() == 0
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and job.llm_overseer == "fable-5.2"
+
+
+def test_an_outside_relay_keeps_the_transcript_model(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tp#1513: ``start -X`` reads the same transcript model."""
+    _source_model("")
+    _model_transcript(harness, "claude-haiku-5-5")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
+    monkeypatch.setattr(continue_session, "_sleep", _Clock(harness, grow_until=0).sleep)
+    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    assert cli.main(_outside("-s", SID)) == 0
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and job.llm_overseer == job.llm_exec == "claude-haiku-5-5"
+
+
+def test_a_retired_transcript_model_maps_to_its_replacement(harness: _Harness) -> None:
+    """tp#1513 + tp#2032: a transcript's ``claude-opus-5`` relays as ``opus-5.5``."""
+    _source_model("")
+    _model_transcript(harness, "claude-opus-5")
+    assert harness.start() == 0
+    [target] = harness.launches
+    with Store() as store:
+        job = store.get(target)
+    assert job is not None and job.llm_overseer == "opus-5.5"
+
+
+def test_state_json_reports_the_transcript_model(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """tp#1513: ``state -j`` carries the transcript's model, not the stale stored one."""
+    _source_model("fable-5.2")
+    _model_transcript(harness, "claude-haiku-5-5")
+    assert cli.main(["continue-session", "state", "-s", SID, "-j"]) == 0
+    assert json.loads(capsys.readouterr().out)["model"] == "claude-haiku-5-5"
 
 
 @pytest.mark.parametrize(

@@ -788,7 +788,7 @@ def _session_lines(fact: dict[str, Any]) -> list[str]:
         out.append(f"Deadline: {_one(f['deadline'])}")
     out.append(
         f"Source session {f.get('session_id')} on account {_one(f.get('account'))}, "
-        f"cwd {_one(f.get('cwd'))}, model {_one(f.get('model'))}"
+        f"cwd {_one(f.get('cwd'))}, model {_one(f.get('model')) or 'unknown'}"
     )
     return out
 
