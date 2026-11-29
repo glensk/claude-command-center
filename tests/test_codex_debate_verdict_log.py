@@ -214,3 +214,53 @@ def test_last_with_continue_is_usage_error() -> None:
     with pytest.raises(SystemExit) as exc:
         cic.main(["debate-seat", "--last", "-c", "private"])
     assert exc.value.code == 2
+
+
+def test_record_appends_codex_review_row_without_asking_a_seat(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _boom(**_kw: Any) -> dict[str, Any]:
+        raise AssertionError("--record must not ask a seat")
+
+    monkeypatch.setattr(cic, "debate_seat_verdict", _boom)
+    monkeypatch.setattr(cic, "debate_continue_verdict", _boom)
+    argv = ["debate-seat", "--record", "debate_seat_paused", "-r", "home/tp"]
+    assert cic.main([*argv, "-R", "seat a paused\n at 91 %", "-s", "a"]) == 0
+    assert cic.main(["debate-seat", "-a", "all_seats_unavailable", "-t", "strict", "-j"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"recorded": True}
+    first, second = _rows()
+    assert first["kind"] == "codex-review" and set(first) == _KEYS
+    assert first["state"] == "debate_seat_paused" and first["repo"] == "home/tp"
+    assert first["seat"] == "a" and first["reason"] == "seat a paused at 91 %"
+    assert first["tier"] == "default"
+    assert second["state"] == "all_seats_unavailable" and second["repo"] == ""
+    assert second["tier"] == "strict" and second["reason"] == ""
+    newest = cic.newest_debate_verdict("home/tp")
+    assert newest is not None and newest["state"] == "all_seats_unavailable"
+
+
+def test_record_write_failure_exits_1(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _nope(**_kw: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(cic, "record_debate_verdict", _nope)
+    assert cic.main(["debate-seat", "-a", "debate_seat_paused", "-j"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"recorded": False}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-a", "x", "-l"],
+        ["-a", "x", "-c", "private"],
+        ["-a", "  "],
+        ["-R", "why"],
+        ["-s", "a"],
+    ],
+)
+def test_record_flag_misuse_is_usage_error(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cic.main(["debate-seat", *argv])
+    assert exc.value.code == 2

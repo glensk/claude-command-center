@@ -5199,15 +5199,46 @@ def record_runner_verdict(result: RunResult) -> None:
     )
 
 
-def _debate_usage_error(
-    current: str | None, pin: str | None, exclude: list[str], last: bool
+def _debate_usage_error(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    current: str | None,
+    pin: str | None,
+    exclude: list[str],
+    last: bool,
+    record: str | None = None,
+    reason: str | None = None,
+    seat: str = "",
 ) -> str:
     """The ``debate-seat`` flag combination error, or ``""`` when the flags fit together."""
     if current is None and (pin is not None or exclude):
         return "-p/--pin and -x/--exclude need -c/--continue"
     if last and current is not None:
         return "-l/--last and -c/--continue are mutually exclusive"
+    if record is not None and (last or current is not None):
+        return "-a/--record excludes -l/--last and -c/--continue"
+    if record is not None and not record.strip():
+        return "-a/--record needs a non-empty STATE"
+    if (reason is not None or seat) and record is None:
+        return "-R/--reason and -s/--seat need -a/--record"
     return ""
+
+
+def _cmd_debate_record(args: argparse.Namespace, state: str) -> int:
+    """``debate-seat --record STATE``: append one ``kind=codex-review`` row; asks no seat.
+
+    The CLI writer ``codex-review.py`` calls when it prints a mid-debate refusal (tp#2904
+    B4). Exit 0 = row written, 1 = write failed (one stderr line; callers are fail-soft).
+    """
+    written = record_debate_verdict(
+        kind="codex-review",
+        state=state.strip(),
+        tier=str(getattr(args, "tier", "") or ""),
+        repo=str(getattr(args, "repo", "") or ""),
+        seat=str(getattr(args, "seat", "") or ""),
+        reason=str(getattr(args, "reason", "") or ""),
+    )
+    if args.json:
+        print(json.dumps({"recorded": written}))
+    return 0 if written else 1
 
 
 def _record_verdict_row(kind: str, verdict: dict[str, Any], args: argparse.Namespace) -> None:
@@ -5270,13 +5301,24 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
     pin = getattr(args, "pin", None)
     exclude = list(getattr(args, "exclude", None) or [])
     last = bool(getattr(args, "last", False))
-    message = _debate_usage_error(current, pin, exclude, last)
+    record = getattr(args, "record", None)
+    message = _debate_usage_error(
+        current,
+        pin,
+        exclude,
+        last,
+        record,
+        getattr(args, "reason", None),
+        str(getattr(args, "seat", "") or ""),
+    )
     if message:
         parser = getattr(args, "debate_parser", None)
         if parser is not None:
             parser.error(message)  # exits 2
         print(f"codex-in-claude debate-seat: error: {message}", file=sys.stderr)
         return 2
+    if record is not None:
+        return _cmd_debate_record(args, record)
     if last:
         return _cmd_debate_last(args)
     if current is not None:
@@ -8287,6 +8329,31 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
             "print the newest row of the debate verdict log (-r: that repo plus repo-less "
             "rows) and ask no seat; exit 0, 3 = no row (tp#2904 B3)"
         ),
+    )
+    p_debate.add_argument(
+        "-a",
+        "--record",
+        default=None,
+        metavar="STATE",
+        help=(
+            "append one kind=codex-review row (state STATE, -r repo, -t tier, -s seat, "
+            "-R reason) to the debate verdict log and ask no seat; exit 0, 1 = write "
+            "failed (tp#2904 B4: codex-review.py's mid-debate refusals)"
+        ),
+    )
+    p_debate.add_argument(
+        "-R",
+        "--reason",
+        default=None,
+        metavar="TEXT",
+        help="with -a: the row's reason (one line, at most 300 characters)",
+    )
+    p_debate.add_argument(
+        "-s",
+        "--seat",
+        default="",
+        metavar="LABEL",
+        help="with -a: the row's seat label (default: empty)",
     )
     p_debate.set_defaults(func=cmd_debate_seat, debate_parser=p_debate)
 

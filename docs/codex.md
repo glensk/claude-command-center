@@ -53,6 +53,7 @@ codex-in-claude.py headroom [--json]                         # learned optional-
 codex-in-claude.py debate-seat [-j] [-t strict|default] [-r category/repo]  # may a DEBATE start now, and on which seat
 codex-in-claude.py debate-seat -c <seat> [-p tool|human] [-x <seat>]…      # may a RUNNING debate keep its seat (tp#620)
 codex-in-claude.py debate-seat --last [-r category/repo] [-j]              # newest debate verdict log row; asks no seat
+codex-in-claude.py debate-seat --record <state> [-r category/repo] [-R <reason>]  # append a kind=codex-review row; asks no seat
 codex-in-claude.py delegate [--write] [--scout] -C <repo> "<task>"  # one round; prints model first
 codex-in-claude.py home                                      # which CODEX_HOME (account) Codex bills now
 codex-in-claude.py home -j                                   # machine-readable: {home, source, label, email, until, order, candidates, pin_active}
@@ -553,7 +554,7 @@ default). This row format is the contract tp (`tp debated`), the Agent spawn gua
 | Key | Meaning |
 | :-- | :-- |
 | `ts` | Unix seconds when the verdict was computed. |
-| `kind` | `start` (`debate-seat`), `continue` (`debate-seat -c`), `runner` (a `codex-in-claude run` / delegate round that ended `all_seats_unavailable` or `disabled`); `codex-review` is reserved for `codex-review.py`. |
+| `kind` | `start` (`debate-seat`), `continue` (`debate-seat -c`), `runner` (a `codex-in-claude run` / delegate round that ended `all_seats_unavailable` or `disabled`); `codex-review` (`debate-seat --record`, written by `codex-review.py` when it prints a mid-debate refusal: `debate_seat_<…>` or `all_seats_unavailable`). |
 | `tier` | `default` / `strict`; empty for `runner`. |
 | `repo` | `category/repo` from `-r`; empty for `runner` rows and a `debate-seat` without `-r` (seat state is global, so readers treat an empty repo as matching every repo). |
 | `state` | The verdict's `state`: start `allowed / capped / not_allowed / blocked / disabled / unknown`; continue `continue / failover / paused / disabled / unknown`; runner `all_seats_unavailable / disabled`. |
@@ -569,6 +570,10 @@ repo, so a newer `allowed` row cancels an older refusal; Python callers use
 the window or the log is unreadable) and `record_debate_verdict(kind=…, state=…, …)`.
 `codex-in-claude debate-seat --last [-r <repo>] [-j]` prints that newest row without
 asking any seat (`-j`: the row, or `null`); exit 0, 3 when there is no row.
+`codex-in-claude debate-seat --record <state> [-r <repo>] [-t <tier>] [-s <seat>] [-R <reason>] [-j]`
+(`-a`) is the CLI writer for non-Python callers: it appends one `kind=codex-review` row and
+asks no seat; exit 0 = written, 1 = write failed (`-j`: `{"recorded": true|false}`).
+`-R` / `-s` without `-a`, and `-a` with `-l` or `-c`, are usage errors (exit 2).
 
 ### `codex-in-claude run` — the machine entry point
 
