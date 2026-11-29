@@ -167,6 +167,62 @@ def test_config_order_not_routing_order_decides(
     assert [seat["seat"] for seat in verdict["seats"]] == ["private", "de", "default"]
 
 
+def _two_cohorts(seats: SeatFixture, monkeypatch: pytest.MonkeyPatch, policy: str) -> None:
+    """``private`` renews in 3 days, ``de`` in 1 day; the list prefers ``private``."""
+    now = int(time.time())
+    _only_seats(monkeypatch, "private", "de")
+    _live_full(seats.seats["private"], 10.0, 10.0, now=now, week_resets_in=3 * _DAY)
+    _live_full(seats.seats["de"], 10.0, 10.0, now=now, week_resets_in=1 * _DAY)
+    _configure(seats, f'codex_seat_policy = "{policy}"', 'codex_debate_seats = ["private", "de"]')
+
+
+def test_fill_spends_the_earlier_resetting_cohort_first(
+    seats: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tp#2904 B1: under fill the list never lifts a later cohort over an earlier one."""
+    _two_cohorts(seats, monkeypatch, "fill")
+    verdict = _verdict()
+    assert (verdict["state"], verdict["seat"]) == ("allowed", "de")
+    assert [seat["seat"] for seat in verdict["seats"]] == ["de", "private"]
+
+
+def test_order_policy_keeps_the_list_as_an_override(
+    seats: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tp#2904 B1: under order the list still leads, whatever the weekly resets."""
+    _two_cohorts(seats, monkeypatch, "order")
+    verdict = _verdict()
+    assert (verdict["state"], verdict["seat"]) == ("allowed", "private")
+    assert [seat["seat"] for seat in verdict["seats"]] == ["private", "de"]
+
+
+def test_fill_list_order_wins_inside_one_cohort(
+    seats: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tp#2904 B1: inside one cohort the list beats fill's own (less-used) order."""
+    now = int(time.time())
+    _only_seats(monkeypatch, "private", "de")
+    _live_full(seats.seats["private"], 10.0, 40.0, now=now)
+    _live_full(seats.seats["de"], 10.0, 10.0, now=now)
+    _configure(seats, 'codex_seat_policy = "fill"', 'codex_debate_seats = ["private", "de"]')
+    verdict = _verdict()
+    assert (verdict["state"], verdict["seat"]) == ("allowed", "private")
+    assert [seat["seat"] for seat in verdict["seats"]] == ["private", "de"]
+
+
+def test_fill_listed_unmeasured_seat_follows_the_measured_cohorts(seats: SeatFixture) -> None:
+    """tp#2904 B1: an unmeasured seat listed first still ranks after every cohort."""
+    now = int(time.time())
+    _live_full(seats.seats["private"], 10.0, 10.0, now=now, week_resets_in=3 * _DAY)
+    _live_full(seats.seats["de"], 10.0, 10.0, now=now, week_resets_in=1 * _DAY)
+    _configure(
+        seats, 'codex_seat_policy = "fill"', 'codex_debate_seats = ["default", "private", "de"]'
+    )
+    verdict = _verdict()
+    assert (verdict["state"], verdict["seat"]) == ("allowed", "de")
+    assert [seat["seat"] for seat in verdict["seats"]] == ["de", "private", "default"]
+
+
 def _assert_unmeasured_first(verdict: dict) -> None:
     """The first routed seat wins unmeasured: top-level allowed, per-seat still unknown."""
     assert verdict["state"] == "allowed"

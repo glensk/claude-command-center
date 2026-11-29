@@ -427,7 +427,12 @@ debate seat: de (5h 42 % < cap 70 %, strict)
 
 Candidates are `codex_homes_in_order(probe=False)` — the pin, rota, cooldowns and
 fill/order ranking — ordered by `codex_debate_seats` (a preference order over ALL
-registered seats: listed seats first, then the rest in `codex_seat_order`); the first
+registered seats, never a filter). Under `codex_seat_policy = "order"` the listed seats
+come first, then the rest in `codex_seat_order`. Under `fill` (the default) the list is
+only a tiebreak inside one weekly-reset cohort: the ranking's groups stay as ranked (the
+pin, then cohort 1..n with the seat renewing next first, then the unmeasured seats,
+refusal canaries last), so a listed seat never jumps ahead of a seat whose weekly quota
+renews sooner; the first
 TRYABLE and ELIGIBLE one in routing (codex) order wins: measured below its cap, or
 unmeasured (see below). Eligibility is live per (seat, model): a plan reading of `free`
 funding-blocks a seat, a `refused:model` attempt blocks that seat for that model for
@@ -460,7 +465,7 @@ fail-closed `unknown`: a bad policy or tier, or a crash (`CCC_NO_CODEX` → `dis
 
 | key                            | default | meaning                                                   |
 | :----------------------------- | :------ | :-------------------------------------------------------- |
-| `codex_debate_seats`           | `[]`    | debate preference order (labels / `codex_seat_aliases`); unlisted seats follow in `codex_seat_order`; eligibility is live, not a filter |
+| `codex_debate_seats`           | `[]`    | debate preference (labels / `codex_seat_aliases`): under `order` listed seats lead, unlisted follow in `codex_seat_order`; under `fill` only a tiebreak inside one weekly-reset cohort; eligibility is live, not a filter |
 | `codex_debate_cap_strict_pct`  | `70`    | cap of the strict tier                                    |
 | `codex_debate_cap_default_pct` | `75`    | cap of the default tier                                   |
 | `codex_debate_seat_caps`       | `[]`    | per-seat overrides, `"label=<strict>/<default>"`          |

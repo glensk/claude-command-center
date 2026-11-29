@@ -4429,25 +4429,56 @@ def _debate_order_labels(preference: tuple[str, ...], registered: dict[str, Path
     return [label for label in preference if label in registered] + rest
 
 
+def _debate_groups(cands: list[SeatCandidate]) -> list[int]:
+    """The ranking group of each of *cands* (ranking order), for the ``fill`` policy.
+
+    Consecutive candidates of one weekly-reset cohort share a group; every other
+    candidate (the account pin, a probe, an unmeasured seat, a refusal canary) is a group
+    of its own, so only a cohort's members may trade places (tp#2904 B1).
+    """
+    groups: list[int] = []
+    group = -1
+    previous: SeatCandidate | None = None
+    for cand in cands:
+        if cand.cohort is None or previous is None or previous.cohort != cand.cohort:
+            group += 1
+        groups.append(group)
+        previous = cand
+    return groups
+
+
 def _debate_preferred(
     cands: list[SeatCandidate], preference: tuple[str, ...]
 ) -> list[SeatCandidate]:
-    """*cands* in debate order: listed seats first (list order), then the rest.
+    """*cands* in debate order: ``codex_debate_seats`` applied per seat policy.
 
-    No preference keeps the routing order as it is. With one, the listed seats lead in
-    list order and every other seat follows in ``codex_seat_order`` order
-    (:func:`_debate_order_labels`); a refusal canary stays LAST whatever its place in the
-    list, as the ranking put it (tp#2672 B1).
+    No preference keeps the routing order as it is. Under ``codex_seat_policy = "order"``
+    the listed seats lead in list order and every other seat follows in
+    ``codex_seat_order`` order (:func:`_debate_order_labels`); a refusal canary stays
+    LAST whatever its place in the list, as the ranking put it (tp#2672 B1).
+
+    Under ``fill`` (tp#2904 B1) the ranking's groups stay as ranked — the account pin,
+    then cohort 1..n by weekly reset, then the unmeasured seats, refusal canaries last —
+    and the list is only a tiebreak INSIDE one cohort: its rank first, then the ranking's
+    own fill order. The seat whose weekly quota renews next is spent first.
     """
     if not preference:
         return list(cands)
+    from . import config  # pylint: disable=import-outside-toplevel
+
     labels = _debate_order_labels(preference, canonical_codex_homes())
 
-    def _key(cand: SeatCandidate) -> tuple[bool, int]:
-        place = labels.index(cand.label) if cand.label in labels else len(labels)
-        return (cand.probe_kind == "refusal_canary", place)
+    def _place(cand: SeatCandidate) -> int:
+        return labels.index(cand.label) if cand.label in labels else len(labels)
 
-    return sorted(cands, key=_key)
+    if config.codex_seat_policy() == "fill":
+        groups = _debate_groups(cands)
+        order = sorted(
+            range(len(cands)),
+            key=lambda i: (cands[i].probe_kind == "refusal_canary", groups[i], _place(cands[i]), i),
+        )
+        return [cands[i] for i in order]
+    return sorted(cands, key=lambda cand: (cand.probe_kind == "refusal_canary", _place(cand)))
 
 
 def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-statements,too-many-branches
@@ -4469,8 +4500,10 @@ def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-stat
     * **candidates**: :func:`codex_homes_in_order` (``probe=False``) — ccc's own pin,
       rota, cooldowns, the live (seat, model) eligibility and the fill/order ranking —
       ORDERED by ``codex_debate_seats`` (tp#2672 B2: a preference, no longer an
-      allowlist): the listed seats first in list order, then every other registered
-      seat in ``codex_seat_order`` order; a refusal canary stays last. An inherited
+      allowlist; :func:`_debate_preferred`): under ``order`` the listed seats first in
+      list order, then every other registered seat in ``codex_seat_order`` order; under
+      ``fill`` (tp#2904 B1) only a tiebreak inside one weekly-reset cohort, the pin /
+      cohort / unmeasured groups stay as ranked; a refusal canary stays last. An inherited
       ``$CODEX_HOME`` narrows them to that one home, judged by the same row (a pin never
       bypasses funding); an unregistered home is ``not_allowed``.
     * **evidence**: :func:`_debate_refresh` first (under the ``codex_usage`` opt-in,
@@ -7820,8 +7853,9 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
             "Read-only: judge every registered seat for the debate model (-m; live plan "
             "and same-model refusals) against the debate "
             "cap of its tier (codex_debate_cap_*, codex_debate_seat_caps) and the weekly "
-            "reserve; codex_debate_seats is a preference order (listed seats first, then "
-            "the rest in codex_seat_order); the first seat that is below its cap OR unmeasured "
+            "reserve; codex_debate_seats is a preference order (policy order: listed seats "
+            "first, then the rest in codex_seat_order; policy fill: only a tiebreak inside "
+            "one weekly-reset cohort); the first seat that is below its cap OR unmeasured "
             "(no fresh five-hour reading, used_percent null) wins. Starts no Codex "
             "process. Exit 0 = allowed, 1 = capped / not_allowed / blocked / disabled, "
             "3 = unknown (bad policy or tier, evaluator crash). "
@@ -7865,7 +7899,7 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         default=None,
         help=(
             "with -c: who chose the seat — tool (the default: may fail over to any "
-            "eligible seat, codex_debate_seats first, $CODEX_HOME ignored) or human "
+            "eligible seat in debate order, $CODEX_HOME ignored) or human "
             "($CODEX_HOME, never moves)"
         ),
     )

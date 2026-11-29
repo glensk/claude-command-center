@@ -249,10 +249,13 @@ DEFAULTS: dict[str, object] = {
     # verdict ``unknown`` (a refusal) instead of silently falling back to defaults.
     #
     # ``codex_debate_seats``: the labels (or ``codex_seat_aliases`` names) a debate
-    #   PREFERS (tp#2672 B2) — a preference ORDER, never an allowlist: the listed seats
-    #   first in list order, then every other registered seat in ``codex_seat_order``
-    #   order. Eligibility is live (plan type, same-model refusals, quota), never this
-    #   list. Empty = the routing order as it is.
+    #   PREFERS (tp#2672 B2) — a preference ORDER, never an allowlist. Under
+    #   ``codex_seat_policy = "order"`` the listed seats come first in list order, then
+    #   every other registered seat in ``codex_seat_order`` order. Under ``"fill"``
+    #   (tp#2904 B1) it is only a tiebreak INSIDE one weekly-reset cohort: the pin, then
+    #   cohort 1..n (the seat renewing next first), then the unmeasured seats stay as
+    #   ranked, refusal canaries last. Eligibility is live (plan type, same-model
+    #   refusals, quota), never this list. Empty = the routing order as it is.
     "codex_debate_seats": [],
     # The two tiers: ``strict`` (security-relevant, PRI=high, or a big repo below) and
     # ``default`` (everything else). A seat at or above the cap is ``capped``.
