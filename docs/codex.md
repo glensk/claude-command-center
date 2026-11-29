@@ -130,11 +130,21 @@ ai routing                                   # shows the policy, the order and t
 
 ```
 policy: fill — spend the seat whose weekly allowance resets soonest; codex_seat_order is the tiebreak
-1  private   ✅ available  5h 0% · wk 60%   you@example.org  ·  cohort 1: weekly resets in 1d 4h · 60% used  ← next attempt
-2  de        ✅ available  5h 12% · wk 3%   you.second@example.org  ·  cohort 2: weekly resets in 5d 12h · 3% used
+1  private   ✅ available  5h 0% · wk 60%, resets Mon 12:02 Europe/Zurich   you@example.org  ·  cohort 1: weekly resets in 1d 4h · 60% used  ← next attempt
+2  de        ✅ available  5h 12% · wk 3%, resets Fri 20:15 Europe/Zurich   you.second@example.org  ·  cohort 2: weekly resets in 5d 12h · 3% used
 3  default   ⛔ blocked    hold: team seat reserved · until Thu 01.10. 09:00
 pin: de until 2026-09-30
+picked: private — weekly resets soonest (Mon 12:02), 40 % left
 ```
+
+`headroom`, `debate-seat` and `order` all show each seat's weekly reset in Swiss time
+beside its percentages and end with one `picked: <seat> — <reason>` line: under `fill`
+the winning seat's cohort and reset (`weekly resets soonest (Mon 12:02), 40 % left`, or
+`weekly resets Fri 20:15 (cohort 2), …`), under `order` `configured order`; the pin, a
+probe, an unmeasured seat and an inherited `$CODEX_HOME` say so. Seats ranked above the
+pick that the command passed over follow as `; skipped: de (reserve)`. `-j` carries the
+same as `picked` and `picked_reason` (empty when nothing is picked); every other JSON key
+is unchanged, and the callers (`codex-review.py`, tp's debate gate) read only `-j`.
 
 ### Why "fill", and how a cohort works
 
@@ -317,9 +327,10 @@ seat: default (openai.account@example.org)
 7d: 0% used, resets in 5d 3h, reserve 35% (reserve_source bootstrap), ALLOWED
 offload: ALLOWED
 debates: run `codex-in-claude debate-seat -r <repo>`
-default: 5h 100% left, 7d 100% left — offload allowed
+default: 5h 100% left, 7d 100% left, resets Mon 12:02 Europe/Zurich — offload allowed
 private: ⛔ blocked — included usage limit reached (no credit overflow)
 de: reserve — at least one live window is inside its reserve
+picked: default — weekly resets soonest (Mon 12:02), 100 % left
 ```
 
 `headroom` is **offload-only**: the first line says so and the fixed `debates:` line points
@@ -421,8 +432,9 @@ the autopilot) and by `codex-review.py` before round 1. It starts no Codex proce
 
 ```
 debate seat: de (5h 42 % < cap 70 %, strict)
-  de: allowed — 5h 42 % < cap 70 %
-  private: capped — 5h 81 % >= cap 70 %
+  de: allowed — 5h 42 % < cap 70 % · 7d 47% left, resets Mon 12:02 Europe/Zurich
+  private: capped — 5h 81 % >= cap 70 % · 7d 88% left, resets Fri 20:15 Europe/Zurich
+picked: de — weekly resets soonest (Mon 12:02), 47 % left
 ```
 
 Candidates are `codex_homes_in_order(probe=False)` — the pin, rota, cooldowns and

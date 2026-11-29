@@ -345,14 +345,16 @@ def test_snapshot_carries_the_policy_and_the_fill_fields(three_seats: SeatFixtur
 
 
 # ── the headroom POOL (plan D4) ───────────────────────────────────────────────────
-def _live(home: Path, *, five: float, week: float, now: int, age: int = 0) -> None:
-    """Write a live usage cache for one seat."""
+def _live(  # pylint: disable=too-many-arguments
+    home: Path, *, five: float, week: float, now: int, age: int = 0, week_in: int = 3 * _DAY
+) -> None:
+    """Write a live usage cache for one seat (its week resets *week_in* s from *now*)."""
     usage._write_codex_usage(  # noqa: SLF001
         home,
         usage.Usage(
             captured_at=now - age,
             five_hour=usage.Window(used_percentage=five, resets_at=now + 4 * _HOUR),
-            seven_day=usage.Window(used_percentage=week, resets_at=now + 3 * _DAY),
+            seven_day=usage.Window(used_percentage=week, resets_at=now + week_in),
             live=True,
         ),
         now - age,
@@ -994,7 +996,9 @@ def test_headroom_prints_scope_banner_and_debate_pointer(
     assert any(line.startswith("offload: DENIED (reserve zone — ") for line in lines)
     assert _DEBATE_POINTER in lines
     assert not any(line.startswith("debate (") for line in lines)
-    assert "default: 5h 35% left, 7d 90% left — offload reserve" in lines
+    week = cic.weekly_reset_note(now + 3 * _DAY)
+    assert f"default: 5h 35% left, 7d 90% left, {week} — offload reserve" in lines
+    assert lines[-1].startswith("picked: default — ")
     assert cic.cmd_headroom(argparse.Namespace(json=True)) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["state"] == "reserve"
@@ -1026,9 +1030,126 @@ def test_headroom_seat_lines_show_percent_left(
     _live(three_seats.seats["de"], five=65.0, week=77.0, now=now)
     cic.cmd_headroom(argparse.Namespace(json=False))
     lines = capsys.readouterr().out.splitlines()
-    assert "default: 5h 80% left, 7d 70% left — offload allowed" in lines
-    assert "de: 5h 35% left, 7d 23% left — offload reserve" in lines
+    week = cic.weekly_reset_note(now + 3 * _DAY)
+    assert f"default: 5h 80% left, 7d 70% left, {week} — offload allowed" in lines
+    assert f"de: 5h 35% left, 7d 23% left, {week} — offload reserve" in lines
     assert "private: unknown — no usage snapshot" in lines
+
+
+# ---- tp#2904 B2: every seat shows its weekly reset; one `picked:` line says why ----
+
+
+def test_weekly_reset_local_is_swiss_and_locale_free() -> None:
+    """2026-11-30 11:02 UTC is Monday 12:02 in Zurich (CET), whatever the locale."""
+    assert cic.weekly_reset_local(1796036520) == "Mon 12:02"
+    assert cic.weekly_reset_note(1796036520) == "resets Mon 12:02 Europe/Zurich"
+
+
+def _staggered_weeks(fixture: SeatFixture, now: int, *, de_five: float = 20.0) -> None:
+    """de renews first (1 d, 50 % used), default in 4 d, private in 6 d: three cohorts."""
+    _live(fixture.seats["de"], five=de_five, week=50.0, now=now, week_in=_DAY)
+    _live(fixture.seats["default"], five=20.0, week=30.0, now=now, week_in=4 * _DAY)
+    _live(fixture.seats["private"], five=20.0, week=10.0, now=now, week_in=6 * _DAY)
+
+
+def test_headroom_picked_line_names_the_seat_renewing_first(
+    three_seats: SeatFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under fill the picked seat is cohort 1, and the reason says so with its reset."""
+    now = int(time.time())
+    monkeypatch.setattr(config, "codex_seat_policy", lambda: "fill")
+    monkeypatch.setattr(cic, "_headroom_reserve", lambda _minutes: (10.0, "learned"))
+    _staggered_weeks(three_seats, now)
+    soonest = cic.weekly_reset_local(now + _DAY)
+    assert cic.cmd_headroom(argparse.Namespace(json=False, no_refresh=True)) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"de: 5h 80% left, 7d 50% left, resets {soonest} Europe/Zurich — offload allowed" in (
+        lines
+    )
+    assert lines[-1] == f"picked: de — weekly resets soonest ({soonest}), 50 % left"
+    assert cic.cmd_headroom(argparse.Namespace(json=True, no_refresh=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["seat"] == payload["picked"] == "de"
+    assert payload["picked_reason"] == f"weekly resets soonest ({soonest}), 50 % left"
+
+
+def test_headroom_picked_reason_names_the_skipped_seats(
+    three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cohort-1 seat in its reserve is skipped, and the reason says which and why."""
+    now = int(time.time())
+    monkeypatch.setattr(config, "codex_seat_policy", lambda: "fill")
+    monkeypatch.setattr(cic, "_headroom_reserve", lambda _minutes: (10.0, "learned"))
+    _staggered_weeks(three_seats, now, de_five=95.0)
+    decision = cic.codex_headroom(now=now)
+    later = cic.weekly_reset_local(now + 4 * _DAY)
+    assert decision["picked"] == "default"
+    assert decision["picked_reason"] == (
+        f"weekly resets {later} (cohort 2), 70 % left; skipped: de (reserve)"
+    )
+
+
+def test_headroom_blocked_pool_picks_nothing(three_seats: SeatFixture) -> None:
+    now = int(time.time())
+    _hold("codex:private", "codex:de", "codex", now=now)
+    decision = cic.codex_headroom(now=now)
+    assert (decision["picked"], decision["picked_reason"]) == ("", "")
+    _ = three_seats
+
+
+def test_debate_seat_shows_weeks_and_the_picked_seat(
+    three_seats: SeatFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each seat line carries its week; the last line names the pick and why."""
+    now = int(time.time())
+    monkeypatch.setattr(config, "codex_seat_policy", lambda: "fill")
+    monkeypatch.setattr(cic, "_debate_refresh", lambda *_a, **_k: None)
+    _staggered_weeks(three_seats, now)
+    soonest = cic.weekly_reset_local(now + _DAY)
+    args = argparse.Namespace(json=False, tier="default", repo="")
+    assert cic.cmd_debate_seat(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("debate seat: de (5h 20 % < cap ")
+    de_line = next(line for line in lines if line.startswith("  de: allowed — "))
+    assert de_line.endswith(f" · 7d 50% left, resets {soonest} Europe/Zurich")
+    assert lines[-1] == f"picked: de — weekly resets soonest ({soonest}), 50 % left"
+    args.json = True
+    assert cic.cmd_debate_seat(args) == 0
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["seat"] == verdict["picked"] == "de"
+    assert verdict["picked_reason"] == f"weekly resets soonest ({soonest}), 50 % left"
+
+
+def test_order_ends_with_the_picked_seat(
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`order` shows each live week's reset and ends with `picked:` (fill and order)."""
+    now = int(time.time())
+    _staggered_weeks(three_seats, now)
+    args = argparse.Namespace(labels=[], clear=False, json=False, no_refresh=True)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(config, "codex_seat_policy", lambda: "fill")
+        assert cic.cmd_order(args) == cic.EX_OK
+        out = capsys.readouterr().out
+        soonest = cic.weekly_reset_local(now + _DAY)
+        assert f"wk 50%, resets {soonest} Europe/Zurich" in out
+        assert out.splitlines()[-1] == (
+            f"picked: de — weekly resets soonest ({soonest}), 50 % left"
+        )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(config, "codex_seat_policy", lambda: "order")
+        mp.setattr(config, "codex_seat_order", lambda: ["private", "de", "default"])
+        assert cic.cmd_order(args) == cic.EX_OK
+        assert capsys.readouterr().out.splitlines()[-1] == "picked: private — configured order"
+        args.json = True
+        assert cic.cmd_order(args) == cic.EX_OK
+        payload = json.loads(capsys.readouterr().out)
+        assert (payload["picked"], payload["picked_reason"]) == ("private", "configured order")
+        assert payload["next_attempt"] == "codex:private"
 
 
 def test_headroom_free_plan_seat_notes_debate_refused(

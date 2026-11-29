@@ -1823,6 +1823,76 @@ def until_local(ts: int, now: int | None = None) -> str:
     return moment.strftime("%a %d.%m. %H:%M")
 
 
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def weekly_reset_local(ts: int) -> str:
+    """*ts* as ``Mon 12:02`` in Swiss local time — a weekly reset's day and minute.
+
+    The weekday comes from a fixed table, never ``%a``, so a C or German locale cannot
+    change the text a person compares across seats (tp#2904 B2).
+    """
+    try:
+        moment = datetime.fromtimestamp(int(ts), ZoneInfo(_SWISS_ZONE))
+    except (ZoneInfoNotFoundError, ValueError, OSError):  # pragma: no cover - no tzdata
+        moment = datetime.fromtimestamp(int(ts))
+    return f"{_WEEKDAYS[moment.weekday()]} {moment:%H:%M}"
+
+
+def weekly_reset_note(ts: int) -> str:
+    """``resets Mon 12:02 Europe/Zurich`` — the suffix every seat line gives its week."""
+    return f"resets {weekly_reset_local(ts)} {_SWISS_ZONE}"
+
+
+def picked_reason(  # pylint: disable=too-many-return-statements
+    cand: SeatCandidate,
+    row: quota.ProviderQuota | None,
+    policy: str,
+    now: int,
+    skipped: list[tuple[str, str]] | None = None,
+) -> str:
+    """WHY *cand* is the picked seat, one phrase for the ``picked:`` line (tp#2904 B2).
+
+    Built from the ranker's own verdict (``SeatCandidate.reason`` / ``cohort``): under
+    ``fill`` a cohort-1 seat reads ``weekly resets soonest (Mon 12:02), 47 % left``;
+    under ``order`` ``configured order``. *skipped* lists the higher-ranked seats the
+    command passed over, as ``(label, state)``.
+    """
+    week = None
+    if row is not None:
+        win = row.windows.get("seven_day")
+        if win is not None and not win.stale and win.resets_at > now:
+            week = win
+    left = f", {100.0 - week.used_pct:.0f} % left" if week is not None else ""
+    if cand.probe:
+        base = cand.reason or "probe"
+    elif cand.reason == "pin":
+        base = "account pin" + left
+    elif cand.cohort is not None and week is not None:
+        when = weekly_reset_local(week.resets_at)
+        base = (
+            f"weekly resets soonest ({when}){left}"
+            if cand.cohort == 1
+            else f"weekly resets {when} (cohort {cand.cohort}){left}"
+        )
+    elif not cand.reason and os.environ.get("CODEX_HOME"):
+        base = "$CODEX_HOME override"
+    elif policy == "order" or cand.reason == "order":
+        base = "configured order"
+    elif cand.reason == "unmeasured":
+        base = "unmeasured, configured order"
+    else:
+        base = cand.reason or "routing order"
+    if skipped:
+        base += "; skipped: " + ", ".join(f"{label} ({state})" for label, state in skipped)
+    return base
+
+
+def picked_line(seat: str, reason: str) -> str:
+    """``picked: <seat> — <reason>``, the last line of headroom / debate-seat / order."""
+    return f"picked: {seat} — {reason}"
+
+
 def _row_fields(row: quota.ProviderQuota) -> dict[str, Any]:
     """The :func:`seat_block` fields of a quota row (the ``codex_seat_order`` dict keys)."""
     return {
@@ -1992,6 +2062,14 @@ def _seat_table_lines(now: int | None = None, *, model: str = "") -> list[str]:
         mark = _SEAT_MARK.get(state, " ")
         windows = " · ".join(
             f"{short} {win['used_pct']:.0f}%"
+            # tp#2904 B2: the live week's reset beside its percentage.
+            + (
+                f", {weekly_reset_note(int(win['resets_at']))}"
+                if name == "seven_day"
+                and win.get("live", True)
+                and int(win.get("resets_at") or 0) > now_ts
+                else ""
+            )
             for name, short in (("five_hour", "5h"), ("seven_day", "wk"))
             if (win := (row.get("windows") or {}).get(name)) is not None
         )
@@ -2038,6 +2116,19 @@ def _seat_table_lines(now: int | None = None, *, model: str = "") -> list[str]:
             line += f"  ⚠ {row['note']}"
         lines.append(line)
     return lines
+
+
+def _order_pick(candidates: list[SeatCandidate], now: int | None = None) -> tuple[str, str]:
+    """``(label, why)`` of the next attempt for ``order``; ``("", "")`` with none."""
+    if not candidates:
+        return "", ""
+    now_ts = int(time.time()) if now is None else int(now)
+    cand = candidates[0]
+    try:
+        row: quota.ProviderQuota | None = _candidate_row(cand, now_ts)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        row = None  # no reading: the reason falls back to the ranker's own words
+    return cand.label, picked_reason(cand, row, _seat_policy(), now_ts)
 
 
 def cmd_order(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-statements,too-many-branches
@@ -2096,6 +2187,7 @@ def cmd_order(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
     configured, order, unknown = _seat_order_state()
     model = _judged_model(args, None)
     candidates = codex_homes_in_order(model=model)
+    picked, why = _order_pick(candidates)
     cfg = load_config()
     if getattr(args, "json", False):
         print(
@@ -2116,6 +2208,9 @@ def cmd_order(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
                     "blocked": blocked_seats(model=model),
                     # Additive (tp#2672 B2): the model the seats were judged for.
                     "model": quota.normalize_model(model),
+                    # Additive (tp#2904 B2): the next attempt and WHY it ranks first.
+                    "picked": picked,
+                    "picked_reason": why,
                 }
             )
         )
@@ -2130,6 +2225,8 @@ def cmd_order(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
         print(f"unknown labels in config: {', '.join(unknown)}")
     if not candidates:
         print("next attempt: none eligible")
+    else:
+        print(picked_line(picked, why))
     return EX_OK
 
 
@@ -3665,6 +3762,18 @@ def codex_headroom(now: int | None = None, *, model: str = "") -> dict[str, Any]
             "allowed": f"seat {label} has headroom",
             "reserve": "every measurable seat is inside its reserve",
         }.get(state, str(chosen["reason"]))
+    picked, why = "", ""
+    if chosen is not None and state != "blocked":  # a blocked pool picks no seat
+        index = seats.index(chosen)
+        cand, row = pairs[index]
+        picked = label
+        why = picked_reason(
+            cand,
+            row,
+            _seat_policy(),
+            now_ts,
+            [(str(seat["label"]), str(seat["state"])) for seat in seats[:index]],
+        )
     refused_by, refused_at = "", None
     if state == "blocked":
         # Kept verbatim for the pre-pool consumers: the raw ``rate_limit_reached_type``
@@ -3697,6 +3806,9 @@ def codex_headroom(now: int | None = None, *, model: str = "") -> dict[str, Any]
         "needs_login": dead,
         # Additive (tp#1202): blocked seats outside the candidates — ignored by the verdict.
         "blocked": held,
+        # Additive (tp#2904 B2): the seat the verdict is about and WHY it ranks there.
+        "picked": picked,
+        "picked_reason": why,
     }
 
 
@@ -3966,6 +4078,8 @@ def _headroom_unknown(reason: str) -> dict[str, Any]:
         "seats": [],
         "needs_login": [],
         "blocked": [],
+        "picked": "",
+        "picked_reason": "",
     }
 
 
@@ -3987,6 +4101,13 @@ def _headroom_seat_line(seat: dict[str, Any]) -> str:
     mark = "⛔ " if state == "blocked" else ""
     left = ", ".join(
         f"{win['duration']} {float(win['remaining_percent']):.0f}% left"
+        # tp#2904 B2: the week's reset beside its percentage, so the picked seat explains
+        # itself (``7d 47% left, resets Mon 12:02 Europe/Zurich``).
+        + (
+            f", {weekly_reset_note(int(win['resets_at']))}"
+            if int(win.get("window_minutes") or 0) == _SEVEN_DAY_MINUTES and win.get("resets_at")
+            else ""
+        )
         for win in seat.get("windows") or []
         if not win.get("stale")
     )
@@ -4075,6 +4196,8 @@ def cmd_headroom(args: argparse.Namespace) -> int:
         print(_HEADROOM_DEBATE_POINTER)
         for line in _headroom_other_seat_lines(decision):
             print(line)
+        if decision.get("picked"):
+            print(picked_line(str(decision["picked"]), str(decision.get("picked_reason") or "")))
     # Non-zero = keep the work on Claude. "blocked" (no usable seat at all) has its own
     # code since tp#2574, so it can no longer be confused with the reserve zone (1).
     return {"allowed": 0, "reserve": 1, "blocked": EX_QUOTA, "unknown": 3}[decision["state"]]
@@ -4362,6 +4485,9 @@ def _debate_result(state: str, tier: str, reason: str, **extra: Any) -> dict[str
         "window": "",
         "reason": reason,
         "seats": [],
+        # Additive (tp#2904 B2): the seat a START verdict picked and WHY it ranks there.
+        "picked": "",
+        "picked_reason": "",
     }
     result.update(extra)
     return result
@@ -4560,12 +4686,14 @@ def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-stat
         candidates = _select()
     history = _safe_debate_history()
     seats = []
+    rows: list[quota.ProviderQuota] = []
     for cand in candidates:
         reserve, reserve_source = _debate_weekly_reserve(cand.label, history=history)
+        rows.append(_candidate_row(cand, now_ts))
         seats.append(
             _debate_seat_entry(
                 cand,
-                _candidate_row(cand, now_ts),
+                rows[-1],
                 policy.cap_for(cand.label, tier),
                 now_ts,
                 stale_after,
@@ -4597,7 +4725,18 @@ def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-stat
             if entry["state"] != "blocked":
                 _debate_mark_blocked(entry, "not eligible in routing")
             seats.append(entry)
-    return _debate_pick(seats, tier)
+    verdict = _debate_pick(seats, tier)
+    if verdict["state"] == "allowed":
+        index = next(i for i, cand in enumerate(candidates) if cand.label == verdict["seat"])
+        verdict["picked"] = verdict["seat"]
+        verdict["picked_reason"] = picked_reason(
+            candidates[index],
+            rows[index],
+            _seat_policy(),
+            now_ts,
+            [(str(seat["seat"]), str(seat["state"])) for seat in seats[:index]],
+        )
+    return verdict
 
 
 def _debate_pause_point(config_pct: float) -> dict[str, Any]:
@@ -4959,8 +5098,18 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
             )
             print(f"debate seat: {state.upper()} — {verdict['reason']}{reset}")
         for seat in verdict.get("seats") or []:
-            print(f"  {seat['seat']}: {seat['state']} — {seat['reason']}")
+            print(f"  {seat['seat']}: {seat['state']} — {seat['reason']}{_debate_week_note(seat)}")
+        if verdict.get("picked"):
+            print(picked_line(str(verdict["picked"]), str(verdict.get("picked_reason") or "")))
     return _DEBATE_EXIT.get(str(verdict["state"]), 3)
+
+
+def _debate_week_note(seat: dict[str, Any]) -> str:
+    """`` · 7d 47% left, resets Mon 12:02 Europe/Zurich`` for a seat with a known week."""
+    used, resets = seat.get("weekly_used_percent"), seat.get("weekly_resets_at")
+    if used is None or not resets:
+        return ""
+    return f" · 7d {100.0 - float(used):.0f}% left, {weekly_reset_note(int(resets))}"
 
 
 def _cmd_debate_continue(
