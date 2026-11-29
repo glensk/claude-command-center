@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Machine-facing ``ccc … -j`` commands of the voice bridge (PLAN_claude-bridge.md §6).
 
-``sessions``, ``name``, ``inspect``, ``send``, ``answer``, ``close``, ``lineage``,
-``delivery`` and ``events`` — internal-style commands (no TUI key) that the voice
+``sessions``, ``headless``, ``name``, ``inspect``, ``send``, ``answer``, ``close``,
+``lineage``, ``delivery`` and ``events`` — internal-style commands (no TUI key) that the voice
 assistant and other agents drive with ``-j``. The envelope, exit codes and input checks
 live in :mod:`command_center.bridge_json`:
 
@@ -29,6 +29,12 @@ S-IDENT); a stored tab id that is missing or wrong is resolved by that tty
 ``entrypoint`` ``sdk-cli``) are not sessions and never listed. With ``-j`` only, a session
 whose subagent inventory is known carries ``agents``: its running background subagents
 (:mod:`command_center.session_agents`; omitted when unknown, ``[]`` when none runs).
+
+``ccc headless [-m SECS] -j`` lists those headless runs instead, separately and read-only
+(tp#1431, :mod:`command_center.bridge_headless`): every live ``sdk*`` registry entry at
+least ``-m`` seconds old (default 60), with its transcript and its API-key seat from the
+wrapper's live marker on its process ancestry (``apikey`` null when none). It never
+writes the store and never feeds ``ccc sessions``.
 
 ``ccc name -s ID "x y"`` renames a session (a name another active session holds is
 refused, exit 1) and prints the ``/rename <name>`` line to type into the running Claude
@@ -117,6 +123,7 @@ if TYPE_CHECKING:
 JSON_COMMANDS: frozenset[str] = frozenset(
     {
         "sessions",
+        "headless",
         "name",
         "inspect",
         "send",
@@ -727,9 +734,10 @@ def add_parsers(sub: Any) -> None:
 
     _add_transcript_parsers(sub)
 
-    from . import bridge_aims
+    from . import bridge_aims, bridge_headless
 
     bridge_aims.add_parser(sub)
+    bridge_headless.add_parser(sub)
 
 
 def _name_entry(args: argparse.Namespace) -> int:

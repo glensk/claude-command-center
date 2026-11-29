@@ -169,6 +169,11 @@ EXTERNAL_DEPS: dict[str, Dep] = {
     ),
 }
 
+# Non-executable optional dependencies (config keys, never run, so no `Dep` entry):
+# * `claude_apikey_live_dir` — the API-key wrapper's live-marker directory
+#   (`<pid>.json {caller, item, pid, started, tp}`), read by `ccc headless -j`
+#   (:mod:`command_center.bridge_headless`); missing → every run's `apikey` is null.
+
 
 def canonical_exe(path: str) -> str:
     """*path* as the absolute, normalized spelling persisted in an await spec.

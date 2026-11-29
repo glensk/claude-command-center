@@ -381,6 +381,10 @@ DEFAULTS: dict[str, object] = {
     "nixos_overseer_dir": "",
     "card_nixos_overseer_supervised": True,  # expand the "nixos overseer supervised" card
     "card_nixos_overseer_tier_a": False,  # expand the "nixos overseer tier_a" card (off by default)
+    # `ccc headless -j` (tp#1431): the API-key wrapper's live-marker directory
+    # (<pid>.json {caller, item, pid, started, tp}). An optional external dependency, read
+    # only: a missing directory just gives every headless run `apikey: null`.
+    "claude_apikey_live_dir": "~/.local/state/claude-apikey/live",
     "prune_headless": True,  # daemon deletes contentless leftover rows (headless `claude -p` junk)
     "sync_tab_titles": True,  # daemon keeps every live tab's iTerm title in sync with its badge
     "daemon_interval_sec": 300,  # launchd StartInterval for `ccc daemon`
@@ -1346,6 +1350,7 @@ class Config:
     nixos_overseer_dir: str = ""  # external overseer root ("" = feature off)
     card_nixos_overseer_supervised: bool = True
     card_nixos_overseer_tier_a: bool = False
+    claude_apikey_live_dir: str = "~/.local/state/claude-apikey/live"  # ccc headless markers
     prune_headless: bool = True
     sync_tab_titles: bool = True
     daemon_interval_sec: int = 300

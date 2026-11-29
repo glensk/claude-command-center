@@ -203,7 +203,12 @@ pending decision, cwd, account, every `You [kind]: …` step of its last to-do l
 ever focusing it, and refuse with `user_active` while you are typing into that tab (it is
 iTerm's focused tab and a key was pressed in the last `bridge_typing_guard_sec`, default
 30 s); `ccc send` also refuses with `input_not_empty` while the session's input box already
-holds text, never clearing it (`bridge_input_guard`, default on). Contract and error codes:
+holds text, never clearing it (`bridge_input_guard`, default on). Headless `claude -p` runs
+are never sessions; `ccc headless [-m SECS] -j` lists them separately and read-only: every
+live one at least `-m` seconds old (default 60) on every account, with its transcript and,
+from the API-key wrapper's live marker on its process ancestry (`claude_apikey_live_dir`,
+default `~/.local/state/claude-apikey/live`), its `apikey` `{item, seat, tp, caller}` or
+null. Contract and error codes:
 [docs/reference.md](docs/reference.md) § "The voice-bridge JSON CLI".
 
 ccc makes a handful of small LLM calls of its own (AIM scoring, the done-check, sub-goal
