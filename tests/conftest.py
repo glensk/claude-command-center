@@ -1054,3 +1054,63 @@ def fake_iterm_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeIterm]:
     monkeypatch.setattr(_iterm2.Connection, "async_create", staticmethod(async_create))
     yield server
     server.stop()
+
+
+# --------------------------------------------------------------------------- #
+# A fake ``iterm2`` package (no socket) for ``iterm_api`` link tests (tp#70, shared since
+# tp#1876 B2 by test_iterm_link.py and test_tabsymbol.py).
+# --------------------------------------------------------------------------- #
+class _AuthError(Exception):
+    pass
+
+
+def install_fake_iterm2(monkeypatch: pytest.MonkeyPatch, connect: Any) -> types.SimpleNamespace:
+    """Install a minimal fake ``iterm2`` whose App singleton mimics the real one."""
+    state = types.SimpleNamespace(instance=None, connects=0, env_seen=[], auth_calls=0)
+
+    auth = types.ModuleType("iterm2.auth")
+    auth.AuthenticationException = _AuthError  # type: ignore[attr-defined]
+
+    def _authenticate(*_a: object, **_k: object) -> bool:
+        state.auth_calls += 1
+        return True
+
+    auth.authenticate = _authenticate  # type: ignore[attr-defined]
+
+    app_mod = types.ModuleType("iterm2.app")
+
+    def _invalidate() -> None:
+        state.instance = None
+
+    app_mod.invalidate_app = _invalidate  # type: ignore[attr-defined]
+
+    class _Connection:
+        @staticmethod
+        async def async_create() -> Any:
+            state.connects += 1
+            state.env_seen.append((os.environ.get("ITERM2_COOKIE"), os.environ.get("ITERM2_KEY")))
+            # The real package calls auth.authenticate() when no cookie works.
+            if os.environ.get("ITERM2_COOKIE") == "stale":
+                try:
+                    auth.authenticate(True)
+                except _AuthError as exc:
+                    raise ConnectionRefusedError("401") from exc
+            return await connect(state.connects)
+
+    async def _get_app(connection: Any, create_if_needed: bool = True) -> Any:
+        del create_if_needed
+        if state.instance is None:
+            state.instance = types.SimpleNamespace(connection=connection)
+        return state.instance
+
+    pkg = types.ModuleType("iterm2")
+    pkg.auth = auth  # type: ignore[attr-defined]
+    pkg.app = app_mod  # type: ignore[attr-defined]
+    pkg.Connection = _Connection  # type: ignore[attr-defined]
+    pkg.async_get_app = _get_app  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "iterm2", pkg)
+    monkeypatch.setitem(sys.modules, "iterm2.auth", auth)
+    monkeypatch.setitem(sys.modules, "iterm2.app", app_mod)
+    for name in ("ITERM2_COOKIE", "ITERM2_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    return state

@@ -29,7 +29,11 @@ import threading
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from typing import Any, TypeVar
 
+from . import iterm_conn
+
 _T = TypeVar("_T")
+#: ``ItermLink._drop``'s "no expected connection" sentinel (``None`` is a real value).
+_ANY: Any = object()
 
 #: The two variables the ``iterm2`` package reads its websocket credentials from.
 AUTH_ENV = ("ITERM2_COOKIE", "ITERM2_KEY")
@@ -122,72 +126,141 @@ class ItermLink:
 
     ``ensure`` doubles as the reconnect: callers invoke it per operation, so a
     websocket dropped by an iTerm restart is transparently re-established. Every
-    method traps any exception, marks the link unready, and returns the degrade
-    value, so a dead socket can never propagate to the UI loop.
+    method traps any exception, closes and forgets ITS connection, and returns the
+    degrade value, so a dead socket can never propagate to the UI loop (tp#1876).
     """
 
     def __init__(self) -> None:
         self._connection: Any = None
         self._app: Any = None
+        # Strong references to in-flight closes, so a shielded close outlives a cancel.
+        self._closing: set[asyncio.Task[None]] = set()
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def ready(self) -> bool:
         """True once a connection + app handle are live."""
         return self._app is not None
 
-    def _drop(self) -> None:
-        """Mark the link unready so the next ``ensure`` reconnects from scratch."""
+    def _connect_lock(self) -> asyncio.Lock:
+        """The lock serialising connects, created lazily on the running loop.
+
+        A link lives on one loop; a new loop (a later ``asyncio.run``) gets a fresh lock
+        instead of one bound to a closed loop.
+        """
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    async def _close(self, connection: Any) -> None:
+        """Close *connection* via :func:`iterm_conn.close_connection`, shielded.
+
+        The close runs as a strongly referenced task, so an outer ``wait_for`` cancelling
+        the caller mid-close still lets it finish (no live socket without a reader).
+        """
+        task = asyncio.ensure_future(iterm_conn.close_connection(connection))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        await asyncio.shield(task)
+
+    async def _drop(self, expected: Any = _ANY) -> None:
+        """Close and forget the connection so the next connect starts from scratch.
+
+        With *expected*, only that connection is dropped: a late failure on connection 1
+        never tears down connection 2 another coroutine has already reconnected. The link
+        is marked unready before any await.
+        """
+        if expected is not _ANY and self._connection is not expected:
+            return
+        old = self._connection
         self._app = None
         self._connection = None
+        if old is not None:
+            await self._close(old)
 
-    def drop(self) -> None:
-        """Forget the connection (the next :meth:`ensure` reconnects)."""
-        self._drop()
+    async def drop(self) -> None:
+        """Close and forget the connection (the next :meth:`ensure` reconnects)."""
+        await self._drop()
 
-    async def _connect(self, iterm2: Any) -> tuple[Any, Any]:
-        """Open a connection and fetch ITS app object.
+    async def _open(self, iterm2: Any) -> Any:
+        """Open a fresh connection.
 
         ``iterm2.app`` keeps a process-wide ``App`` singleton bound to the FIRST
         connection; ``async_get_app`` would hand a reconnect that stale object (whose
         RPCs go to the dead socket), so it is invalidated first (tp#70 V16).
         """
         iterm2.app.invalidate_app()
-        connection = await iterm2.Connection.async_create()
-        app = await iterm2.async_get_app(connection, create_if_needed=True)
-        return connection, app
+        return await iterm2.Connection.async_create()
 
-    async def ensure(self) -> bool:
-        """Connect (or confirm we still are). Also the lazy reconnect — see class doc."""
-        if self.ready:
-            return True
+    async def _bind(self, iterm2: Any, connection: Any) -> Any:
+        """Fetch *connection*'s app object; on any failure close *connection* and re-raise."""
+        try:
+            return await iterm2.async_get_app(connection, create_if_needed=True)
+        except BaseException:
+            await self._close(connection)
+            raise
+
+    async def _establish(self) -> bool:
+        """Connect and bind (caller holds the connect lock); False on any failure.
+
+        A failure leaves the link as it was: :meth:`_bind` closes its own half-open
+        connection, so there is nothing to drop.
+        """
         try:
             import iterm2  # pylint: disable=import-outside-toplevel
         except ImportError:
             return False
         try:
-            self._connection, self._app = await self._connect(iterm2)
+            connection = await self._open(iterm2)
+            app = await self._bind(iterm2, connection)
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            self._drop()
             return False
-        return self.ready
+        self._connection, self._app = connection, app
+        return True
+
+    async def ensure(self) -> bool:
+        """Connect (or confirm we still are). Also the lazy reconnect — see class doc."""
+        if self.ready:
+            return True
+        async with self._connect_lock():
+            if self.ready:
+                return True
+            return await self._establish()
+
+    async def _refetch_app(self, iterm2: Any, conn: Any) -> Any:
+        """*conn*'s fresh app object; stored only while *conn* is still the link's.
+
+        The singleton is invalidated first: it may be bound to a one-shot connection
+        :mod:`command_center.terminal` has since closed (tp#1876).
+        """
+        iterm2.app.invalidate_app()
+        app = await iterm2.async_get_app(conn)
+        if self._connection is conn:
+            self._app = app
+        return app
 
     async def session_variable(self, uuid: str, name: str) -> str | None:
         """Variable *name* (``path``, ``tty``, …) of session *uuid*, or None."""
         if not uuid or not await self.ensure():
             return None
+        conn = self._connection
         try:
-            session = self._app.get_session_by_id(uuid)
+            app = self._app
+            session = app.get_session_by_id(uuid)
             if session is None:
                 import iterm2  # pylint: disable=import-outside-toplevel
 
                 # A tab opened after the app was fetched — refetch once (as focus_session).
-                self._app = await iterm2.async_get_app(self._connection)
-                session = self._app.get_session_by_id(uuid)
+                app = await self._refetch_app(iterm2, conn)
+                session = app.get_session_by_id(uuid)
             if session is None:
                 return None
             value = await session.async_get_variable(name)
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            self._drop()
+            await self._drop(conn)
             return None
         return str(value) if value else None
 
@@ -195,9 +268,11 @@ class ItermLink:
         """UUID of iTerm's currently-focused session, or None (unready / no focus)."""
         if not await self.ensure():
             return None
+        conn = self._connection
         try:
-            await self._app.async_refresh_focus()
-            window = self._app.current_terminal_window
+            app = self._app
+            await app.async_refresh_focus()
+            window = app.current_terminal_window
             if window is None:
                 return None
             tab = window.current_tab
@@ -208,7 +283,7 @@ class ItermLink:
                 return None
             return session.session_id
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            self._drop()
+            await self._drop(conn)
             return None
 
     async def retitle_overridden_tabs(self, rename: Callable[[str, list[str]], str | None]) -> int:
@@ -222,10 +297,12 @@ class ItermLink:
         """
         if not await self.ensure():
             return 0
+        conn = self._connection
         changed = 0
         try:
-            await self._app.async_refresh()
-            for window in self._app.terminal_windows:
+            app = self._app
+            await app.async_refresh()
+            for window in app.terminal_windows:
                 for tab in window.tabs:
                     override = await tab.async_get_variable("titleOverride")
                     if not override:
@@ -240,7 +317,7 @@ class ItermLink:
                         await tab.async_set_title(new.replace("\\", "\\\\"))
                         changed += 1
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            self._drop()
+            await self._drop(conn)
         return changed
 
     async def focus_session(self, iterm_session_id: str) -> bool:
@@ -255,21 +332,23 @@ class ItermLink:
             return False
         if not await self.ensure():
             return False
+        conn = self._connection
         try:
             import iterm2  # pylint: disable=import-outside-toplevel
 
-            session = self._app.get_session_by_id(uuid)
+            app = self._app
+            session = app.get_session_by_id(uuid)
             if session is None:
                 # Layout may have drifted since the cached app was fetched — refetch once.
-                self._app = await iterm2.async_get_app(self._connection)
-                session = self._app.get_session_by_id(uuid)
+                app = await self._refetch_app(iterm2, conn)
+                session = app.get_session_by_id(uuid)
             if session is None:
                 return False
             await session.async_activate(select_tab=True, order_window_front=True)
             # Bring iTerm frontmost when the user fired f+j from another app.
-            await self._app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
+            await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            self._drop()
+            await self._drop(conn)
             return False
         return True
 
@@ -279,8 +358,9 @@ class CookieItermLink(ItermLink):
 
     Before every (re)connect: iTerm must be running (NSWorkspace — no Apple event to an
     absent app), the cookie comes from the bounded :func:`fetch_cookie` subprocess, and
-    it sits in the environment only for the connect (:func:`scoped_auth_env`). Any
-    failure leaves the link unready; the server reports ``degraded`` and re-probes.
+    it sits in the environment only for ``Connection.async_create``
+    (:func:`scoped_auth_env`); fetching the app and any close run outside that window.
+    Any failure leaves the link unready; the server reports ``degraded`` and re-probes.
     The two probes are injectable for tests.
     """
 
@@ -304,18 +384,19 @@ class CookieItermLink(ItermLink):
         return self.ready
 
     async def reconnect(self) -> bool:
-        """Drop any old connection and connect afresh (bounded by the caller)."""
-        self._drop()
-        return await super().ensure()
+        """Close any old connection and connect afresh (bounded by the caller)."""
+        async with self._connect_lock():
+            await self._drop()
+            return await self._establish()
 
-    async def _connect(self, iterm2: Any) -> tuple[Any, Any]:
+    async def _open(self, iterm2: Any) -> Any:
         if not self._running():
             raise ConnectionError("iTerm2 is not running")
         creds = self._cookie()  # a subprocess — spawned BEFORE the cookie is in os.environ
         if creds is None:
             raise ConnectionError("no iTerm2 cookie")
         with scoped_auth_env(*creds):
-            return await super()._connect(iterm2)
+            return await super()._open(iterm2)
 
 
 class LinkThread:

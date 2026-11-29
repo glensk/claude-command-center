@@ -878,23 +878,26 @@ def watch(interval: float = WATCH_INTERVAL_SEC, *, iterations: int | None = None
 
     async def _loop() -> None:
         done = 0
-        while iterations is None or done < iterations:
-            done += 1
-            if not link.ready:
+        try:
+            while iterations is None or done < iterations:
+                done += 1
+                if not link.ready:
+                    try:
+                        ok = await asyncio.wait_for(link.reconnect(), _WATCH_OP_TIMEOUT_SEC)
+                    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+                        ok = False
+                    if not ok:
+                        await asyncio.sleep(_WATCH_RETRY_SEC)
+                        continue
                 try:
-                    ok = await asyncio.wait_for(link.reconnect(), _WATCH_OP_TIMEOUT_SEC)
+                    await asyncio.wait_for(
+                        link.retitle_overridden_tabs(_rename_with_badge), _WATCH_OP_TIMEOUT_SEC
+                    )
                 except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-                    ok = False
-                if not ok:
-                    await asyncio.sleep(_WATCH_RETRY_SEC)
-                    continue
-            try:
-                await asyncio.wait_for(
-                    link.retitle_overridden_tabs(_rename_with_badge), _WATCH_OP_TIMEOUT_SEC
-                )
-            except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-                link.drop()
-            await asyncio.sleep(interval)
+                    await link.drop()  # closes the socket the timed-out op left (tp#1876)
+                await asyncio.sleep(interval)
+        finally:
+            await link.drop()
 
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(_loop())

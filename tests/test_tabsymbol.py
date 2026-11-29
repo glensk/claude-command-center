@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 import pytest
+from conftest import install_fake_iterm2
 
-from command_center import colors, repos, tabsymbol, terminal
+from command_center import colors, iterm_api, iterm_conn, repos, tabsymbol, terminal
 from command_center.models import Session
 
 
@@ -352,3 +356,60 @@ def test_rename_callback_uses_first_badged_session(tmp_path: Path) -> None:
     rename = tabsymbol._rename_with_badge  # pylint: disable=protected-access
     assert rename("LuckyLuke", ["UNBADGED", "SPLIT"]) == "🟢 LuckyLuke"
     assert rename("LuckyLuke", ["UNBADGED"]) is None
+
+
+def test_watch_closes_a_timed_out_connection_and_the_last_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed-out op's socket is closed (``drop`` awaited); ``finally`` closes the last one."""
+
+    class _Socket:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        async def close(self) -> None:
+            self.closed += 1
+
+    async def _connect(n: int) -> Any:
+        conn = type("Conn", (), {})()
+        conn.n = n
+        conn.websocket = _Socket()
+        return conn
+
+    install_fake_iterm2(monkeypatch, _connect)
+    closed: list[Any] = []
+    real_close = iterm_conn.close_connection
+
+    async def _spy(connection: Any) -> None:
+        closed.append(connection)
+        await real_close(connection)
+
+    monkeypatch.setattr(iterm_conn, "close_connection", _spy)
+    links: list[Any] = []
+    real_link = iterm_api.CookieItermLink
+
+    def _factory() -> Any:
+        link: Any = real_link(running=lambda: True, cookie=lambda: ("c", "k"))
+        calls = {"n": 0}
+
+        async def _retitle(_rename: Any) -> int:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                await asyncio.sleep(30)  # the first op wedges and times out
+            return 0
+
+        link.retitle_overridden_tabs = _retitle
+        link.drop = mock.AsyncMock(wraps=link.drop)
+        links.append(link)
+        return link
+
+    monkeypatch.setattr(iterm_api, "CookieItermLink", _factory)
+    monkeypatch.setattr(tabsymbol, "_WATCH_RETRY_SEC", 0)
+    monkeypatch.setattr(tabsymbol, "_WATCH_OP_TIMEOUT_SEC", 0.05)
+    assert tabsymbol.watch(0, iterations=2) == 0
+    assert len(links) == 1
+    link = links[0]
+    link.drop.assert_awaited()
+    assert [c.n for c in closed] == [1, 2]  # the timed-out conn-1, then conn-2 in finally
+    assert all(c.websocket.closed == 1 for c in closed)
+    assert not link.ready
