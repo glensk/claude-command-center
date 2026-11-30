@@ -1936,6 +1936,25 @@ aim), and *dead-launched* jobs (a `start-job` that never had a turn: parked,
 live, done, or kept. Transcripts persist — resume any reaped session by id.
 Tunables live in `~/.claude/command-center/config.toml`.
 
+#### Auto-close throwaway parked sessions (`auto_close_parked`)
+
+Canary runs, sessions started in a temp directory and agent worktrees park like any other
+session and then clutter the parked list. With `auto_close_parked = true` (off by default —
+fresh-install inert) every reconcile pass (the daemon pass, each TUI tick, `ccc ls`) closes
+a PARKED row that matches `auto_close_parked_patterns` the moment it parks: the
+`ccc mark-done` write (done, every sub-goal ticked) plus `ccc archive`'s `archived=1`, so it
+leaves both the active and the done list. Never a live session, a FUTURE draft, or a
+done, archived or handed-off row. Nothing is deleted: `ccc resume <id>` still works, and a
+resumed session is un-archived as soon as it is seen live. Each close is logged to
+`events.log` (`auto-close-parked`, with the pattern that matched).
+
+```toml
+auto_close_parked = true
+# "field:glob", case-insensitive. name: = name or title (name, AIM, short AIM);
+# cwd: = the working directory plus a trailing "/" (so cwd:*/tmp/* covers /tmp itself).
+auto_close_parked_patterns = ["name:*canary*", "name:*.noindex*", "cwd:*/tmp/*", "cwd:*.noindex*"]
+```
+
 On **Linux**, `ccc daemon --install` writes a **systemd `--user`** service + timer under
 `~/.config/systemd/user/` instead of a launchd agent (the timer fires `ccc daemon` every
 `daemon_interval_sec`); `--status` reports the timer, `--uninstall` removes the units, and

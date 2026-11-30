@@ -47,6 +47,15 @@ from .usagecache import (  # noqa: F401  # pylint: disable=unused-import  # re-e
 # Config is a flat settings record — many fields is expected.
 # pylint: disable=too-many-instance-attributes
 
+#: Default ``auto_close_parked_patterns`` (tp#2978): canary runs by name/title, temp-dir
+#: runs and agent worktrees (``.worktrees.noindex/…``) by name or cwd.
+AUTO_CLOSE_PARKED_PATTERNS: tuple[str, ...] = (
+    "name:*canary*",
+    "name:*.noindex*",
+    "cwd:*/tmp/*",
+    "cwd:*.noindex*",
+)
+
 DEFAULTS: dict[str, object] = {
     "idle_timeout_min": 60,  # auto-close interactive sessions idle longer than this
     "kill_closes_tab": False,  # also close the iTerm tab / tmux pane when reaping
@@ -72,6 +81,14 @@ DEFAULTS: dict[str, object] = {
     "notify": ["auto"],
     "statusline_enabled": True,  # render the "Done when:" status line
     "reap": False,  # daemon auto-closes idle sessions (INERT: off until `ccc init`)
+    # Throwaway PARKED sessions (canaries, temp-dir runs, agent worktrees) are marked done
+    # AND archived by the reconcile pass the moment they park, so they never pollute the
+    # dashboard (`autoclose.py`, tp#2978). INERT: off until opted in. The patterns are
+    # "field:glob" entries, case-insensitive: `name:` tests the name/title (name, aim,
+    # short aim), `cwd:` the working directory with a trailing "/" (`cwd:*/tmp/*` covers
+    # /tmp/…, /private/tmp/… and any …/tmp/… segment).
+    "auto_close_parked": False,
+    "auto_close_parked_patterns": list(AUTO_CLOSE_PARKED_PATTERNS),
     "summarize": False,  # daemon regenerates summary + next-step via the LLM (INERT: off)
     "max_summaries_per_run": 3,  # cap LLM calls per daemon pass (cost guard)
     "autoprogress": False,  # daemon auto-derives + auto-checks sub-goals for AIM sessions (INERT)
@@ -585,6 +602,7 @@ INERT_DEFAULT_KEYS: tuple[str, ...] = (
     "handoff_facts",  # no fact provider runs on a continue-session collect/start ([] = falsy)
     "peer_name_from_aim",  # no running Claude session is renamed (hook sessionTitle)
     "shared_store_path",  # no shared thread store is opened or written ("" = falsy)
+    "auto_close_parked",  # no parked session is marked done/archived by pattern
 )
 
 
@@ -1251,6 +1269,10 @@ class Config:
     notify: list[str] = field(default_factory=lambda: ["auto"])
     statusline_enabled: bool = True
     reap: bool = False
+    auto_close_parked: bool = False  # done+archive matching PARKED rows (tp#2978)
+    auto_close_parked_patterns: list[str] = field(
+        default_factory=lambda: list(AUTO_CLOSE_PARKED_PATTERNS)
+    )
     summarize: bool = False
     max_summaries_per_run: int = 3
     autoprogress: bool = False

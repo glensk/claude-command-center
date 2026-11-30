@@ -35,6 +35,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import shutil
 import sys
 import time
@@ -83,7 +84,8 @@ GROUP_C: tuple[str, ...] = ("copilot_usage", "resume_halted", "reap")
 #: seat that does not exist yet. ``shared_store_path`` names another tool's database file:
 #: it is set once that file exists, never on a first run. ``peer_name_from_aim`` renames
 #: running Claude sessions (their peer name): a habit choice for a user who already sets
-#: AIMs, not a first-run one.
+#: AIMs, not a first-run one. ``auto_close_parked`` closes rows by name/cwd pattern: a
+#: cleanup habit for a user who runs canaries or agent worktrees, not a first-run one.
 UNMAPPED_INERT: tuple[str, ...] = (
     "verify_subgoals_llm",
     "claude_usage",
@@ -94,6 +96,7 @@ UNMAPPED_INERT: tuple[str, ...] = (
     "handoff_facts",
     "peer_name_from_aim",
     "shared_store_path",
+    "auto_close_parked",
 )
 
 #: Anchor keys always written when the user supplies a vault (even if == default).

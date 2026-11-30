@@ -30,6 +30,7 @@ _EXPECTED_INERT_KEYS = {  # alphabetical, unlike config's grouped tuple
     "agy_usage",
     "aim_score_on_set",
     "assess_aim_on_turn",
+    "auto_close_parked",
     "auto_switch_on_limit",
     "autoprogress",
     "claude_usage",

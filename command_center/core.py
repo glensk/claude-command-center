@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import config, deps, repos, usage
+from . import autoclose, config, deps, repos, usage
 from .adapters.base import Adapter
 from .models import (
     CODEX_WORKFLOW_JOB_TYPES,
@@ -595,6 +595,10 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
         else _relevant_sessions(store, live_by_id, relevance)
     )
     touched: set[str] = set()
+    # Opt-in (tp#2978): throwaway PARKED rows (canaries, temp dirs, agent worktrees) are
+    # marked done and archived right here, so no view ever lists them. [] = off.
+    close_patterns = autoclose.active_patterns()
+    auto_closed: list[tuple[Session, str]] = []
     # Anything tracked but no longer in the live registry is parked (unless done or a
     # draft future job, which has no process and owns its own status until launched).
     for session in session_snapshot:
@@ -632,9 +636,19 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
             # this field existed) are never stamped — display falls back to
             # last_response_at as the approximate close time.
             updates["closed_at"] = now_ms()
+        pattern = (
+            autoclose.matching_pattern(session, close_patterns)
+            if close_patterns and autoclose.eligible(session)
+            else ""
+        )
+        if pattern:
+            updates.update(autoclose.close_fields())
+            auto_closed.append((session, pattern))
         if updates:
             store.update_fields(session.session_id, **updates)
             touched.add(session.session_id)
+    for session, pattern in auto_closed:
+        autoclose.finish(store, session, pattern)
     # One batched write for every transcript that actually changed (usually a handful of
     # live sessions); an all-frozen pass writes nothing at all.
     store.put_transcript_scans(dirty)
