@@ -119,7 +119,7 @@ def test_quota_pick_switches_at_weekly_98_0(
     code, out = _pick(capsys)
     assert code == 0
     assert (out["account"], out["decision"]) == ("private", "switch")
-    assert out["version"] == 2
+    assert out["version"] == quota.PICK_VERSION
     assert out["threshold_pct"] == 98.0
     assert out["windows"] == ["seven_day"]
     assert out["evidence"]["work"]["gate_max_pct"] == 98.0
@@ -379,9 +379,9 @@ def test_quota_pick_version_1_frozen_record_is_re_decided(
     code, out = _pick(capsys, freeze=str(record))
     assert code == 0
     assert (out["account"], out["decision"]) == ("work", "stay")
-    assert out["version"] == 2 and out["frozen"] is False
+    assert out["version"] == quota.PICK_VERSION and out["frozen"] is False
     assert sorted(meter.fetched) == ["private", "work"]
-    assert json.loads(record.read_text(encoding="utf-8"))["version"] == 2
+    assert json.loads(record.read_text(encoding="utf-8"))["version"] == quota.PICK_VERSION
     assert not list(tmp_path.glob(".account-pick.json.*"))  # no temp or retired file left
     code, again = _pick(capsys, freeze=str(record))
     assert again["frozen"] is True and again["decided_at"] == out["decided_at"]
@@ -411,3 +411,117 @@ def test_quota_pick_malformed_frozen_record_exits_2(
 def test_quota_pick_options_need_next_from(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.cmd_quota(_args(next_from=None, account="work")) == 2
     assert "-n/--next-from" in capsys.readouterr().err
+
+
+# ── claude_accounts_disabled (tp#2558) ───────────────────────────────────────────
+
+
+def test_quota_pick_disabled_seat_base_with_room_switches_to_enabled(
+    meter: _Usage, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A disabled base can never host the successor, room or not."""
+    _configure('claude_accounts_disabled = ["work"]')
+    meter.set("work", 5.0, 7.0)
+    meter.set("private", 5.0, 40.0)
+    code, out = _pick(capsys)
+    assert code == 0
+    assert (out["account"], out["decision"]) == ("private", "switch")
+    assert out["reason"].startswith("source work disabled (claude_accounts_disabled); private")
+    assert out["disabled"] == ["work"]
+    assert out["full"] is False
+
+
+def test_quota_pick_disabled_seat_base_takes_first_enabled_without_proof(
+    meter: _Usage, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No enabled label proven to have room: the first enabled one, ``full`` from its evidence."""
+    _configure('claude_accounts_disabled = ["work"]')
+    meter.set("work", 5.0, 7.0)
+    meter.set("private", 5.0, 99.0)
+    code, out = _pick(capsys)
+    assert code == 1
+    assert (out["account"], out["decision"]) == ("private", "switch")
+    assert out["full"] is True
+
+
+def test_quota_pick_disabled_seat_alternative_never_a_target(
+    meter: _Usage, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A full base whose only alternative is disabled stays on the base, full."""
+    _configure('claude_accounts_disabled = ["private"]')
+    meter.set("work", 20.0, 99.0)
+    meter.set("private", 5.0, 5.0)
+    code, out = _pick(capsys)
+    assert code == 1
+    assert (out["account"], out["decision"]) == ("work", "stay")
+    assert out["full"] is True
+    assert "private" not in out["reason"]
+
+
+def test_quota_pick_disabled_seat_override_raises(
+    meter: _Usage, capsys: pytest.CaptureFixture[str]
+) -> None:
+    meter.set("work", 20.0, 20.0)
+    meter.set("private", 5.0, 5.0)
+    rows = quota.claude_rows(LABELS, NOW)
+    with pytest.raises(quota.PickError, match="'private' is disabled"):
+        quota.pick_account(
+            "work",
+            rows,
+            now=NOW,
+            override="private",
+            threshold_pct=98.0,
+            windows=["seven_day"],
+            disabled=["private"],
+        )
+    _configure('claude_accounts_disabled = ["private"]')
+    assert cli.cmd_quota(_args(account="private")) == 2
+    assert "disabled (claude_accounts_disabled)" in capsys.readouterr().err
+
+
+def test_quota_pick_disabled_seat_none_enabled_stays_on_base(
+    meter: _Usage, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _configure('claude_accounts_disabled = ["work", "private"]')
+    meter.set("work", 20.0, 20.0)
+    meter.set("private", 5.0, 5.0)
+    code, out = _pick(capsys)
+    assert code == 0
+    assert (out["account"], out["decision"]) == ("work", "stay")
+    assert out["reason"].endswith("no enabled account")
+    assert out["disabled"] == ["private", "work"]
+
+
+def test_quota_pick_disabled_seat_v2_frozen_record_is_re_decided(
+    meter: _Usage, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A v2 pick (decided without the disabled rule) is re-decided under v3."""
+    _configure('claude_accounts_disabled = ["private"]')
+    record = tmp_path / "account-pick.json"
+    old = {"version": 2, "base": "work", "account": "private", "decision": "switch"}
+    record.write_text(json.dumps(old), encoding="utf-8")
+    assert quota.read_frozen_pick(record) is None
+    meter.set("work", 20.0, 99.0)
+    meter.set("private", 5.0, 5.0)
+    code, out = _pick(capsys, freeze=str(record))
+    assert code == 1
+    assert (out["account"], out["frozen"]) == ("work", False)
+    assert json.loads(record.read_text(encoding="utf-8"))["version"] == 3
+
+
+@pytest.mark.parametrize(
+    ("work", "private"),
+    [(20.0, 5.0), (99.0, 5.0), (99.0, 99.0), (None, 5.0)],
+)
+def test_quota_pick_disabled_seat_default_is_unchanged(
+    meter: _Usage, work: float | None, private: float
+) -> None:
+    """No ``disabled`` passed: the same decision as an empty disabled list."""
+    meter.set("work", 20.0, work)
+    meter.set("private", 5.0, private)
+    rows = quota.claude_rows(LABELS, NOW)
+    gate = ["seven_day"]
+    plain = quota.pick_account("work", rows, now=NOW, threshold_pct=98.0, windows=gate)
+    empty = quota.pick_account("work", rows, now=NOW, threshold_pct=98.0, windows=gate, disabled=[])
+    assert plain == empty
+    assert plain["disabled"] == []

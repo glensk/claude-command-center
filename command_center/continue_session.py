@@ -2129,32 +2129,50 @@ def _stored_pick(active: Any) -> dict[str, Any] | None:
 def _fresh_pick(base: str, labels: list[str]) -> dict[str, Any]:
     """One usage refresh of every Claude account, then ``quota.pick_account`` from *base*.
 
-    Fails open (tp#2877 D2): an error stays on *base* with the why in ``reason``."""
-    from . import quota, usage
+    Fails open (tp#2877 D2): an error stays on *base* with the why in ``reason`` — or,
+    when *base* is in ``claude_accounts_disabled`` (tp#2558), moves to the first enabled
+    label (a disabled account can never host the successor)."""
+    from . import config, quota, usage
 
     now = int(time.time())
+    disabled = config.claude_disabled_accounts()
     try:
         for label in labels:  # the ONE refresh of this pick, as ``ccc quota -n`` does
             usage.fetch_claude_usage(label, now)
-        doc = quota.pick_account(base, quota.claude_rows(labels, now), now=now)
+        doc = quota.pick_account(base, quota.claude_rows(labels, now), now=now, disabled=disabled)
     except (quota.PickError, OSError, ValueError) as exc:
+        enabled = [label for label in labels if label not in disabled]
+        account = enabled[0] if base in disabled and enabled else base
+        moved = account != base
         doc = {
             "version": quota.PICK_VERSION,
             "base": base,
-            "account": base,
-            "decision": quota.STAY,
-            "reason": f"no pick ({exc}); stays on {base}",
+            "account": account,
+            "decision": quota.SWITCH if moved else quota.STAY,
+            "reason": (
+                f"no pick ({exc}); source {base} disabled (claude_accounts_disabled), "
+                f"first enabled {account}"
+                if moved
+                else f"no pick ({exc}); stays on {base}"
+            ),
             "decided_at": now,
             "full": False,
         }
     return {key: doc.get(key) for key in PICK_STORED_KEYS}
 
 
+def _pick_version(doc: dict[str, Any]) -> int:
+    """The stored pick's ``version`` (0 when missing or not an int)."""
+    version = doc.get("version")
+    return version if isinstance(version, int) and not isinstance(version, bool) else 0
+
+
 def _apply_pick(args: argparse.Namespace, active: Any, sid: str) -> str:
     """``start -P`` (tp#2877 B8): ``-A`` is the BASE; set ``args.account`` to the pick.
 
     A retry of an active transfer whose stored pick has the same base reuses that pick
-    (never re-decided); else one refresh and ``quota.pick_account``. Prints
+    (never re-decided) unless it names a ``claude_accounts_disabled`` account or predates
+    :data:`quota.PICK_VERSION` (tp#2558); else one refresh and ``quota.pick_account``. Prints
     ``account: <base> → <picked> (<reason>)``; returns a refusal ("" = go on). Without
     ``-P`` nothing changes."""
     from . import config, quota
@@ -2167,7 +2185,12 @@ def _apply_pick(args: argparse.Namespace, active: Any, sid: str) -> str:
     except quota.PickError as exc:
         return f"-P: {exc}"
     doc = _stored_pick(active)
-    reused = doc is not None and doc.get("base") == base
+    reused = (
+        doc is not None
+        and doc.get("base") == base
+        and doc.get("account") not in config.claude_disabled_accounts()
+        and _pick_version(doc) >= quota.PICK_VERSION
+    )
     if doc is None or not reused:
         doc = _fresh_pick(base, labels)
     args.account = str(doc["account"])

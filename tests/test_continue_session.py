@@ -4865,6 +4865,56 @@ def test_pick_reused_on_retry(
     assert transfer.account_pick == first.account_pick
 
 
+def test_pick_disabled_seat_stored_pick_is_re_decided(
+    harness: _Harness,
+    meter: _Meter,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """tp#2558: a stored pick naming a now-disabled account is never reused."""
+    from command_center import config  # pylint: disable=import-outside-toplevel
+
+    meter.set("private", 99.0)
+    meter.set("work", 10.0)
+    harness.accept_on_sleep = False
+    assert _start_pick(harness, "-w", "0") == continue_session.EXIT_WAITING
+    assert _only_transfer().target_label == "work"
+    capsys.readouterr()
+    meter.fetched.clear()
+    monkeypatch.setattr(config, "claude_disabled_accounts", lambda: {"work"})
+    # The already-opened successor keeps its account; the pick itself is re-decided.
+    assert _start_pick(harness, "-w", "0") == continue_session.EXIT_WAITING
+    out = capsys.readouterr().out
+    assert "account: private → private (" in out
+    assert "[stored pick reused]" not in out
+    assert sorted(meter.fetched) == ["private", "work"]  # re-decided: one refresh
+
+
+def test_pick_disabled_seat_error_fallback_names_enabled_label(
+    harness: _Harness,
+    meter: _Meter,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """tp#2558: the fail-open fallback never stays on a disabled base."""
+    from command_center import config, quota  # pylint: disable=import-outside-toplevel
+
+    def _broken(*_a: Any, **_k: Any) -> Any:
+        raise quota.PickError("relay_switch_weekly_pct invalid")
+
+    monkeypatch.setattr(quota, "pick_account", _broken)
+    monkeypatch.setattr(config, "claude_disabled_accounts", lambda: {"private"})
+    meter.set("private", 10.0)
+    meter.set("work", 10.0)
+    assert _start_pick(harness) == 0
+    out = capsys.readouterr().out
+    assert "account: private → work (no pick (relay_switch_weekly_pct invalid)" in out
+    assert "first enabled work" in out
+    transfer = _only_transfer()
+    assert transfer.target_label == "work"
+    assert _pick_of(transfer)["decision"] == "switch"
+
+
 def test_without_pick_account_is_explicit(
     harness: _Harness, meter: _Meter, capsys: pytest.CaptureFixture[str]
 ) -> None:

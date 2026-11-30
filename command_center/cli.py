@@ -5425,7 +5425,11 @@ def _quota_pick(args: argparse.Namespace, now: int) -> int:
                 for label in labels:
                     usage.fetch_claude_usage(label, now)
             fresh = quota.pick_account(
-                base, quota.claude_rows(labels, now), now=now, override=override
+                base,
+                quota.claude_rows(labels, now),
+                now=now,
+                override=override,
+                disabled=config.claude_disabled_accounts(),
             )
             # A concurrent first pick may have frozen its decision first: that one wins.
             doc = quota.freeze_pick(freeze, fresh) if freeze is not None else fresh

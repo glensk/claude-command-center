@@ -3525,11 +3525,20 @@ relay_switch_windows = ["seven_day"]  # gate windows: "seven_day" and/or "five_h
 
 By default only the weekly window counts, so a full five-hour window never moves a relay
 (an invalid value makes the pick exit 2, naming the key). Stale, missing, malformed or
-unknown evidence, or both accounts full, means stay. Each pick refreshes every Claude
-account ONCE first (skipped for `-A` and for a frozen pick). Output: `successor account:
-<label> (<decision>: <why>)`, or with `-j` the document `version` (2), `base`, `account`,
+unknown evidence, or both accounts full, means stay.
+
+A label in `claude_accounts_disabled` never hosts a successor: it is never a switch
+target, `-A` naming it exits 2, and a disabled base is left for the first enabled account
+in config order (one proven to have room wins, else the first enabled one, `full` from its
+evidence; reason `source <base> disabled (claude_accounts_disabled); …`). With no account
+enabled the pick stays on the base (`no enabled account`). `continue-session start -P`
+applies the same rule and re-decides a stored pick that names a disabled account; its
+fail-open fallback leaves a disabled base for the first enabled account. Each pick
+refreshes every Claude account ONCE first (skipped for `-A` and for a frozen pick).
+Output: `successor account: <label> (<decision>: <why>)`, or with `-j` the document
+`version` (3), `base`, `account`,
 `decision` (`stay`/`switch`/`override`), `reason`, `full`, `threshold_pct`, `windows`,
-`fresh_within_s`, `decided_at`, `frozen` and per-account `evidence` (state, reading age,
+`fresh_within_s`, `decided_at`, `frozen`, `disabled` (sorted labels) and per-account `evidence` (state, reading age,
 windows, `live_max_pct` over every live window, `gate_max_pct` over the live gate windows —
 the figure the rule reads). `-F FILE` freezes that document (0600, create-only; a concurrent
 first pick reads the winner's), so a retried launch reuses the decision and never

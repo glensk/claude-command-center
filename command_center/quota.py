@@ -3085,7 +3085,8 @@ def _rehydrate(raw: dict[str, Any]) -> ProviderQuota:
 PICK_FRESH_SEC = 15 * 60
 #: Version of the pick document (and of a frozen pick file). 2 (tp#2149): the gate is
 #: the configured windows/threshold (``gate_max_pct``); an older frozen file is re-decided.
-PICK_VERSION = 2
+#: 3 (tp#2558): a ``claude_accounts_disabled`` label is never picked (doc key ``disabled``).
+PICK_VERSION = 3
 STAY, SWITCH, OVERRIDE = "stay", "switch", "override"
 
 
@@ -3170,6 +3171,29 @@ def relay_switch_settings() -> tuple[float, tuple[str, ...]]:
         raise PickError(f"config: {exc}") from exc
 
 
+def _leave_disabled(
+    base: str,
+    enabled: list[str],
+    evidence: dict[str, dict[str, Any]],
+    full: dict[str, bool],
+    thr: float,
+) -> tuple[str, str, str]:
+    """``(account, decision, reason)`` for a disabled *base* (tp#2558).
+
+    The first *enabled* label with proven room, else the first enabled one (a seat with
+    unknown quota can still host a successor); none enabled: stay on *base*.
+    """
+    gone = f"source {base} disabled (claude_accounts_disabled)"
+    roomy = next((lbl for lbl in enabled if _has_room(evidence[lbl], thr)), "")
+    if roomy:
+        return roomy, SWITCH, f"{gone}; {roomy} at {_pct(evidence[roomy])}"
+    if enabled:
+        first = enabled[0]
+        proof = "full" if full[first] else "room unproven"
+        return first, SWITCH, f"{gone}; {first} at {_pct(evidence[first])} ({proof}, first enabled)"
+    return base, STAY, f"{gone}; no enabled account"
+
+
 def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
     base: str,
     rows: dict[str, ProviderQuota],
@@ -3178,6 +3202,7 @@ def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
     override: str = "",
     threshold_pct: float | None = None,
     windows: Iterable[str] | None = None,
+    disabled: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Decide the successor's account from *base* (the predecessor's label).
 
@@ -3185,6 +3210,13 @@ def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
     (the first account with room wins a switch). *threshold_pct* and *windows* default to
     the config (``relay_switch_weekly_pct`` / ``relay_switch_windows``; an invalid value
     raises :class:`PickError`); with both given the function is pure: no clock, no I/O.
+
+    *disabled* (the caller passes ``config.claude_disabled_accounts()``; the empty
+    default keeps the function pure) names labels that can never host a successor: never
+    a switch target, an override naming one raises :class:`PickError`, and a disabled
+    *base* is left for the first enabled label in config order (one with proven room
+    wins, else the first enabled one, ``full`` from its evidence). With no enabled label
+    the pick stays on *base* (reason ``no enabled account``).
     """
     if threshold_pct is None or windows is None:
         cfg_pct, cfg_windows = relay_switch_settings()
@@ -3194,6 +3226,8 @@ def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
     on = "/".join(gate)
     evidence = {label: _pick_evidence(row, now, gate) for label, row in rows.items()}
     full = {label: _source_full(ev, thr) for label, ev in evidence.items()}
+    off = set(disabled)
+    enabled = [lbl for lbl in rows if lbl not in off]
     doc: dict[str, Any] = {
         "version": PICK_VERSION,
         "base": base,
@@ -3202,11 +3236,19 @@ def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
         "fresh_within_s": PICK_FRESH_SEC,
         "decided_at": now,
         "evidence": evidence,
+        "disabled": sorted(off),
     }
     src = evidence[base]
+    if override and override in off:
+        raise PickError(
+            f"account {override!r} is disabled (claude_accounts_disabled)"
+            f" — enabled accounts: {', '.join(enabled) or '-'}"
+        )
     if override:
         account, decision = override, OVERRIDE
         reason = f"explicit -A {override} (base {base})"
+    elif base in off:
+        account, decision, reason = _leave_disabled(base, enabled, evidence, full, thr)
     elif not full[base]:
         account, decision = base, STAY
         if (src["gate_max_pct"] or 0) >= thr:
@@ -3219,7 +3261,7 @@ def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
         else:
             reason = f"source {base} at {_pct(src)} < {thr:g}% on {on}"
     else:
-        target = next((lbl for lbl in rows if lbl != base and _has_room(evidence[lbl], thr)), "")
+        target = next((lbl for lbl in enabled if lbl != base and _has_room(evidence[lbl], thr)), "")
         if target:
             account, decision = target, SWITCH
             why = src["reason"] if src["state"] == BLOCKED else f"{_pct(src)} on {on}"
@@ -3229,9 +3271,13 @@ def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
             others = ", ".join(
                 f"{lbl} {_pct(ev)}{'' if ev['fresh'] else ' stale'} {ev['state']}"
                 for lbl, ev in evidence.items()
-                if lbl != base
+                if lbl != base and lbl not in off
             )
-            reason = f"source {base} full; no alternative proven < {thr:g}% on {on} ({others})"
+            reason = (
+                f"source {base} full; no alternative proven < {thr:g}% on {on} ({others})"
+                if others
+                else f"source {base} full; no enabled alternative"
+            )
     doc.update(
         account=account,
         decision=decision,
