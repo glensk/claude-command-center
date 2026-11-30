@@ -23,6 +23,8 @@ The fixtures under ``tests/fixtures/inflight/`` pin the shapes Claude Code write
   recorded for the account.
 """
 
+# pylint: disable=too-many-lines  # one module pins the whole in-flight detector
+
 from __future__ import annotations
 
 import json
@@ -899,3 +901,129 @@ def test_c9_drain_keeps_a_process_seen_running_before_ps_failed(
         "pid:5000 child claude process: claude -p work",
     ]
     assert not inv.ps_unknown_only
+
+
+# ------------------------------------- the own-session ``tp wake-wait`` doorbell (tp#2557)
+
+_WW_SID = "0a1b2c3d-1111-2222-3333-444455556666"
+_WW_OTHER = "ffffffff-9999-8888-7777-666655554444"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"tp wake-wait -S {_WW_SID}",
+        f"tp wake-wait -S{_WW_SID}",
+        f"tp wake-wait --session {_WW_SID}",
+        f"tp wake-wait --session={_WW_SID}",
+        f"tp wake-wait -S {_WW_SID} -t 600",
+        f"tp wake-wait -t 600 -S {_WW_SID}",
+        f"tp wake-wait -t600 -S {_WW_SID} -j",
+        f"tp wake-wait -j -S {_WW_SID} --timeout 30",
+        f"tp wake-wait --json --timeout=30 --session {_WW_SID}",
+        f"/usr/local/bin/tp wake-wait -S {_WW_SID}",
+        f"tp.py wake-wait -S {_WW_SID}",
+        f"~/bin/tp.py wake-wait -S {_WW_SID} 2>&1",
+        f"  tp wake-wait -S {_WW_SID} -t 5 -j 2>&1  ",
+        f"tp wake-wait -S {_WW_OTHER} -S {_WW_SID}",  # the last one wins
+    ],
+)
+def test_wake_wait_session_accepts_the_closed_grammar(command: str) -> None:
+    assert inflight.wake_wait_session(command) == _WW_SID
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"& ./build.sh tp wake-wait -S {_WW_SID}",
+        f"tp wake-wait -S {_WW_SID} &",
+        f"tp wake-wait -S {_WW_SID}\nmake slow",
+        f"tp wake-wait -S {_WW_SID} > out.txt",
+        f"tp wake-wait -S {_WW_SID} | tail -1",
+        f"cd /x && tp wake-wait -S {_WW_SID}",
+        f"A=1 tp wake-wait -S {_WW_SID}",
+        f"tp wake-wait --sess {_WW_SID}",
+        f"tp wake-wait -jS {_WW_SID}",
+        "tp wake-wait -S $CLAUDE_CODE_SESSION_ID",
+        'tp wake-wait -S "$CLAUDE_CODE_SESSION_ID"',
+        "tp wake-wait",
+        "tp wake-wait -S",
+        "tp wake-wait -j",
+        f"echo tp wake-wait -S {_WW_SID}",
+        f"tp wake-wait -S {_WW_SID} -t soon",
+        f"tp status -S {_WW_SID}",
+        "",
+    ],
+)
+def test_wake_wait_session_fails_closed(command: str) -> None:
+    assert inflight.wake_wait_session(command) is None
+
+
+def test_wake_wait_own_predicate_needs_the_full_literal_id() -> None:
+    command = f"tp wake-wait -S {_WW_SID}"
+    assert inflight.own_wake_wait(_WW_SID)(command) is True
+    assert inflight.own_wake_wait(_WW_OTHER)(command) is False
+    assert inflight.own_wake_wait(_WW_SID[:8])(command) is False
+    assert inflight.own_wake_wait("")("tp wake-wait -S ") is False
+
+
+def _ww_transcript(tmp_path: Path) -> Path:
+    command = f"tp wake-wait -S {_WW_SID} -t 3600 -j"
+    launch = _c6_bash("bww1", command, "Doorbell", background=True)
+    return _c6_transcript(tmp_path, launch)
+
+
+def test_wake_wait_transcript_waiter_is_keepwarm_for_the_own_session_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claude_adapter, "_children_map", dict)
+    transcript = _ww_transcript(tmp_path)
+    adapter = claude_adapter.ClaudeAdapter()
+    assert not inflight.inventory(adapter, 4242, transcript).clear
+    own = inflight.inventory(
+        adapter, 4242, transcript, disposable_shell=inflight.own_wake_wait(_WW_SID)
+    )
+    assert own.clear
+    assert [(item.kind, item.id) for item in own.items] == [(inflight.KIND_KEEPWARM, "bww1")]
+    other = inflight.inventory(
+        adapter, 4242, transcript, disposable_shell=inflight.own_wake_wait(_WW_OTHER)
+    )
+    assert not other.clear
+
+
+def test_wake_wait_process_is_a_veto_only_for_another_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command = f"tp wake-wait -S {_WW_SID} -j"
+    transcript = tmp_path / "s.jsonl"
+    transcript.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+    tree = {4242: [(5100, _c6_shell(command))]}
+    monkeypatch.setattr(claude_adapter, "_children_map", lambda: tree)
+    adapter = claude_adapter.ClaudeAdapter()
+    assert not inflight.inventory(adapter, 4242, transcript).clear
+    own = inflight.inventory(
+        adapter, 4242, transcript, disposable_shell=inflight.own_wake_wait(_WW_SID)
+    )
+    assert own.clear
+    other = inflight.inventory(
+        adapter, 4242, transcript, disposable_shell=inflight.own_wake_wait(_WW_OTHER)
+    )
+    assert not other.clear
+
+
+def test_wake_wait_drain_returns_true_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claude_adapter, "_children_map", dict)
+    monkeypatch.setattr(inflight.time, "sleep", lambda _s: pytest.fail("drain slept"))
+    transcript = _ww_transcript(tmp_path)
+    adapter = claude_adapter.ClaudeAdapter()
+    ok, inv = inflight.drain(
+        adapter,
+        4242,
+        transcript,
+        timeout=60,
+        poll=0,
+        disposable_shell=inflight.own_wake_wait(_WW_SID),
+    )
+    assert ok and inv.clear

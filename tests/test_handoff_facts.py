@@ -856,3 +856,28 @@ def test_relay_capsule_record_ids_are_sanitized_like_the_hooks() -> None:
     assert relay_state.safe("a/b c") == "a_b_c" and relay_state.safe("") == "x"
     path = relay_state.record_path("s/1", "a:2")
     assert path.parts[-3:] == ("relaunch", "s_1", "a_2.json")
+
+
+def test_wake_wait_own_waiter_leaves_no_shell_timer_or_restart_fact(tmp_path: Path) -> None:
+    """tp#2557: the own-session ``tp wake-wait`` doorbell is disposable and never handed over."""
+    from command_center import handoff_doc
+
+    command = f"tp wake-wait -S {SID} -t 3600 -j"
+    lines = [
+        _tool_use("tu_ww", "Bash", {"command": command, "run_in_background": True}),
+        _result("tu_ww", backgroundTaskId="ww1"),
+    ]
+    transcript = _write_transcript(tmp_path, lines)
+    with Store() as store:
+        store.ensure(SID, cwd="/repo")
+    src = Source(session_id=SID, cwd="/repo", config_dir="/cfg/work", transcript=transcript)
+    doc = _collect({"src": src}, tmp_path)
+    assert _by_kind(doc, "shell") == []
+    assert _by_kind(doc, "keepwarm_timer") == []
+    model = handoff_doc.parse_model_file(
+        "\n".join(f"## {title}\n\n{title}: x\n" for title in handoff_doc.MODEL_SECTIONS)
+    )
+    assert model.ok, model.errors
+    text = handoff_doc.compose(model, doc).text
+    assert "restart:" not in text
+    assert "wake-wait" not in text and "ww1" not in text

@@ -4925,3 +4925,73 @@ def test_without_pick_account_is_explicit(
     assert not meter.fetched
     transfer = _only_transfer()
     assert transfer.target_label == "private" and transfer.account_pick == ""
+
+
+# ------------------------------------- the own-session ``tp wake-wait`` doorbell (tp#2557)
+
+
+def _wake_wait_transcript(tmp_path: Path, session_id: str) -> Path:
+    """A transcript whose only pending work is a backgrounded ``tp wake-wait -S <id>``."""
+    command = f"tp wake-wait -S {session_id} -t 3600 -j"
+    use = {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "u-ww1",
+                    "name": "Bash",
+                    "input": {"command": command, "run_in_background": True},
+                }
+            ],
+        },
+    }
+    result = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "u-ww1", "content": "…"}],
+        },
+        "toolUseResult": {"stdout": "", "stderr": "", "backgroundTaskId": "ww1"},
+    }
+    path = tmp_path / "ww.jsonl"
+    path.write_text(json.dumps(use) + "\n" + json.dumps(result) + "\n", encoding="utf-8")
+    return path
+
+
+def test_wake_wait_own_waiter_does_not_block_start_drain(
+    harness: _Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(claude_adapter, "_children_map", dict)
+    adapter = continue_session._adapter()  # noqa: SLF001
+    assert isinstance(adapter, _Adapter)
+    adapter.transcript = _wake_wait_transcript(tmp_path, SID)
+    with Store() as store:
+        src = continue_session.resolve_source(adapter, store, SID)
+        assert src is not None
+        inv = continue_session.peek_inventory(adapter, store, src)
+    assert inv.clear
+    assert [(item.kind, item.id) for item in inv.items] == [(inflight.KIND_KEEPWARM, "ww1")]
+    assert harness.start("-D", "0") == 0
+    assert "work is still in flight" not in capsys.readouterr().err
+
+
+def test_wake_wait_other_sessions_waiter_still_refuses_start(
+    harness: _Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(claude_adapter, "_children_map", dict)
+    adapter = continue_session._adapter()  # noqa: SLF001
+    assert isinstance(adapter, _Adapter)
+    adapter.transcript = _wake_wait_transcript(tmp_path, "some-other-session")
+    assert harness.start("-D", "0") == 1
+    assert "work is still in flight" in capsys.readouterr().err
+    assert harness.launches == []
+    with Store() as store:
+        assert store.transfers_of(SID) == []
