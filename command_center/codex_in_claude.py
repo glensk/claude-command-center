@@ -3640,6 +3640,104 @@ def _safe_debate_history() -> DebateHistory:
         return DebateHistory()
 
 
+# ── incremental debate estimates (tp#2992 B2) ────────────────────────────────────────
+# A scoped call (one part of a plan, its integration scope or a compact blind round)
+# writes ``debate_scope`` (and ``debate_kind`` incremental / calibration) into its cost
+# row. Such rows never feed the WHOLE-debate estimate; a scope class is CALIBRATED once
+# it holds this many valid measured observations per window for the debate model.
+DEBATE_SCOPE_CLASSES = ("blind", "part", "integration")
+_SCOPED_DEBATE_KINDS = ("incremental", "calibration")
+_SCOPE_MIN_OBSERVATIONS = 5
+_SCOPE_MIN_ESTIMATE = 1.0  # points per window: a scoped call never costs "nothing"
+_DEBATE_WINDOWS = (("five_hour", _FIVE_HOUR_MINUTES), ("seven_day", _SEVEN_DAY_MINUTES))
+
+
+def _is_scoped_cost_row(row: dict[str, Any]) -> bool:
+    """True for a scoped or calibration debate cost row (never a whole-debate sample)."""
+    return bool(row.get("debate_scope")) or row.get("debate_kind") in _SCOPED_DEBATE_KINDS
+
+
+@dataclass(frozen=True)
+class DebateEstimates:
+    """What one debate of *model* costs, per window (``five_hour`` / ``seven_day``).
+
+    ``whole``: 1.10 x nearest-rank P95 of the measured closed whole debates of the model
+    (None = no measurement). ``scopes``: scope class → 1.10 x nearest-rank P95 of its valid
+    observations, at least :data:`_SCOPE_MIN_ESTIMATE` (None = fewer than
+    :data:`_SCOPE_MIN_OBSERVATIONS`). ``*_n``: the sample counts behind them.
+    """
+
+    model: str
+    whole: dict[str, float | None]
+    whole_n: dict[str, int]
+    scopes: dict[str, dict[str, float | None]]
+    scope_n: dict[str, dict[str, int]]
+
+    def whole_known(self) -> bool:
+        """Both windows of a whole debate measured."""
+        return all(self.whole.get(name) is not None for name, _ in _DEBATE_WINDOWS)
+
+    def calibrated(self, scope: str) -> bool:
+        """*scope* has an estimate in both windows."""
+        cell = self.scopes.get(scope) or {}
+        return all(cell.get(name) is not None for name, _ in _DEBATE_WINDOWS)
+
+
+def debate_estimates(model: str, now: int | None = None) -> DebateEstimates:
+    """The whole-debate and per-scope cost estimates of *model* (tp#2992 B2).
+
+    Whole debates: the :func:`_closed_debate_sums` / :func:`_legacy_debate_sums` data keyed
+    by model, scoped and calibration rows left out. Scopes: one valid measured row
+    (:func:`_row_window_delta`, so a reading across a reset never counts) per
+    observation, same model. Best effort: an unreadable history estimates nothing.
+    """
+    now_ts = int(time.time()) if now is None else now
+    empty_whole: dict[str, float | None] = {name: None for name, _ in _DEBATE_WINDOWS}
+    estimates = DebateEstimates(
+        model=model,
+        whole=dict(empty_whole),
+        whole_n={name: 0 for name, _ in _DEBATE_WINDOWS},
+        scopes={scope: dict(empty_whole) for scope in DEBATE_SCOPE_CLASSES},
+        scope_n={scope: {name: 0 for name, _ in _DEBATE_WINDOWS} for scope in DEBATE_SCOPE_CLASSES},
+    )
+    if not model:
+        return estimates
+    try:
+        rows = _debate_history_rows(now_ts)
+        ledger_rows = codex_ledger.read_runs(include_markers=True)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return estimates
+    markers: dict[str, dict[str, Any]] = {}
+    for row in ledger_rows:
+        if codex_ledger.is_marker(row) and row.get("outcome") == codex_ledger.OUTCOME_DEBATE_CLOSED:
+            markers.setdefault(str(row.get("debate_id") or ""), row)
+    markers.pop("", None)
+    attempts = [r for r in ledger_rows if not codex_ledger.is_marker(r)]
+    whole_rows = [(row, ts) for row, ts in rows if not _is_scoped_cost_row(row)]
+    for name, minutes in _DEBATE_WINDOWS:
+        key = str(minutes)
+        measured = [(row, _row_window_delta(row, ts, key)) for row, ts in whole_rows]
+        costs = _closed_debate_sums(measured, markers, by_model=True).get(model, [])
+        costs = costs + _legacy_debate_sums(measured, attempts, by_model=True).get(model, [])
+        estimates.whole_n[name] = len(costs)
+        if costs:
+            estimates.whole[name] = round(_DEBATE_RESERVE_MARGIN * _nearest_rank_p95(costs), 2)
+        for scope in DEBATE_SCOPE_CLASSES:
+            deltas = [
+                delta
+                for row, ts in rows
+                if row.get("debate_scope") == scope and str(row.get("model") or "") == model
+                for delta in (_row_window_delta(row, ts, key),)
+                if delta is not None
+            ]
+            estimates.scope_n[scope][name] = len(deltas)
+            if len(deltas) >= _SCOPE_MIN_OBSERVATIONS:
+                estimates.scopes[scope][name] = round(
+                    max(_SCOPE_MIN_ESTIMATE, _DEBATE_RESERVE_MARGIN * _nearest_rank_p95(deltas)), 2
+                )
+    return estimates
+
+
 def _codex_usage_windows(
     now: int | None = None, home: Path | None = None
 ) -> dict[str, tuple[float, int] | None]:
@@ -4440,6 +4538,8 @@ _DEBATE_EXIT = {
     "blocked": 1,
     "disabled": 1,
     "unknown": 3,
+    # tp#2992 B2 (codex_debate_incremental): no seat pays a whole debate, one pays a part.
+    "incremental": 2,
 }
 # ``debate-seat -c`` (tp#620): 0 keep going (same or new seat), 1 paused, 3 unknown.
 _DEBATE_CONTINUE_EXIT = {"continue": 0, "failover": 0, "paused": 1, "disabled": 1, "unknown": 3}
@@ -4783,6 +4883,176 @@ def _debate_pick(seats: list[dict[str, Any]], tier: str) -> dict[str, Any]:
     return _debate_result("blocked", tier, "no eligible debate seat", seats=seats)
 
 
+def _debate_fresh_week(
+    row: quota.ProviderQuota, now: int, stale_after: int
+) -> quota.WindowState | None:
+    """*row*'s seven-day window when it is KNOWN and FRESH (measured within *stale_after*)."""
+    win = _debate_known_week(row, now)
+    if win is None:
+        return None
+    measured = int(win.evidence_at or row.captured_at or 0)
+    return win if measured and now - measured <= stale_after else None
+
+
+@dataclass(frozen=True)
+class _DebateFit:
+    """How one START-eligible seat fits the incremental rule (tp#2992 B2).
+
+    ``kind``: ``whole`` (a whole debate fits), ``part`` (only one part call fits),
+    ``short`` (neither, on complete evidence) or ``""`` (evidence incomplete: today's
+    verdict stands for this seat).
+    """
+
+    kind: str
+    five_left: float = 0.0
+    week_left: float = 0.0
+    window: str = ""
+    resets_at: int | None = None
+
+
+def _debate_fit(  # pylint: disable=too-many-arguments
+    entry: dict[str, Any],
+    row: quota.ProviderQuota,
+    est: DebateEstimates,
+    *,
+    now: int,
+    stale_after: int,
+    pause_pct: float,
+    weekly_floor: float,
+) -> _DebateFit:
+    """Classify one ``allowed`` (measured, inside today's start limits) seat entry.
+
+    ``whole``: 5h and weekly remaining >= the whole-debate estimate. ``part`` (both
+    ``part`` and ``integration`` calibrated): ``used_5h + part < pause point`` and
+    ``weekly_remaining - part >= weekly floor`` — B3's one-call admission. Both need a
+    fresh reading in BOTH windows; without one the seat keeps today's verdict.
+    """
+    if entry.get("state") != "allowed":
+        return _DebateFit("")
+    five = _debate_fresh_five(row, now, stale_after)
+    week = _debate_fresh_week(row, now, stale_after)
+    if five is None or week is None:
+        return _DebateFit("")
+    five_left, week_left = 100.0 - five.used_pct, 100.0 - week.used_pct
+    whole5, whole7 = est.whole["five_hour"], est.whole["seven_day"]
+    if whole5 is not None and whole7 is not None and five_left >= whole5 and week_left >= whole7:
+        return _DebateFit("whole", five_left, week_left)
+    if not (est.calibrated("part") and est.calibrated("integration")):
+        return _DebateFit("", five_left, week_left)
+    part5 = float(est.scopes["part"]["five_hour"] or 0.0)
+    part7 = float(est.scopes["part"]["seven_day"] or 0.0)
+    five_short = five.used_pct + part5 >= pause_pct
+    week_short = week_left - part7 < weekly_floor
+    if not five_short and not week_short:
+        return _DebateFit("part", five_left, week_left)
+    clears = ([int(five.resets_at)] if five_short else []) + (
+        [int(week.resets_at)] if week_short else []
+    )
+    window = "both" if five_short and week_short else ("five_hour" if five_short else "seven_day")
+    return _DebateFit("short", five_left, week_left, window, max(clears))
+
+
+def _debate_estimate_text(cell: dict[str, float | None]) -> str:
+    """``5h 55 / week 12`` for one per-window estimate."""
+
+    def _num(value: float | None) -> str:
+        return "?" if value is None else f"{value:g}"
+
+    return f"5h {_num(cell.get('five_hour'))} / week {_num(cell.get('seven_day'))}"
+
+
+def _debate_fit_text(fit: _DebateFit, est: DebateEstimates) -> str:
+    """``5h 31 % / week 9 % left < whole debate 5h 55 / week 12`` (the incremental clause)."""
+    return (
+        f"5h {fit.five_left:.0f} % / week {fit.week_left:.0f} % left < whole debate "
+        f"{_debate_estimate_text(est.whole)}"
+    )
+
+
+def _debate_skip_why(entry: dict[str, Any], fit: _DebateFit) -> str:
+    """Why the incremental walk passed over *entry* (the ``picked:`` line's skip list)."""
+    if fit.kind in ("part", "short"):
+        return "short of a whole debate"
+    if entry.get("state") == "allowed":
+        return "whole debate unproven"
+    return str(entry.get("state") or "")
+
+
+def _debate_incremental_pick(  # pylint: disable=too-many-arguments
+    seats: list[dict[str, Any]],
+    rows: list[quota.ProviderQuota],
+    est: DebateEstimates,
+    tier: str,
+    *,
+    now: int,
+    stale_after: int,
+    pause_pct: float,
+    weekly_floor: float,
+) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
+    """The ``codex_debate_incremental`` verdict over the START entries (tp#2992 B2).
+
+    *rows* align with the first ``len(rows)`` *seats* (the ranked candidates; the ghost
+    entries after them are blocked). In routing order: the FIRST seat that can pay a
+    whole debate → ``allowed``; else the first seat that admits one ``part`` call →
+    ``incremental``; else every ``short`` seat is ``capped`` and today's fold decides.
+    None = no whole-debate measurement: today's verdict, untouched. The second item
+    lists the seats passed over, as ``(label, why)``, for the ``picked:`` line.
+    """
+    if not est.whole_known():
+        return None
+    fits = [
+        _debate_fit(
+            seats[i],
+            rows[i],
+            est,
+            now=now,
+            stale_after=stale_after,
+            pause_pct=pause_pct,
+            weekly_floor=weekly_floor,
+        )
+        for i in range(len(rows))
+    ]
+    extra: dict[str, Any] = {
+        "parts_only": False,
+        "whole_estimate": dict(est.whole),
+        "part_estimate": dict(est.scopes["part"]),
+    }
+    for kind in ("whole", "part"):
+        index = next((i for i, fit in enumerate(fits) if fit.kind == kind), None)
+        if index is None:
+            continue
+        entry = seats[index]
+        skipped = [
+            (str(seat["seat"]), _debate_skip_why(seat, fits[i]))
+            for i, seat in enumerate(seats[:index])
+        ]
+        if kind == "whole":
+            reason = f"seat {entry['seat']} {entry['reason']}"
+            verdict = _debate_result(
+                "allowed", tier, reason, seats=seats, **extra, **_debate_project(entry)
+            )
+        else:
+            extra["parts_only"] = True
+            reason = f"seat {entry['seat']} {_debate_fit_text(fits[index], est)} → incremental"
+            verdict = _debate_result(
+                "incremental", tier, reason, seats=seats, **extra, **_debate_project(entry)
+            )
+        return verdict, skipped
+    for i, fit in enumerate(fits):
+        if fit.kind != "short":
+            continue
+        entry = seats[i]
+        entry["state"], entry["window"], entry["resets_at"] = "capped", fit.window, fit.resets_at
+        entry["reason"] = (
+            f"{_debate_fit_text(fit, est)} and one part {_debate_estimate_text(est.scopes['part'])}"
+            " does not fit → capped"
+        )
+    verdict = _debate_pick(seats, tier)
+    verdict.update(extra)
+    index = next((i for i, seat in enumerate(seats) if seat["seat"] == verdict["seat"]), 0)
+    return verdict, [(str(seat["seat"]), str(seat["state"])) for seat in seats[:index]]
+
+
 def _debate_order_labels(preference: tuple[str, ...], registered: dict[str, Path]) -> list[str]:
     """Every registered seat label in DEBATE order (tp#2672 B2).
 
@@ -5044,7 +5314,23 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
                 )
             )
     verdict = _debate_pick(seats, tier)
-    if verdict["state"] == "allowed":
+    skipped: list[tuple[str, str]] | None = None
+    if policy.incremental:
+        # tp#2992 B2: whole-debate affordability first, then one part; no whole-debate
+        # measurement keeps today's verdict untouched.
+        incremental = _debate_incremental_pick(
+            seats,
+            rows,
+            debate_estimates(model, now_ts),
+            tier,
+            now=now_ts,
+            stale_after=stale_after,
+            pause_pct=float(_debate_pause_point(policy.pause_pct)["pause_percent"]),
+            weekly_floor=policy.weekly_floor_pct,
+        )
+        if incremental is not None:
+            verdict, skipped = incremental
+    if verdict["state"] in ("allowed", "incremental"):
         index = next(i for i, cand in enumerate(candidates) if cand.label == verdict["seat"])
         verdict["picked"] = verdict["seat"]
         verdict["picked_reason"] = picked_reason(
@@ -5052,8 +5338,14 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
             rows[index],
             _seat_policy(),
             now_ts,
-            [(str(seat["seat"]), str(seat["state"])) for seat in seats[:index]],
+            (
+                skipped
+                if skipped is not None
+                else [(str(seat["seat"]), str(seat["state"])) for seat in seats[:index]]
+            ),
         )
+        if verdict["state"] == "incremental":
+            verdict["picked_reason"] += "; " + verdict["reason"].split(" ", 2)[2]
     return verdict
 
 
@@ -5407,8 +5699,12 @@ def record_debate_verdict(  # pylint: disable=too-many-arguments
     seat: str = "",
     reason: str = "",
     now: int | None = None,
+    item: str = "",
+    debate_id: str = "",
 ) -> bool:
     """Append one ``{ts, kind, tier, repo, state, seat, reason}`` row to the verdict log.
+
+    *item* / *debate_id* (tp#2992 B2) are added to the row only when non-empty.
 
     The file is 0600, written under an exclusive ``flock`` on a sibling ``.lock`` and
     replaced atomically, keeping only the newest :data:`DEBATE_VERDICT_LOG_MAX_ROWS` rows
@@ -5424,6 +5720,10 @@ def record_debate_verdict(  # pylint: disable=too-many-arguments
         "seat": str(seat or ""),
         "reason": _verdict_reason(reason),
     }
+    if item:
+        row["item"] = str(item)
+    if debate_id:
+        row["debate_id"] = str(debate_id)
     try:
         target = debate_verdict_log_path()
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -5579,6 +5879,8 @@ def _record_verdict_row(kind: str, verdict: dict[str, Any], args: argparse.Names
             repo=str(getattr(args, "repo", "") or ""),
             seat=str(verdict.get("seat") or ""),
             reason=str(verdict.get("reason") or ""),
+            item=str(verdict.get("item") or ""),
+            debate_id=str(verdict.get("debate_id") or ""),
         )
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         pass  # the writer already never raises; a bad verdict dict must not either
@@ -5616,8 +5918,22 @@ def _cmd_debate_last(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tag_incremental(verdict: dict[str, Any], args: argparse.Namespace) -> None:
+    """Add ``-i`` / ``-d`` (when given) to an ``incremental`` verdict (tp#2992 B2)."""
+    if verdict.get("state") != "incremental":
+        return
+    for key, value in (
+        ("item", str(getattr(args, "item", "") or "")),
+        ("debate_id", str(getattr(args, "debate_id", "") or "")),
+    ):
+        if value:
+            verdict[key] = value
+
+
 def cmd_debate_seat(args: argparse.Namespace) -> int:
-    """Report which seat a Codex debate may start on (tp#619); exit 0 / 1 / 3.
+    """Report which seat a Codex debate may start on (tp#619); exit 0 / 1 / 2 / 3.
+
+    Exit 2 is the ``incremental`` state (``codex_debate_incremental``, tp#2992 B2).
 
     With ``-c/--continue`` the MID-debate verdict instead (tp#620,
     :func:`debate_continue_verdict`); ``-p`` / ``-x`` without ``-c`` is a usage error
@@ -5654,7 +5970,9 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
         return _cmd_debate_continue(args, current, pin or "tool", exclude)
     seat = str(getattr(args, "seat", "") or "")
     model = _judged_model(args, "debate")
-    forced_arg = {"seat": seat} if seat else {}  # a test double may not take ``seat``
+    forced_arg: dict[str, Any] = (
+        {"seat": seat} if seat else {}
+    )  # a test double may not take ``seat``
     try:
         verdict = debate_seat_verdict(
             tier=args.tier, repo=args.repo or "", model=model, **forced_arg
@@ -5664,6 +5982,7 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
         if seat:
             verdict["forced_seat"] = ""
     verdict["model"] = model  # additive: the exact slug the seats were judged for
+    _tag_incremental(verdict, args)
     if not seat:
         # tp#2689 D1: one forced seat being capped says nothing about Codex being out.
         _record_verdict_row("start", verdict, args)
@@ -5693,6 +6012,15 @@ def _print_debate_start(verdict: dict[str, Any], seat: str) -> None:
             else str(picked.get("reason") or f"5h {used:.0f} % < cap {verdict['cap_percent']:g} %")
         )
         print(f"debate seat: {verdict['seat']} ({five}, {verdict['tier']})")
+    elif state == "incremental":
+        print(
+            f"debate seat: {verdict['seat']} (incremental scopes, {verdict['tier']}) — "
+            f"{verdict['reason']}"
+        )
+        print(
+            f"estimates: whole debate {_debate_estimate_text(verdict.get('whole_estimate') or {})}"
+            f"; one part {_debate_estimate_text(verdict.get('part_estimate') or {})}"
+        )
     else:
         reset = (
             f", resets {_format_reset(int(verdict['resets_at']))}"
@@ -8674,6 +9002,9 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
             "cohort); the first seat that passes OR is unmeasured "
             "(no fresh five-hour reading, used_percent null) wins. Starts no Codex "
             "process. Exit 0 = allowed, 1 = capped / not_allowed / blocked / disabled, "
+            "2 = incremental (codex_debate_incremental on: no seat can pay a measured whole "
+            "debate but one passes the limits and can pay one calibrated part call; also "
+            "argparse's usage error, so read the JSON state), "
             "3 = unknown (bad policy or tier, evaluator crash). "
             "With -c LABEL (mid-debate, tp#620): judge the running debate's seat against "
             "the pause point (codex_debate_pause_pct, lowered by the measured P95 round "
@@ -8793,6 +9124,20 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
             "with -c and -p human: the debate was forced with -s (tp#2689); the verdict "
             "gains forced_seat and writes no verdict-log row"
         ),
+    )
+    p_debate.add_argument(
+        "-i",
+        "--item",
+        default="",
+        metavar="ITEM",
+        help="the debated tp item, recorded on an incremental verdict and its log row",
+    )
+    p_debate.add_argument(
+        "-d",
+        "--debate-id",
+        default="",
+        metavar="ID",
+        help="the debate id, recorded on an incremental verdict and its log row",
     )
     p_debate.set_defaults(func=cmd_debate_seat, debate_parser=p_debate)
 
