@@ -2143,9 +2143,21 @@ ONE `ccc continue-session start -A <label> -f <file>` (the `# new-session-ok` ma
 
 **One-call start: `-D/--drain SECONDS` and the accept-wait clamp.** `start -D N` (0 ≤ N ≤ 60,
 default: no wait) folds the drain into `start`: before any facts are collected it runs the
-same detector as `drain` (keep-warm timers never count; nothing is signalled) for at most N
-seconds; work still in flight then prints the inventory and exits 1 with no transfer row,
-no handoff file and no launch — the source stays authoritative. Because the whole `start`
+same detector as `drain` (keep-warm timers and the session's OWN `tp wake-wait -S <its full
+id>` doorbell never count; nothing is signalled) for at most N seconds; work still in flight then prints the inventory and exits 1 with no transfer row,
+no handoff file and no launch — the source stays authoritative.
+
+**The own `tp wake-wait` doorbell is disposable** (tp#2557). Every `continue-session` inventory
+(`state`, `drain`, the `start` preflight and `-D` drain, `collect`/handoff facts, `lean-check`)
+lists the session's own backgrounded `tp wake-wait -S <its own session id>` as `keepwarm` and
+does not let it veto, like a keep-warm timer. Why it is safe: tp supersedes the waiter at
+handoff (the doorbell exits without claiming once the session is superseded) and re-pends any
+wake the source claimed after the transfer's prepare time, and the successor arms its own
+waiter. Nothing is signalled, and the waiter appears in neither the shell facts nor the
+keep-warm facts (no `restart:` line). Limits: only the literal full own id in a closed grammar
+(`[path/]tp[.py] wake-wait` with `-S/--session`, `-t/--timeout` digits, `-j/--json`, a trailing
+`2>&1`) counts; a `$CLAUDE_CODE_SESSION_ID` form, a short id, another session's id, a pipe, a
+chain or any other word still vetoes. `switch-account` and `close -A` keep their predicates. Because the whole `start`
 call (drain, the providers run one after another, the accept wait, launch and finalize) has
 to fit one Bash tool call, `start` lowers `-w` to `min(-w, 540 − D − Σ handoff_facts
 timeout_s − 30)`, never below 120 s (an explicitly smaller `-w` is kept), and prints the

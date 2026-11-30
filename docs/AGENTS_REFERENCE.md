@@ -370,7 +370,11 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
 
 - **One in-flight detector.** `inflight.background_work` IS `cli._background_work` (the
   `switch-account` veto); `inflight.inventory` classifies the same evidence for the handoff.
-  Unknown is never clear.
+  Unknown is never clear. `continue-session` (`peek_inventory`, `_drain_source`) also treats
+  the session's own `tp wake-wait -S <full literal id>` doorbell as disposable beside keep-warm
+  timers (`inflight.own_wake_wait`, closed grammar; tp supersedes it and re-pends its wakes at
+  handoff, the successor re-arms its own): nothing is signalled, it is in no shell or
+  keep-warm fact, and a `$VAR`, short or other-session id still vetoes.
 - **The successor is NEW**: a draft with a fresh UUID launched through `start-job`
   (`--session-id`), never `--resume`; `-n` writes nothing (not even the trust flag).
 - **Launch truth is claim vs withdraw, never the launcher's return value.** The successor
@@ -518,7 +522,7 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   `{transfer, successor, at}` (0600, dir 0700, temp + rename) only when the state dir
   exists; a write failure warns, never blocks the handoff.
 - **`start -D` drains before anything exists; `-w` fits the tool cap**: `-D N` (0..60) runs
-  the ONE detector (`_drain_source`, shared with `drain`; keep-warm ignored, nothing
+  the ONE detector (`_drain_source`, shared with `drain`; keep-warm and own wake-wait ignored, nothing
   signalled) BEFORE `_compose`, so a busy source exits 1 with the inventory and no
   transfer row. `effective_wait` lowers `-w` to `min(-w, max(120, 540 − D − Σ
   handoff_facts timeout_s − 30))` and `start` prints it on stderr; callers pass the Bash
