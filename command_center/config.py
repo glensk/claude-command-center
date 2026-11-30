@@ -293,6 +293,16 @@ DEFAULTS: dict[str, object] = {
     # ``min(codex_debate_pause_pct, 100 - 1.1 x P95)``. 1..100, validated with the keys
     # above (fail closed).
     "codex_debate_pause_pct": 90,
+    # START windows (2026-11-30 policy): the five-hour window keeps a RESERVE — a debate
+    # never starts on a seat with less than this many percent of its 5h window left (on
+    # top of the tier cap above; the stricter of the two wins). 0..100, 0 = off.
+    "codex_debate_five_hour_reserve_pct": 30,
+    # The weekly window only needs a small FLOOR: a debate starts, and keeps going, while
+    # at least this many percent of the week are left; a week that runs out mid-debate
+    # is handled by the pause/failover above. 3 % is a first guess TO BE VALIDATED BY
+    # MEASUREMENT (``debate-seat -j`` reports ``cost_stats``: per-model median/P95 of a
+    # round and of a whole debate). 0..100, 0 = off.
+    "codex_debate_weekly_floor_pct": 3,
     # MODEL REFUSAL TTL (tp#2672 B1): a ``refused:model`` attempt keeps THAT (seat, model)
     # pair out of routing for this many hours — never the whole seat. A later ``ok`` run
     # of the same model on the seat clears it early; after half the TTL the pair gets ONE
@@ -797,6 +807,8 @@ class DebateSeatPolicy:
     seat_caps: dict[str, tuple[float, float]]
     big_repos: tuple[str, ...]
     pause_pct: float = 90.0  # the configured mid-debate pause point (tp#620)
+    five_hour_reserve_pct: float = 30.0  # 5h percent a START must leave
+    weekly_floor_pct: float = 3.0  # weekly percent a start / continue needs left
 
     def cap_for(self, label: str, tier: str) -> float:
         """The cap *label* is judged by in *tier* (``strict`` | ``default``)."""
@@ -834,6 +846,19 @@ def _debate_cap(key: str, raw: object) -> float:
     return value
 
 
+def _debate_share(key: str, raw: object) -> float:
+    """One reserve / floor value, 0..100, or a :class:`DebatePolicyError` naming *key*."""
+    if isinstance(raw, bool) or not isinstance(raw, int | float | str):
+        raise DebatePolicyError(f"{key}: {raw!r} is not a number")
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise DebatePolicyError(f"{key}: {raw!r} is not a number") from exc
+    if not 0 <= value <= 100:
+        raise DebatePolicyError(f"{key}: {value:g} is outside 0..100")
+    return value
+
+
 def _debate_str_list(key: str, raw: object) -> list[str]:
     """A list of non-empty strings, stripped, or a :class:`DebatePolicyError`."""
     if not isinstance(raw, list):
@@ -853,7 +878,8 @@ def codex_debate_policy(cfg: Config | None = None) -> DebateSeatPolicy:  # pylin
     config.toml that EXISTS but does not parse (the general loader falls back to pure
     defaults there; this policy does not), a non-list, a malformed ``label=s/d`` entry, a
     cap outside 1..100, or a seat label (after ``codex_seat_aliases``) that is not a
-    registered Codex seat. ``codex_debate_pause_pct`` (tp#620) is validated here too.
+    registered Codex seat. ``codex_debate_pause_pct`` (tp#620) is validated here too, and
+    so are ``codex_debate_five_hour_reserve_pct`` / ``codex_debate_weekly_floor_pct`` (0..100).
 
     ``codex_debate_seats`` is a preference ORDER over all seats (tp#2672 B2), never an
     allowlist: which seat may run is the live eligibility verdict's call
@@ -901,6 +927,12 @@ def codex_debate_policy(cfg: Config | None = None) -> DebateSeatPolicy:  # pylin
             for entry in _debate_str_list("codex_debate_big_repos", cfg.codex_debate_big_repos)
         ),
         pause_pct=_debate_cap("codex_debate_pause_pct", cfg.codex_debate_pause_pct),
+        five_hour_reserve_pct=_debate_share(
+            "codex_debate_five_hour_reserve_pct", cfg.codex_debate_five_hour_reserve_pct
+        ),
+        weekly_floor_pct=_debate_share(
+            "codex_debate_weekly_floor_pct", cfg.codex_debate_weekly_floor_pct
+        ),
     )
 
 
@@ -1368,6 +1400,8 @@ class Config:
     codex_debate_seat_caps: list[str] = field(default_factory=list)  # "label=strict/default"
     codex_debate_big_repos: list[str] = field(default_factory=list)  # force the strict tier
     codex_debate_pause_pct: float = 90  # mid-debate pause point (tp#620)
+    codex_debate_five_hour_reserve_pct: float = 30  # 5h percent a debate START leaves
+    codex_debate_weekly_floor_pct: float = 3  # weekly percent a debate needs (to measure)
     codex_model_refusal_ttl_h: float = 24  # (seat, model) refusal block, hours (tp#2672)
     relay_switch_weekly_pct: int = 98  # relay account switch threshold (tp#2149)
     relay_switch_windows: list[str] = field(default_factory=lambda: ["seven_day"])

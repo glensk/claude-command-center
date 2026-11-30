@@ -123,9 +123,54 @@ def cic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 # --------------------------- config / model resolution --------------------------- #
 def test_resolve_model_defaults_to_newest(cic: ModuleType) -> None:
-    assert cic.DEFAULT_MODEL == "gpt-5.6-sol"
-    assert cic.resolve_model(None) == cic.DEFAULT_MODEL
-    assert cic.resolve_model("delegate-review") == cic.DEFAULT_MODEL
+    """The default is the FAMILY ``sol``: the newest Sol of the (fake) catalog."""
+    assert cic.DEFAULT_FAMILY == "sol"
+    assert cic.load_config()["default"] == "sol"
+    assert cic.resolve_model(None) == "gpt-5.6-sol"
+    assert cic.resolve_model("delegate-review") == "gpt-5.6-sol"
+
+
+_FAMILY_CATALOG = [
+    {"slug": "gpt-6.2-sol", "visibility": "list", "description": "Fast, go-to model."},
+    {"slug": "gpt-6.2-astra", "visibility": "list", "description": "Most capable."},
+    {"slug": "gpt-6.1-sol", "visibility": "list", "description": "Previous generation model."},
+    {"slug": "gpt-6-astra", "visibility": "list", "description": "Previous generation model."},
+    {"slug": "gpt-7-sol", "visibility": "list", "description": "Legacy model, oddly numbered."},
+    {"slug": "gpt-5.6-sol", "visibility": "list", "description": "Legacy model."},
+]
+
+
+def test_family_resolves_to_the_newest_non_legacy_slug(
+    cic: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``sol`` / ``astra`` follow the highest version not labelled Legacy / Previous."""
+    monkeypatch.setattr(cic, "list_models", lambda **_: list(_FAMILY_CATALOG))
+    assert cic.builtin_aliases()["sol"] == "gpt-6.2-sol"  # gpt-7-sol is Legacy
+    assert cic.builtin_aliases()["astra"] == "gpt-6.2-astra"
+    assert cic.resolve_model(None) == "gpt-6.2-sol"
+    cic.save_config({"default": "gpt-5.6-sol", "debate": "astra"})  # a slug pins
+    assert cic.resolve_model("delegate-review") == "gpt-5.6-sol"
+    assert cic.resolve_model("debate") == "gpt-6.2-astra"  # a family follows
+    assert json.loads(cic.model_family_cache_path().read_text())["sol"] == "gpt-6.2-sol"
+
+
+def test_family_falls_back_to_the_cache_then_the_last_known_slug(
+    cic: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Listing fails (empty catalog): the cached resolution answers, else DEFAULT_MODEL."""
+    monkeypatch.setattr(cic, "list_models", lambda **_: [])
+    assert cic.resolve_model(None) == cic.DEFAULT_MODEL  # no cache yet
+    cic.model_family_cache_path().write_text('{"sol": "gpt-6.1-sol"}', encoding="utf-8")
+    assert cic.resolve_model(None) == "gpt-6.1-sol"
+    assert cic.resolve_model_name("astra") == "astra"  # unknown family: left as given
+
+
+def test_set_model_family_stays_dynamic(cic: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cic, "list_models", lambda **_: list(_FAMILY_CATALOG))
+    assert cic.cmd_set_model(argparse.Namespace(slug="astra", for_command="debate")) == cic.EX_OK
+    assert cic.load_config()["debate"] == "astra"
+    assert cic.cmd_set_model(argparse.Namespace(slug="gpt-6-astra", for_command=None)) == 0
+    assert cic.load_config()["default"] == "gpt-6-astra"  # an explicit slug pins
 
 
 def test_resolve_model_precedence(cic: ModuleType) -> None:
@@ -140,7 +185,7 @@ def test_config_roundtrip_and_corrupt(cic: ModuleType, tmp_path: Path) -> None:
     assert Path(path).exists()
     assert cic.load_config()["debate"] == "gpt-5.5"
     Path(path).write_text("{not json", encoding="utf-8")  # corrupt → defaults, no crash
-    assert cic.load_config()["default"] == cic.DEFAULT_MODEL
+    assert cic.load_config()["default"] == cic.DEFAULT_FAMILY
 
 
 def test_set_model_for_all_clears_per_command_pins(cic: ModuleType) -> None:
@@ -178,13 +223,15 @@ def test_codename_is_the_trailing_alphabetic_segment(cic: ModuleType) -> None:
 def test_builtin_aliases_skip_hidden_and_ambiguous(
     cic: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only VISIBLE models get a built-in name; a shared codename names nobody."""
+    """Only VISIBLE models get a built-in name; a shared codename names its newest."""
     catalog = [
         {"slug": "gpt-5.6-sol", "visibility": "list"},
         {"slug": "gpt-6-astra", "visibility": "list"},
         {"slug": "gpt-6-astra-preview", "visibility": "hide"},  # hidden: no name
         {"slug": "gpt-7-nova", "visibility": "list"},
-        {"slug": "gpt-8-nova", "visibility": "list"},  # 'nova' is ambiguous: dropped
+        {"slug": "gpt-8-nova", "visibility": "list"},  # 'nova': the newest wins
+        {"slug": "gpt-8-vega", "visibility": "list"},
+        {"slug": "o-8-vega", "visibility": "list"},  # tied top version: dropped
         {"slug": "gpt-5.5", "visibility": "list"},
     ]
     monkeypatch.setattr(
@@ -192,8 +239,12 @@ def test_builtin_aliases_skip_hidden_and_ambiguous(
         "list_models",
         lambda **kw: [m for m in catalog if kw.get("include_hidden") or m["visibility"] == "list"],
     )
-    assert cic.builtin_aliases() == {"sol": "gpt-5.6-sol", "astra": "gpt-6-astra"}
-    assert cic.resolve_alias("nova") is None
+    assert cic.builtin_aliases() == {
+        "sol": "gpt-5.6-sol",
+        "astra": "gpt-6-astra",
+        "nova": "gpt-8-nova",
+    }
+    assert cic.resolve_alias("vega") is None
     assert cic.resolve_alias("gpt-7-nova") == "gpt-7-nova"  # the full slug still works
     assert cic.resolve_alias("gpt-6-astra-preview") == "gpt-6-astra-preview"  # hidden by slug
 
@@ -272,7 +323,8 @@ def test_models_lists_the_short_names(cic: ModuleType, capsys: pytest.CaptureFix
     out = capsys.readouterr().out
     assert "short names" in out
     assert "astra            -> gpt-5.5  (config)" in out
-    assert "sol              -> gpt-5.6-sol\n" in out
+    assert "sol              -> gpt-5.6-sol  (newest of family)\n" in out
+    assert "(default: gpt-5.6-sol (sol: newest))" in out
 
 
 # --------------------------- quota parsing / headroom --------------------------- #

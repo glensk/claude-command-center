@@ -56,8 +56,12 @@ def _configure(fixture: SeatFixture, *lines: str) -> None:
 
 @pytest.fixture(name="seats")
 def _seats(three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch) -> SeatFixture:
-    """Three seats, no network: the refresh step is a no-op unless a test replaces it."""
+    """Three seats, no network: the refresh step is a no-op unless a test replaces it.
+
+    The 5h START reserve is switched OFF here, so the cap tests below judge the tier caps
+    alone; the reserve (default 30 % left) has its own tests (``_policy`` fixture)."""
     monkeypatch.setattr(cic, "_debate_refresh", lambda *_a, **_k: None)
+    _configure(three_seats, "codex_debate_five_hour_reserve_pct = 0")
     return three_seats
 
 
@@ -377,7 +381,9 @@ def test_cli_exit_codes_and_text(seats: SeatFixture, capsys: pytest.CaptureFixtu
     for label in seats.seats:
         _live(seats.seats[label], 42.0, now=now)
     assert cic.cmd_debate_seat(argparse.Namespace(json=False, tier="strict", repo="")) == 0
-    assert "(5h 42 % < cap 70 %, strict)" in capsys.readouterr().out
+    assert "(5h 42 % < cap 70 %; weekly 90 % left ≥ 3 % floor → allowed, strict)" in (
+        capsys.readouterr().out
+    )
     for label in seats.seats:
         _live(seats.seats[label], 80.0, now=now)
     assert cic.cmd_debate_seat(argparse.Namespace(json=False, tier="strict", repo="")) == 1
@@ -804,16 +810,21 @@ def test_continue_parser_short_flags() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# The weekly reserve (tp#2495): a seat whose KNOWN seven-day reading leaves less than
-# the learned weekly reserve (one full debate) is ``capped`` — at the start, for a
-# failover candidate, and (at one round's worth) for the current seat mid-debate.
-# Since tp#2672 B3 the start reserve is per seat (``_debate_weekly_reserve(seat)``) and
-# the one-round reserve its own seam (``_round_reserve``); the fixture pins both.
+# The weekly FLOOR (2026-11-30 policy; was a learned whole-debate reserve): a seat whose
+# KNOWN seven-day reading leaves less than ``codex_debate_weekly_floor_pct`` is
+# ``capped`` — at the start, for a failover candidate, and for the current seat
+# mid-debate. The fixture pins the floor at 16.5 % so the boundaries stay readable.
 # --------------------------------------------------------------------------- #
-_RESERVE = 16.5  # the learned weekly reserve the tests pin
-_ROUND = 5.0  # the learned one-round reserve the tests pin (tp#2672 B3)
+_RESERVE = 16.5  # the weekly floor the tests pin
 _WEEKLY_FIELDS = frozenset(
-    {"window", "weekly_resets_at", "weekly_reserve_source", "weekly_reserve_percent"}
+    {
+        "window",
+        "weekly_resets_at",
+        "weekly_reserve_source",
+        "weekly_reserve_percent",
+        "weekly_floor_percent",
+        "five_hour_reserve_percent",
+    }
 ) | {"weekly_used_percent"}
 
 
@@ -845,37 +856,19 @@ def _week(  # pylint: disable=too-many-arguments
     usage._codex_cache.clear()  # noqa: SLF001
 
 
-@pytest.fixture(name="reserve_calls")
-def _reserve_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Pin the debate start reserve to 16.5 % and one round to 5 %; the list records
-    every start-reserve lookup by seat, and the history is read once per verdict."""
-    calls: list[str] = []
-    loads: list[int] = []
-
-    def _reserve(seat: str | None = None, **_kw: object) -> tuple[float, str]:
-        calls.append(str(seat))
-        return (_RESERVE, "learned")
-
-    def _round(_seat: str | None = None, **_kw: object) -> tuple[float, str]:
-        return (_ROUND, "learned")
-
-    def _history() -> cic.DebateHistory:
-        loads.append(1)
-        calls.append("<history>")
-        return cic.DebateHistory()
-
-    monkeypatch.setattr(cic, "_debate_weekly_reserve", _reserve)
-    monkeypatch.setattr(cic, "_round_reserve", _round)
-    monkeypatch.setattr(cic, "_safe_debate_history", _history)
-    return calls
+@pytest.fixture(name="weekly_floor")
+def _weekly_floor(seats: SeatFixture) -> SeatFixture:
+    """Pin the weekly floor at 16.5 % (config), for start and continue alike."""
+    _configure(seats, f"codex_debate_weekly_floor_pct = {_RESERVE}")
+    return seats
 
 
 @pytest.fixture(name="weekly")
 def _weekly(
-    pair: SeatFixture, reserve_calls: list[str], monkeypatch: pytest.MonkeyPatch
+    pair: SeatFixture, weekly_floor: SeatFixture, monkeypatch: pytest.MonkeyPatch
 ) -> SeatFixture:
-    """``pair`` with the weekly reserve pinned and the routing order fixed (private, de)."""
-    _ = reserve_calls
+    """``pair`` with the weekly floor pinned and the routing order fixed (private, de)."""
+    _ = weekly_floor
     real = cic.codex_homes_in_order
 
     def _ranked(
@@ -892,9 +885,7 @@ def _entry(verdict: dict, label: str) -> dict:
     return next(seat for seat in verdict["seats"] if seat["seat"] == label)
 
 
-def test_weekly_reserve_caps_a_seat_and_the_next_seat_wins(
-    weekly: SeatFixture, reserve_calls: list[str]
-) -> None:
+def test_weekly_floor_caps_a_seat_and_the_next_seat_wins(weekly: SeatFixture) -> None:
     """(a) 5h 20 % but 7d 99 %: capped on the weekly reset; the next seat in order wins."""
     now = int(time.time())
     _week(weekly.seats["private"], 20.0, 99.0, now=now, week_resets_in=2 * _DAY)
@@ -906,22 +897,17 @@ def test_weekly_reserve_caps_a_seat_and_the_next_seat_wins(
     assert first["resets_at"] == now + 2 * _DAY
     assert first["used_percent"] == 20.0
     assert (first["weekly_used_percent"], first["weekly_resets_at"]) == (99.0, now + 2 * _DAY)
-    assert (first["weekly_reserve_percent"], first["weekly_reserve_source"]) == (
-        _RESERVE,
-        "learned",
-    )
+    assert (first["weekly_floor_percent"], first["weekly_reserve_source"]) == (_RESERVE, "floor")
     assert first["window"] == "seven_day"
-    assert first["reason"] == "7d 99 % — inside weekly reserve 16.5 %"
+    assert first["reason"] == (
+        "5h 20 % < cap 75 %; weekly 1 % left < 16.5 % floor → capped by weekly"
+    )
     assert (verdict["state"], verdict["seat"]) == ("allowed", "de")
     assert verdict["weekly_used_percent"] == 50.0
     assert verdict["window"] == ""
-    # the history once per verdict, then each judged seat's own start reserve
-    assert reserve_calls[0] == "<history>"
-    assert reserve_calls.count("<history>") == 1
-    assert {"private", "de"} <= set(reserve_calls[1:])
 
 
-def test_weekly_reserve_caps_an_unmeasured_five_hour_seat(weekly: SeatFixture) -> None:
+def test_weekly_floor_caps_an_unmeasured_five_hour_seat(weekly: SeatFixture) -> None:
     """(b) no fresh 5h reading but a known 7d 99 %: ``capped``, never ``unknown``."""
     now = int(time.time())
     _week(weekly.seats["private"], 20.0, 99.0, now=now, age=_HOUR)
@@ -949,7 +935,7 @@ def test_missing_or_stale_weekly_never_denies(weekly: SeatFixture, week: str) ->
     assert verdict["seat"] == "private"
 
 
-def test_weekly_reserve_has_no_reset_is_near_exception(weekly: SeatFixture) -> None:
+def test_weekly_floor_has_no_reset_is_near_exception(weekly: SeatFixture) -> None:
     """(d) 7d 99 % resetting in five minutes is still capped until the reset passes."""
     now = int(time.time())
     for label in ("private", "de"):
@@ -960,8 +946,8 @@ def test_weekly_reserve_has_no_reset_is_near_exception(weekly: SeatFixture) -> N
 
 
 @pytest.mark.parametrize(("week", "state"), [(83.5, "allowed"), (83.6, "capped")])
-def test_weekly_reserve_boundary(weekly: SeatFixture, week: float, state: str) -> None:
-    """(e) remaining == reserve (16.5 %) is eligible; 16.4 % is capped."""
+def test_weekly_floor_boundary(weekly: SeatFixture, week: float, state: str) -> None:
+    """(e) remaining == floor (16.5 %) is eligible; 16.4 % is capped."""
     now = int(time.time())
     _week(weekly.seats["private"], 20.0, week, now=now)
     _week(weekly.seats["de"], 20.0, 99.0, now=now)
@@ -972,7 +958,7 @@ def test_weekly_reserve_boundary(weekly: SeatFixture, week: float, state: str) -
 def test_both_limits_name_both_and_take_the_later_reset(
     weekly: SeatFixture, *, weekly_later: bool
 ) -> None:
-    """(f) 5h over its cap AND 7d inside the reserve: both reasons, the LATER reset."""
+    """(f) 5h over its cap AND 7d below the floor: both reasons, the LATER reset."""
     now = int(time.time())
     five_in, week_in = (2 * _HOUR, 3 * _HOUR) if weekly_later else (3 * _HOUR, 2 * _HOUR)
     for label in ("private", "de"):
@@ -989,7 +975,7 @@ def test_both_limits_name_both_and_take_the_later_reset(
     assert entry["state"] == "capped"
     assert entry["window"] == "both"
     assert "5h 80 % >= cap 75 %" in entry["reason"]
-    assert "7d 99 % — inside weekly reserve 16.5 %" in entry["reason"]
+    assert "weekly 1 % left < 16.5 % floor → capped by 5h and weekly" in entry["reason"]
     assert entry["resets_at"] == now + 3 * _HOUR
     assert verdict["resets_at"] == now + 3 * _HOUR
 
@@ -1010,23 +996,24 @@ def test_weekly_capped_first_seat_keeps_the_order_with_an_unknown_next(
     assert (verdict["state"], verdict["seat"], verdict["used_percent"]) == ("allowed", "de", None)
 
 
-def test_current_pin_uses_the_one_round_floor(weekly: SeatFixture) -> None:
-    """(h) mid-debate the current seat continues while one round (5 %) fits."""
+def test_current_pin_uses_the_weekly_floor(weekly: SeatFixture) -> None:
+    """(h) mid-debate the current seat continues while the weekly floor (16.5 %) holds."""
     now = int(time.time())
-    floor = _ROUND
-    _week(weekly.seats["private"], 20.0, 90.0, now=now)
+    _week(weekly.seats["private"], 20.0, 80.0, now=now)
     _week(weekly.seats["de"], 20.0, 10.0, now=now)
     verdict = _cont()
     assert verdict["state"] == "continue"
-    assert verdict["weekly_reserve_percent"] == pytest.approx(floor)
-    assert verdict["weekly_used_percent"] == 90.0
-    # 97 %: 3 % left < one round → fail over to the allowed candidate
-    _week(weekly.seats["private"], 20.0, 97.0, now=now, week_resets_in=_DAY)
+    assert verdict["weekly_floor_percent"] == pytest.approx(_RESERVE)
+    assert verdict["five_hour_reserve_percent"] is None  # continue: the pause point only
+    assert verdict["weekly_used_percent"] == 80.0
+    assert "5h 20 % < pause point 90 %; weekly 20 % left ≥ 16.5 % floor" in verdict["reason"]
+    # 90 %: 10 % left < the floor → fail over to the allowed candidate
+    _week(weekly.seats["private"], 20.0, 90.0, now=now, week_resets_in=_DAY)
     moved = _cont()
     assert (moved["state"], moved["seat"]) == ("failover", "de")
     cur = _entry(moved, "private")
     assert (cur["state"], cur["window"]) == ("capped", "seven_day")
-    assert "inside weekly reserve 5 %" in cur["reason"]
+    assert "weekly 10 % left < 16.5 % floor → capped by weekly" in cur["reason"]
     # no candidate left → paused until the weekly reset
     paused = _cont(exclude=["de"])
     assert paused["state"] == "paused"
@@ -1034,8 +1021,8 @@ def test_current_pin_uses_the_one_round_floor(weekly: SeatFixture) -> None:
     assert paused["window"] == "seven_day"
 
 
-def test_failover_candidate_inside_the_weekly_reserve_is_skipped(weekly: SeatFixture) -> None:
-    """(i) a candidate with 5 % of its week left cannot take over a debate (full reserve)."""
+def test_failover_candidate_below_the_weekly_floor_is_skipped(weekly: SeatFixture) -> None:
+    """(i) a candidate with 5 % of its week left (< the floor) cannot take over a debate."""
     now = int(time.time())
     _week(weekly.seats["private"], 95.0, 10.0, now=now, five_resets_in=4 * _HOUR)
     _week(weekly.seats["de"], 20.0, 95.0, now=now, week_resets_in=2 * _HOUR)
@@ -1043,25 +1030,25 @@ def test_failover_candidate_inside_the_weekly_reserve_is_skipped(weekly: SeatFix
     assert verdict["state"] == "paused"
     cand = _entry(verdict, "de")
     assert (cand["state"], cand["window"]) == ("capped", "seven_day")
-    assert cand["weekly_reserve_percent"] == _RESERVE
+    assert cand["weekly_floor_percent"] == _RESERVE
     assert (verdict["retry_at"], verdict["retry_seat"]) == (now + 2 * _HOUR, "de")
 
 
-def test_every_seat_in_its_reserve_exits_1_with_the_weekly_reason(
+def test_every_seat_below_its_floor_exits_1_with_the_weekly_reason(
     weekly: SeatFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """(j) all seats inside the weekly reserve → ``debate-seat`` exit 1, the reason says so."""
+    """(j) all seats below the weekly floor → ``debate-seat`` exit 1, the reason says so."""
     now = int(time.time())
     for label in ("private", "de"):
         _week(weekly.seats[label], 20.0, 99.0, now=now)
     assert cic.cmd_debate_seat(argparse.Namespace(json=False, tier="default", repo="")) == 1
     out = capsys.readouterr().out
     assert "debate seat: CAPPED" in out
-    assert "inside weekly reserve 16.5 %" in out
+    assert "weekly 1 % left < 16.5 % floor → capped by weekly" in out
     assert cic.main(["debate-seat", "-j"]) == 1
     verdict = json.loads(capsys.readouterr().out)
     assert verdict["state"] == "capped"
-    assert "inside its weekly reserve" in verdict["reason"]
+    assert "below its weekly floor" in verdict["reason"]
 
 
 def test_top_level_weekly_fields_on_every_result(weekly: SeatFixture) -> None:
@@ -1078,11 +1065,12 @@ def test_top_level_weekly_fields_on_every_result(weekly: SeatFixture) -> None:
     assert states == ["allowed", "continue", "failover", "paused"]
     for result in (start, cont, failover, paused):
         assert all(key in result for key in _WEEKLY_FIELDS)
-        assert result["weekly_reserve_source"] == "learned"
+        assert result["weekly_reserve_source"] == "floor"
+        assert result["weekly_floor_percent"] == _RESERVE
     assert (start["weekly_used_percent"], start["weekly_reserve_percent"]) == (40.0, _RESERVE)
     assert start["weekly_resets_at"] == now + 3 * _DAY
     assert failover["weekly_used_percent"] == 30.0  # the target's facts
-    assert failover["weekly_reserve_percent"] == _RESERVE
+    assert failover["five_hour_reserve_percent"] == 0  # the fixture switched it off
     assert paused["weekly_used_percent"] == 40.0  # the current seat's facts
     assert paused["window"] == "five_hour"
     # the empty shape (a refusal before any seat is judged) carries them too
@@ -1142,7 +1130,7 @@ def test_capped_seat_ahead_of_an_unmeasured_one_gives_the_unmeasured_one(
     assert _entry(verdict, "private")["state"] == "capped"
 
 
-def test_unmeasured_seat_inside_its_weekly_reserve_is_skipped(weekly: SeatFixture) -> None:
+def test_unmeasured_seat_below_its_weekly_floor_is_skipped(weekly: SeatFixture) -> None:
     now = int(time.time())
     _week(weekly.seats["private"], 5.0, 99.0, now=now, age=_HOUR)
     _week(weekly.seats["de"], 5.0, 10.0, now=now, age=_HOUR)
@@ -1196,7 +1184,9 @@ def _synthetic(seat: str, state: str, home: str = "/h") -> dict:
         "resets_at": None,
         "weekly_used_percent": None,
         "weekly_reserve_percent": 16.5,
-        "weekly_reserve_source": "learned",
+        "weekly_reserve_source": "floor",
+        "weekly_floor_percent": 16.5,
+        "five_hour_reserve_percent": 30.0,
         "weekly_resets_at": None,
         "window": "",
         "reason": state,
@@ -1280,7 +1270,7 @@ def test_text_output_for_an_unmeasured_winner(
 
 
 # One table row = (private, de) per-seat setups in routing order: a fresh reading below
-# the cap, over the cap, inside the weekly reserve (fresh and unmeasured 5h), unmeasured,
+# the cap, over the cap, below the weekly floor (fresh and unmeasured 5h), unmeasured,
 # or held (blocked).
 _PARITY_STATES = ("allowed", "capped", "weekly", "weekly_stale", "unknown", "blocked")
 
@@ -1351,10 +1341,10 @@ def test_first_tryable_table_on_synthetic_entries() -> None:
 
 @pytest.fixture(name="trio")
 def _trio(
-    seats: SeatFixture, reserve_calls: list[str], monkeypatch: pytest.MonkeyPatch
+    seats: SeatFixture, weekly_floor: SeatFixture, monkeypatch: pytest.MonkeyPatch
 ) -> SeatFixture:
-    """All three seats allowed, the weekly reserve pinned, routing order private, de, default."""
-    _ = reserve_calls
+    """All three seats allowed, the weekly floor pinned, routing order private, de, default."""
+    _ = weekly_floor
     _configure(seats, 'codex_debate_seats = ["private", "de", "default"]')
     monkeypatch.setattr(cic, "_debate_cost_deltas", lambda *_a, **_k: [])
     real = cic.codex_homes_in_order
@@ -1405,7 +1395,7 @@ def test_human_pin_unknown_current_continues(
 def test_unmeasured_current_inside_the_one_round_floor_does_not_continue(
     weekly: SeatFixture,
 ) -> None:
-    """A known 7d 97 % leaves 3 % < one round (5 %): ``capped``, even with no fresh 5h."""
+    """A known 7d 97 % leaves 3 % < the floor (16.5 %): ``capped``, even with no fresh 5h."""
     now = int(time.time())
     _week(weekly.seats["private"], 10.0, 97.0, now=now, age=_HOUR, week_resets_in=_DAY)
     _week(weekly.seats["de"], 10.0, 10.0, now=now)
@@ -1819,12 +1809,11 @@ def test_forced_seat_five_hour_capped_never_moves(seats: SeatFixture) -> None:
     assert [entry["seat"] for entry in verdict["seats"]] == ["de"]
 
 
-def test_forced_seat_weekly_reserve_capped(seats: SeatFixture, reserve_calls: list[str]) -> None:
+def test_forced_seat_weekly_floor_capped(weekly_floor: SeatFixture) -> None:
     now = int(time.time())
-    _week(seats.seats["de"], 10.0, 90.0, now=now)  # 10 % of the week left < 16.5 %
+    _week(weekly_floor.seats["de"], 10.0, 90.0, now=now)  # 10 % of the week left < 16.5 %
     verdict = _forced("de")
     assert (verdict["state"], verdict["forced_seat"]) == ("capped", "de")
-    assert "de" in reserve_calls
 
 
 def test_forced_seat_unfunded_or_model_refused_is_blocked(catalog: SeatFixture) -> None:
@@ -1991,3 +1980,83 @@ def test_forced_seat_run_on_its_own_codex_home_serves_there(
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert out["ok"] and out["reply"] == "de answered" and out["seat"]["label"] == "de"
     assert seats.call_homes() == ["de"]
+
+
+# --------------------------------------------------------------------------- #
+# The 2026-11-30 policy at its DEFAULTS: the 5h window keeps a 30 % reserve at the
+# START, the weekly window only needs a 3 % floor (start and continue).
+# --------------------------------------------------------------------------- #
+@pytest.fixture(name="policy")
+def _policy(weekly: SeatFixture) -> SeatFixture:
+    """``weekly`` (private, de) with the reserve and floor back at their defaults."""
+    path = weekly.ccc_home / "command-center" / "config.toml"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    kept = [
+        ln for ln in lines if not ln.startswith(("codex_debate_five_hour", "codex_debate_week"))
+    ]
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    config.invalidate_config_cache()
+    return weekly
+
+
+@pytest.mark.parametrize(
+    ("five", "state", "text"),
+    [
+        (28.0, "allowed", "5h 72 % left ≥ 30 % reserve; weekly 12 % left ≥ 3 % floor → allowed"),
+        (70.0, "allowed", "5h 30 % left ≥ 30 % reserve"),
+        (
+            72.0,
+            "capped",
+            "5h 28 % left < 30 % reserve; weekly 12 % left ≥ 3 % floor → capped by 5h",
+        ),
+    ],
+)
+def test_start_keeps_a_five_hour_reserve(
+    policy: SeatFixture, five: float, state: str, text: str
+) -> None:
+    """5h remaining below 30 % refuses a START; at/above it the seat is allowed."""
+    now = int(time.time())
+    _week(policy.seats["private"], five, 88.0, now=now)
+    _week(policy.seats["de"], 99.0, 10.0, now=now)
+    entry = _entry(_verdict(), "private")
+    assert entry["state"] == state
+    assert entry["five_hour_reserve_percent"] == 30.0
+    assert text in entry["reason"]
+    if state == "capped":
+        assert entry["window"] == "five_hour"
+
+
+@pytest.mark.parametrize(
+    ("week", "state", "text"),
+    [
+        (88.0, "allowed", "weekly 12 % left ≥ 3 % floor → allowed"),
+        (97.0, "allowed", "weekly 3 % left ≥ 3 % floor → allowed"),
+        (98.0, "capped", "weekly 2 % left < 3 % floor → capped by weekly"),
+    ],
+)
+def test_start_needs_only_the_weekly_floor(
+    policy: SeatFixture, week: float, state: str, text: str
+) -> None:
+    """A low week still starts a debate down to the 3 % floor (no whole-debate reserve)."""
+    now = int(time.time())
+    _week(policy.seats["private"], 28.0, week, now=now)
+    _week(policy.seats["de"], 99.0, 10.0, now=now)
+    entry = _entry(_verdict(), "private")
+    assert (entry["state"], entry["weekly_floor_percent"]) == (state, 3.0)
+    assert text in entry["reason"]
+    assert "reserve 1" not in entry["reason"] and "inside" not in entry["reason"]
+
+
+@pytest.mark.parametrize(("week", "state"), [(96.0, "continue"), (98.0, "paused")])
+def test_continue_keeps_going_down_to_the_weekly_floor(
+    policy: SeatFixture, week: float, state: str
+) -> None:
+    """Mid-debate: 4 % of the week left continues, 2 % (< 3 % floor) does not; the 5h
+    side keeps its pause point (here 80 % used, below 90 %), never the start reserve."""
+    now = int(time.time())
+    _week(policy.seats["private"], 80.0, week, now=now, week_resets_in=_DAY)
+    _week(policy.seats["de"], 99.0, 10.0, now=now)
+    verdict = _cont(exclude=["de"])
+    assert verdict["state"] == state
+    cur = _entry(verdict, "private")
+    assert "5h 80 % < pause point 90 %" in cur["reason"]

@@ -1113,7 +1113,7 @@ def test_debate_seat_shows_weeks_and_the_picked_seat(
     args = argparse.Namespace(json=False, tier="default", repo="")
     assert cic.cmd_debate_seat(args) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0].startswith("debate seat: de (5h 20 % < cap ")
+    assert lines[0].startswith("debate seat: de (5h 80 % left ≥ 30 % reserve; weekly 50 % left ")
     de_line = next(line for line in lines if line.startswith("  de: allowed — "))
     assert de_line.endswith(f" · 7d 50% left, resets {soonest} Europe/Zurich")
     assert lines[-1] == f"picked: de — weekly resets soonest ({soonest}), 50 % left"

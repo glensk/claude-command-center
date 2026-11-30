@@ -30,16 +30,20 @@ Model source: ``codex debug models`` (``--refresh``), else the offline cache
 Config (JSON, atomic writes)::
 
     ~/.config/codex-in-claude/config.json        # override via $CODEX_IN_CLAUDE_CONFIG
-    {"default": "gpt-5.6-sol", "delegate-review": null, "debate": null,
-     "aliases": {"astra": "gpt-6-astra"}}
+    {"default": "sol", "delegate-review": null, "debate": null,
+     "aliases": {"fast": "gpt-6-luna"}}
 
-Resolution order for a command: per-command value -> ``default`` -> ``gpt-5.6-sol``.
+Resolution order for a command: per-command value -> ``default`` -> ``sol``. A value
+that is a FAMILY name (``sol``, ``astra``) resolves at every call to the newest
+non-legacy model of that family; an explicit slug stays pinned.
 
 Every place that takes a model (``set-model``, ``get-model NAME``, ``delegate -m``,
 ``run -m`` — and through it ``codex-review.py -m``, i.e. ``/codex-debate <name>``) accepts
 a SHORT NAME as well as a slug: the catalog's own codenames are built in (``sol`` ->
-``gpt-5.6-sol``, ``astra`` -> ``gpt-6-astra``: the trailing alphabetic segment of a slug,
-dropped when two slugs share it) and the config's ``aliases`` map wins over them.
+``gpt-6.2-sol``, ``astra`` -> ``gpt-6.2-astra``: the trailing alphabetic segment of a
+slug, resolved to the HIGHEST version not described as Legacy / Previous generation; the
+last resolution is cached in ``model-families.json`` beside the config and answers when
+the catalog cannot be read) and the config's ``aliases`` map wins over them.
 
 ``set-model`` / ``set-effort`` / ``pick`` also re-stamp the ``[codex <model> effort=<e>]``
 marker into the codex skill/command descriptions (see ``sync-skills``), so the model in
@@ -129,6 +133,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -161,7 +166,13 @@ from .codex_rollout import (  # noqa: F401  # pylint: disable=unused-import  # r
 if TYPE_CHECKING:  # pragma: no cover - runtime import is local: quota imports THIS module
     from . import quota, seat_rota
 
-DEFAULT_MODEL = "gpt-5.6-sol"  # newest/best per the Codex catalog
+# The global default is a FAMILY, not a slug: it always resolves to the newest
+# non-legacy Sol in the catalog (:func:`builtin_aliases`). DEFAULT_MODEL is only the
+# last-known newest Sol, the fallback when neither the catalog nor the cache answers.
+DEFAULT_FAMILY = "sol"
+DEFAULT_MODEL = "gpt-6.2-sol"
+# Catalog descriptions that mark an old generation; such slugs never win a family.
+_LEGACY_PREFIXES = ("legacy", "previous generation")
 COMMANDS = ("delegate-review", "debate")  # codex-related commands this manager governs
 EFFORTS = ("low", "medium", "high", "xhigh")  # codex reasoning levels (API-validated)
 
@@ -978,8 +989,8 @@ _CODEX_SCAN_LIMIT = (
 # Optional offloads should leave room for interactive/debate work.  The function seam
 # below deliberately owns this bootstrap value so a learned reserve (3 x P95 debate-round
 # cost + 10% margin) can replace it without changing the decision/output machinery.
-# That formula is the OFFLOAD reserve only (headroom); a debate's own START reserve is
-# the measured cost of one whole debate (:func:`_debate_weekly_reserve`, tp#2672 B3).
+# That formula is the OFFLOAD reserve only (headroom); a debate START keeps a 5h reserve
+# and needs only a weekly floor (``codex_debate_*`` config, 2026-11-30 policy).
 _HEADROOM_BOOTSTRAP_RESERVE_PERCENT = 35.0
 _HEADROOM_MIN_SAMPLES = 10
 _HEADROOM_MIN_RESERVE_PERCENT = 5.0
@@ -1043,7 +1054,7 @@ def load_config() -> dict:
     """
     path = config_path()
     base: dict[str, Any] = {
-        "default": DEFAULT_MODEL,
+        "default": DEFAULT_FAMILY,
         "delegate-review": None,
         "debate": None,
         "effort": "xhigh",
@@ -1076,12 +1087,35 @@ def save_config(cfg: dict) -> Path:
     return path
 
 
-def resolve_model(for_command: str | None) -> str:
-    """Resolve the model for *for_command*: per-command -> default -> DEFAULT_MODEL."""
+def model_setting(for_command: str | None) -> str:
+    """The CONFIGURED model value for *for_command* (a slug or a family name)."""
     cfg = load_config()
     if for_command and cfg.get(for_command):
         return str(cfg[for_command])
-    return str(cfg.get("default") or DEFAULT_MODEL)
+    return str(cfg.get("default") or DEFAULT_FAMILY)
+
+
+def resolve_model(for_command: str | None) -> str:
+    """The SLUG for *for_command*: per-command -> default -> ``sol``, families resolved.
+
+    A family name (``sol``) is resolved now to its newest model
+    (:func:`resolve_model_name`), so the default follows every new release; a slug in
+    the config is returned as it is (an explicit pin).
+    """
+    return resolve_model_name(model_setting(for_command))
+
+
+def resolve_model_name(name: str) -> str:
+    """*name* as a slug: a slug stays, a short name resolves, else *name* unchanged.
+
+    The default family with no catalog and no cache falls back to :data:`DEFAULT_MODEL`.
+    """
+    if valid_slug(name):
+        return name
+    slug = model_aliases().get(name.strip().lower())
+    if slug:
+        return slug
+    return DEFAULT_MODEL if name.strip().lower() == DEFAULT_FAMILY else name
 
 
 def resolve_effort() -> str | None:
@@ -1279,21 +1313,77 @@ def codename_of(slug: str) -> str | None:
     return tail.lower()
 
 
-def builtin_aliases() -> dict[str, str]:
-    """Codename -> slug for every VISIBLE catalog model, ambiguous codenames dropped.
+def _version_key(slug: str) -> tuple[int, ...]:
+    """The numeric version of *slug* (``gpt-6.2-astra`` -> ``(6, 2)``) for ordering."""
+    return tuple(int(part) for part in re.findall(r"\d+", slug.rpartition("-")[0]))
 
-    Two visible slugs sharing a codename would make the short name a guess, so neither
-    gets it — the full slug still works. Hidden models (``codex-auto-review``,
-    ``gpt-reserve``) get no built-in name: they are reachable by slug or a config alias.
+
+def _is_legacy(model: dict) -> bool:
+    """True when the catalog describes *model* as Legacy / Previous generation."""
+    desc = str(model.get("description") or "").strip().lower()
+    return desc.startswith(_LEGACY_PREFIXES)
+
+
+def model_family_cache_path() -> Path:
+    """The last family resolution (``{"sol": "gpt-6.2-sol", …}``), beside the config."""
+    return config_path().with_name("model-families.json")
+
+
+def _cached_families() -> dict[str, str]:
+    """The cached family map; ``{}`` when missing or unreadable."""
+    try:
+        data = json.loads(model_family_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if isinstance(v, str) and v}
+
+
+def _remember_families(families: dict[str, str]) -> None:
+    """Persist *families* when they changed (atomic, best effort, never raises)."""
+    if not families or _cached_families() == families:
+        return
+    path = model_family_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", dir=str(path.parent), prefix=".families.", suffix=".tmp", delete=False
+        ) as handle:
+            json.dump(families, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            tmp = handle.name
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def builtin_aliases() -> dict[str, str]:
+    """Codename -> the NEWEST slug of that family among the VISIBLE catalog models.
+
+    Newest = the highest version (:func:`_version_key`) among the family's slugs not
+    described as Legacy / Previous generation (all of them when every one is); two
+    slugs tied on the top version make the name a guess, so it names nobody — the full
+    slug still works. Hidden models (``codex-auto-review``, ``gpt-reserve``) get no
+    built-in name. The result is cached (:func:`model_family_cache_path`); with an
+    empty catalog (listing failed) the cache answers instead.
     """
-    seen: dict[str, str | None] = {}
+    families: dict[str, list[dict]] = {}
     for model in list_models(refresh=False, include_hidden=False):
-        slug = str(model.get("slug") or "")
-        name = codename_of(slug)
-        if not name:
-            continue
-        seen[name] = None if name in seen and seen[name] != slug else slug
-    return {name: slug for name, slug in seen.items() if slug}
+        name = codename_of(str(model.get("slug") or ""))
+        if name:
+            families.setdefault(name, []).append(model)
+    if not families:
+        return _cached_families()
+    out: dict[str, str] = {}
+    for name, models in families.items():
+        pool = [m for m in models if not _is_legacy(m)] or models
+        ranked = sorted(pool, key=lambda m: _version_key(str(m["slug"])), reverse=True)
+        top = _version_key(str(ranked[0]["slug"]))
+        if len({str(m["slug"]) for m in ranked if _version_key(str(m["slug"])) == top}) == 1:
+            out[name] = str(ranked[0]["slug"])
+    _remember_families(out)
+    return out
 
 
 def config_aliases() -> dict[str, str]:
@@ -1349,10 +1439,9 @@ def cmd_models(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EX_NO_CODEX
-    cfg = load_config()
-    configured = {cfg.get("default"), cfg.get("delegate-review"), cfg.get("debate")}
+    configured = {resolve_model(None), *(resolve_model(cmd) for cmd in COMMANDS)}
     width = max(len(str(m.get("slug", ""))) for m in models)
-    print(f"Available Codex models  (default: {cfg.get('default') or DEFAULT_MODEL})\n")
+    print(f"Available Codex models  (default: {_model_shown(None)})\n")
     for m in models:
         slug = str(m.get("slug", ""))
         star = "*" if slug in configured else " "
@@ -1367,12 +1456,12 @@ def cmd_models(args: argparse.Namespace) -> int:
     if aliases:
         print("short names (any model argument accepts them):")
         for alias, slug in sorted(aliases.items()):
-            tag = "  (config)" if user_defined.get(alias) == slug else ""
+            tag = "  (config)" if user_defined.get(alias) == slug else "  (newest of family)"
             print(f"    {alias:<16} -> {slug}{tag}")
         print()
     print("per-command:")
     for cmd in COMMANDS:
-        print(f"    {cmd:<16} -> {resolve_model(cmd)}")
+        print(f"    {cmd:<16} -> {_model_shown(cmd)}")
     print(f"    {'effort':<16} -> {resolve_effort() or 'default (each model own)'}")
     print(f"\nconfig: {local_link(config_path())}")
     print(
@@ -1380,6 +1469,12 @@ def cmd_models(args: argparse.Namespace) -> int:
         "   |   alias <name> <slug>"
     )
     return EX_OK
+
+
+def _model_shown(for_command: str | None) -> str:
+    """``gpt-6.2-sol (sol: newest)`` for a family setting, the bare slug for a pin."""
+    setting, slug = model_setting(for_command), resolve_model(for_command)
+    return slug if setting == slug else f"{slug} ({setting}: newest)"
 
 
 def cmd_get_model(args: argparse.Namespace) -> int:
@@ -1555,10 +1650,19 @@ def cmd_pick(args: argparse.Namespace) -> int:
 
 
 def cmd_set_model(args: argparse.Namespace) -> int:
-    """Set the model for a command (or the global default with --for all/omitted)."""
-    slug = _model_arg(args.slug)
-    if not slug:
+    """Set the model for a command (or the global default with --for all/omitted).
+
+    A built-in FAMILY name (``sol``, ``astra``; not a config alias) is stored as the
+    name, so the setting keeps following the newest model of that family; a slug or a
+    config alias is stored as the slug it resolves to (a pin).
+    """
+    resolved = _model_arg(args.slug)
+    if not resolved:
         return EX_INVALID_MODEL
+    family = args.slug.strip().lower()
+    dynamic = not valid_slug(args.slug) and family in builtin_aliases()
+    dynamic = dynamic and family not in config_aliases()
+    slug = family if dynamic else resolved
     cfg = load_config()
     target = args.for_command
     if target in (None, "all"):
@@ -1571,7 +1675,8 @@ def cmd_set_model(args: argparse.Namespace) -> int:
         cfg[target] = slug
         where = target
     path = save_config(cfg)
-    print(f"set {where} model -> {slug}\nconfig: {path}")
+    now = f" (newest, now {resolved})" if dynamic else ""
+    print(f"set {where} model -> {slug}{now}\nconfig: {path}")
     _report_sync(sync_markers())
     return EX_OK
 
@@ -3330,25 +3435,32 @@ class DebateHistory:
 def _closed_debate_sums(
     measured: list[tuple[dict[str, Any], float | None]],
     markers: dict[str, dict[str, Any]],
+    *,
+    by_model: bool = False,
 ) -> dict[str, list[float]]:
     """start seat → the cost of each CLOSED debate with a ``debate_id`` (tp#2672 B3).
 
     A debate counts only when its close marker exists, its ``round_numbers`` are
     contiguous from the first to the last entry, and every listed round has at least
     one measured attempt; its cost is the sum of the listed rounds' measured attempts on
-    every seat it touched (a failover round included), attributed to ``start_seat``.
+    every seat it touched (a failover round included), attributed to ``start_seat`` —
+    or, *by_model*, to the model of the debate's first cost row.
     """
     rounds_of: dict[str, dict[int, list[float | None]]] = {}
+    model_of: dict[str, str] = {}
     for row, delta in measured:
         debate_id = str(row.get("debate_id") or "")
         round_no = row.get("debate_round")
         if not debate_id or isinstance(round_no, bool) or not isinstance(round_no, int):
             continue
         rounds_of.setdefault(debate_id, {}).setdefault(round_no, []).append(delta)
+        model_of.setdefault(debate_id, str(row.get("model") or ""))
     sums: dict[str, list[float]] = {}
     for debate_id, marker in markers.items():
         listed = marker.get("round_numbers")
         start_seat = str(marker.get("start_seat") or marker.get("seat") or "")
+        if by_model:
+            start_seat = model_of.get(debate_id, "")
         if not isinstance(listed, list) or not listed or not start_seat:
             continue
         numbers = sorted({n for n in listed if isinstance(n, int) and not isinstance(n, bool)})
@@ -3365,6 +3477,8 @@ def _closed_debate_sums(
 def _legacy_debate_sums(
     measured: list[tuple[dict[str, Any], float | None]],
     ledger_rows: list[dict[str, Any]],
+    *,
+    by_model: bool = False,
 ) -> dict[str, list[float]]:
     """start seat → the cost of each LEGACY debate (cost rows without ``debate_id``).
 
@@ -3372,7 +3486,8 @@ def _legacy_debate_sums(
     :data:`_LEGACY_MATCH_SECONDS` — two candidates, or one ledger row claimed by two
     cost rows, drop the row — then grouped by the ledger ``session``, a new debate after
     a :data:`_LEGACY_DEBATE_GAP_SECONDS` gap. A group counts when at least one of its
-    rows was measured; its cost goes to the seat of its first row.
+    rows was measured; its cost goes to the seat of its first row (*by_model*: that
+    row's cost-history ``model``).
     """
     attempts = [
         (
@@ -3393,6 +3508,8 @@ def _legacy_debate_sums(
         epoch, seat, session = attempts[attempt]
         if claimed[attempt] != 1 or not session:
             continue
+        if by_model:
+            seat = str(measured[index][0].get("model") or "")
         joined.setdefault(session, []).append((epoch, seat, measured[index][1]))
     sums: dict[str, list[float]] = {}
     for entries in joined.values():
@@ -3459,6 +3576,60 @@ def load_debate_history(now: int | None = None) -> DebateHistory:
         for seat, costs in sums.items():
             history.debates.setdefault(seat, []).extend(costs)
     return history
+
+
+def _cost_summary(values: list[float]) -> dict[str, Any]:
+    """``{n, median, p95}`` (nearest-rank P95, rounded) of *values*; nulls when empty."""
+    if not values:
+        return {"n": 0, "median": None, "p95": None}
+    return {
+        "n": len(values),
+        "median": round(statistics.median(values), 2),
+        "p95": round(_nearest_rank_p95(values), 2),
+    }
+
+
+def debate_cost_stats(now: int | None = None) -> dict[str, Any]:
+    """Per-model debate cost (5h and weekly points) from the retained history.
+
+    The measurement behind ``codex_debate_weekly_floor_pct`` (2026-11-30: the 3 % floor is
+    to be validated): for each model, ``round`` = one measured debate attempt's delta and
+    ``debate`` = one whole debate (closed ``debate_id`` debates plus legacy ledger groups,
+    the :func:`load_debate_history` rules), each as ``{n, median, p95}`` per window
+    (``five_hour`` / ``seven_day``). Best effort: an unreadable history is ``{}``.
+    """
+    now_ts = int(time.time()) if now is None else now
+    try:
+        rows = _debate_history_rows(now_ts)
+        ledger_rows = codex_ledger.read_runs(include_markers=True)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return {}
+    markers: dict[str, dict[str, Any]] = {}
+    for row in ledger_rows:
+        if codex_ledger.is_marker(row) and row.get("outcome") == codex_ledger.OUTCOME_DEBATE_CLOSED:
+            markers.setdefault(str(row.get("debate_id") or ""), row)
+    markers.pop("", None)
+    attempts = [r for r in ledger_rows if not codex_ledger.is_marker(r)]
+    stats: dict[str, Any] = {}
+    for window, minutes in (("five_hour", _FIVE_HOUR_MINUTES), ("seven_day", _SEVEN_DAY_MINUTES)):
+        key = str(minutes)
+        measured = [(row, _row_window_delta(row, ts, key)) for row, ts in rows]
+        rounds: dict[str, list[float]] = {}
+        for row, delta in measured:
+            if delta is not None:
+                rounds.setdefault(str(row.get("model") or ""), []).append(delta)
+        debates: dict[str, list[float]] = {}
+        for sums in (
+            _closed_debate_sums(measured, markers, by_model=True),
+            _legacy_debate_sums(measured, attempts, by_model=True),
+        ):
+            for model, costs in sums.items():
+                debates.setdefault(model, []).extend(costs)
+        for model in sorted(set(rounds) | set(debates)):
+            entry = stats.setdefault(model or "?", {"round": {}, "debate": {}})
+            entry["round"][window] = _cost_summary(rounds.get(model, []))
+            entry["debate"][window] = _cost_summary(debates.get(model, []))
+    return stats
 
 
 def _safe_debate_history() -> DebateHistory:
@@ -4239,8 +4410,10 @@ def cmd_headroom(args: argparse.Namespace) -> int:
 # them in) and never on one whose five-hour window is at/above the debate's cap
 # (``codex_debate_cap_*`` / ``codex_debate_seat_caps``). Unlike ``headroom`` (a learned
 # reserve for OPTIONAL offloads) this is a hard per-tier cap on the five-hour window.
-# The WEEK counts too (tp#2495): a seat whose known seven-day reading leaves less than
-# the learned weekly reserve (one full debate) is ``capped`` like one over its cap.
+# The five-hour window also keeps a RESERVE (``codex_debate_five_hour_reserve_pct``,
+# default 30 % left). The WEEK needs only a FLOOR (2026-11-30 policy, was one whole
+# measured debate): a seat whose known seven-day reading leaves less than
+# ``codex_debate_weekly_floor_pct`` (default 3 %) is ``capped`` like one over its cap.
 # Missing five-hour evidence (tp#2494) stays a per-seat ``unknown``, but after the
 # refresh such a seat is TRIED in routing order like a measured one below its cap (the
 # first tryable seat wins); only evaluator, policy, input and crash failures remain a
@@ -4351,8 +4524,10 @@ def _debate_known_week(row: quota.ProviderQuota, now: int) -> quota.WindowState 
 def _debate_weekly_reserve(
     seat: str | None = None, *, history: DebateHistory | None = None
 ) -> tuple[float, str]:
-    """The weekly reserve a debate must leave to START on *seat*: one whole debate.
+    """The measured weekly cost of one whole debate on *seat* (1.10 x P95).
 
+    A MEASUREMENT since the 2026-11-30 policy: no verdict gates on it any more (a start
+    needs only ``codex_debate_weekly_floor_pct`` of the week left); kept for reports.
     1.10 x the nearest-rank P95 of the 7d cost of one complete, closed debate
     (:class:`DebateHistory`, tp#2672 B3) — *seat*'s own debates once it has
     :data:`_DEBATE_PER_SEAT_MIN` of them (source ``learned-seat``), else pooled over
@@ -4409,15 +4584,24 @@ def _debate_seat_entry(  # pylint: disable=too-many-arguments,too-many-locals
     now: int,
     stale_after: int,
     *,
-    weekly_reserve: float,
-    weekly_reserve_source: str,
+    five_reserve: float | None,
+    weekly_floor: float,
+    cap_name: str = "cap",
 ) -> dict[str, Any]:
     """ONE seat's debate verdict: ``allowed | capped | blocked | unknown``.
 
-    ``capped`` = a fresh five-hour reading at/above *cap*, OR a KNOWN weekly reading
-    (:func:`_debate_known_week`) with less than *weekly_reserve* % left — even when the
-    five-hour reading is not fresh. With both limits the reason names both and
-    ``resets_at`` is the LATER reset. Precedence: blocked > capped > unknown > allowed.
+    The two windows are judged differently (2026-11-30 policy):
+
+    * **five-hour** — a RESERVE: ``capped`` when a fresh reading is at/above *cap* OR
+      (START, *five_reserve* set) leaves less than *five_reserve* % of the window; a
+      mid-debate continue passes ``None`` and the pause point as *cap* (``cap_name``).
+    * **weekly** — only a FLOOR: ``capped`` when a KNOWN reading
+      (:func:`_debate_known_week`) leaves less than *weekly_floor* % — even when the
+      five-hour reading is not fresh. Missing weekly data never denies.
+
+    The reason names both windows and which one limits (``5h 72 % left ≥ 30 % reserve;
+    weekly 12 % left ≥ 3 % floor → allowed``); with both limits ``resets_at`` is the
+    LATER reset. Precedence: blocked > capped > unknown > allowed.
     """
     from . import quota  # pylint: disable=import-outside-toplevel  # cycle: quota needs the pin
 
@@ -4425,31 +4609,33 @@ def _debate_seat_entry(  # pylint: disable=too-many-arguments,too-many-locals
     week = _debate_known_week(row, now)
     used = five.used_pct if five is not None else None
     resets = five.resets_at if five is not None else None
-    five_capped = five is not None and five.used_pct >= cap
-    week_capped = week is not None and 100.0 - week.used_pct < weekly_reserve
+    five_capped = five is not None and (
+        five.used_pct >= cap or (five_reserve is not None and 100.0 - five.used_pct < five_reserve)
+    )
+    week_capped = week is not None and 100.0 - week.used_pct < weekly_floor
+    five_text = _debate_five_text(five, cap, five_reserve, cap_name)
+    week_text = _debate_week_text(week, weekly_floor)
     window = ""
     if row.state == quota.BLOCKED:
         state, reason = "blocked", row.reason or "seat is blocked"
         resets = row.resets_at or resets
     elif five_capped or week_capped:
         state = "capped"
-        causes: list[str] = []
         clears: list[int] = []
         if five is not None and five_capped:
-            causes.append(f"5h {five.used_pct:.0f} % >= cap {cap:g} %")
             clears.append(int(five.resets_at))
         if week is not None and week_capped:
-            causes.append(f"7d {week.used_pct:.0f} % — inside weekly reserve {weekly_reserve:g} %")
             clears.append(int(week.resets_at))
-        reason = "; ".join(causes)
         resets = max(clears)  # both limits must clear before a retry can succeed
         window = (
             "both" if five_capped and week_capped else ("five_hour" if five_capped else "seven_day")
         )
+        limit = {"both": "5h and weekly", "five_hour": "5h", "seven_day": "weekly"}[window]
+        reason = f"{five_text}; {week_text} → capped by {limit}"
     elif five is None:
-        state, reason = "unknown", "no fresh five-hour reading"
+        state, reason = "unknown", f"no fresh five-hour reading; {week_text}"
     else:
-        state, reason = "allowed", f"5h {five.used_pct:.0f} % < cap {cap:g} %"
+        state, reason = "allowed", f"{five_text}; {week_text} → allowed"
     return {
         "seat": cand.label,
         "home": str(cand.home),
@@ -4459,16 +4645,40 @@ def _debate_seat_entry(  # pylint: disable=too-many-arguments,too-many-locals
         "used_percent": used,
         "resets_at": resets,
         "weekly_used_percent": week.used_pct if week is not None else None,
-        "weekly_reserve_percent": weekly_reserve,
-        "weekly_reserve_source": weekly_reserve_source,
+        # ``weekly_reserve_*`` kept for old readers: since 2026-11-30 it is the floor.
+        "weekly_reserve_percent": weekly_floor,
+        "weekly_reserve_source": "floor",
+        "weekly_floor_percent": weekly_floor,
+        "five_hour_reserve_percent": five_reserve,
         "weekly_resets_at": week.resets_at if week is not None else None,
         "window": window,
         "reason": reason,
     }
 
 
+def _debate_five_text(
+    five: quota.WindowState | None, cap: float, five_reserve: float | None, cap_name: str
+) -> str:
+    """The five-hour half of a seat reason: which of cap / reserve the reading meets."""
+    if five is None:
+        return "5h unmeasured"
+    used, left = five.used_pct, 100.0 - five.used_pct
+    if five_reserve is None or used >= cap or 100.0 - cap > five_reserve:
+        # The cap (or the pause point) is the binding 5h limit.
+        return f"5h {used:.0f} % {'>=' if used >= cap else '<'} {cap_name} {cap:g} %"
+    return f"5h {left:.0f} % left {'<' if left < five_reserve else '≥'} {five_reserve:g} % reserve"
+
+
+def _debate_week_text(week: quota.WindowState | None, floor: float) -> str:
+    """The weekly half of a seat reason: the week left against the floor."""
+    if week is None:
+        return "weekly unmeasured"
+    left = 100.0 - week.used_pct
+    return f"weekly {left:.0f} % left {'<' if left < floor else '≥'} {floor:g} % floor"
+
+
 # The per-seat facts a pool verdict carries up to its top level (start, continue,
-# failover, paused): the five-hour fields plus the weekly-reserve fields (tp#2495).
+# failover, paused): the five-hour fields plus the weekly-floor fields (tp#2495).
 _DEBATE_PROJECTED_FIELDS = (
     "seat",
     "home",
@@ -4479,6 +4689,8 @@ _DEBATE_PROJECTED_FIELDS = (
     "weekly_used_percent",
     "weekly_reserve_percent",
     "weekly_reserve_source",
+    "weekly_floor_percent",
+    "five_hour_reserve_percent",
     "weekly_resets_at",
     "window",
 )
@@ -4509,6 +4721,8 @@ def _debate_result(state: str, tier: str, reason: str, **extra: Any) -> dict[str
         "weekly_used_percent": None,
         "weekly_reserve_percent": None,
         "weekly_reserve_source": "",
+        "weekly_floor_percent": None,
+        "five_hour_reserve_percent": None,
         "weekly_resets_at": None,
         "window": "",
         "reason": reason,
@@ -4560,8 +4774,8 @@ def _debate_pick(seats: list[dict[str, Any]], tier: str) -> dict[str, Any]:
         summary = ", ".join(f"{seat['seat']} {seat['reason']}" for seat in losers)
         reason = {
             "capped": (
-                f"every allowed seat is at/above its {tier} cap or inside its weekly "
-                f"reserve: {summary}"
+                f"every allowed seat is at/above its {tier} 5h cap/reserve or below its "
+                f"weekly floor: {summary}"
             ),
             "blocked": f"every allowed seat is blocked: {summary}",
         }[state]
@@ -4665,11 +4879,12 @@ def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-stat
       every registered seat, even when no seat is eligible); a
       seat with no FRESH five-hour reading afterwards is a per-seat ``unknown`` — unless
       its KNOWN weekly reading (present, not stale, before its reset; one snapshot with
-      the five-hour one) is already inside the weekly reserve, which makes it ``capped``.
+      the five-hour one) is already below the weekly floor, which makes it ``capped``.
       Missing or stale weekly data never denies. A blocked seat is excluded.
-    * **cap**: ``used < cap`` allows, and so must the week: weekly remaining >= the
-      seat's debate reserve :func:`_debate_weekly_reserve` (the measured cost of one
-      whole debate; the history is read once per verdict).
+    * **cap**: ``used < cap`` AND 5h remaining >= ``codex_debate_five_hour_reserve_pct``
+      allow, and the week must hold weekly remaining >= ``codex_debate_weekly_floor_pct``
+      (a small floor, not a whole-debate reserve: a week running out mid-debate is the
+      pause/failover's job).
     * **winner** (tp#2494): the first TRYABLE seat in routing order — ``allowed`` or
       ``unknown`` (:data:`_DEBATE_TRYABLE_STATES`) with a home, the inherited
       ``$CODEX_HOME`` included. An unmeasured winner is a top-level ``allowed`` with
@@ -4702,19 +4917,19 @@ def _debate_ghost_entry(  # pylint: disable=too-many-arguments
     cap: float,
     now_ts: int,
     stale_after: int,
-    history: DebateHistory,
+    five_reserve: float,
+    weekly_floor: float,
 ) -> dict[str, Any]:
     """The ``blocked`` entry of a registered seat the ranking dropped (never chosen)."""
     ghost = SeatCandidate(label=label, home=home, email="", pid=_seat_pid(label), model=model)
-    reserve, reserve_source = _debate_weekly_reserve(label, history=history)
     entry = _debate_seat_entry(
         ghost,
         _candidate_row(ghost, now_ts),
         cap,
         now_ts,
         stale_after,
-        weekly_reserve=reserve,
-        weekly_reserve_source=reserve_source,
+        five_reserve=five_reserve,
+        weekly_floor=weekly_floor,
     )
     if entry["state"] != "blocked":
         _debate_mark_blocked(entry, "not eligible in routing")
@@ -4775,11 +4990,9 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
         # (a free plan) is still measured and comes back once it is paid.
         _debate_refresh(candidates, stale_after, _DEBATE_REFRESH_BUDGET_SEC)
         candidates = _select()
-    history = _safe_debate_history()
     seats = []
     rows: list[quota.ProviderQuota] = []
     for cand in candidates:
-        reserve, reserve_source = _debate_weekly_reserve(cand.label, history=history)
         rows.append(_candidate_row(cand, now_ts))
         seats.append(
             _debate_seat_entry(
@@ -4788,8 +5001,8 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
                 policy.cap_for(cand.label, tier),
                 now_ts,
                 stale_after,
-                weekly_reserve=reserve,
-                weekly_reserve_source=reserve_source,
+                five_reserve=policy.five_hour_reserve_pct,
+                weekly_floor=policy.weekly_floor_pct,
             )
         )
     if forced and not candidates:
@@ -4802,7 +5015,8 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
             cap=policy.cap_for(forced, tier),
             now_ts=now_ts,
             stale_after=stale_after,
-            history=history,
+            five_reserve=policy.five_hour_reserve_pct,
+            weekly_floor=policy.weekly_floor_pct,
         )
         why = _seat_eligibility_why(forced, model)
         reason = str(entry.get("reason") or "")
@@ -4825,7 +5039,8 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
                     cap=policy.cap_for(label, tier),
                     now_ts=now_ts,
                     stale_after=stale_after,
-                    history=history,
+                    five_reserve=policy.five_hour_reserve_pct,
+                    weekly_floor=policy.weekly_floor_pct,
                 )
             )
     verdict = _debate_pick(seats, tier)
@@ -4875,7 +5090,7 @@ def _debate_retry(
     """``(known cause, retry_at)`` for ONE ineligible seat entry (tp#620 D2, O9).
 
     * ``capped`` → the entry's ``resets_at``: the five-hour reset (at/above the pause
-      point or the start cap), the weekly reset (inside the weekly reserve), or the
+      point, the start cap or reserve), the weekly reset (below the weekly floor), or the
       LATER of both when both limits apply;
     * ``blocked`` → the blocked row's own ``resets_at`` (weekly exhaustion, a hold or
       cooldown's expiry, the rota's next own week); ``null`` for an ``auth`` /
@@ -4939,14 +5154,14 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
       *exclude*; ``pin="human"`` → exactly the inherited ``$CODEX_HOME``, which must be
       *current*.
     * **current**: refreshed first; not blocked, not excluded, still routed, and —
-      when its weekly reading is known — with at least one more round
-      left (:func:`_round_reserve`, the seat's P95 round cost) → ``continue`` when it
+      when its weekly reading is known — with at least the weekly floor
+      (``codex_debate_weekly_floor_pct``) left → ``continue`` when it
       is fresh and below the pause point OR unmeasured (tp#2494: missing five-hour
       evidence stays a per-seat ``unknown`` but the pin is kept, ``used_percent`` null,
       for ``-p tool`` and ``-p human`` alike, as ``codex-review.py`` keeps it).
     * **failover** (tool only): the first OTHER candidate in routing order that is
       TRYABLE (:data:`_DEBATE_TRYABLE_STATES`): passing the tier's START rule (five-hour
-      cap AND the full weekly reserve) or unmeasured — never a measured seat further
+      cap and reserve AND the weekly floor) or unmeasured — never a measured seat further
       down the order past an unmeasured one.
     * otherwise (no tryable seat left) ``paused`` with the earliest ``retry_at`` a
       specific seat clears its actual cause — or ``unknown`` when no seat has any KNOWN
@@ -5027,10 +5242,10 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
     routed = {cand.label: cand for cand in candidates}
     rows: dict[str, quota.ProviderQuota] = {}
 
-    # The history, once per verdict: a NEW seat (failover) must fit a whole debate;
-    # the current seat continues while one more round still fits (tp#2495, tp#2672 B3).
-    history = _safe_debate_history()
-    round_reserve, round_source = _round_reserve(current, history=history)
+    # 2026-11-30 policy: the current seat keeps its round-based 5h pause point and needs
+    # only the weekly floor; a NEW seat (failover) must pass the START rule (5h reserve
+    # and the weekly floor). A week that runs out mid-round is the runner's failover.
+    floor = policy.weekly_floor_pct
     cur_cand = routed.get(current) or _ghost(current)
     rows[current] = _candidate_row(cur_cand, now_ts)
     cur = _debate_seat_entry(
@@ -5039,10 +5254,10 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
         pause,
         now_ts,
         stale_after,
-        weekly_reserve=round_reserve,
-        weekly_reserve_source=round_source,
+        five_reserve=None,
+        weekly_floor=floor,
+        cap_name="pause point",
     )
-    cur["reason"] = cur["reason"].replace(" cap ", " pause point ")
     if current not in routed and cur["state"] != "blocked":
         _debate_mark_blocked(cur, "not eligible in routing")
     cur_excluded = current in excluded
@@ -5062,15 +5277,14 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
         if cand.label == current:
             continue
         rows[cand.label] = _candidate_row(cand, now_ts)
-        reserve, reserve_source = _debate_weekly_reserve(cand.label, history=history)
         entry = _debate_seat_entry(
             cand,
             rows[cand.label],
             policy.cap_for(cand.label, tier),
             now_ts,
             stale_after,
-            weekly_reserve=reserve,
-            weekly_reserve_source=reserve_source,
+            five_reserve=policy.five_hour_reserve_pct,
+            weekly_floor=floor,
         )
         entry["role"] = "excluded" if cand.label in excluded else "candidate"
         others.append(entry)
@@ -5082,15 +5296,14 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
                 continue
             ghost = _ghost(label)
             rows[label] = _candidate_row(ghost, now_ts)
-            reserve, reserve_source = _debate_weekly_reserve(label, history=history)
             entry = _debate_seat_entry(
                 ghost,
                 rows[label],
                 policy.cap_for(label, tier),
                 now_ts,
                 stale_after,
-                weekly_reserve=reserve,
-                weekly_reserve_source=reserve_source,
+                five_reserve=policy.five_hour_reserve_pct,
+                weekly_floor=floor,
             )
             if entry["state"] != "blocked":
                 _debate_mark_blocked(entry, "not eligible in routing")
@@ -5146,12 +5359,12 @@ def _judged_model(args: argparse.Namespace, for_command: str | None) -> str:
     ``headroom`` / ``order``). Never raises: an unreadable config judges funding alone.
     """
     explicit = str(getattr(args, "model", None) or "").strip()
-    if explicit:
-        return explicit
     try:
+        if explicit:
+            return resolve_model_name(explicit)  # ``-m astra`` judges the exact newest slug
         return resolve_model(for_command)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        return ""
+        return explicit
 
 
 # --------------------------------------------------------------------------- #
@@ -5440,26 +5653,29 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
     if current is not None:
         return _cmd_debate_continue(args, current, pin or "tool", exclude)
     seat = str(getattr(args, "seat", "") or "")
+    model = _judged_model(args, "debate")
+    forced_arg = {"seat": seat} if seat else {}  # a test double may not take ``seat``
     try:
-        if seat:
-            verdict = debate_seat_verdict(
-                tier=args.tier, repo=args.repo or "", model=_judged_model(args, "debate"), seat=seat
-            )
-        else:
-            verdict = debate_seat_verdict(
-                tier=args.tier, repo=args.repo or "", model=_judged_model(args, "debate")
-            )
+        verdict = debate_seat_verdict(
+            tier=args.tier, repo=args.repo or "", model=model, **forced_arg
+        )
     except Exception as exc:  # pylint: disable=broad-exception-caught  # any crash = unknown
         verdict = _debate_result("unknown", args.tier, f"{type(exc).__name__}: {exc}")
         if seat:
             verdict["forced_seat"] = ""
+    verdict["model"] = model  # additive: the exact slug the seats were judged for
     if not seat:
         # tp#2689 D1: one forced seat being capped says nothing about Codex being out.
         _record_verdict_row("start", verdict, args)
+    if getattr(args, "cost_stats", False):
+        # Additive, opt-in (a full history read): the per-model cost the 5h reserve and
+        # the weekly floor are checked against.
+        verdict["cost_stats"] = debate_cost_stats()
     if args.json:
         print(json.dumps(verdict))
     else:
         _print_debate_start(verdict, seat)
+        _print_cost_stats(verdict.get("cost_stats"))
     return _DEBATE_EXIT.get(str(verdict["state"]), 3)
 
 
@@ -5468,10 +5684,13 @@ def _print_debate_start(verdict: dict[str, Any], seat: str) -> None:
     state = str(verdict["state"])
     if state == "allowed":
         used = verdict["used_percent"]
+        picked: dict[str, Any] = next(
+            (e for e in verdict.get("seats") or [] if e.get("seat") == verdict["seat"]), {}
+        )
         five = (
             "5h unmeasured"
             if used is None
-            else f"5h {used:.0f} % < cap {verdict['cap_percent']:g} %"
+            else str(picked.get("reason") or f"5h {used:.0f} % < cap {verdict['cap_percent']:g} %")
         )
         print(f"debate seat: {verdict['seat']} ({five}, {verdict['tier']})")
     else:
@@ -5481,12 +5700,30 @@ def _print_debate_start(verdict: dict[str, Any], seat: str) -> None:
             else ""
         )
         print(f"debate seat: {state.upper()} — {verdict['reason']}{reset}")
+    if verdict.get("model"):
+        print(f"model: {verdict['model']}")
     if seat:
         print(f"forced seat: {verdict.get('forced_seat') or '?'} (-s {seat})")
     for entry in verdict.get("seats") or []:
         print(f"  {entry['seat']}: {entry['state']} — {entry['reason']}{_debate_week_note(entry)}")
     if verdict.get("picked"):
         print(picked_line(str(verdict["picked"]), str(verdict.get("picked_reason") or "")))
+
+
+def _print_cost_stats(stats: object) -> None:
+    """The text form of ``cost_stats``: one line per model and unit, 5h then weekly."""
+    if not isinstance(stats, dict):
+        return
+    print("debate cost (points, median / P95, n):")
+    for model, units in stats.items():
+        for unit in ("round", "debate"):
+            cells = []
+            for window, name in (("five_hour", "5h"), ("seven_day", "weekly")):
+                cell = (units.get(unit) or {}).get(window) or {}
+                if cell.get("n"):
+                    cells.append(f"{name} {cell['median']:g} / {cell['p95']:g} (n={cell['n']})")
+            if cells:
+                print(f"  {model} {unit}: " + "; ".join(cells))
 
 
 def _debate_week_note(seat: dict[str, Any]) -> str:
@@ -5526,6 +5763,7 @@ def _cmd_debate_continue(
         )
         verdict["forced_seat"] = current
         return _print_debate_continue(args, current, verdict, forced=True)
+    model = _judged_model(args, "debate")
     try:
         verdict = debate_continue_verdict(
             current,
@@ -5533,7 +5771,7 @@ def _cmd_debate_continue(
             exclude=exclude,
             tier=args.tier,
             repo=args.repo or "",
-            model=_judged_model(args, "debate"),
+            model=model,
         )
     except Exception as exc:  # pylint: disable=broad-exception-caught  # any crash = unknown
         verdict = _debate_result(
@@ -5551,6 +5789,7 @@ def _cmd_debate_continue(
             retry_at=None,
             retry_seat="",
         )
+    verdict["model"] = model  # additive: the exact slug the seats were judged for
     if forced:
         verdict["forced_seat"] = current
     else:
@@ -5581,6 +5820,8 @@ def _print_debate_continue(
                 else (", retry unknown" if state == "paused" else "")
             )
             print(f"debate seat: {state.upper()} — {verdict['reason']}{when}")
+        if verdict.get("model"):
+            print(f"model: {verdict['model']}")
         if forced:
             print(f"forced seat: {current}")
         for seat in verdict.get("seats") or []:
@@ -8425,10 +8666,12 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         description=(
             "Read-only: judge every registered seat for the debate model (-m; live plan "
             "and same-model refusals) against the debate "
-            "cap of its tier (codex_debate_cap_*, codex_debate_seat_caps) and the weekly "
-            "reserve; codex_debate_seats is a preference order (policy order: listed seats "
-            "first, then the rest in codex_seat_order; policy fill: only a tiebreak inside "
-            "one weekly-reset cohort); the first seat that is below its cap OR unmeasured "
+            "cap of its tier (codex_debate_cap_*, codex_debate_seat_caps), the 5h reserve "
+            "(codex_debate_five_hour_reserve_pct, default 30 % left) and the weekly floor "
+            "(codex_debate_weekly_floor_pct, default 3 % left); codex_debate_seats is a "
+            "preference order (policy order: listed seats first, then the rest in "
+            "codex_seat_order; policy fill: only a tiebreak inside one weekly-reset "
+            "cohort); the first seat that passes OR is unmeasured "
             "(no fresh five-hour reading, used_percent null) wins. Starts no Codex "
             "process. Exit 0 = allowed, 1 = capped / not_allowed / blocked / disabled, "
             "3 = unknown (bad policy or tier, evaluator crash). "
@@ -8443,6 +8686,16 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         ),
     )
     p_debate.add_argument("-j", "--json", action="store_true", help="machine-readable JSON")
+    p_debate.add_argument(
+        "-k",
+        "--cost-stats",
+        action="store_true",
+        help=(
+            "also report the per-model debate cost (5h and weekly points: median / P95 of "
+            "a round and of a whole debate; JSON key cost_stats). Reads the whole history, "
+            "~15 s"
+        ),
+    )
     p_debate.add_argument(
         "-t",
         "--tier",

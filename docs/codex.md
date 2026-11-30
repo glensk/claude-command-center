@@ -14,7 +14,7 @@ It runs a bounded loop: an optional read-only **scout** round (plan) → Codex i
 self-checks → Claude verifies by running the project's checks → on failure Claude gives
 concrete feedback → Codex revises. If Codex still fails after round 3, Claude announces it
 and takes over (unless `--no-takeover`). The **first output line is always the model**,
-e.g. `model: gpt-5.6-sol (effort xhigh)`.
+e.g. `model: gpt-6.2-sol (effort xhigh)`.
 
 Two design points worth keeping:
 
@@ -41,7 +41,7 @@ move):
 ```commands
 codex-in-claude.py models                                    # list models (* = configured)
 codex-in-claude.py pick [--for debate]                       # interactive numbered picker
-codex-in-claude.py set-model gpt-5.6-sol --for all           # or --for debate / delegate-review
+codex-in-claude.py set-model sol --for all                   # or --for debate / delegate-review
 codex-in-claude.py set-model astra --for debate              # short names resolve to the slug
 codex-in-claude.py get-model --for debate
 codex-in-claude.py get-model astra                           # what a name means (exit 3 = unknown)
@@ -93,10 +93,17 @@ would otherwise shadow it. A bare `set-model <slug>` (no `--for`) only moves `de
 **Short names.** Every model argument — `set-model`, `get-model NAME`, `delegate -m`,
 `run -m`, and through the last one `codex-review.py -m`, i.e. `/codex-debate <name>` —
 accepts a short name as well as a slug. The catalog's own codenames are built in (`sol` →
-`gpt-5.6-sol`, `astra` → `gpt-6-astra`, `terra`, `luna`: the trailing alphabetic segment
-of a VISIBLE slug, dropped when two visible slugs share it; hidden models are reachable by
-slug only), and the config's `aliases` map — written by `alias <name> <slug>` — wins over
-them. Names are stored resolved (the config holds slugs, never names), an unknown name
+`gpt-6.2-sol`, `astra` → `gpt-6.2-astra`, `terra`, `luna`: the trailing alphabetic segment
+of a VISIBLE slug, resolved to the family's HIGHEST version not described as "Legacy" or
+"Previous generation" — a tie on the top version names nobody; hidden models are
+reachable by slug only). The resolution is cached in `model-families.json` beside the
+config and answers when the catalog cannot be read; `sol` with neither falls back to the
+last known slug (`DEFAULT_MODEL`). The config's `aliases` map — written by
+`alias <name> <slug>` — wins over them and pins. The default model is the FAMILY `sol`
+(`"default": "sol"`), so it follows every new Sol; `set-model sol|astra` stores the
+family name (dynamic), `set-model <slug>` stores the slug (a pin). Every run prints the
+resolved slug (`model: gpt-6.2-sol …`) and `debate-seat` adds `model` to its verdict. An
+unknown name
 exits `3` listing the slugs and short names, and `codex-in-claude.py models` prints the
 current short-name table. `/codex-debate astra` runs ONE debate on GPT-6 Astra without
 touching the standing `debate` default (`sol`); `/codex-model astra debate` changes the
@@ -460,14 +467,19 @@ same-model refusal block (`seat_unavailable` with the reason; no codex process s
 `ccc quota`, `debate-seat`, `headroom` and `order` (all take `-m/--model`) show a skipped
 seat as `<seat> (<plan>) skipped — <reason>`; the refresh measures every registered seat
 before eligibility filtering.
-The WEEK counts too (tp#2495): when a seat's seven-day reading is KNOWN (present, not
-stale, before its reset), its remaining weekly allowance must be at least the learned
-reserve (the debate start reserve: 1.1 x the nearest-rank P95 of the measured cost of one
-closed debate, per seat from 20 debates, else pooled over all seats; 35 % bootstrap below
-10 debates; bounds 5-60 %). Only the value is used, not the offload gate, so there is no ten-minute
-near-reset exception: a seat inside its reserve is `capped` until the weekly reset. Missing
-or stale weekly data never denies. When both limits apply the reason names both and
-`resets_at` is the later reset.
+The two windows are judged differently (policy of 2026-11-30). The five-hour window keeps
+a RESERVE at the start: besides the tier cap, a fresh reading must leave at least
+`codex_debate_five_hour_reserve_pct` (30 %) of the window (the stricter of the two wins).
+The WEEK needs only a FLOOR: when a seat's seven-day reading is KNOWN (present, not
+stale, before its reset), at least `codex_debate_weekly_floor_pct` (3 %) of the week must
+be left — no whole-debate weekly reserve; a week that runs out mid-debate is handled by
+the pause / failover below. The 3 % is a first guess to be validated by measurement:
+`debate-seat -k` (`-j -k`: `cost_stats`) reports per model the median / P95 5h and weekly
+points of one round and of one whole debate from the cost history. A seat below the
+floor is `capped` until the weekly reset. Missing or stale weekly data never denies.
+Every seat reason names both windows and which one limits, e.g. `5h 72 % left ≥ 30 %
+reserve; weekly 12 % left ≥ 3 % floor → allowed` or `… → capped by weekly`; when both
+limits apply `resets_at` is the later reset.
 
 Seats without a fresh five-hour reading (younger than `codex_usage_refresh_sec`, before its
 own reset) get one live fetch; still none → the seat's own entry is `unknown`, but it is
@@ -475,7 +487,7 @@ still TRIED in codex order (tp#2494; `codex-review.py` relies on this verdict, t
 the first tryable seat, the verdict is `allowed` (exit 0) with `used_percent: null` and
 the reason `seat X unmeasured (no fresh five-hour reading); tried in codex order`; the
 text form prints `5h unmeasured`. A seat that is `capped` (five-hour or weekly — a known
-weekly reading inside the reserve caps even an unmeasured seat) or `blocked` is never
+weekly reading below the floor caps even an unmeasured seat) or `blocked` is never
 tried, and an inherited `$CODEX_HOME` follows the same rule. A reading from a window that
 has reset is never read as 0 %. Only the evaluator's own failures stay a top-level
 fail-closed `unknown`: a bad policy or tier, or a crash (`CCC_NO_CODEX` → `disabled`).
@@ -488,15 +500,18 @@ fail-closed `unknown`: a bad policy or tier, or a crash (`CCC_NO_CODEX` → `dis
 | `codex_debate_seat_caps`       | `[]`    | per-seat overrides, `"label=<strict>/<default>"`          |
 | `codex_debate_big_repos`       | `[]`    | `category/repo` or bare names that force strict           |
 | `codex_debate_pause_pct`       | `90`    | mid-debate pause point (tp#620), lowered by the P95       |
+| `codex_debate_five_hour_reserve_pct` | `30` | 5h percent a debate START must leave (0..100, 0 = off) |
+| `codex_debate_weekly_floor_pct` | `3`    | weekly percent a start / continue needs left (0..100; to be validated by measurement) |
 
 The keys are validated together and fail **closed**: a malformed entry, a cap outside
 1..100, a label naming no registered seat, or a `config.toml` that exists but does not
 parse → `unknown`. States: `allowed | capped | not_allowed | unknown | blocked |
 disabled`; exit 0 allowed, 1 a known denial, 3 unknown. The JSON (`schema_version: 1`)
 carries `state, seat, home, email, tier, cap_percent, used_percent, resets_at, reason,
-seats[]`, plus the additive weekly fields `weekly_used_percent`, `weekly_reserve_percent`,
-`weekly_reserve_source`, `weekly_resets_at` (`null`/empty when the weekly reading is not
-known) and `window` (`five_hour | seven_day | both` for a `capped` seat, else empty). They
+seats[]`, plus the additive weekly fields `weekly_used_percent`, `weekly_floor_percent`,
+`five_hour_reserve_percent` (`null` for a continuing seat), `weekly_resets_at` (`null`/empty
+when the weekly reading is not known; `weekly_reserve_percent` / `weekly_reserve_source`
+stay for old readers and now hold the floor / `"floor"`), `model` (the judged slug) and `window` (`five_hour | seven_day | both` for a `capped` seat, else empty). They
 appear at top level and on every `seats[]` entry; an older reader ignores them.
 
 #### Mid-debate: `debate-seat -c <seat>` (tp#620)
@@ -512,19 +527,19 @@ a debate can move seats between rounds. Before each round after the first,
   exactly the inherited `$CODEX_HOME`, which must be the `-c` seat (else `unknown`).
 - **continue**: the current seat, refreshed first, is not blocked, not excluded and still
   routed and live-eligible, (known weekly reading only) keeps a weekly remainder of at least
-  one learned round (1.1 x P95 of one round's cost, per seat from 20 rounds, else pooled), and either has a FRESH five-hour reading below the
+  the floor (`codex_debate_weekly_floor_pct`), and either has a FRESH five-hour reading below the
   **pause point** or is unmeasured (tp#2494: no fresh five-hour reading after the
   refresh — its `seats[]` entry stays `unknown`, the verdict is `continue` with
   `used_percent: null`, for `-p tool` and `-p human` alike; the text form prints
   `5h unmeasured`). This is the pin `codex-review.py` relies on (tp#2515).
 - **failover** (`-p tool` only): otherwise the first OTHER candidate in routing order
   that is TRYABLE — it passes the START rule above (fresh reading, below its tier cap,
-  outside the weekly reserve) or it is unmeasured (`used_percent: null`); a measured seat
-  further down the order never jumps an unmeasured one. A candidate that is capped
-  (five-hour or weekly reserve) or blocked is skipped.
+  with the 5h reserve, at or above the weekly floor) or it is unmeasured (`used_percent:
+  null`); a measured seat further down the order never jumps an unmeasured one. A
+  candidate that is capped (five-hour or weekly floor) or blocked is skipped.
 - **paused**: otherwise, i.e. no tryable seat remains. `retry_at` is the earliest time a
   specific seat clears its actual cause — the five-hour reset (over the pause point / its cap), the weekly reset
-  (inside the weekly reserve; the later one when both apply), the blocked row's
+  (below the weekly floor; the later one when both apply), the blocked row's
   reset (weekly exhaustion, a hold's or cooldown's expiry, the rota's next own week) —
   and `null` when no time is knowable (auth, entitlement, an open-ended block).
   `retry_seat` names that seat. When no seat has any KNOWN cause, the verdict is
@@ -581,7 +596,7 @@ asks no seat; exit 0 = written, 1 = write failed (`-j`: `{"recorded": true|false
 **Forced debates are not logged** (tp#2689). `debate-seat -s <seat>` (start mode, no
 `-a`) judges exactly the one seat `run -S` would resolve the name to (label, id or display
 name), on the same row and gate as any candidate: funding, the (seat, model) refusal, the
-five-hour cap and the weekly reserve. An inherited `$CODEX_HOME` and `codex_debate_seats`
+five-hour cap and reserve and the weekly floor. An inherited `$CODEX_HOME` and `codex_debate_seats`
 are ignored; an unregistered name is `not_allowed` ("seat X is not a registered seat"); a
 registered seat the ranking leaves out (held, cooldown, unfunded, refused, rota) is
 `blocked` with a non-empty reason. The JSON gains `forced_seat` (the resolved label,
