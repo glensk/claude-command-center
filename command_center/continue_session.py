@@ -195,6 +195,7 @@ def peek_inventory(adapter: ClaudeAdapter, store: Store, src: Source) -> Invento
         src.ignore,
         active_subagents=store.active_subagents(src.session_id),
         subagent_started_at=store.subagent_started_at(src.session_id),
+        disposable_shell=inflight.own_wake_wait(src.session_id),
     )
 
 
@@ -320,7 +321,9 @@ def _drain_source(
 ) -> tuple[bool, Inventory]:
     """The ONE in-flight wait of ``drain`` and ``start -D``: ``(clear, last inventory)``.
 
-    Keep-warm timers never count as in flight (the detector's rule); nothing is signalled.
+    Keep-warm timers (the detector's rule) and the session's own ``tp wake-wait`` doorbell
+    (:func:`inflight.own_wake_wait`: tp supersedes the waiter and re-pends its wakes at
+    handoff) never count as in flight; nothing is signalled.
     """
     from . import inflight
 
@@ -334,6 +337,7 @@ def _drain_source(
         active_subagents=lambda: store.active_subagents(src.session_id),
         subagent_started_at=lambda: store.subagent_started_at(src.session_id),
         on_stale_counter=lambda n: _clear_stale_counter(store, src.session_id, n),
+        disposable_shell=inflight.own_wake_wait(src.session_id),
     )
 
 
