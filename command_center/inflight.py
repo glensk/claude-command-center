@@ -21,8 +21,10 @@ Evidence (pinned by ``tests/fixtures/inflight/``, see ``tests/test_inflight.py``
 Unknown is never clear: an unreadable transcript, an unmatched shell or a child
 ``claude`` all keep :attr:`Inventory.clear` false. Keep-warm timers are listed (to be
 stopped) but never block. A caller may name more disposable Bash commands through the
-close-only *disposable_shell* predicate (default ``None``: nothing else is disposable);
-``ccc close -A`` passes :func:`staff_doorbell` (tp#1790). Stdlib-only at import time:
+*disposable_shell* predicate (default ``None``: nothing else is disposable):
+``ccc close -A`` passes :func:`staff_doorbell` (tp#1790) and ``ccc continue-session``
+passes :func:`own_wake_wait`, the session's own ``tp wake-wait`` doorbell (tp#2557).
+Stdlib-only at import time:
 ``cli`` imports this module on every invocation, hot paths included.
 """
 
@@ -341,6 +343,103 @@ def staff_doorbell(agent: str) -> Callable[[str], bool]:
     return disposable
 
 
+# ``[path/]tp[.py] wake-wait WORDS [2>&1]``: a closed grammar (tp#2557), see
+# :func:`wake_wait_session`.
+_WAKE_WAIT_PROG_RE = re.compile(r"(?:\S*/)?tp(?:\.py)?")
+_WAKE_WAIT_TRAILER_RE = re.compile(r"\s2>&1$")
+_WAKE_WAIT_FORBIDDEN = frozenset(";&|\n\r$`<>()")
+_DIGITS_RE = re.compile(r"\d+")
+
+
+def wake_wait_session(command: str) -> str | None:
+    """The session a ``tp wake-wait`` doorbell command waits for, else ``None``.
+
+    A CLOSED grammar (fail closed): the whole stripped command is ``[path/]tp[.py]
+    wake-wait`` followed only by ``-S X`` / ``-SX`` / ``--session X`` / ``--session=X``
+    (the last one wins), ``-t N`` / ``-tN`` / ``--timeout N`` / ``--timeout=N`` (*N*
+    digits), ``-j`` / ``--json`` and a trailing ``2>&1``. Any other word (argparse
+    abbreviations, combined short flags), a leading assignment or ``cd … &&``, any of
+    ``; & | $ ` < > ( )`` or a newline outside that trailer, a ``shlex`` error or no
+    session is ``None``.
+    """
+    text = command.strip()
+    trailer = _WAKE_WAIT_TRAILER_RE.search(text)
+    if trailer is not None:
+        text = text[: trailer.start()].rstrip()
+    if any(char in _WAKE_WAIT_FORBIDDEN for char in text):
+        return None
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        return None
+    if len(words) < 2 or not _WAKE_WAIT_PROG_RE.fullmatch(words[0]):
+        return None
+    if words[1] != "wake-wait":
+        return None
+    return _wake_wait_args(words[2:])
+
+
+def _wake_wait_value(value: str | None, digits: bool) -> str | None:
+    """A flag's value, ``None`` when missing, empty, flag-like or (for *digits*) not digits."""
+    if not value or value.startswith("-"):
+        return None
+    if digits and not _DIGITS_RE.fullmatch(value):
+        return None
+    return value
+
+
+def _wake_wait_args(words: list[str]) -> str | None:
+    """:func:`wake_wait_session`'s word grammar after ``wake-wait``; the last ``-S`` wins."""
+    session: str | None = None
+    index = 0
+    while index < len(words):
+        word = words[index]
+        nxt = words[index + 1] if index + 1 < len(words) else None
+        if word in ("-j", "--json"):
+            index += 1
+            continue
+        if word in ("-S", "--session", "-t", "--timeout"):
+            value = _wake_wait_value(nxt, digits=word in ("-t", "--timeout"))
+            index += 2
+        elif word.startswith("--session="):
+            value = _wake_wait_value(word.split("=", 1)[1], digits=False)
+            word = "--session"
+            index += 1
+        elif word.startswith("--timeout="):
+            value = _wake_wait_value(word.split("=", 1)[1], digits=True)
+            index += 1
+        elif word.startswith("-S") and len(word) > 2:
+            value = _wake_wait_value(word[2:], digits=False)
+            word = "-S"
+            index += 1
+        elif word.startswith("-t") and len(word) > 2 and not word.startswith("--"):
+            value = _wake_wait_value(word[2:], digits=True)
+            index += 1
+        else:
+            return None
+        if value is None:
+            return None
+        if word in ("-S", "--session"):
+            session = value
+    return session
+
+
+def own_wake_wait(session_id: str) -> Callable[[str], bool]:
+    """A *disposable_shell* predicate: the Bash command is *session_id*'s own doorbell.
+
+    ``ccc continue-session`` (tp#2557) passes it: tp supersedes that waiter at the
+    handoff and re-pends its wakes, and the successor arms its own. Only the full,
+    literal own id counts (:func:`wake_wait_session`); another session's waiter, a
+    ``$VAR`` form or any other shell still counts.
+    """
+    want = (session_id or "").strip()
+
+    def disposable(command: str) -> bool:
+        return bool(want) and wake_wait_session(command) == want
+
+    return disposable
+
+
 def shell_command_from_argv(argv: str) -> str | None:
     """The command a Bash-tool shell runs, unquoted from its ``eval '…'``; else ``None``."""
     match = _EVAL_RE.search(argv)
@@ -621,6 +720,7 @@ def drain(  # pylint: disable=too-many-arguments
     active_subagents: Callable[[], int] | None = None,
     subagent_started_at: Callable[[], int | None] | None = None,
     on_stale_counter: Callable[[int], None] | None = None,
+    disposable_shell: Callable[[str], bool] | None = None,
 ) -> tuple[bool, Inventory]:
     """Poll :func:`inventory` until clear (``True``) or *timeout* seconds pass (``False``).
 
@@ -629,6 +729,8 @@ def drain(  # pylint: disable=too-many-arguments
     counter moves); *on_stale_counter* is called with the stale excess when one is found.
     The returned inventory's ``seen_running`` holds what the last poll with a readable
     process table saw running (a poll whose ``ps`` failed and saw nothing keeps it).
+    *disposable_shell* goes to every poll (:func:`inventory`; ``continue-session`` passes
+    :func:`own_wake_wait`).
     """
     deadline = time.monotonic() + max(0.0, timeout)
     seen: list[str] = []
@@ -642,6 +744,7 @@ def drain(  # pylint: disable=too-many-arguments
             ignore,
             active_subagents=count,
             subagent_started_at=started,
+            disposable_shell=disposable_shell,
         )
         if inv.stale_counter and on_stale_counter is not None:
             on_stale_counter(inv.stale_counter)
