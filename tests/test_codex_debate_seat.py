@@ -2460,3 +2460,325 @@ def test_debate_estimates_from_the_cost_history(three_seats: SeatFixture) -> Non
     assert est.scopes["part"] == {"five_hour": 1.0, "seven_day": pytest.approx(3.3)}
     assert est.whole_n == {"five_hour": 2, "seven_day": 2}
     assert not cic.debate_estimates("", now).whole_known()
+
+
+# ---------------------- scoped admission (tp#2992 B3) ---------------------- #
+# ``debate-seat -c SEAT -S CLASS``: estimates as above (part 5h 10 / week 4), pause point
+# 90 % (config, no history), weekly floor 3 %, start cap 75 % and 5h reserve 30 % left.
+@pytest.fixture(name="scoped")
+def _scoped(policy: SeatFixture, monkeypatch: pytest.MonkeyPatch) -> SeatFixture:
+    """``policy`` (private, de) with fixed estimates; the flag is irrelevant to ``-S``."""
+    monkeypatch.setattr(cic, "debate_estimates", lambda *_a, **_k: _estimates())
+    monkeypatch.delenv("TP_DEBATE_ITEM", raising=False)
+    return policy
+
+
+def test_scope_and_seat_flags_through_the_real_parser() -> None:
+    """``-s`` keeps --seat; ``-S`` is --scope with the three classes only."""
+    parser = cic.build_parser()
+    args = parser.parse_args(["debate-seat", "-c", "private", "-S", "part", "-s", "de"])
+    assert (args.scope, args.seat, args.continue_from) == ("part", "de", "private")
+    args = parser.parse_args(["debate-seat", "--continue", "private", "--scope", "integration"])
+    assert (args.scope, args.seat) == ("integration", "")
+    assert parser.parse_args(["debate-seat"]).scope == ""
+    with pytest.raises(SystemExit):
+        parser.parse_args(["debate-seat", "-c", "private", "-S", "whole"])
+
+
+def test_scope_needs_continue(scoped: SeatFixture, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(capsys, "-S", "part")
+    assert exc.value.code == 2
+    assert "-S/--scope needs -c/--continue" in capsys.readouterr().err
+    _ = scoped
+
+
+def test_scoped_call_admitted_on_the_current_seat(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set(scoped, (50.0, 50.0), (99.0, 10.0))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "part", "-i", "2992", "-d", "dbg-1")
+    assert (code, verdict["state"], verdict["seat"]) == (0, "continue", "private")
+    assert (verdict["scope"], verdict["refusal"]) == ("part", "")
+    assert verdict["estimate"] == _PART and verdict["estimate_n"]["five_hour"] == 5
+    assert "5h 50 % + 10 < pause point 90 %" in verdict["reason"]
+    assert "weekly 50 % left − 4 ≥ 3 % floor → admitted" in verdict["reason"]
+    row = cic.newest_debate_verdict("")
+    assert row is not None
+    assert (row["kind"], row["state"], row["scope"], row["item"], row["debate_id"]) == (
+        "continue",
+        "continue",
+        "part",
+        "2992",
+        "dbg-1",
+    )
+    assert "refusal" not in row
+
+
+def test_scoped_item_falls_back_to_the_env(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TP_DEBATE_ITEM", "77")
+    _set(scoped, (50.0, 50.0), (99.0, 10.0))
+    _code, verdict = _run_cli(capsys, "-c", "private", "-S", "integration")
+    assert verdict["item"] == "77" and "debate_id" not in verdict
+    row = cic.newest_debate_verdict("")
+    assert row is not None and row["item"] == "77" and row["scope"] == "integration"
+
+
+@pytest.mark.parametrize(
+    ("five", "state"),
+    [(79.0, "continue"), (80.0, "part_refused")],  # 80 + 10 == 90 pause point refuses
+)
+def test_scoped_five_hour_edge_is_the_pause_point(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str], five: float, state: str
+) -> None:
+    """Mid-debate the 5h limit is the pause point, not the start reserve; de is over its
+    start cap, so no failover."""
+    _set(scoped, (five, 50.0), (80.0, 10.0))
+    _code, verdict = _run_cli(capsys, "-c", "private", "-S", "part")
+    assert verdict["state"] == state
+
+
+def test_scoped_weekly_too_small_for_the_next_call(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """6.5 % of the week left − 4 < 3 % floor: refused, the weekly reset is the retry;
+    7 % left − 4 == 3 still admits."""
+    _set(scoped, (20.0, 93.0), (80.0, 10.0))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "part")
+    assert (code, verdict["state"]) == (0, "continue")
+    _set(scoped, (20.0, 93.5), (80.0, 10.0))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "part", "-i", "5")
+    assert (code, verdict["state"], verdict["refusal"]) == (1, "part_refused", "quota_short")
+    assert verdict["reason"].startswith("quota_short: private 5h 20 % + 10 < pause point")
+    assert "short by weekly" in verdict["reason"]
+    assert _entry(verdict, "private")["scope_refusal"] == "quota_short"
+    # de (over its start cap) clears at its 5h reset, before private's week resets
+    assert verdict["retry_seat"] == "de" and verdict["retry_at"]
+    row = cic.newest_debate_verdict("")
+    assert row is not None
+    assert (row["state"], row["refusal"], row["item"]) == ("part_refused", "quota_short", "5")
+
+
+def test_scoped_stale_reading_is_a_typed_refusal(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An old reading (both windows) or a missing weekly window: ``stale_reading``."""
+    now = int(time.time())
+    _week(scoped.seats["de"], 80.0, 10.0, now=now)  # over its start cap: no failover
+    _week(scoped.seats["private"], 20.0, 20.0, now=now, age=2 * _DAY)
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "part")
+    assert (code, verdict["state"], verdict["refusal"]) == (1, "part_refused", "stale_reading")
+    assert "no fresh five-hour and weekly reading" in verdict["reason"]
+    _week(scoped.seats["private"], 20.0, None, now=now)
+    _code, verdict = _run_cli(capsys, "-c", "private", "-S", "part")
+    assert verdict["refusal"] == "stale_reading"
+    assert "no fresh weekly reading" in verdict["reason"]
+
+
+def test_scoped_failover_to_a_seat_that_passes_start_limits_and_admits(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set(scoped, (85.0, 50.0), (20.0, 30.0))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "part")
+    assert (code, verdict["state"], verdict["seat"]) == (0, "failover", "de")
+    assert verdict["home"] == str(scoped.seats["de"])
+    assert "failover to de 5h 20 % + 10 < pause point" in verdict["reason"]
+
+
+def test_scoped_failover_seat_over_its_start_limits_is_refused(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """de would pay the call (72 + 10 < 90) but keeps less than the 30 % start reserve."""
+    _set(scoped, (85.0, 50.0), (72.0, 30.0))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "part")
+    assert (code, verdict["state"], verdict["refusal"]) == (1, "part_refused", "quota_short")
+    de = _entry(verdict, "de")
+    assert de["scope_refusal"] == "seat_blocked"
+    assert de["scope_reason"].startswith("over its start limits: 5h 28 % left < 30 % reserve")
+
+
+def test_scoped_failover_skips_an_excluded_seat(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set(scoped, (85.0, 50.0), (20.0, 30.0))
+    _code, verdict = _run_cli(capsys, "-c", "private", "-S", "part", "-x", "de")
+    assert verdict["state"] == "part_refused"
+    assert _entry(verdict, "de")["scope_refusal"] == "excluded"
+
+
+def test_scoped_human_pin_never_hops(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set(scoped, (85.0, 50.0), (20.0, 30.0))
+    monkeypatch.setenv("CODEX_HOME", str(scoped.seats["private"]))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "part", "-p", "human")
+    assert (code, verdict["state"], verdict["pin"]) == (1, "part_refused", "human")
+    assert [seat["seat"] for seat in verdict["seats"]] == ["private"]
+    assert "never failed over" in verdict["reason"]
+    _set(scoped, (50.0, 50.0), (20.0, 30.0))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "part", "-p", "human")
+    assert (code, verdict["state"], verdict["seat"]) == (0, "continue", "private")
+
+
+def test_scoped_class_with_fewer_than_five_observations_is_unmeasured(
+    scoped: SeatFixture, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The blind class of the fixture is uncalibrated: refused before any seat is read."""
+    _set(scoped, (10.0, 10.0), (10.0, 10.0))
+
+    def _boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("a seat was read for an unmeasured scope")
+
+    monkeypatch.setattr(cic, "_candidate_row", _boom)
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "blind")
+    assert (code, verdict["state"], verdict["refusal"]) == (1, "part_refused", "unmeasured_scope")
+    assert "fewer than 5 valid observations" in verdict["reason"]
+    assert verdict["seats"] == []
+
+
+def test_scoped_text_output(scoped: SeatFixture, capsys: pytest.CaptureFixture[str]) -> None:
+    _set(scoped, (85.0, 50.0), (80.0, 10.0))
+    code, text = _run_cli(capsys, "-c", "private", "-S", "part", json_out=False)
+    assert code == 1
+    assert "debate seat: PART_REFUSED [scope part, estimate 5h 10 / week 4] — quota_short:" in text
+    assert "| scope: quota_short (" in text
+
+
+# -- the estimator on real cost rows: valid observations, rollovers, exclusion -- #
+_T0 = 1_900_000_000
+
+
+def _snap(five: float, week: float, *, five_reset: int, week_reset: int, tag: str) -> dict:
+    return {
+        "300": {"used_percent": five, "resets_at": five_reset},
+        "10080": {"used_percent": week, "resets_at": week_reset},
+        "_meta": {"tag": tag},
+    }
+
+
+def _scoped_cost_row(  # pylint: disable=too-many-arguments
+    ts: int,
+    cost5: float,
+    cost7: float,
+    *,
+    model: str = "m",
+    rollover: bool = False,
+    debate_id: str = "",
+    debate_round: int | None = None,
+    tags: dict[str, Any] | None = None,
+) -> None:
+    five_reset, week_reset = ts + 4 * _HOUR, ts + 3 * _DAY
+    before = _snap(10.0, 20.0, five_reset=five_reset, week_reset=week_reset, tag="b")
+    after = _snap(
+        10.0 + cost5,
+        20.0 + cost7,
+        five_reset=five_reset + (5 * _HOUR if rollover else 0),
+        week_reset=week_reset,
+        tag="a",
+    )
+    assert cic.record_codex_run(
+        purpose="debate",
+        model=model,
+        effort="high",
+        before=before,
+        after=after,
+        ts=ts,
+        debate_id=debate_id,
+        debate_round=debate_round,
+        debate_tags=tags,
+    )
+
+
+def _part(seq: int) -> dict[str, Any]:
+    return {"debate_kind": "incremental", "debate_scope": "part", "debate_call": seq}
+
+
+def test_estimator_needs_five_valid_observations_and_skips_a_rollover(
+    three_seats: SeatFixture,
+) -> None:
+    """Four valid part rows plus one across a 5h reset: 4 valid 5h observations (not
+    calibrated), 5 weekly; a fifth valid row calibrates it: 1.10 x P95."""
+    for i, cost in enumerate((2.0, 3.0, 4.0, 5.0)):
+        _scoped_cost_row(
+            _T0 + i * 60, cost, 1.0, debate_id="inc", debate_round=1, tags=_part(i + 1)
+        )
+    _scoped_cost_row(_T0 + 300, 9.0, 1.0, rollover=True, debate_id="inc", tags=_part(5))
+    est = cic.debate_estimates("m", _T0 + _DAY)
+    assert est.scope_n["part"] == {"five_hour": 4, "seven_day": 5}
+    assert not est.calibrated("part")
+    _scoped_cost_row(_T0 + 400, 6.0, 0.2, debate_id="inc", tags=_part(6))
+    est = cic.debate_estimates("m", _T0 + _DAY)
+    assert est.scope_n["part"] == {"five_hour": 5, "seven_day": 6}
+    assert est.scopes["part"] == {"five_hour": 6.6, "seven_day": 1.1}
+    # the 1-point minimum per window: a tiny measured cost still estimates 1
+    for i in range(5):
+        _scoped_cost_row(
+            _T0 + 500 + i, 0.1, 0.1, debate_id="inc", tags={**_part(7 + i), "debate_scope": "blind"}
+        )
+    assert cic.debate_estimates("m", _T0 + _DAY).scopes["blind"] == {
+        "five_hour": 1.0,
+        "seven_day": 1.0,
+    }
+
+
+def test_scoped_and_calibration_rows_never_feed_whole_estimates(
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Whole-round deltas (pause point, headroom), the debate history (rounds and closed
+    debates) and ``-k``'s round/debate lines see only unscoped rows; ``-k`` reports the
+    classes with their VALID counts."""
+    for i in range(10):
+        _scoped_cost_row(_T0 + i, 2.0, 1.0)  # whole rounds
+    for i in range(10):
+        _scoped_cost_row(
+            _T0 + 100 + i, 50.0, 30.0, debate_id="inc-1", debate_round=1, tags=_part(i + 1)
+        )
+    for i in range(5):
+        _scoped_cost_row(
+            _T0 + 200 + i,
+            40.0,
+            20.0,
+            debate_id="cal-1",
+            debate_round=1,
+            tags={"debate_kind": "calibration", "debate_scope": "integration"},
+        )
+    _scoped_cost_row(_T0 + 300, 7.0, 3.0, rollover=True, debate_id="inc-1", tags=_part(11))
+    from command_center import codex_ledger  # pylint: disable=import-outside-toplevel
+
+    marker = {
+        "ts": "2030-03-17T17:00:00+00:00",
+        "provider": "codex",
+        "seat": "private",
+        "id": "codex:private",
+        "attempt_id": "m1",
+        "purpose": "marker",
+        "outcome": "debate_closed",
+        "ok": True,
+        "ms": 0,
+        "debate_id": "inc-1",
+        "round_numbers": [1],
+        "start_seat": "private",
+        "final_seat": "private",
+    }
+    codex_ledger._append_locked([marker])  # noqa: SLF001
+    assert cic._debate_cost_deltas(300) == [2.0] * 10  # noqa: SLF001
+    point = cic._debate_pause_point(90.0)  # noqa: SLF001
+    assert (point["pause_samples"], point["pause_p95"]) == (10, 97.8)
+    history = cic.load_debate_history(_T0 + _DAY)
+    assert history.round_costs() == [1.0] * 10
+    assert history.debate_costs() == []
+    stats = cic.debate_cost_stats(_T0 + _DAY)["m"]
+    assert stats["round"]["five_hour"]["n"] == 10
+    assert stats["debate"]["five_hour"]["n"] == 0
+    assert stats["scopes"]["part"]["five_hour"] == {"n": 10, "median": 50.0, "p95": 50.0}
+    assert stats["scopes"]["part"]["seven_day"]["n"] == 11  # the rollover was a 5h reset
+    assert stats["scopes"]["integration"]["seven_day"]["n"] == 5
+    assert "blind" not in stats["scopes"]
+    cic._print_cost_stats({"m": stats})  # noqa: SLF001
+    text = capsys.readouterr().out
+    assert "  m scope part: 5h 50 / 50 (n=10); weekly 30 / 30 (n=11)" in text
+    assert "  m scope integration: 5h 40 / 40 (n=5); weekly 20 / 20 (n=5)" in text
+    est = cic.debate_estimates("m", _T0 + _DAY)
+    assert est.whole_n == {"five_hour": 0, "seven_day": 0}

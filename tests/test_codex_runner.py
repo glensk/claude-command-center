@@ -665,6 +665,7 @@ def test_run_cli_envelope_schema(
         "attempt_ids",  # additive (tp#392): the ledger lines this call wrote
         "run_dir",  # additive: the last physical attempt's run-log directory
         "reply_sha256",  # additive (tp#2500): the serving attempt's stored-reply digest
+        "provenance",  # additive (tp#2992 B3): the ready-to-copy provenance object
         "reply",
         "error",
         "session_id",
@@ -1859,3 +1860,71 @@ def test_all_seats_funding_blocked_starts_nothing(
     verdict = cic.debate_seat_verdict(refresh=False, model=_MODEL)
     assert verdict["state"] == "blocked"
     assert all("plan free" in seat["reason"] for seat in verdict["seats"])
+
+
+# ── run -j provenance carries the debate id and plan rev (tp#2992 B3) ────────────────
+def test_run_provenance_object_carries_debate_id_and_plan_rev(
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The ready-to-copy ``provenance`` object (codex-review.py's REPLY.done) names the
+    serving attempt, its digest, the debate id and the debated plan rev; the ledger row
+    carries the same, so ``provenance -a`` reports them."""
+    three_seats.scenarios(private="refuse_quota", de={"scenario": "ok", "reply": "de answered"})
+    args = cic.build_parser().parse_args(
+        [
+            "run",
+            "-j",
+            "-C",
+            str(three_seats.workdir),
+            "-m",
+            _MODEL,
+            "-e",
+            "low",
+            "-t",
+            "60",
+            "-i",
+            "0",
+            "-p",
+            "debate",
+            "-D",
+            "dbg-9",
+            "-R",
+            "2",
+            "--debate-scope",
+            "integration",
+            "--debate-call",
+            "5",
+            "--debate-rev",
+            "4",
+            "reply OK",
+        ]
+    )
+    assert cic.cmd_run(args) == cic.EX_OK
+    envelope = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    prov = envelope["provenance"]
+    assert prov == {
+        "kind": "codex_run",
+        "attempt_id": envelope["attempt_ids"][-1],
+        "reply_sha256": envelope["reply_sha256"],
+        "debate_id": "dbg-9",
+        "plan_rev": 4,
+    }
+    assert envelope["reply_sha256"]
+    code, info = codex_ledger.verify_provenance(prov["attempt_id"])
+    assert code == codex_ledger.PROVENANCE_VERIFIED
+    assert (info["debate_id"], info["plan_rev"]) == ("dbg-9", 4)
+
+
+def test_run_provenance_is_null_for_a_failed_run_and_plain_without_a_debate(
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    three_seats.scenarios(private={"scenario": "ok", "reply": "fine"})
+    assert cic.cmd_run(_run_ns(three_seats)) == cic.EX_OK
+    prov = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["provenance"]
+    assert prov is not None and (prov["debate_id"], prov["plan_rev"]) == (None, None)
+    code, info = codex_ledger.verify_provenance(prov["attempt_id"])
+    assert code == codex_ledger.PROVENANCE_VERIFIED
+    assert (info["debate_id"], info["plan_rev"]) == (None, None)
+    three_seats.scenarios(private="refuse_quota", de="refuse_quota", default="refuse_quota")
+    cic.cmd_run(_run_ns(three_seats))
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["provenance"] is None

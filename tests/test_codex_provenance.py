@@ -90,6 +90,8 @@ def test_a_run_row_carries_the_digest_and_the_subcommand_verifies_it(
         "reply_path": str(reply_path),
         "verified": True,
         "why": "",
+        "debate_id": None,  # tp#2992 B3: the row's debate id and plan rev
+        "plan_rev": None,
     }
 
 

@@ -652,3 +652,165 @@ def test_a_run_without_debate_id_writes_no_debate_keys(
         for line in cic.codex_cost_history_path().read_text(encoding="utf-8").splitlines()
     ]
     assert "debate_id" not in cost and cost["attempt_id"] == row["attempt_id"]
+
+
+# ── scoped / calibration debate calls (tp#2992 B3) ───────────────────────────────────
+def _scoped_args(seats: SeatFixture, *extra: str) -> argparse.Namespace:
+    """``run`` parsed by the REAL parser, a debate call with the scoped flags *extra*."""
+    return cic.build_parser().parse_args(
+        [
+            "run",
+            "-j",
+            "-C",
+            str(seats.workdir),
+            "-m",
+            _MODEL,
+            "-e",
+            "low",
+            "-t",
+            "60",
+            "-i",
+            "0",
+            "-p",
+            "debate",
+            "-D",
+            "dbg-7",
+            "-R",
+            "1",
+            *extra,
+            "reply OK",
+        ]
+    )
+
+
+def _cost_rows() -> list[dict]:
+    return [
+        json.loads(line)
+        for line in cic.codex_cost_history_path().read_text(encoding="utf-8").splitlines()
+    ]
+
+
+_TAG_KEYS = ("debate_kind", "debate_scope", "debate_part", "debate_call", "debate_rev")
+
+
+def test_scoped_call_tags_every_attempt_and_a_hop_keeps_the_call_sequence(
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    three_seats.scenarios(private="refuse_quota", de={"scenario": "ok", "reply": "de answered"})
+    args = _scoped_args(
+        three_seats,
+        "--debate-scope",
+        "part",
+        "--debate-part",
+        "2/3",
+        "--debate-call",
+        "4",
+        "--debate-rev",
+        "7",
+    )
+    assert cic.cmd_run(args) == cic.EX_OK
+    capsys.readouterr()
+    want = ("incremental", "part", "2/3", 4, 7)
+    ledger = _ledger_rows(three_seats)
+    assert [r["seat"] for r in ledger] == ["private", "de"]
+    assert [tuple(r[k] for k in _TAG_KEYS) for r in ledger] == [want, want]
+    costs = _cost_rows()
+    assert [tuple(c[k] for k in _TAG_KEYS) for c in costs] == [want, want]
+    assert [c["attempt_id"] for c in costs] == [r["attempt_id"] for r in ledger]
+
+
+def test_calibration_call_is_tagged_calibration(
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    three_seats.scenarios(private={"scenario": "ok", "reply": "fine"})
+    args = _scoped_args(three_seats, "--debate-scope", "integration", "--calibrate")
+    assert cic.cmd_run(args) == cic.EX_OK
+    capsys.readouterr()
+    (row,) = _ledger_rows(three_seats)
+    (cost,) = _cost_rows()
+    for got in (row, cost):
+        assert (got["debate_kind"], got["debate_scope"]) == ("calibration", "integration")
+        assert "debate_part" not in got and "debate_call" not in got
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--debate-part", "1/2"], "--debate-part needs --debate-scope part"),
+        (["--debate-scope", "part"], "needs --debate-part K/N"),
+        (["--debate-scope", "part", "--debate-part", "3/2"], "1 <= K <= N"),
+        (["--debate-scope", "part", "--debate-part", "x"], "needs --debate-part K/N"),
+        (["--calibrate"], "--calibrate needs --debate-scope"),
+        (["--debate-scope", "blind", "--debate-call", "0"], "--debate-call must be >= 1"),
+        (["--debate-scope", "blind", "--debate-rev", "-1"], "--debate-rev must be >= 0"),
+    ],
+)
+def test_scoped_flag_errors_are_usage_errors(
+    three_seats: SeatFixture,
+    capsys: pytest.CaptureFixture[str],
+    extra: list[str],
+    message: str,
+) -> None:
+    assert cic.cmd_run(_scoped_args(three_seats, *extra)) == cic.EX_USAGE
+    assert message in capsys.readouterr().err
+    assert not codex_ledger.ledger_path().exists()
+
+
+def test_scoped_flags_need_a_debate_id(
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = cic.build_parser().parse_args(
+        ["run", "-C", str(three_seats.workdir), "--debate-scope", "blind", "x"]
+    )
+    assert cic.cmd_run(args) == cic.EX_USAGE
+    assert "need -D/--debate-id" in capsys.readouterr().err
+
+
+def test_a_whole_debate_call_carries_no_scoped_tags(
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    three_seats.scenarios(private={"scenario": "ok", "reply": "fine"})
+    assert cic.cmd_run(_scoped_args(three_seats)) == cic.EX_OK
+    capsys.readouterr()
+    (row,) = _ledger_rows(three_seats)
+    (cost,) = _cost_rows()
+    for got in (row, cost):
+        assert not set(_TAG_KEYS) & set(got)
+        assert not cic._is_scoped_cost_row(got)  # noqa: SLF001
+
+
+def test_clean_debate_tags_drops_empty_and_wrong_types() -> None:
+    assert codex_ledger.clean_debate_tags(None) == {}
+    assert codex_ledger.clean_debate_tags(
+        {
+            "debate_kind": "incremental",
+            "debate_scope": "",
+            "debate_part": None,
+            "debate_call": True,
+            "debate_rev": "3",
+            "other": 1,
+        }
+    ) == {"debate_kind": "incremental"}
+
+
+def test_validate_row_accepts_the_scoped_keys_and_a_marker_refuses_them() -> None:
+    row = codex_ledger.validate_row(
+        {
+            "schema_version": 1,
+            "provider": "codex",
+            "seat": "private",
+            "purpose": "debate",
+            "outcome": "ok",
+            "ok": True,
+            "ms": 1,
+            "debate_id": "d",
+            "debate_kind": "incremental",
+            "debate_scope": "part",
+            "debate_part": "1/2",
+            "debate_call": 3,
+            "debate_rev": 4,
+        }
+    )
+    assert (row["debate_call"], row["debate_rev"]) == (3, 4)
+    with pytest.raises(ValueError):
+        codex_ledger.validate_row({**_marker(), "debate_scope": "part"})

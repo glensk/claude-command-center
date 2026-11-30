@@ -3232,6 +3232,7 @@ def record_codex_run(
     attempt_id: str = "",
     debate_id: str = "",
     debate_round: int | None = None,
+    debate_tags: dict[str, Any] | None = None,
 ) -> bool:
     """Record one Codex run and prune history older than 90 days.
 
@@ -3245,7 +3246,10 @@ def record_codex_run(
 
     *attempt_id* is the ledger line's own (:class:`RunAttempt`); *debate_id* and
     *debate_round* (``run -D``/``-R``) say which debate round the row measured, so the
-    debate reserve can sum a whole debate (tp#2672 B3).
+    debate reserve can sum a whole debate (tp#2672 B3). *debate_tags* (tp#2992 B3, only
+    with a *debate_id*) add ``debate_kind``/``debate_scope``/``debate_part``/
+    ``debate_call``/``debate_rev`` of a scoped or calibration call — the keys its ledger
+    row carries.
     """
     now = int(time.time()) if ts is None else ts
     target = path or codex_cost_history_path()
@@ -3266,6 +3270,7 @@ def record_codex_run(
         row["debate_id"] = debate_id
         if debate_round is not None:
             row["debate_round"] = int(debate_round)
+        row.update(codex_ledger.clean_debate_tags(debate_tags))
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("w", encoding="utf-8") as lock:
@@ -3390,7 +3395,8 @@ def _debate_cost_deltas(
     """Valid debate-run usage deltas for one duration from the retained history.
 
     One per measured cost row (:func:`_row_window_delta`), i.e. per ATTEMPT; *seat*
-    keeps only the rows that seat billed. An unreadable history is no samples.
+    keeps only the rows that seat billed. Scoped and calibration rows (tp#2992 B3) are
+    no whole round and are left out. An unreadable history is no samples.
     """
     now_ts = int(time.time()) if now is None else now
     try:
@@ -3400,7 +3406,7 @@ def _debate_cost_deltas(
     key = str(window_minutes)
     deltas: list[float] = []
     for row, row_ts in rows:
-        if seat is not None and row.get("seat") != seat:
+        if (seat is not None and row.get("seat") != seat) or _is_scoped_cost_row(row):
             continue
         delta = _row_window_delta(row, row_ts, key)
         if delta is not None:
@@ -3558,7 +3564,12 @@ def load_debate_history(now: int | None = None) -> DebateHistory:
     """
     now_ts = int(time.time()) if now is None else now
     key = str(_SEVEN_DAY_MINUTES)
-    measured = [(row, _row_window_delta(row, ts, key)) for row, ts in _debate_history_rows(now_ts)]
+    # tp#2992 B3: scoped and calibration rows are neither whole rounds nor whole debates.
+    measured = [
+        (row, _row_window_delta(row, ts, key))
+        for row, ts in _debate_history_rows(now_ts)
+        if not _is_scoped_cost_row(row)
+    ]
     history = DebateHistory()
     for row, delta in measured:
         if delta is not None:
@@ -3596,7 +3607,11 @@ def debate_cost_stats(now: int | None = None) -> dict[str, Any]:
     to be validated): for each model, ``round`` = one measured debate attempt's delta and
     ``debate`` = one whole debate (closed ``debate_id`` debates plus legacy ledger groups,
     the :func:`load_debate_history` rules), each as ``{n, median, p95}`` per window
-    (``five_hour`` / ``seven_day``). Best effort: an unreadable history is ``{}``.
+    (``five_hour`` / ``seven_day``). Scoped and calibration rows (tp#2992 B3) feed
+    neither; they are reported per scope class under ``scopes`` (``blind`` / ``part`` /
+    ``integration`` → per window ``{n, median, p95}``, ``n`` the VALID observations —
+    a reading across a reset is not counted), only for a model with such rows. Best
+    effort: an unreadable history is ``{}``.
     """
     now_ts = int(time.time()) if now is None else now
     try:
@@ -3611,9 +3626,10 @@ def debate_cost_stats(now: int | None = None) -> dict[str, Any]:
     markers.pop("", None)
     attempts = [r for r in ledger_rows if not codex_ledger.is_marker(r)]
     stats: dict[str, Any] = {}
+    whole_rows = [(row, ts) for row, ts in rows if not _is_scoped_cost_row(row)]
     for window, minutes in (("five_hour", _FIVE_HOUR_MINUTES), ("seven_day", _SEVEN_DAY_MINUTES)):
         key = str(minutes)
-        measured = [(row, _row_window_delta(row, ts, key)) for row, ts in rows]
+        measured = [(row, _row_window_delta(row, ts, key)) for row, ts in whole_rows]
         rounds: dict[str, list[float]] = {}
         for row, delta in measured:
             if delta is not None:
@@ -3629,7 +3645,30 @@ def debate_cost_stats(now: int | None = None) -> dict[str, Any]:
             entry = stats.setdefault(model or "?", {"round": {}, "debate": {}})
             entry["round"][window] = _cost_summary(rounds.get(model, []))
             entry["debate"][window] = _cost_summary(debates.get(model, []))
+        for model, classes in _scope_deltas(rows, key).items():
+            entry = stats.setdefault(model or "?", {"round": {}, "debate": {}})
+            for scope in DEBATE_SCOPE_CLASSES:
+                if scope in classes:
+                    per_scope = entry.setdefault("scopes", {}).setdefault(scope, {})
+                    per_scope[window] = _cost_summary(classes[scope])
     return stats
+
+
+def _scope_deltas(
+    rows: list[tuple[dict[str, Any], float]], key: str
+) -> dict[str, dict[str, list[float]]]:
+    """model → scope class → the VALID measured deltas of window *key* (tp#2992 B3); a
+    class with rows but no valid delta maps to ``[]``."""
+    scoped: dict[str, dict[str, list[float]]] = {}
+    for row, ts in rows:
+        scope = str(row.get("debate_scope") or "")
+        if scope not in DEBATE_SCOPE_CLASSES:
+            continue
+        values = scoped.setdefault(str(row.get("model") or ""), {}).setdefault(scope, [])
+        delta = _row_window_delta(row, ts, key)
+        if delta is not None:
+            values.append(delta)
+    return scoped
 
 
 def _safe_debate_history() -> DebateHistory:
@@ -4542,7 +4581,15 @@ _DEBATE_EXIT = {
     "incremental": 2,
 }
 # ``debate-seat -c`` (tp#620): 0 keep going (same or new seat), 1 paused, 3 unknown.
-_DEBATE_CONTINUE_EXIT = {"continue": 0, "failover": 0, "paused": 1, "disabled": 1, "unknown": 3}
+_DEBATE_CONTINUE_EXIT = {
+    "continue": 0,
+    "failover": 0,
+    "paused": 1,
+    "disabled": 1,
+    "unknown": 3,
+    # tp#2992 B3 (``-c -S``): no seat admits the scoped call; ``refusal`` says why.
+    "part_refused": 1,
+}
 DEBATE_PINS = ("tool", "human")
 # Seat states a debate may be TRIED on; ``codex-review.py`` relies on this verdict
 # (tp#2515): measured below its cap, or unmeasured (tp#2494).
@@ -5643,6 +5690,303 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
     return _out("paused", reason, seats=seats, **cur_fields)
 
 
+# ── scoped admission (tp#2992 B3) ─────────────────────────────────────────────────
+# ``debate-seat -c SEAT -S CLASS`` admits ONE scoped call of an incremental debate. Typed
+# refusal codes (``refusal`` on a ``part_refused`` verdict and its log row):
+SCOPE_REFUSALS = (
+    "unmeasured_scope",  # fewer than 5 valid observations of the class for the model
+    "stale_reading",  # no FRESH reading in one or both windows
+    "quota_short",  # the estimate does not fit the pause point or the weekly floor
+    "seat_blocked",  # blocked, or not eligible in routing
+    "excluded",  # the caller excluded the seat (-x)
+)
+_SCOPE_REFUSAL_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+
+def _debate_item(args: argparse.Namespace) -> str:
+    """The debated tp item: ``-i/--item``, else ``$TP_DEBATE_ITEM`` (tp#2992 B3)."""
+    return str(getattr(args, "item", "") or os.environ.get("TP_DEBATE_ITEM", "") or "").strip()
+
+
+@dataclass(frozen=True)
+class _ScopeFit:
+    """One seat against one scoped call: ``refusal`` ``""`` = admitted."""
+
+    refusal: str
+    reason: str
+    window: str = ""
+    resets_at: int | None = None
+
+
+def _scope_fit(  # pylint: disable=too-many-arguments
+    row: quota.ProviderQuota,
+    estimate: dict[str, float | None],
+    *,
+    now: int,
+    stale_after: int,
+    pause_pct: float,
+    weekly_floor: float,
+) -> _ScopeFit:
+    """May *row*'s seat pay ONE scoped call costing *estimate* (tp#2992 B3)?
+
+    Needs FRESH readings in BOTH windows (measured within *stale_after*, before their
+    reset), ``used_5h + estimate_5h < pause_pct`` and ``weekly_remaining - estimate_7d
+    >= weekly_floor``; a blocked seat is ``seat_blocked``.
+    """
+    from . import quota  # pylint: disable=import-outside-toplevel  # cycle: quota needs the pin
+
+    if row.state == quota.BLOCKED:
+        return _ScopeFit("seat_blocked", row.reason or "seat is blocked", "", row.resets_at)
+    five = _debate_fresh_five(row, now, stale_after)
+    week = _debate_fresh_week(row, now, stale_after)
+    if five is None or week is None:
+        missing = " and ".join(
+            name for name, win in (("five-hour", five), ("weekly", week)) if win is None
+        )
+        return _ScopeFit("stale_reading", f"no fresh {missing} reading")
+    cost5 = float(estimate.get("five_hour") or 0.0)
+    cost7 = float(estimate.get("seven_day") or 0.0)
+    week_left = 100.0 - week.used_pct
+    five_short = five.used_pct + cost5 >= pause_pct
+    week_short = week_left - cost7 < weekly_floor
+    text = (
+        f"5h {five.used_pct:g} % + {cost5:g} {'≥' if five_short else '<'} pause point "
+        f"{pause_pct:g} %; weekly {week_left:g} % left − {cost7:g} "
+        f"{'<' if week_short else '≥'} {weekly_floor:g} % floor"
+    )
+    if not five_short and not week_short:
+        return _ScopeFit("", f"{text} → admitted")
+    window = "both" if five_short and week_short else ("five_hour" if five_short else "seven_day")
+    clears = ([int(five.resets_at)] if five_short else []) + (
+        [int(week.resets_at)] if week_short else []
+    )
+    limit = {"both": "5h and weekly", "five_hour": "5h", "seven_day": "weekly"}[window]
+    return _ScopeFit("quota_short", f"{text} → short by {limit}", window, max(clears))
+
+
+def _scope_mark(entry: dict[str, Any], fit: _ScopeFit) -> None:
+    """Put *fit* on a ``seats[]`` entry (``scope_refusal`` / ``scope_reason``)."""
+    entry["scope_refusal"] = fit.refusal
+    entry["scope_reason"] = fit.reason
+
+
+def debate_scope_verdict(  # pylint: disable=too-many-locals,too-many-return-statements,too-many-branches,too-many-statements,too-many-arguments
+    current: str,
+    scope: str,
+    *,
+    pin: str = "tool",
+    exclude: tuple[str, ...] | list[str] = (),
+    tier: str = "default",
+    repo: str = "",
+    now: int | None = None,
+    refresh: bool = True,
+    model: str = "",
+    estimates: DebateEstimates | None = None,
+) -> dict[str, Any]:
+    """May the running incremental debate make ONE *scope* call — tp#2992 B3.
+
+    Starts no Codex. The ``debate-seat -c`` JSON plus ``scope``, ``refusal`` (a
+    :data:`SCOPE_REFUSALS` code, ``""`` when admitted), ``estimate`` / ``estimate_n``
+    (per window) and, per ``seats[]`` entry, ``scope_refusal`` / ``scope_reason``.
+
+    * **estimate**: 1.10 x nearest-rank P95 of the VALID measured observations of
+      *scope* for *model* (:func:`debate_estimates`, at least 1 point per window); fewer
+      than 5 in either window → ``part_refused`` / ``unmeasured_scope`` (no seat read).
+    * **current** (:func:`_scope_fit`): fresh readings in both windows,
+      ``used_5h + estimate < pause point`` and ``weekly_remaining - estimate >= weekly
+      floor`` → ``continue``.
+    * **failover** (``pin="tool"`` only; a human pin never hops): the first OTHER seat of
+      the tool routing order (never a registered seat the ranking dropped) that passes
+      the START limits (tier cap, 5h reserve, weekly floor, measured) AND admits the call.
+    * otherwise ``part_refused`` with the current seat's refusal code and the earliest
+      ``retry_at`` a quota-short seat clears.
+    """
+    from . import config  # pylint: disable=import-outside-toplevel
+
+    excluded = list(dict.fromkeys(str(label) for label in exclude))
+    base: dict[str, Any] = {
+        "continue_from": current,
+        "pin": pin,
+        "excluded": excluded,
+        "pause_percent": None,
+        "pause_rule": "",
+        "pause_config": None,
+        "pause_p95": None,
+        "pause_samples": 0,
+        "retry_at": None,
+        "retry_seat": "",
+        "scope": scope,
+        "refusal": "",
+        "estimate": {name: None for name, _ in _DEBATE_WINDOWS},
+        "estimate_n": {name: 0 for name, _ in _DEBATE_WINDOWS},
+    }
+
+    def _out(state: str, reason: str, **extra: Any) -> dict[str, Any]:
+        result = _debate_result(state, tier, reason, **base)
+        result.update(extra)
+        return result
+
+    def _refused(code: str, reason: str, **extra: Any) -> dict[str, Any]:
+        base["refusal"] = code
+        return _out("part_refused", f"{code}: {reason}", **extra)
+
+    if scope not in DEBATE_SCOPE_CLASSES:
+        return _out("unknown", f"scope {scope!r} is not {'|'.join(DEBATE_SCOPE_CLASSES)}")
+    if pin not in DEBATE_PINS:
+        return _out("unknown", f"pin {pin!r} is not tool|human")
+    if tier not in DEBATE_TIERS:
+        return _out("unknown", f"tier {tier!r} is not strict|default")
+    if os.environ.get("CCC_NO_CODEX"):
+        return _out("disabled", "Codex disabled (CCC_NO_CODEX)")
+    try:
+        policy = config.codex_debate_policy()
+    except config.DebatePolicyError as exc:
+        return _out("unknown", f"debate policy: {exc}")
+    if tier != "strict" and policy.is_big_repo(repo):
+        tier = "strict"
+    now_ts = int(time.time()) if now is None else int(now)
+    registered = canonical_codex_homes()
+    if current not in registered:
+        return _out("unknown", f"--continue {current!r} is not a registered seat")
+    est = debate_estimates(model, now_ts) if estimates is None else estimates
+    cell = dict(est.scopes.get(scope) or {})
+    base["estimate"] = {name: cell.get(name) for name, _ in _DEBATE_WINDOWS}
+    base["estimate_n"] = dict(est.scope_n.get(scope) or base["estimate_n"])
+    if not est.calibrated(scope):
+        counts = ", ".join(
+            f"{'5h' if name == 'five_hour' else 'weekly'} n={base['estimate_n'].get(name, 0)}"
+            for name, _ in _DEBATE_WINDOWS
+        )
+        return _refused(
+            "unmeasured_scope",
+            f"scope {scope} of {model or '?'} has fewer than {_SCOPE_MIN_OBSERVATIONS} "
+            f"valid observations ({counts})",
+        )
+    base.update(_debate_pause_point(policy.pause_pct))
+    pause = float(base["pause_percent"])
+    stale_after = _debate_stale_after()
+    floor = policy.weekly_floor_pct
+    estimate = base["estimate"]
+
+    if pin == "human":
+        env = os.environ.get("CODEX_HOME")
+        if not env:
+            return _out("unknown", "-p human needs the inherited $CODEX_HOME")
+        pinned = codex_homes_in_order(now_ts, probe=False, model=model, canary=True)
+        if not pinned or pinned[0].label != current:
+            got = pinned[0].label if pinned else "nothing"
+            return _out("unknown", f"$CODEX_HOME pins {got or env}, not the current seat {current}")
+
+        def _select() -> list[SeatCandidate]:
+            return codex_homes_in_order(now_ts, probe=False, model=model, canary=True)[:1]
+
+    else:
+
+        def _select() -> list[SeatCandidate]:
+            return _debate_preferred(_without_codex_home(model), policy.seats)
+
+    def _ghost(label: str) -> SeatCandidate:
+        return SeatCandidate(
+            label=label, home=registered[label], email="", pid=_seat_pid(label), model=model
+        )
+
+    candidates = _select()
+    if refresh and _usage_feedback_on():
+        targets = [cand for cand in candidates if cand.label not in excluded]
+        if current not in {cand.label for cand in targets}:
+            routed_current = [cand for cand in candidates if cand.label == current]
+            targets.insert(0, routed_current[0] if routed_current else _ghost(current))
+        _debate_refresh(targets, stale_after, _DEBATE_REFRESH_BUDGET_SEC)
+        candidates = _select()
+    routed = {cand.label: cand for cand in candidates}
+
+    def _fit(row: quota.ProviderQuota) -> _ScopeFit:
+        return _scope_fit(
+            row,
+            estimate,
+            now=now_ts,
+            stale_after=stale_after,
+            pause_pct=pause,
+            weekly_floor=floor,
+        )
+
+    cur_cand = routed.get(current) or _ghost(current)
+    cur_row = _candidate_row(cur_cand, now_ts)
+    cur = _debate_seat_entry(
+        cur_cand,
+        cur_row,
+        pause,
+        now_ts,
+        stale_after,
+        five_reserve=None,
+        weekly_floor=floor,
+        cap_name="pause point",
+    )
+    cur["role"] = "excluded" if current in excluded else "current"
+    cur_fit = _fit(cur_row)
+    if current in excluded:
+        cur_fit = _ScopeFit("excluded", f"{current} excluded by the caller")
+    elif current not in routed and cur_fit.refusal != "seat_blocked":
+        _debate_mark_blocked(cur, "not eligible in routing")
+        cur_fit = _ScopeFit("seat_blocked", "not eligible in routing")
+    _scope_mark(cur, cur_fit)
+    if not cur_fit.refusal:
+        return _out(
+            "continue", f"seat {current} {cur_fit.reason}", seats=[cur], **_debate_project(cur)
+        )
+
+    others: list[dict[str, Any]] = []
+    fits: dict[str, _ScopeFit] = {current: cur_fit}
+    if pin == "tool":
+        for cand in candidates:
+            if cand.label == current:
+                continue
+            row = _candidate_row(cand, now_ts)
+            entry = _debate_seat_entry(
+                cand,
+                row,
+                policy.cap_for(cand.label, tier),
+                now_ts,
+                stale_after,
+                five_reserve=policy.five_hour_reserve_pct,
+                weekly_floor=floor,
+            )
+            entry["role"] = "excluded" if cand.label in excluded else "candidate"
+            fit = _fit(row)
+            if cand.label in excluded:
+                fit = _ScopeFit("excluded", f"{cand.label} excluded by the caller")
+            elif entry["state"] != "allowed" and not fit.refusal:
+                # A failover seat must also pass the START limits (measured, under the
+                # tier cap, the 5h reserve and the weekly floor).
+                fit = _ScopeFit("seat_blocked", f"over its start limits: {entry['reason']}")
+            _scope_mark(entry, fit)
+            fits[cand.label] = fit
+            others.append(entry)
+    seats = [cur, *others]
+    why_not = f"{current} {cur_fit.reason}"
+    target = next((e for e in others if not e["scope_refusal"]), None)
+    if target is not None:
+        return _out(
+            "failover",
+            f"{why_not}; failover to {target['seat']} {target['scope_reason']}",
+            seats=seats,
+            **_debate_project(target),
+        )
+    best_at: int | None = None
+    best_seat = ""
+    for label, fit in fits.items():
+        if fit.refusal in ("quota_short", "seat_blocked") and fit.resets_at:
+            if best_at is None or fit.resets_at < best_at:
+                best_at, best_seat = int(fit.resets_at), label
+    if best_at is not None:
+        base["retry_at"], base["retry_seat"] = best_at, best_seat
+    summary = ", ".join(f"{e['seat']} {e['scope_refusal']} ({e['scope_reason']})" for e in others)
+    reason = why_not + (f"; no failover seat: {summary}" if summary else "")
+    if pin == "human":
+        reason += "; $CODEX_HOME is a human pin, never failed over"
+    return _refused(cur_fit.refusal, reason, seats=seats, **_debate_project(cur))
+
+
 def _judged_model(args: argparse.Namespace, for_command: str | None) -> str:
     """The model a read-only verdict judges the seats for (``-m``, tp#2672 B2).
 
@@ -5701,10 +6045,13 @@ def record_debate_verdict(  # pylint: disable=too-many-arguments
     now: int | None = None,
     item: str = "",
     debate_id: str = "",
+    scope: str = "",
+    refusal: str = "",
 ) -> bool:
     """Append one ``{ts, kind, tier, repo, state, seat, reason}`` row to the verdict log.
 
-    *item* / *debate_id* (tp#2992 B2) are added to the row only when non-empty.
+    *item* / *debate_id* (tp#2992 B2) and *scope* / *refusal* (tp#2992 B3: a scoped
+    verdict's class and a ``part_refused`` code) are added only when non-empty.
 
     The file is 0600, written under an exclusive ``flock`` on a sibling ``.lock`` and
     replaced atomically, keeping only the newest :data:`DEBATE_VERDICT_LOG_MAX_ROWS` rows
@@ -5724,6 +6071,10 @@ def record_debate_verdict(  # pylint: disable=too-many-arguments
         row["item"] = str(item)
     if debate_id:
         row["debate_id"] = str(debate_id)
+    if scope:
+        row["scope"] = str(scope)
+    if refusal:
+        row["refusal"] = str(refusal)
     try:
         target = debate_verdict_log_path()
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -5824,13 +6175,23 @@ def _debate_usage_error(  # pylint: disable=too-many-arguments,too-many-position
     reason: str | None = None,
     seat: str = "",
     forced: bool = False,
+    scope: str = "",
+    refusal: str | None = None,
+    item: str = "",
 ) -> str:
     """The ``debate-seat`` flag combination error, or ``""`` when the flags fit together.
 
     ``-s`` alone is the forced-seat START mode (tp#2689 B1); with ``-c`` it needs
     ``-F``, and ``-F`` (a forced debate's continuation, never logged) needs ``-c`` and
-    ``-p human``.
+    ``-p human``. ``-S`` (tp#2992 B3) needs ``-c``; ``--record-refusal`` needs an item
+    (``-i`` or ``$TP_DEBATE_ITEM``), a lower-case code and none of ``-c``/``-l``/``-a``.
     """
+    if scope and current is None and refusal is None:
+        return "-S/--scope needs -c/--continue (or --record-refusal)"
+    if refusal is not None:
+        return _refusal_usage_error(
+            refusal, item, current is not None or last or record is not None
+        )
     if current is None and (pin is not None or exclude):
         return "-p/--pin and -x/--exclude need -c/--continue"
     if last and current is not None:
@@ -5839,14 +6200,26 @@ def _debate_usage_error(  # pylint: disable=too-many-arguments,too-many-position
         return "-a/--record excludes -l/--last and -c/--continue"
     if record is not None and not record.strip():
         return "-a/--record needs a non-empty STATE"
-    if reason is not None and record is None:
-        return "-R/--reason needs -a/--record"
+    if reason is not None and record is None and refusal is None:
+        return "-R/--reason needs -a/--record or --record-refusal"
     if forced and (current is None or pin != "human"):
         return "-F/--forced needs -c/--continue and -p human"
     if seat and last:
         return "-s/--seat and -l/--last are mutually exclusive"
     if seat and current is not None and not forced:
         return "-s/--seat with -c/--continue needs -F/--forced"
+    return ""
+
+
+def _refusal_usage_error(refusal: str, item: str, other_mode: bool) -> str:
+    """The ``--record-refusal`` flag error (tp#2992 B3), ``""`` when it may run;
+    *other_mode*: ``-c``, ``-l`` or ``-a`` was given too."""
+    if other_mode:
+        return "--record-refusal excludes -c/--continue, -l/--last and -a/--record"
+    if not _SCOPE_REFUSAL_RE.match(refusal.strip()):
+        return "--record-refusal needs a lower-case REASON code ([a-z][a-z0-9_]*)"
+    if not item:
+        return "--record-refusal needs -i/--item (or $TP_DEBATE_ITEM)"
     return ""
 
 
@@ -5869,6 +6242,32 @@ def _cmd_debate_record(args: argparse.Namespace, state: str) -> int:
     return 0 if written else 1
 
 
+def _cmd_debate_record_refusal(args: argparse.Namespace, code: str) -> int:
+    """``debate-seat --record-refusal CODE -i ITEM``: log a TERMINAL scoped refusal.
+
+    tp#2992 B3: one ``kind=codex-review``, ``state=part_refused`` row with ``refusal``
+    *code*, ``item`` (``-i``, else ``$TP_DEBATE_ITEM``), ``debate_id`` (``-d``), ``scope``
+    (``-S``) and ``reason`` ``CODE[: -R text]``; asks for no quota. Exit 0 = written,
+    1 = write failed.
+    """
+    text = str(getattr(args, "reason", "") or "").strip()
+    written = record_debate_verdict(
+        kind="codex-review",
+        state="part_refused",
+        tier=str(getattr(args, "tier", "") or ""),
+        repo=str(getattr(args, "repo", "") or ""),
+        seat=str(getattr(args, "seat", "") or ""),
+        reason=f"{code}: {text}" if text else code,
+        item=_debate_item(args),
+        debate_id=str(getattr(args, "debate_id", "") or ""),
+        scope=str(getattr(args, "scope", "") or ""),
+        refusal=code,
+    )
+    if args.json:
+        print(json.dumps({"recorded": written}))
+    return 0 if written else 1
+
+
 def _record_verdict_row(kind: str, verdict: dict[str, Any], args: argparse.Namespace) -> None:
     """Log one ``debate-seat`` verdict (``start`` / ``continue``); never raises."""
     try:
@@ -5881,6 +6280,8 @@ def _record_verdict_row(kind: str, verdict: dict[str, Any], args: argparse.Names
             reason=str(verdict.get("reason") or ""),
             item=str(verdict.get("item") or ""),
             debate_id=str(verdict.get("debate_id") or ""),
+            scope=str(verdict.get("scope") or ""),
+            refusal=str(verdict.get("refusal") or ""),
         )
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         pass  # the writer already never raises; a bad verdict dict must not either
@@ -5955,6 +6356,9 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
         getattr(args, "reason", None),
         str(getattr(args, "seat", "") or ""),
         bool(getattr(args, "forced", False)),
+        str(getattr(args, "scope", "") or ""),
+        getattr(args, "record_refusal", None),
+        _debate_item(args),
     )
     if message:
         parser = getattr(args, "debate_parser", None)
@@ -5964,6 +6368,8 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
         return 2
     if record is not None:
         return _cmd_debate_record(args, record)
+    if getattr(args, "record_refusal", None) is not None:
+        return _cmd_debate_record_refusal(args, str(args.record_refusal).strip())
     if last:
         return _cmd_debate_last(args)
     if current is not None:
@@ -6052,6 +6458,15 @@ def _print_cost_stats(stats: object) -> None:
                     cells.append(f"{name} {cell['median']:g} / {cell['p95']:g} (n={cell['n']})")
             if cells:
                 print(f"  {model} {unit}: " + "; ".join(cells))
+        for scope, windows in (units.get("scopes") or {}).items():
+            cells = []
+            for window, name in (("five_hour", "5h"), ("seven_day", "weekly")):
+                cell = windows.get(window) or {}
+                if cell.get("n"):
+                    cells.append(f"{name} {cell['median']:g} / {cell['p95']:g} (n={cell['n']})")
+                else:
+                    cells.append(f"{name} - (n=0)")
+            print(f"  {model} scope {scope}: " + "; ".join(cells))
 
 
 def _debate_week_note(seat: dict[str, Any]) -> str:
@@ -6092,15 +6507,27 @@ def _cmd_debate_continue(
         verdict["forced_seat"] = current
         return _print_debate_continue(args, current, verdict, forced=True)
     model = _judged_model(args, "debate")
+    scope = str(getattr(args, "scope", "") or "")
     try:
-        verdict = debate_continue_verdict(
-            current,
-            pin=pin,
-            exclude=exclude,
-            tier=args.tier,
-            repo=args.repo or "",
-            model=model,
-        )
+        if scope:
+            verdict = debate_scope_verdict(
+                current,
+                scope,
+                pin=pin,
+                exclude=exclude,
+                tier=args.tier,
+                repo=args.repo or "",
+                model=model,
+            )
+        else:
+            verdict = debate_continue_verdict(
+                current,
+                pin=pin,
+                exclude=exclude,
+                tier=args.tier,
+                repo=args.repo or "",
+                model=model,
+            )
     except Exception as exc:  # pylint: disable=broad-exception-caught  # any crash = unknown
         verdict = _debate_result(
             "unknown",
@@ -6118,6 +6545,16 @@ def _cmd_debate_continue(
             retry_seat="",
         )
     verdict["model"] = model  # additive: the exact slug the seats were judged for
+    if scope:
+        # tp#2992 B3: a scoped verdict names its class, item and debate on the log row.
+        verdict["scope"] = scope
+        verdict.setdefault("refusal", "")
+        for key, value in (
+            ("item", _debate_item(args)),
+            ("debate_id", str(getattr(args, "debate_id", "") or "")),
+        ):
+            if value:
+                verdict[key] = value
     if forced:
         verdict["forced_seat"] = current
     else:
@@ -6135,7 +6572,16 @@ def _print_debate_continue(
     else:
         pause = verdict.get("pause_percent")
         point = f"pause point {pause:g} % ({verdict['pause_rule']})" if pause is not None else ""
-        if state == "continue":
+        scope = str(verdict.get("scope") or "")
+        if scope and state in ("continue", "failover", "part_refused"):
+            est = _debate_estimate_text(verdict.get("estimate") or {})
+            head = {
+                "continue": f"continue {verdict['seat']}",
+                "failover": f"FAILOVER {current} -> {verdict['seat']}",
+                "part_refused": "PART_REFUSED",
+            }[state]
+            print(f"debate seat: {head} [scope {scope}, estimate {est}] — {verdict['reason']}")
+        elif state == "continue":
             five = "5h unmeasured; " if verdict.get("used_percent") is None else ""
             print(f"debate seat: continue {verdict['seat']} ({five}{verdict['reason']}; {point})")
         elif state == "failover":
@@ -6153,7 +6599,12 @@ def _print_debate_continue(
         if forced:
             print(f"forced seat: {current}")
         for seat in verdict.get("seats") or []:
-            print(f"  {seat['seat']} [{seat['role']}]: {seat['state']} — {seat['reason']}")
+            line = f"  {seat['seat']} [{seat['role']}]: {seat['state']} — {seat['reason']}"
+            if seat.get("scope_reason"):
+                line += (
+                    f" | scope: {seat.get('scope_refusal') or 'admitted'} ({seat['scope_reason']})"
+                )
+            print(line)
     return _DEBATE_CONTINUE_EXIT.get(state, 3)
 
 
@@ -6766,6 +7217,7 @@ def _attempt_codex(  # pylint: disable=too-many-locals
     runlog: codex_runlog.RunLog | None = None,
     attempt_id: str = "",
     debate: tuple[str, int | None] = ("", None),
+    debate_tags: dict[str, Any] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str, list[str] | None]:
     """ONE supervised ``codex exec`` on *cand*: ``(proc, reply, worktree before)``.
 
@@ -6835,6 +7287,7 @@ def _attempt_codex(  # pylint: disable=too-many-locals
                 attempt_id=attempt_id,
                 debate_id=debate[0],
                 debate_round=debate[1],
+                debate_tags=debate_tags,
             )
         try:
             reply = Path(out_path).read_text(encoding="utf-8").strip()
@@ -7319,6 +7772,10 @@ def run_with_fallback(**kwargs: Any) -> RunResult:
     debate_id = str(kwargs.pop("debate_id", "") or "")
     raw_round = kwargs.pop("debate_round", None)
     debate_round = int(raw_round) if debate_id and raw_round is not None else None
+    # tp#2992 B3: a scoped / calibration call's tags ride on every attempt (cost row and
+    # ledger row alike); a hop keeps them, the call sequence included.
+    raw_tags = kwargs.pop("debate_tags", None)
+    debate_tags = codex_ledger.clean_debate_tags(raw_tags) if debate_id else {}
     result = _run_with_fallback(
         **kwargs,
         log_context={
@@ -7326,6 +7783,7 @@ def run_with_fallback(**kwargs: Any) -> RunResult:
             "caller": caller,
             "debate_id": debate_id,
             "debate_round": debate_round,
+            "debate_tags": debate_tags,
         },
     )
     record_runner_verdict(result)
@@ -7342,6 +7800,7 @@ def run_with_fallback(**kwargs: Any) -> RunResult:
         caller=caller,
         debate_id=debate_id,
         debate_round=debate_round,
+        debate_tags=debate_tags,
     )
     return result
 
@@ -7712,6 +8171,7 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
                     str((log_context or {}).get("debate_id") or ""),
                     (log_context or {}).get("debate_round"),
                 ),
+                debate_tags=(log_context or {}).get("debate_tags"),
             )
         except FileNotFoundError:
             elapsed = _attempt_elapsed(attempt_started, exec_done)
@@ -8301,6 +8761,10 @@ def cmd_run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return
             "ERROR: empty prompt (pass PROMPT, or `-` with the prompt on stdin).", file=sys.stderr
         )
         return EX_USAGE
+    debate_tags, tag_error = _run_debate_tags(args)
+    if tag_error:
+        print(f"ERROR: {tag_error}", file=sys.stderr)
+        return EX_USAGE
     model = resolve_model(args.purpose or None)
     if args.model:
         resolved = _model_arg(args.model)
@@ -8370,6 +8834,7 @@ def cmd_run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return
             caller=getattr(args, "caller", "") or "",
             debate_id=getattr(args, "debate_id", "") or "",
             debate_round=getattr(args, "debate_round", None),
+            debate_tags=debate_tags,
             seat=getattr(args, "seat", "") or "",
             model=model,
             effort=shown_effort,
@@ -8394,6 +8859,53 @@ def cmd_run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return
         print(f"ERROR: {exc}", file=sys.stderr)
         return EX_USAGE
     return _run_cli_report(result, args, model, shown_effort)
+
+
+_DEBATE_PART_RE = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
+
+
+def _run_debate_tags(  # pylint: disable=too-many-return-statements  # one per rule
+    args: argparse.Namespace,
+) -> tuple[dict[str, Any], str]:
+    """``(tags, error)`` from ``run``'s scoped-debate flags (tp#2992 B3).
+
+    ``--debate-scope``/``--debate-part``/``--debate-call``/``--debate-rev``/
+    ``--calibrate`` all need ``-D``; ``--calibrate`` needs a scope; ``part`` needs
+    ``--debate-part K/N`` (1 <= K <= N) and no other scope takes one; the call sequence
+    is >= 1 and the plan rev >= 0. ``debate_kind`` is ``calibration`` with
+    ``--calibrate``, else ``incremental`` for any scoped call.
+    """
+    scope = str(getattr(args, "debate_scope", "") or "")
+    part = str(getattr(args, "debate_part", "") or "")
+    call = getattr(args, "debate_call", None)
+    rev = getattr(args, "debate_rev", None)
+    calibrate = bool(getattr(args, "calibrate", False))
+    if not (scope or part or call is not None or rev is not None or calibrate):
+        return {}, ""
+    if not str(getattr(args, "debate_id", "") or ""):
+        return {}, (
+            "--debate-scope/--debate-part/--debate-call/--debate-rev/--calibrate need "
+            "-D/--debate-id"
+        )
+    if calibrate and not scope:
+        return {}, "--calibrate needs --debate-scope"
+    match = _DEBATE_PART_RE.match(part) if part else None
+    if scope == "part" and (match is None or int(match.group(1)) > int(match.group(2))):
+        return {}, f"--debate-scope part needs --debate-part K/N with 1 <= K <= N (got {part!r})"
+    if part and scope != "part":
+        return {}, "--debate-part needs --debate-scope part"
+    if call is not None and int(call) < 1:
+        return {}, f"--debate-call must be >= 1 (got {call})"
+    if rev is not None and int(rev) < 0:
+        return {}, f"--debate-rev must be >= 0 (got {rev})"
+    tags: dict[str, Any] = {
+        "debate_scope": scope,
+        "debate_part": part,
+        "debate_call": None if call is None else int(call),
+        "debate_rev": None if rev is None else int(rev),
+        "debate_kind": "calibration" if calibrate else ("incremental" if scope else ""),
+    }
+    return codex_ledger.clean_debate_tags(tags), ""
 
 
 def _failed(result: RunResult, kind: str, message: str) -> RunResult:
@@ -8446,6 +8958,10 @@ def _run_cli_report(result: RunResult, args: argparse.Namespace, model: str, eff
             # sha256 of `reply` as the serving attempt's run log stores it — the digest
             # `codex-in-claude provenance -a <last attempt_id>` verifies; null unless ok.
             "reply_sha256": _served_reply_sha256(result),
+            # tp#2992 B3: the ready-to-copy provenance object of the serving attempt
+            # (codex-review.py publishes it in REPLY.done), with the debate id and the
+            # debated plan rev (``-D`` / ``--debate-rev``); null unless ok and digested.
+            "provenance": _run_provenance(result, args),
             "reply": result.reply,
             "error": (
                 None
@@ -8469,6 +8985,26 @@ def _run_cli_report(result: RunResult, args: argparse.Namespace, model: str, eff
             print(f"\n### SESSION\n{result.session_id}")
         return EX_OK
     return _run_error_exit(result)
+
+
+def _run_provenance(result: RunResult, args: argparse.Namespace) -> dict[str, Any] | None:
+    """``{kind: "codex_run", attempt_id, reply_sha256, debate_id, plan_rev}`` of the
+    serving attempt (tp#2992 B3), or None when the run served no digested reply.
+
+    ``debate_id`` / ``plan_rev`` are ``run -D`` / ``--debate-rev`` (null when absent).
+    """
+    digest = _served_reply_sha256(result)
+    physical = [a for a in result.attempts if not a.outcome.startswith("skipped:")]
+    if digest is None or not physical:
+        return None
+    rev = getattr(args, "debate_rev", None)
+    return {
+        "kind": "codex_run",
+        "attempt_id": physical[-1].attempt_id,
+        "reply_sha256": digest,
+        "debate_id": str(getattr(args, "debate_id", "") or "") or None,
+        "plan_rev": None if rev is None else int(rev),
+    }
 
 
 def _served_reply_sha256(result: RunResult) -> str | None:
@@ -8876,6 +9412,42 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         metavar="N",
         help="the debate round number (0 = blind round) of this call; needs -D",
     )
+    # tp#2992 B3: a scoped (incremental) or calibration debate call; written with
+    # ``debate_kind`` into the cost row and the ledger row of every attempt.
+    p_run.add_argument(
+        "--debate-scope",
+        choices=DEBATE_SCOPE_CLASSES,
+        default="",
+        metavar="CLASS",
+        help="the scope class of this debate call (blind, part, integration); needs -D. "
+        "Scoped rows never feed the whole-round pause point or the whole-debate estimate",
+    )
+    p_run.add_argument(
+        "--debate-part",
+        default="",
+        metavar="K/N",
+        help="the plan part this call debates (with --debate-scope part)",
+    )
+    p_run.add_argument(
+        "--debate-call",
+        type=int,
+        default=None,
+        metavar="SEQ",
+        help="the debate-wide call sequence number (>= 1; a hop keeps it); needs -D",
+    )
+    p_run.add_argument(
+        "--debate-rev",
+        type=int,
+        default=None,
+        metavar="REV",
+        help="the debated plan revision; also the run -j provenance plan_rev; needs -D",
+    )
+    p_run.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="a calibration call of its scope class (debate_kind calibration instead of "
+        "incremental); needs -D and --debate-scope",
+    )
     p_run.add_argument(
         "-n",
         "--max-attempts",
@@ -9138,6 +9710,27 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         default="",
         metavar="ID",
         help="the debate id, recorded on an incremental verdict and its log row",
+    )
+    p_debate.add_argument(
+        "-S",
+        "--scope",
+        choices=DEBATE_SCOPE_CLASSES,
+        default="",
+        metavar="CLASS",
+        help="with -c (tp#2992): admit ONE scoped call of an incremental debate (blind, "
+        "part, integration): fresh readings in both windows, used_5h + estimate < pause "
+        "point and weekly left - estimate >= weekly floor; estimate = 1.10 x P95 of >= 5 "
+        "valid measured observations of the class (else part_refused unmeasured_scope); "
+        "a failover seat must also pass the start limits, a human pin never hops. Exit 0 "
+        "continue/failover, 1 part_refused (JSON refusal names the code)",
+    )
+    p_debate.add_argument(
+        "--record-refusal",
+        default=None,
+        metavar="REASON",
+        help="log a TERMINAL scoped refusal (state part_refused, refusal REASON, e.g. "
+        "oversize) for -i ITEM (or $TP_DEBATE_ITEM), with -d/-S/-R when given; asks no "
+        "seat. Exit 0, 1 = write failed",
     )
     p_debate.set_defaults(func=cmd_debate_seat, debate_parser=p_debate)
 

@@ -345,3 +345,106 @@ def test_forced_seat_run_refusal_writes_no_runner_row(
     assert out["error"]["kind"] == "seat_refused"
     assert three_seats.call_homes() == ["de"]
     assert not cic.debate_verdict_log_path().exists()
+
+
+# ── scoped refusals (tp#2992 B3) ─────────────────────────────────────────────────────
+def _main(*argv: str) -> int:
+    """``debate-seat`` through the REAL parser; a usage error's SystemExit code."""
+    try:
+        return cic.main(["debate-seat", *argv])
+    except SystemExit as exc:
+        return int(exc.code or 0)
+
+
+@pytest.fixture(name="no_seat")
+def _no_seat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any quota read fails the test: ``--record-refusal`` asks for no seat."""
+
+    def _boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("--record-refusal read a seat")
+
+    for name in ("debate_scope_verdict", "debate_continue_verdict", "debate_seat_verdict"):
+        monkeypatch.setattr(cic, name, _boom)
+    monkeypatch.delenv("TP_DEBATE_ITEM", raising=False)
+
+
+def test_record_refusal_logs_a_terminal_part_refused_row(
+    no_seat: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = _main(
+        "-j",
+        "--record-refusal",
+        "oversize",
+        "-i",
+        "2992",
+        "-d",
+        "dbg-1",
+        "-S",
+        "part",
+        "-R",
+        "14 KiB",
+    )
+    assert code == 0
+    assert json.loads(capsys.readouterr().out) == {"recorded": True}
+    (row,) = _rows()
+    assert row["kind"] == "codex-review" and row["state"] == "part_refused"
+    assert (row["refusal"], row["item"], row["debate_id"], row["scope"]) == (
+        "oversize",
+        "2992",
+        "dbg-1",
+        "part",
+    )
+    assert row["reason"] == "oversize: 14 KiB"
+    assert cic.newest_debate_verdict("") == row
+
+
+def test_record_refusal_item_from_the_env(
+    no_seat: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("TP_DEBATE_ITEM", "31")
+    assert _main("--record-refusal", "unknown_delivery") == 0
+    (row,) = _rows()
+    assert (row["item"], row["refusal"], row["reason"]) == (
+        "31",
+        "unknown_delivery",
+        "unknown_delivery",
+    )
+    assert "debate_id" not in row and "scope" not in row
+    _ = capsys
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--record-refusal", "oversize"], "--record-refusal needs -i/--item"),
+        (["--record-refusal", "Over size", "-i", "1"], "lower-case REASON code"),
+        (["--record-refusal", "oversize", "-i", "1", "-c", "private"], "excludes -c/--continue"),
+        (["--record-refusal", "oversize", "-i", "1", "-l"], "excludes -c/--continue"),
+        (["--record-refusal", "oversize", "-i", "1", "-a", "x"], "excludes -c/--continue"),
+        (["-R", "why"], "-R/--reason needs -a/--record or --record-refusal"),
+    ],
+)
+def test_record_refusal_usage_errors(
+    no_seat: None, capsys: pytest.CaptureFixture[str], argv: list[str], message: str
+) -> None:
+    assert _main(*argv) == 2
+    assert message in capsys.readouterr().err
+    assert not cic.debate_verdict_log_path().exists()
+
+
+def test_scoped_refusal_row_keeps_the_common_keys() -> None:
+    """A scoped verdict's extra keys are additive: the seven common keys stay."""
+    cic.record_debate_verdict(
+        kind="continue",
+        state="part_refused",
+        seat="private",
+        reason="quota_short: …",
+        item="9",
+        debate_id="d",
+        scope="integration",
+        refusal="quota_short",
+        now=5,
+    )
+    (row,) = _rows()
+    assert _KEYS <= set(row)
+    assert set(row) - _KEYS == {"item", "debate_id", "scope", "refusal"}

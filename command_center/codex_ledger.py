@@ -152,6 +152,15 @@ _OPTIONAL: dict[str, type | tuple[type, ...]] = {
     # tp#2672 B3: the debate an attempt belongs to, and the close marker's own keys.
     "debate_id": str,
     "debate_round": int,
+    # tp#2992 B3: a scoped (incremental) or calibration debate call. ``debate_kind`` is
+    # ``incremental`` / ``calibration``; ``debate_scope`` the cost class (blind, part,
+    # integration); ``debate_part`` ``K/N``; ``debate_call`` the debate-wide call
+    # sequence (a retry/failover keeps it); ``debate_rev`` the debated plan revision.
+    "debate_kind": str,
+    "debate_scope": str,
+    "debate_part": str,
+    "debate_call": int,
+    "debate_rev": int,
     "round_numbers": list,
     "start_seat": str,
     "final_seat": str,
@@ -166,6 +175,9 @@ OUTCOME_DEBATE_CLOSED = "debate_closed"
 _MARKER_FORBIDDEN = (
     "attempt_id",
     "debate_round",
+    "debate_scope",
+    "debate_part",
+    "debate_call",
     "model",
     "requested_model",
     "effort",
@@ -259,6 +271,7 @@ def attempt_records(
     caller: str = "",
     debate_id: str = "",
     debate_round: int | None = None,
+    debate_tags: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """The ledger lines for *result*: one per PHYSICAL attempt, oldest first.
 
@@ -270,7 +283,10 @@ def attempt_records(
     does *caller* (``run -X``). ``attempt_id`` is the attempt's own
     (:attr:`~command_center.codex_in_claude.RunAttempt.attempt_id`), the one ``run -j``
     reports, so a caller can reference exactly these lines. *debate_id* and
-    *debate_round* (``run -D``/``-R``) ride on every attempt too (tp#2672 B3).
+    *debate_round* (``run -D``/``-R``) ride on every attempt too (tp#2672 B3), and so
+    do *debate_tags* (tp#2992 B3: ``debate_kind``/``debate_scope``/``debate_part``/
+    ``debate_call``/``debate_rev`` of a scoped or calibration call; only with a
+    *debate_id*, empty values left out) — a hop keeps the call sequence.
     """
     from . import automated  # pylint: disable=import-outside-toplevel
     from .codex_in_claude import _seat_pid  # pylint: disable=import-outside-toplevel
@@ -313,6 +329,7 @@ def attempt_records(
             row["debate_id"] = debate_id
             if debate_round is not None:
                 row["debate_round"] = int(debate_round)
+            row.update(clean_debate_tags(debate_tags))
         if violation:
             row["automated"] = True
             row["seat_violation"] = True
@@ -328,6 +345,30 @@ def attempt_records(
                 row["error_message"] = " ".join(result.error_message.split())[:_ERROR_CHARS]
         rows.append(row)
     return rows
+
+
+_DEBATE_TAG_KEYS: dict[str, type] = {
+    "debate_kind": str,
+    "debate_scope": str,
+    "debate_part": str,
+    "debate_call": int,
+    "debate_rev": int,
+}
+
+
+def clean_debate_tags(tags: dict[str, Any] | None) -> dict[str, Any]:
+    """The scoped-debate tags of one call (tp#2992 B3), typed; empty / None / wrong-typed
+    values dropped, so a cost row and its ledger row carry exactly the same keys."""
+    out: dict[str, Any] = {}
+    for key, kind in _DEBATE_TAG_KEYS.items():
+        value = (tags or {}).get(key)
+        if value is None or isinstance(value, bool) or value == "":
+            continue
+        if kind is int and isinstance(value, int):
+            out[key] = int(value)
+        elif kind is str and isinstance(value, str):
+            out[key] = value
+    return out
 
 
 def record_result(result: RunResult, **context: Any) -> int:
@@ -588,7 +629,9 @@ def verify_provenance(attempt_id: str, path: Path | None = None) -> tuple[int, d
     Finds the attempt's RUNNER-written row (``source = "runner"``), re-hashes the
     ``reply.txt`` its run log stores and compares the digest with the row's
     ``reply_sha256``. The report is ``{attempt_id, model, seat, purpose, session, ts,
-    reply_sha256, digest_ok, reply_path, verified, why}`` (``why`` empty when verified).
+    reply_sha256, digest_ok, reply_path, verified, why, debate_id, plan_rev}`` (``why``
+    empty when verified; ``debate_id`` / ``plan_rev`` the row's ``debate_id`` and
+    ``debate_rev``, null when absent — tp#2992 B3).
 
     Exit :data:`PROVENANCE_VERIFIED` (0) only for a runner row whose stored reply hashes
     to its digest. :data:`PROVENANCE_REFUSED` (1): no row with that id, only hand-written
@@ -610,6 +653,8 @@ def verify_provenance(attempt_id: str, path: Path | None = None) -> tuple[int, d
         "reply_path": None,
         "verified": False,
         "why": "",
+        "debate_id": None,
+        "plan_rev": None,
     }
 
     def _done(code: int, why: str) -> tuple[int, dict[str, Any]]:
@@ -629,6 +674,9 @@ def verify_provenance(attempt_id: str, path: Path | None = None) -> tuple[int, d
     for key in ("model", "seat", "purpose", "session", "ts"):
         value = row.get(key)
         report[key] = value if isinstance(value, str) else None
+    debate_id, rev = row.get("debate_id"), row.get("debate_rev")
+    report["debate_id"] = debate_id if isinstance(debate_id, str) and debate_id else None
+    report["plan_rev"] = rev if isinstance(rev, int) and not isinstance(rev, bool) else None
     if not runner:
         return _done(PROVENANCE_REFUSED, "hand-written row (no source = runner)")
     if len(runner) > 1:
