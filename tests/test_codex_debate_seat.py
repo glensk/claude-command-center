@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -1788,3 +1789,205 @@ def test_funding_block_gives_no_retry_time(catalog: SeatFixture) -> None:
     private = next(seat for seat in verdict["seats"] if seat["seat"] == "private")
     assert private["state"] == "blocked" and "plan free" in private["reason"]
     assert verdict["retry_seat"] != "private"
+
+
+# --------------------------------------------------------------------------- #
+# tp#2689 B1: the forced-seat start gate (`debate-seat -s SEAT`) and `-c … -F`.
+# --------------------------------------------------------------------------- #
+def _forced(seat: str, **kw: Any) -> dict:
+    return cic.debate_seat_verdict(now=int(time.time()), seat=seat, **kw)
+
+
+def test_forced_seat_allowed_judges_only_that_seat(seats: SeatFixture) -> None:
+    now = int(time.time())
+    for label in seats.seats:
+        _live(seats.seats[label], 10.0, now=now)
+    _configure(seats, 'codex_debate_seats = ["private"]')
+    verdict = _forced("de")
+    assert (verdict["state"], verdict["seat"], verdict["forced_seat"]) == ("allowed", "de", "de")
+    assert verdict["home"] == str(seats.seats["de"])
+    assert [entry["seat"] for entry in verdict["seats"]] == ["de"]
+
+
+def test_forced_seat_five_hour_capped_never_moves(seats: SeatFixture) -> None:
+    now = int(time.time())
+    for label in seats.seats:
+        _live(seats.seats[label], 1.0, now=now)
+    _live(seats.seats["de"], 80.0, now=now)
+    verdict = _forced("de")
+    assert (verdict["state"], verdict["seat"], verdict["forced_seat"]) == ("capped", "de", "de")
+    assert [entry["seat"] for entry in verdict["seats"]] == ["de"]
+
+
+def test_forced_seat_weekly_reserve_capped(seats: SeatFixture, reserve_calls: list[str]) -> None:
+    now = int(time.time())
+    _week(seats.seats["de"], 10.0, 90.0, now=now)  # 10 % of the week left < 16.5 %
+    verdict = _forced("de")
+    assert (verdict["state"], verdict["forced_seat"]) == ("capped", "de")
+    assert "de" in reserve_calls
+
+
+def test_forced_seat_unfunded_or_model_refused_is_blocked(catalog: SeatFixture) -> None:
+    now = int(time.time())
+    for label in catalog.seats:
+        _plan(catalog.seats[label], "plus", now=now)
+    _plan(catalog.seats["de"], "free", now=now)
+    verdict = _forced("de", model=_SOL)
+    assert (verdict["state"], verdict["forced_seat"]) == ("blocked", "de")
+    (entry,) = verdict["seats"]
+    assert entry["seat"] == "de" and entry["reason"] and "plan free" in entry["reason"]
+    _plan(catalog.seats["de"], "plus", now=now)
+    _refusal("de", _SOL, 2 * _HOUR)
+    verdict = _forced("de", model=_SOL)
+    assert verdict["state"] == "blocked" and verdict["reason"]
+    assert f"refused:model {_SOL}" in verdict["seats"][0]["reason"]
+
+
+@pytest.mark.parametrize("kind", [quota.KIND_HOLD, quota.KIND_OBSERVED])
+def test_forced_seat_held_or_cooldown_is_blocked_with_a_reason(
+    seats: SeatFixture, kind: str
+) -> None:
+    now = int(time.time())
+    for label in seats.seats:
+        _live(seats.seats[label], 10.0, now=now)
+    quota.record_block("codex:de", blocked_until=now + _HOUR, kind=kind, reason="h")
+    verdict = _forced("de")
+    assert (verdict["state"], verdict["forced_seat"]) == ("blocked", "de")
+    (entry,) = verdict["seats"]
+    assert entry["seat"] == "de" and entry["state"] == "blocked" and entry["reason"].strip()
+
+
+def test_forced_seat_unknown_name_is_not_allowed(
+    seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    verdict = _forced("nosuch")
+    assert verdict["state"] == "not_allowed" and verdict["forced_seat"] == ""
+    assert verdict["reason"] == "seat nosuch is not a registered seat"
+    assert cic.main(["debate-seat", "-s", "nosuch"]) == 1
+    out = capsys.readouterr().out
+    assert "NOT_ALLOWED" in out and "forced seat: ? (-s nosuch)" in out
+    _ = seats
+
+
+@pytest.mark.parametrize("name", ["codex:de", "codex-de"])
+def test_forced_seat_id_and_display_name_forms(seats: SeatFixture, name: str) -> None:
+    now = int(time.time())
+    _live(seats.seats["de"], 10.0, now=now)
+    assert name in cic._seat_names("de", "")  # noqa: SLF001
+    verdict = _forced(name)
+    assert (verdict["state"], verdict["seat"], verdict["forced_seat"]) == ("allowed", "de", "de")
+
+
+def test_forced_seat_ignores_an_inherited_codex_home_of_another_seat(
+    seats: SeatFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = int(time.time())
+    for label in seats.seats:
+        _live(seats.seats[label], 10.0, now=now)
+    monkeypatch.setenv("CODEX_HOME", str(seats.seats["private"]))
+    verdict = _forced("de")
+    assert (verdict["state"], verdict["seat"], verdict["forced_seat"]) == ("allowed", "de", "de")
+    assert os.environ["CODEX_HOME"] == str(seats.seats["private"])  # restored
+    assert cic.main(["debate-seat", "-s", "de"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("debate seat: de (") and "forced seat: de (-s de)" in out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-s", "de", "-l"],
+        ["-s", "de", "-c", "de"],
+        ["-s", "de", "-c", "de", "-p", "human"],
+        ["-F"],
+        ["-F", "-s", "de"],
+        ["-c", "de", "-F"],
+        ["-c", "de", "-p", "tool", "-F"],
+        ["-c", "de", "-p", "tool", "-F", "-s", "de"],
+    ],
+)
+def test_forced_seat_flag_misuse_is_a_usage_error(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cic.main(["debate-seat", *argv])
+    assert exc.value.code == 2
+
+
+def test_forced_seat_continuation_with_the_wrong_seat_is_unknown_exit_3(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _boom(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise AssertionError("a mismatched -F -s must not ask a seat")
+
+    monkeypatch.setattr(cic, "debate_continue_verdict", _boom)
+    argv = ["debate-seat", "-j", "-c", "de", "-p", "human", "-F", "-s", "private"]
+    assert cic.main(argv) == 3
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["state"] == "unknown" and verdict["forced_seat"] == "de"
+    assert verdict["reason"] == "forced seat private is not de"
+
+
+@pytest.mark.parametrize("extra", [[], ["-s", "de"], ["-s", "codex-de"]])
+def test_forced_seat_continuation_is_the_human_pin_verdict(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def _verdict_of(current: str, **kw: Any) -> dict[str, Any]:
+        calls.append((current, str(kw.get("pin"))))
+        return cic._debate_result("continue", "default", "below", seat=current)  # noqa: SLF001
+
+    monkeypatch.setattr(cic, "debate_continue_verdict", _verdict_of)
+    assert cic.main(["debate-seat", "-j", "-c", "de", "-p", "human", "-F", *extra]) == 0
+    verdict = json.loads(capsys.readouterr().out)
+    assert (verdict["state"], verdict["forced_seat"]) == ("continue", "de")
+    assert calls == [("de", "human")]
+    assert cic.main(["debate-seat", "-c", "de", "-p", "human", "-F", *extra]) == 0
+    assert "forced seat: de" in capsys.readouterr().out
+
+
+def test_forced_seat_leaves_the_record_path_unchanged(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _boom(**_kw: Any) -> dict[str, Any]:
+        raise AssertionError("-a -s must not ask a seat")
+
+    monkeypatch.setattr(cic, "debate_seat_verdict", _boom)
+    assert cic.main(["debate-seat", "-a", "debate_seat_paused", "-s", "de", "-j"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"recorded": True}
+    row = cic.newest_debate_verdict("")
+    assert row is not None and row["kind"] == "codex-review" and row["seat"] == "de"
+
+
+def test_forced_seat_run_on_its_own_codex_home_serves_there(
+    seats: SeatFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """codex-review's forced round: CODEX_HOME = the pinned seat's home plus `run -S`."""
+    monkeypatch.setattr(
+        cic,
+        "list_models",
+        lambda **_: [{"slug": _SOL, "visibility": "list", "default_reasoning_level": "medium"}],
+    )
+    monkeypatch.setenv("CODEX_HOME", str(seats.seats["de"]))
+    seats.scenarios(de={"scenario": "ok", "reply": "de answered"})
+    args = argparse.Namespace(
+        prompt="reply OK",
+        cwd=str(seats.workdir),
+        model=_SOL,
+        effort="low",
+        timeout=60,
+        idle_timeout=0,
+        purpose="debate",
+        max_attempts=0,
+        persist=False,
+        ignore_quota=False,
+        ephemeral=False,
+        headroom=False,
+        min_remaining=None,
+        json=True,
+        seat="de",
+    )
+    capsys.readouterr()
+    assert cic.cmd_run(args) == cic.EX_OK
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["ok"] and out["reply"] == "de answered" and out["seat"]["label"] == "de"
+    assert seats.call_homes() == ["de"]

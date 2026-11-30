@@ -4642,6 +4642,7 @@ def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-stat
     *,
     refresh: bool = True,
     model: str = "",
+    seat: str = "",
 ) -> dict[str, Any]:
     """Which seat may a Codex debate START on now — the tp#619 gate. Starts no Codex.
 
@@ -4674,7 +4675,62 @@ def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-stat
       ``$CODEX_HOME`` included. An unmeasured winner is a top-level ``allowed`` with
       ``used_percent`` null (its ``seats[]`` entry stays ``unknown``). Only a bad tier or
       policy, ``CCC_NO_CODEX`` and a crash stay fail-closed ``unknown`` / ``disabled``.
+    * **seat** (tp#2689 B1, a FORCED debate): judge exactly the seat ``run -S`` would
+      resolve *seat* to (label, id or display name), on the same row and gate as any
+      other candidate; an inherited ``$CODEX_HOME`` and ``codex_debate_seats`` are
+      ignored. An unregistered name is ``not_allowed``; a registered seat the ranking
+      leaves out is ``blocked`` with a non-empty reason. The verdict gains
+      ``forced_seat`` (the resolved label, ``""`` when nothing resolved).
     """
+    if seat:
+        verdict = _debate_start_verdict(tier, repo, now, refresh=refresh, model=model, seat=seat)
+        verdict.setdefault("forced_seat", _forced_seat_label(seat))
+        return verdict
+    return _debate_start_verdict(tier, repo, now, refresh=refresh, model=model)
+
+
+def _forced_seat_label(seat: str) -> str:
+    """The registered label ``run -S`` resolves *seat* to, ``""`` when none answers."""
+    return next((label for label in canonical_codex_homes() if seat in _seat_names(label, "")), "")
+
+
+def _debate_ghost_entry(  # pylint: disable=too-many-arguments
+    label: str,
+    home: Path,
+    *,
+    model: str,
+    cap: float,
+    now_ts: int,
+    stale_after: int,
+    history: DebateHistory,
+) -> dict[str, Any]:
+    """The ``blocked`` entry of a registered seat the ranking dropped (never chosen)."""
+    ghost = SeatCandidate(label=label, home=home, email="", pid=_seat_pid(label), model=model)
+    reserve, reserve_source = _debate_weekly_reserve(label, history=history)
+    entry = _debate_seat_entry(
+        ghost,
+        _candidate_row(ghost, now_ts),
+        cap,
+        now_ts,
+        stale_after,
+        weekly_reserve=reserve,
+        weekly_reserve_source=reserve_source,
+    )
+    if entry["state"] != "blocked":
+        _debate_mark_blocked(entry, "not eligible in routing")
+    return entry
+
+
+def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-statements,too-many-branches,too-many-statements
+    tier: str,
+    repo: str,
+    now: int | None,
+    *,
+    refresh: bool,
+    model: str,
+    seat: str = "",
+) -> dict[str, Any]:
+    """:func:`debate_seat_verdict`'s body; *seat* set = the forced-seat start gate."""
     from . import config  # pylint: disable=import-outside-toplevel
 
     if tier not in DEBATE_TIERS:
@@ -4689,10 +4745,17 @@ def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-stat
         tier = "strict"
     now_ts = int(time.time()) if now is None else int(now)
     registered = canonical_codex_homes()
+    forced = _forced_seat_label(seat) if seat else ""
+    if seat and not forced:
+        return _debate_result("not_allowed", tier, f"seat {seat} is not a registered seat")
     stale_after = _debate_stale_after()
-    inherited = bool(os.environ.get("CODEX_HOME"))
+    inherited = bool(os.environ.get("CODEX_HOME")) and not forced
 
     def _select() -> list[SeatCandidate]:
+        if forced:
+            # tp#2689 B1: the inherited $CODEX_HOME must not narrow the pool to ITSELF
+            # (codex_homes_in_order returns only that pin), so rank as if it were unset.
+            return _confined(_without_codex_home(model), forced)
         cands = codex_homes_in_order(now_ts, probe=False, model=model, canary=True)
         return cands if inherited else _debate_preferred(cands, policy.seats)
 
@@ -4729,30 +4792,42 @@ def debate_seat_verdict(  # pylint: disable=too-many-locals,too-many-return-stat
                 weekly_reserve_source=reserve_source,
             )
         )
-    if not inherited:
+    if forced and not candidates:
+        # The forced seat is registered but the ranking left it out (held, cooldown,
+        # unfunded, refused, rota): blocked, with the eligibility reason leading.
+        entry = _debate_ghost_entry(
+            forced,
+            registered[forced],
+            model=model,
+            cap=policy.cap_for(forced, tier),
+            now_ts=now_ts,
+            stale_after=stale_after,
+            history=history,
+        )
+        why = _seat_eligibility_why(forced, model)
+        reason = str(entry.get("reason") or "")
+        if why and why not in reason:
+            reason = f"{why}; {reason}" if reason else why
+        entry["reason"] = reason or "not eligible in routing"
+        seats.append(entry)
+    elif not inherited and not forced:
         # Registered seats the ranking dropped (held / blocked / unfunded / refused /
         # rota): listed with the row's reason, in debate preference order, never chosen.
         listed = {cand.label for cand in candidates}
         for label in _debate_order_labels(policy.seats, registered):
             if label in listed:
                 continue
-            ghost = SeatCandidate(
-                label=label, home=registered[label], email="", pid=_seat_pid(label), model=model
+            seats.append(
+                _debate_ghost_entry(
+                    label,
+                    registered[label],
+                    model=model,
+                    cap=policy.cap_for(label, tier),
+                    now_ts=now_ts,
+                    stale_after=stale_after,
+                    history=history,
+                )
             )
-            cap = policy.cap_for(label, tier)
-            reserve, reserve_source = _debate_weekly_reserve(label, history=history)
-            entry = _debate_seat_entry(
-                ghost,
-                _candidate_row(ghost, now_ts),
-                cap,
-                now_ts,
-                stale_after,
-                weekly_reserve=reserve,
-                weekly_reserve_source=reserve_source,
-            )
-            if entry["state"] != "blocked":
-                _debate_mark_blocked(entry, "not eligible in routing")
-            seats.append(entry)
     verdict = _debate_pick(seats, tier)
     if verdict["state"] == "allowed":
         index = next(i for i, cand in enumerate(candidates) if cand.label == verdict["seat"])
@@ -5227,7 +5302,7 @@ def record_runner_verdict(result: RunResult) -> None:
     )
 
 
-def _debate_usage_error(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def _debate_usage_error(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
     current: str | None,
     pin: str | None,
     exclude: list[str],
@@ -5235,8 +5310,14 @@ def _debate_usage_error(  # pylint: disable=too-many-arguments,too-many-position
     record: str | None = None,
     reason: str | None = None,
     seat: str = "",
+    forced: bool = False,
 ) -> str:
-    """The ``debate-seat`` flag combination error, or ``""`` when the flags fit together."""
+    """The ``debate-seat`` flag combination error, or ``""`` when the flags fit together.
+
+    ``-s`` alone is the forced-seat START mode (tp#2689 B1); with ``-c`` it needs
+    ``-F``, and ``-F`` (a forced debate's continuation, never logged) needs ``-c`` and
+    ``-p human``.
+    """
     if current is None and (pin is not None or exclude):
         return "-p/--pin and -x/--exclude need -c/--continue"
     if last and current is not None:
@@ -5245,8 +5326,14 @@ def _debate_usage_error(  # pylint: disable=too-many-arguments,too-many-position
         return "-a/--record excludes -l/--last and -c/--continue"
     if record is not None and not record.strip():
         return "-a/--record needs a non-empty STATE"
-    if (reason is not None or seat) and record is None:
-        return "-R/--reason and -s/--seat need -a/--record"
+    if reason is not None and record is None:
+        return "-R/--reason needs -a/--record"
+    if forced and (current is None or pin != "human"):
+        return "-F/--forced needs -c/--continue and -p human"
+    if seat and last:
+        return "-s/--seat and -l/--last are mutually exclusive"
+    if seat and current is not None and not forced:
+        return "-s/--seat with -c/--continue needs -F/--forced"
     return ""
 
 
@@ -5338,6 +5425,7 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
         record,
         getattr(args, "reason", None),
         str(getattr(args, "seat", "") or ""),
+        bool(getattr(args, "forced", False)),
     )
     if message:
         parser = getattr(args, "debate_parser", None)
@@ -5351,37 +5439,54 @@ def cmd_debate_seat(args: argparse.Namespace) -> int:
         return _cmd_debate_last(args)
     if current is not None:
         return _cmd_debate_continue(args, current, pin or "tool", exclude)
+    seat = str(getattr(args, "seat", "") or "")
     try:
-        verdict = debate_seat_verdict(
-            tier=args.tier, repo=args.repo or "", model=_judged_model(args, "debate")
-        )
+        if seat:
+            verdict = debate_seat_verdict(
+                tier=args.tier, repo=args.repo or "", model=_judged_model(args, "debate"), seat=seat
+            )
+        else:
+            verdict = debate_seat_verdict(
+                tier=args.tier, repo=args.repo or "", model=_judged_model(args, "debate")
+            )
     except Exception as exc:  # pylint: disable=broad-exception-caught  # any crash = unknown
         verdict = _debate_result("unknown", args.tier, f"{type(exc).__name__}: {exc}")
-    _record_verdict_row("start", verdict, args)
+        if seat:
+            verdict["forced_seat"] = ""
+    if not seat:
+        # tp#2689 D1: one forced seat being capped says nothing about Codex being out.
+        _record_verdict_row("start", verdict, args)
     if args.json:
         print(json.dumps(verdict))
     else:
-        state = str(verdict["state"])
-        if state == "allowed":
-            used = verdict["used_percent"]
-            five = (
-                "5h unmeasured"
-                if used is None
-                else f"5h {used:.0f} % < cap {verdict['cap_percent']:g} %"
-            )
-            print(f"debate seat: {verdict['seat']} ({five}, {verdict['tier']})")
-        else:
-            reset = (
-                f", resets {_format_reset(int(verdict['resets_at']))}"
-                if verdict.get("resets_at")
-                else ""
-            )
-            print(f"debate seat: {state.upper()} — {verdict['reason']}{reset}")
-        for seat in verdict.get("seats") or []:
-            print(f"  {seat['seat']}: {seat['state']} — {seat['reason']}{_debate_week_note(seat)}")
-        if verdict.get("picked"):
-            print(picked_line(str(verdict["picked"]), str(verdict.get("picked_reason") or "")))
+        _print_debate_start(verdict, seat)
     return _DEBATE_EXIT.get(str(verdict["state"]), 3)
+
+
+def _print_debate_start(verdict: dict[str, Any], seat: str) -> None:
+    """The text form of one ``debate-seat`` START verdict (*seat*: the forced ``-s`` arg)."""
+    state = str(verdict["state"])
+    if state == "allowed":
+        used = verdict["used_percent"]
+        five = (
+            "5h unmeasured"
+            if used is None
+            else f"5h {used:.0f} % < cap {verdict['cap_percent']:g} %"
+        )
+        print(f"debate seat: {verdict['seat']} ({five}, {verdict['tier']})")
+    else:
+        reset = (
+            f", resets {_format_reset(int(verdict['resets_at']))}"
+            if verdict.get("resets_at")
+            else ""
+        )
+        print(f"debate seat: {state.upper()} — {verdict['reason']}{reset}")
+    if seat:
+        print(f"forced seat: {verdict.get('forced_seat') or '?'} (-s {seat})")
+    for entry in verdict.get("seats") or []:
+        print(f"  {entry['seat']}: {entry['state']} — {entry['reason']}{_debate_week_note(entry)}")
+    if verdict.get("picked"):
+        print(picked_line(str(verdict["picked"]), str(verdict.get("picked_reason") or "")))
 
 
 def _debate_week_note(seat: dict[str, Any]) -> str:
@@ -5395,7 +5500,32 @@ def _debate_week_note(seat: dict[str, Any]) -> str:
 def _cmd_debate_continue(
     args: argparse.Namespace, current: str, pin: str, exclude: list[str]
 ) -> int:
-    """``debate-seat -c``: may the running debate keep its seat (tp#620); exit 0 / 1 / 3."""
+    """``debate-seat -c``: may the running debate keep its seat (tp#620); exit 0 / 1 / 3.
+
+    ``-F`` (tp#2689 B1): a FORCED debate's continuation (``-p human``): ``-s ARG`` must
+    resolve to *current* (else ``unknown`` / exit 3), the verdict gains ``forced_seat``
+    and no verdict-log row is written (D1).
+    """
+    forced = bool(getattr(args, "forced", False))
+    seat = str(getattr(args, "seat", "") or "")
+    if forced and seat and seat not in _seat_names(current, ""):
+        verdict = _debate_result(
+            "unknown",
+            args.tier,
+            f"forced seat {seat} is not {current}",
+            continue_from=current,
+            pin=pin,
+            excluded=exclude,
+            pause_percent=None,
+            pause_rule="",
+            pause_config=None,
+            pause_p95=None,
+            pause_samples=0,
+            retry_at=None,
+            retry_seat="",
+        )
+        verdict["forced_seat"] = current
+        return _print_debate_continue(args, current, verdict, forced=True)
     try:
         verdict = debate_continue_verdict(
             current,
@@ -5421,7 +5551,17 @@ def _cmd_debate_continue(
             retry_at=None,
             retry_seat="",
         )
-    _record_verdict_row("continue", verdict, args)
+    if forced:
+        verdict["forced_seat"] = current
+    else:
+        _record_verdict_row("continue", verdict, args)
+    return _print_debate_continue(args, current, verdict, forced=forced)
+
+
+def _print_debate_continue(
+    args: argparse.Namespace, current: str, verdict: dict[str, Any], *, forced: bool
+) -> int:
+    """Print one ``debate-seat -c`` verdict (JSON or text); return its exit code."""
     state = str(verdict["state"])
     if args.json:
         print(json.dumps(verdict))
@@ -5441,6 +5581,8 @@ def _cmd_debate_continue(
                 else (", retry unknown" if state == "paused" else "")
             )
             print(f"debate seat: {state.upper()} — {verdict['reason']}{when}")
+        if forced:
+            print(f"forced seat: {current}")
         for seat in verdict.get("seats") or []:
             print(f"  {seat['seat']} [{seat['role']}]: {seat['state']} — {seat['reason']}")
     return _DEBATE_CONTINUE_EXIT.get(state, 3)
@@ -8294,7 +8436,10 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
             "the pause point (codex_debate_pause_pct, lowered by the measured P95 round "
             "cost); an unmeasured seat is kept, and a failover takes the first candidate "
             "below its cap OR unmeasured: exit 0 = continue / failover, 1 = paused "
-            "(retry_at in the JSON), 3 = unknown."
+            "(retry_at in the JSON), 3 = unknown. "
+            "With -s SEAT alone (tp#2689, a forced debate): judge exactly that seat "
+            "(label, id or display name; $CODEX_HOME ignored) on the same gate; "
+            "forced verdicts write no debate verdict-log row."
         ),
     )
     p_debate.add_argument("-j", "--json", action="store_true", help="machine-readable JSON")
@@ -8381,7 +8526,20 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         "--seat",
         default="",
         metavar="LABEL",
-        help="with -a: the row's seat label (default: empty)",
+        help=(
+            "with -a: the row's seat label (default: empty); alone: START mode forced onto "
+            "this ONE seat (label, id or display name, as run -S; $CODEX_HOME ignored, "
+            "no verdict-log row); with -c -p human -F: must name the -c seat (exit 3 if not)"
+        ),
+    )
+    p_debate.add_argument(
+        "-F",
+        "--forced",
+        action="store_true",
+        help=(
+            "with -c and -p human: the debate was forced with -s (tp#2689); the verdict "
+            "gains forced_seat and writes no verdict-log row"
+        ),
     )
     p_debate.set_defaults(func=cmd_debate_seat, debate_parser=p_debate)
 

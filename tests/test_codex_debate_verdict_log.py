@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import SeatFixture
 
 from command_center import codex_in_claude as cic
 
@@ -257,10 +258,90 @@ def test_record_write_failure_exits_1(
         ["-a", "x", "-c", "private"],
         ["-a", "  "],
         ["-R", "why"],
-        ["-s", "a"],
+        ["-s", "a", "-l"],
     ],
 )
 def test_record_flag_misuse_is_usage_error(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         cic.main(["debate-seat", *argv])
     assert exc.value.code == 2
+
+
+def test_forced_seat_start_verdict_is_not_logged(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """tp#2689 D1: one forced seat being capped is no "Codex was out" evidence."""
+    seen: list[str] = []
+
+    def _verdict(**kw: Any) -> dict[str, Any]:
+        seen.append(str(kw.get("seat")))
+        return cic._debate_result(  # noqa: SLF001
+            "capped", "default", "five-hour 90 %", seat="de", forced_seat="de"
+        )
+
+    monkeypatch.setattr(cic, "debate_seat_verdict", _verdict)
+    assert cic.cmd_debate_seat(_args(seat="de")) == 1
+    assert json.loads(capsys.readouterr().out)["forced_seat"] == "de"
+    assert seen == ["de"]
+    assert not cic.debate_verdict_log_path().exists()
+
+
+def test_forced_seat_continuation_is_not_logged(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    verdict = cic._debate_result("paused", "strict", "five-hour 81 %", seat="de")  # noqa: SLF001
+    monkeypatch.setattr(cic, "debate_continue_verdict", lambda *_a, **_kw: verdict)
+    args = _args(continue_from="de", pin="human", exclude=[], forced=True, seat="de")
+    assert cic.cmd_debate_seat(args) == 1
+    assert json.loads(capsys.readouterr().out)["forced_seat"] == "de"
+    assert not cic.debate_verdict_log_path().exists()
+    # The same continuation without -F still logs (raw-CODEX_HOME human pins).
+    assert cic.cmd_debate_seat(_args(continue_from="de", pin="human", exclude=[])) == 1
+    (row,) = _rows()
+    assert row["kind"] == "continue" and row["state"] == "paused"
+
+
+@pytest.mark.parametrize("kind", ["seat_refused", "seat_unavailable"])
+def test_forced_seat_runner_result_is_not_logged(kind: str) -> None:
+    result = cic.RunResult()
+    result.error_kind = kind
+    result.error_message = "seat de refused"
+    cic.record_runner_verdict(result)
+    assert not cic.debate_verdict_log_path().exists()
+
+
+def test_forced_seat_run_refusal_writes_no_runner_row(
+    three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A forced round (`run -S de`) that the seat refuses ends `seat_refused`, unlogged."""
+    model = "gpt-5.6-sol"
+    monkeypatch.setattr(
+        cic,
+        "list_models",
+        lambda **_: [{"slug": model, "visibility": "list", "default_reasoning_level": "medium"}],
+    )
+    monkeypatch.setenv("CODEX_HOME", str(three_seats.seats["de"]))
+    three_seats.scenarios(de="refuse_quota")
+    args = argparse.Namespace(
+        prompt="reply OK",
+        cwd=str(three_seats.workdir),
+        model=model,
+        effort="low",
+        timeout=60,
+        idle_timeout=0,
+        purpose="debate",
+        max_attempts=0,
+        persist=False,
+        ignore_quota=False,
+        ephemeral=False,
+        headroom=False,
+        min_remaining=None,
+        json=True,
+        seat="de",
+    )
+    capsys.readouterr()
+    assert cic.cmd_run(args) == cic.EX_QUOTA
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["error"]["kind"] == "seat_refused"
+    assert three_seats.call_homes() == ["de"]
+    assert not cic.debate_verdict_log_path().exists()

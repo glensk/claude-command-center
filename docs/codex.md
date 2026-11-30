@@ -51,7 +51,9 @@ codex-in-claude.py sync-skills [--check]                     # re-stamp the mode
 codex-in-claude.py usage [--json]                            # Codex 5h + weekly quota
 codex-in-claude.py headroom [--json]                         # learned optional-offload reserve
 codex-in-claude.py debate-seat [-j] [-t strict|default] [-r category/repo]  # may a DEBATE start now, and on which seat
+codex-in-claude.py debate-seat -s <seat> [-j] [-t strict|default] [-r category/repo]  # FORCED debate: may it start on exactly <seat> (tp#2689)
 codex-in-claude.py debate-seat -c <seat> [-p tool|human] [-x <seat>]…      # may a RUNNING debate keep its seat (tp#620)
+codex-in-claude.py debate-seat -c <seat> -p human -F [-s <seat>]          # a FORCED debate's continuation; not logged (tp#2689)
 codex-in-claude.py debate-seat --last [-r category/repo] [-j]              # newest debate verdict log row; asks no seat
 codex-in-claude.py debate-seat --record <state> [-r category/repo] [-R <reason>]  # append a kind=codex-review row; asks no seat
 codex-in-claude.py unused [-w N] [-j]                        # per seat and closed week: weekly allowance that expired unused
@@ -574,7 +576,24 @@ asking any seat (`-j`: the row, or `null`); exit 0, 3 when there is no row.
 `codex-in-claude debate-seat --record <state> [-r <repo>] [-t <tier>] [-s <seat>] [-R <reason>] [-j]`
 (`-a`) is the CLI writer for non-Python callers: it appends one `kind=codex-review` row and
 asks no seat; exit 0 = written, 1 = write failed (`-j`: `{"recorded": true|false}`).
-`-R` / `-s` without `-a`, and `-a` with `-l` or `-c`, are usage errors (exit 2).
+`-R` without `-a`, and `-a` with `-l` or `-c`, are usage errors (exit 2).
+
+**Forced debates are not logged** (tp#2689). `debate-seat -s <seat>` (start mode, no
+`-a`) judges exactly the one seat `run -S` would resolve the name to (label, id or display
+name), on the same row and gate as any candidate: funding, the (seat, model) refusal, the
+five-hour cap and the weekly reserve. An inherited `$CODEX_HOME` and `codex_debate_seats`
+are ignored; an unregistered name is `not_allowed` ("seat X is not a registered seat"); a
+registered seat the ranking leaves out (held, cooldown, unfunded, refused, rota) is
+`blocked` with a non-empty reason. The JSON gains `forced_seat` (the resolved label,
+empty when nothing resolved). Its continuation is `debate-seat -c <seat> -p human -F
+[-s <arg>]`: today's human-pin verdict plus `forced_seat`; an `-s` that does not resolve
+to `<seat>` is `unknown`, exit 3 ("forced seat X is not Y"). `-F` needs `-c` and `-p
+human`; `-s` with `-c` needs `-F`; `-s` with `-l` stays a usage error (all exit 2).
+Neither verdict writes a row, and a forced round (`run -S <seat>`) that the seat refuses
+ends `seat_refused` / `seat_unavailable`, which the runner never logs: one forced seat
+being capped says nothing about whether Codex was out, and an `allowed` row would cancel
+real evidence. A debate pinned by a raw exported `$CODEX_HOME` (pre-existing,
+unsupported) keeps logging as before; `codex-review.py -S <seat>` is the supported path.
 
 #### Weekly unused ledger — `codex-week-close.jsonl` (tp#2904)
 
