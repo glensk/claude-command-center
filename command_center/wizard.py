@@ -55,28 +55,21 @@ from . import (
 )
 
 # --------------------------------------------------------------------------- #
-# consent groups — the single mapping of inert keys → wizard questions
+# consent groups — inert keys → wizard questions (the key lists live in config:
+# INERT_DEFAULT_KEYS is their concatenation, so they cannot drift apart)
 # --------------------------------------------------------------------------- #
 #: Group A — the cheap LLM progress checkers, offered as ONE recommended-ON toggle.
-GROUP_A_CHECKERS: tuple[str, ...] = (
-    "aim_score_on_set",
-    "grade_on_turn",
-    "assess_aim_on_turn",
-    "drift_check",
-    "summarize",
-    "autoprogress",
-    "short_aim",
-)
+GROUP_A_CHECKERS: tuple[str, ...] = config.INERT_CHECKER_KEYS
 #: Group B1 — the editable FUTURE-job files (no verbatim transcript content leaves ccc).
-GROUP_B_FUTURE: tuple[str, ...] = ("future_files", "future_pad_enabled")
+GROUP_B_FUTURE: tuple[str, ...] = config.INERT_FUTURE_KEYS
 #: Group B — vault export features, offered only when a vault path is supplied.
 GROUP_B_VAULT: tuple[str, ...] = GROUP_B_FUTURE
 #: Group S — the launch credential check (scrubber ``check`` verb over a toggle-launched
 #: draft's AIM + prompt). Needs no vault; it is offered/enabled only
 #: when a credential scrubber resolves: armed without one, it refuses every toggle launch.
-GROUP_S_LAUNCH_CHECK: tuple[str, ...] = ("launch_secret_check",)
+GROUP_S_LAUNCH_CHECK: tuple[str, ...] = config.INERT_LAUNCH_CHECK_KEYS
 #: Group C — offered individually, each behind its own dependency / caveat.
-GROUP_C: tuple[str, ...] = ("copilot_usage", "resume_halted", "reap")
+GROUP_C: tuple[str, ...] = config.INERT_OFFERED_KEYS
 #: Inert keys intentionally NOT surfaced as a wizard question (secondary cost knobs).
 #: ``auto_switch_on_limit`` is here rather than in a group on purpose: the rate-limit
 #: failover is meaningless until ``claude_accounts`` lists a SECOND account, which this
@@ -86,18 +79,7 @@ GROUP_C: tuple[str, ...] = ("copilot_usage", "resume_halted", "reap")
 #: running Claude sessions (their peer name): a habit choice for a user who already sets
 #: AIMs, not a first-run one. ``auto_close_parked`` closes rows by name/cwd pattern: a
 #: cleanup habit for a user who runs canaries or agent worktrees, not a first-run one.
-UNMAPPED_INERT: tuple[str, ...] = (
-    "verify_subgoals_llm",
-    "claude_usage",
-    "codex_usage",
-    "agy_usage",
-    "auto_switch_on_limit",
-    "handoff_hooks",
-    "handoff_facts",
-    "peer_name_from_aim",
-    "shared_store_path",
-    "auto_close_parked",
-)
+UNMAPPED_INERT: tuple[str, ...] = config.INERT_UNASKED_KEYS
 
 #: Anchor keys always written when the user supplies a vault (even if == default).
 ANCHOR_KEYS: tuple[str, ...] = ("vault_root",)

@@ -91,15 +91,15 @@ def test_active_patterns_is_empty_while_the_feature_is_off() -> None:
     assert autoclose.active_patterns(config.Config(auto_close_parked=True)) == DEFAULT_PATTERNS
 
 
-def test_eligible_skips_draft_done_archived_and_handed_off() -> None:
+def test_eligible_skips_draft_done_and_archived() -> None:
     assert autoclose.eligible(Session(session_id="a"))
     assert not autoclose.eligible(Session(session_id="a", draft=True))
     assert not autoclose.eligible(Session(session_id="a", done=True))
     assert not autoclose.eligible(Session(session_id="a", archived=True))
-    assert not autoclose.eligible(Session(session_id="a", handed_off_to="b"))
+    assert autoclose.eligible(Session(session_id="a", handed_off_to="b"))  # chain decides
 
 
-def _seed(store: Store, sid: str, cwd: str, name: str = "work", **extra: object) -> None:
+def _seed(store: Store, sid: str, cwd: str, *, name: str = "work", **extra: object) -> None:
     store.ensure(sid)
     store.update_fields(sid, cwd=cwd, name=name, status=Status.IDLE.value, **extra)
 
@@ -142,7 +142,7 @@ def test_reconcile_never_closes_a_live_session(
     store.close()
 
 
-def test_reconcile_leaves_drafts_and_handed_off_rows_alone(
+def test_reconcile_leaves_drafts_and_unknown_successor_handoffs_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _enable(monkeypatch)
@@ -166,4 +166,59 @@ def test_reconcile_closes_nothing_while_the_feature_is_off(
     got = store.get("canary")
     assert got is not None and got.status == Status.PARKED.value
     assert not got.done and not got.archived
+    store.close()
+
+
+def test_reconcile_closes_a_handed_off_row_whose_chain_ends_matching_and_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``src ⇢ mid ⇢ end``, all canary, none live: every row of the chain is closed."""
+    _enable(monkeypatch)
+    store = Store(tmp_path / "s.db")
+    _seed(store, "src", "/tmp/canary", handed_off_to="mid")
+    _seed(store, "mid", "/tmp/canary", handed_off_to="end")
+    _seed(store, "end", "/tmp/canary")
+    reconcile(store, _Adapter())
+    for sid in ("src", "mid", "end"):
+        got = store.get(sid)
+        assert got is not None and got.done and got.archived, sid
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("end_cwd", "end_draft", "live_end"),
+    [
+        ("/tmp/canary", False, True),  # the chain leads to a live session
+        ("/repo/real", False, False),  # the end does not match
+        ("/tmp/canary", True, False),  # the successor never launched
+    ],
+)
+def test_reconcile_keeps_a_handed_off_row_whose_chain_is_not_closable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    end_cwd: str,
+    end_draft: bool,
+    live_end: bool,
+) -> None:
+    _enable(monkeypatch)
+    store = Store(tmp_path / "s.db")
+    _seed(store, "src", "/tmp/canary", handed_off_to="end")
+    _seed(store, "end", end_cwd, draft=end_draft)
+    reconcile(store, _Adapter(live=("end", end_cwd) if live_end else None))
+    got = store.get("src")
+    assert got is not None and not got.done and not got.archived
+    assert got.status == Status.HANDED_OFF.value
+    store.close()
+
+
+def test_chain_closable_fails_closed_on_missing_successor_and_cycle(tmp_path: Path) -> None:
+    store = Store(tmp_path / "s.db")
+    _seed(store, "a", "/tmp/x", handed_off_to="ghost")
+    _seed(store, "b", "/tmp/x", handed_off_to="c")
+    _seed(store, "c", "/tmp/x", handed_off_to="b")
+    for sid in ("a", "b"):
+        row = store.get(sid)
+        assert row is not None
+        assert not autoclose.chain_closable(store, row, DEFAULT_PATTERNS, set()), sid
+    assert autoclose.chain_closable(store, Session(session_id="z"), DEFAULT_PATTERNS, set())
     store.close()

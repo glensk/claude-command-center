@@ -83,7 +83,8 @@ DEFAULTS: dict[str, object] = {
     "reap": False,  # daemon auto-closes idle sessions (INERT: off until `ccc init`)
     # Throwaway PARKED sessions (canaries, temp-dir runs, agent worktrees) are marked done
     # AND archived by the reconcile pass the moment they park, so they never pollute the
-    # dashboard (`autoclose.py`, tp#2978). INERT: off until opted in. The patterns are
+    # dashboard (`autoclose.py`, tp#2978); a handed-off one too once its successor chain
+    # ends in a matching row that is not live. INERT: off until opted in. The patterns are
     # "field:glob" entries, case-insensitive: `name:` tests the name/title (name, aim,
     # short aim), `cwd:` the working directory with a trailing "/" (`cwd:*/tmp/*` covers
     # /tmp/…, /private/tmp/… and any …/tmp/… segment).
@@ -579,30 +580,52 @@ DEPRECATED_LLM_CONFIG_KEYS = frozenset(
 # (the LLM-token checkers — score/grade/assess/drift/summarize/autoprogress/short-aim —
 # recommended ON). Keep this list and the DEFAULTS above in lockstep: each member MUST
 # be False in DEFAULTS (a test enforces both the membership and the values).
-INERT_DEFAULT_KEYS: tuple[str, ...] = (
+# The members come grouped the way `ccc init` asks for consent (:mod:`wizard` re-exports
+# these tuples as its consent groups — ONE list, no second spelling of the keys).
+#: The editable FUTURE-job files: offered only when a vault path is supplied.
+INERT_FUTURE_KEYS: tuple[str, ...] = (
     "future_files",  # no vault writes (FUTURE-job markdown mirror)
     "future_pad_enabled",  # no capture-pad reads/writes (the one inbound vault file)
+)
+#: The launch credential check: offered only when a credential scrubber resolves.
+INERT_LAUNCH_CHECK_KEYS: tuple[str, ...] = (
     "launch_secret_check",  # no scrubber `check` spawn before a toggle launch
+)
+#: Offered individually, each behind its own dependency / caveat.
+INERT_OFFERED_KEYS: tuple[str, ...] = (
     "copilot_usage",  # no `gh` billing calls
-    "claude_usage",  # no keychain read / Claude OAuth /usage fetch
-    "codex_usage",  # no Codex auth.json read / chatgpt.com usage fetch
-    "agy_usage",  # no `agy` process spawn / Antigravity quota fetch
     "resume_halted",  # no resume watcher / continue-script spawns
-    "auto_switch_on_limit",  # no automatic account failover on a rate-limit halt
     "reap",  # never auto-close a stranger's sessions un-asked
-    "short_aim",  # no codex/claude short-label generation
+)
+#: The cheap LLM progress checkers, offered as ONE recommended-ON toggle.
+INERT_CHECKER_KEYS: tuple[str, ...] = (
     "aim_score_on_set",  # no LLM AIM-score refine
     "grade_on_turn",  # no after-turn progress grader spawn
     "assess_aim_on_turn",  # no AIM-met self-assessment spawn
     "drift_check",  # no impartial drift-checker spawn
     "summarize",  # no summary / next-step LLM regeneration
     "autoprogress",  # no sub-goal auto-derive / auto-check LLM passes
+    "short_aim",  # no codex/claude short-label generation
+)
+#: Deliberately NOT asked by `ccc init` (why: :data:`wizard.UNMAPPED_INERT`).
+INERT_UNASKED_KEYS: tuple[str, ...] = (
     "verify_subgoals_llm",  # no per-sub-goal LLM verification (already off; kept for the contract)
+    "claude_usage",  # no keychain read / Claude OAuth /usage fetch
+    "codex_usage",  # no Codex auth.json read / chatgpt.com usage fetch
+    "agy_usage",  # no `agy` process spawn / Antigravity quota fetch
+    "auto_switch_on_limit",  # no automatic account failover on a rate-limit halt
     "handoff_hooks",  # no command runs on a continue-session accept ([] = falsy)
     "handoff_facts",  # no fact provider runs on a continue-session collect/start ([] = falsy)
     "peer_name_from_aim",  # no running Claude session is renamed (hook sessionTitle)
     "shared_store_path",  # no shared thread store is opened or written ("" = falsy)
-    "auto_close_parked",  # no parked session is marked done/archived by pattern
+    "auto_close_parked",  # no parked/handed-off session is marked done/archived by pattern
+)
+INERT_DEFAULT_KEYS: tuple[str, ...] = (
+    INERT_FUTURE_KEYS
+    + INERT_LAUNCH_CHECK_KEYS
+    + INERT_OFFERED_KEYS
+    + INERT_CHECKER_KEYS
+    + INERT_UNASKED_KEYS
 )
 
 

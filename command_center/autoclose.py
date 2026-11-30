@@ -11,8 +11,11 @@ sub-goal ticked) plus ``archived=1`` as ``ccc archive`` sets it, so the row leav
 active AND the done list. Nothing is deleted — ``ccc resume <id>`` still works, and a
 resumed session is un-archived the moment it is seen live (:meth:`Store.upsert_from_live`).
 
-Only a PARKED row qualifies: never a live session (the reconcile loop skips every id in
-the live registry), never a FUTURE draft, a done, archived or handed-off row.
+Only a PARKED or HANDED-OFF row qualifies: never a live session (the reconcile loop skips
+every id in the live registry), never a FUTURE draft, a done or an archived row. A handed-off
+row (``⇢``) is closed only when its successor chain (``handed_off_to``, followed to its end)
+never passes a live session and ends in a row that matches too and is neither live nor an
+unlaunched draft (:func:`chain_closable`); an unknown successor or a cycle keeps it.
 
 ``auto_close_parked_patterns`` lists ``"field:glob"`` entries, matched case-insensitively
 with :func:`fnmatch.fnmatchcase`:
@@ -37,7 +40,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 # pylint: disable=wrong-import-position  # the direct-run shim comes first
 import time
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
@@ -96,11 +99,43 @@ def matching_pattern(session: Session, patterns: Iterable[Pattern]) -> str:
 
 
 def eligible(session: Session) -> bool:
-    """A row the auto-close may touch: not a draft, done, archived or handed-off row.
+    """A row the auto-close may touch: not a draft, done or archived row.
 
-    The caller guarantees the process is gone (the reconcile loop skips live ids).
+    The caller guarantees the process is gone (the reconcile loop skips live ids); a
+    handed-off row must also pass :func:`chain_closable`.
     """
-    return not (session.draft or session.done or session.archived or session.handed_off_to)
+    return not (session.draft or session.done or session.archived)
+
+
+#: Longest successor chain :func:`chain_closable` follows before giving up (keeps the row).
+MAX_CHAIN = 50
+
+
+def chain_closable(
+    store: Store, session: Session, patterns: list[Pattern], live_ids: Container[str]
+) -> bool:
+    """Whether *session*'s handoff chain allows the close (``True`` when not handed off).
+
+    Follows ``handed_off_to`` to the chain's end. Fail closed: a live id anywhere on the
+    chain, a successor missing from the store, a cycle or a chain longer than
+    :data:`MAX_CHAIN` keeps the row; so does an end that does not match *patterns* or is an
+    unlaunched FUTURE draft (the handoff has not run yet).
+    """
+    seen = {session.session_id}
+    successor = session.handed_off_to or ""
+    if not successor:
+        return True
+    for _ in range(MAX_CHAIN):
+        if successor in live_ids or successor in seen:
+            return False
+        seen.add(successor)
+        row = store.get(successor)
+        if row is None:
+            return False
+        if not row.handed_off_to:
+            return not row.draft and bool(matching_pattern(row, patterns))
+        successor = row.handed_off_to
+    return False
 
 
 def close_fields() -> dict[str, object]:

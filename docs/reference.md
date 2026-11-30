@@ -1944,7 +1944,9 @@ fresh-install inert) every reconcile pass (the daemon pass, each TUI tick, `ccc 
 a PARKED row that matches `auto_close_parked_patterns` the moment it parks: the
 `ccc mark-done` write (done, every sub-goal ticked) plus `ccc archive`'s `archived=1`, so it
 leaves both the active and the done list. Never a live session, a FUTURE draft, or a
-done, archived or handed-off row. Nothing is deleted: `ccc resume <id>` still works, and a
+done or archived row. A matching handed-off row (`⇢`) is closed the same way once its
+successor chain ends in a row that matches too and is neither live nor an unlaunched draft;
+a chain that passes a live session (or an unknown successor) keeps it. Nothing is deleted: `ccc resume <id>` still works, and a
 resumed session is un-archived as soon as it is seen live. Each close is logged to
 `events.log` (`auto-close-parked`, with the pattern that matched).
 

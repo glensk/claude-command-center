@@ -595,8 +595,8 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
         else _relevant_sessions(store, live_by_id, relevance)
     )
     touched: set[str] = set()
-    # Opt-in (tp#2978): throwaway PARKED rows (canaries, temp dirs, agent worktrees) are
-    # marked done and archived right here, so no view ever lists them. [] = off.
+    # Opt-in (tp#2978): throwaway PARKED / handed-off rows (canaries, temp dirs, agent
+    # worktrees) are marked done and archived right here, so no view lists them. [] = off.
     close_patterns = autoclose.active_patterns()
     auto_closed: list[tuple[Session, str]] = []
     # Anything tracked but no longer in the live registry is parked (unless done or a
@@ -641,6 +641,8 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
             if close_patterns and autoclose.eligible(session)
             else ""
         )
+        if pattern and not autoclose.chain_closable(store, session, close_patterns, live_by_id):
+            pattern = ""
         if pattern:
             updates.update(autoclose.close_fields())
             auto_closed.append((session, pattern))
