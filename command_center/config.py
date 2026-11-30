@@ -303,6 +303,14 @@ DEFAULTS: dict[str, object] = {
     # MEASUREMENT (``debate-seat -j`` reports ``cost_stats``: per-model median/P95 of a
     # round and of a whole debate). 0..100, 0 = off.
     "codex_debate_weekly_floor_pct": 3,
+    # INCREMENTAL debate (tp#2992): when a whole-plan debate would not fit the seats'
+    # windows, debate the plan in PARTS instead of refusing. INERT: off until the
+    # calibration lands. ``codex_debate_part_boxes`` caps the boxes of one part (1..50),
+    # ``codex_debate_part_brief_kib`` the size of one part's brief in KiB (2..64); both
+    # validated with the keys above (fail closed).
+    "codex_debate_incremental": False,
+    "codex_debate_part_boxes": 5,
+    "codex_debate_part_brief_kib": 12,
     # MODEL REFUSAL TTL (tp#2672 B1): a ``refused:model`` attempt keeps THAT (seat, model)
     # pair out of routing for this many hours — never the whole seat. A later ``ok`` run
     # of the same model on the seat clears it early; after half the TTL the pair gets ONE
@@ -629,6 +637,7 @@ INERT_UNASKED_KEYS: tuple[str, ...] = (
     "peer_name_from_aim",  # no running Claude session is renamed (hook sessionTitle)
     "shared_store_path",  # no shared thread store is opened or written ("" = falsy)
     "auto_close_parked",  # no parked/handed-off session is marked done/archived by pattern
+    "codex_debate_incremental",  # no plan is debated in parts (whole-plan debates only)
 )
 INERT_DEFAULT_KEYS: tuple[str, ...] = (
     INERT_FUTURE_KEYS
@@ -809,6 +818,9 @@ class DebateSeatPolicy:
     pause_pct: float = 90.0  # the configured mid-debate pause point (tp#620)
     five_hour_reserve_pct: float = 30.0  # 5h percent a START must leave
     weekly_floor_pct: float = 3.0  # weekly percent a start / continue needs left
+    incremental: bool = False  # debate in parts when the whole plan does not fit (tp#2992)
+    part_boxes: int = 5  # boxes per incremental part, 1..50
+    part_brief_kib: int = 12  # KiB per incremental part brief, 2..64
 
     def cap_for(self, label: str, tier: str) -> float:
         """The cap *label* is judged by in *tier* (``strict`` | ``default``)."""
@@ -859,6 +871,22 @@ def _debate_share(key: str, raw: object) -> float:
     return value
 
 
+def _debate_flag(key: str, raw: object) -> bool:
+    """One on/off switch — a real boolean only, or a :class:`DebatePolicyError`."""
+    if not isinstance(raw, bool):
+        raise DebatePolicyError(f"{key}: {raw!r} is not true/false")
+    return raw
+
+
+def _debate_int(key: str, raw: object, low: int, high: int) -> int:
+    """One whole number in ``low..high``, or a :class:`DebatePolicyError` naming *key*."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise DebatePolicyError(f"{key}: {raw!r} is not a whole number")
+    if not low <= raw <= high:
+        raise DebatePolicyError(f"{key}: {raw} is outside {low}..{high}")
+    return raw
+
+
 def _debate_str_list(key: str, raw: object) -> list[str]:
     """A list of non-empty strings, stripped, or a :class:`DebatePolicyError`."""
     if not isinstance(raw, list):
@@ -879,7 +907,9 @@ def codex_debate_policy(cfg: Config | None = None) -> DebateSeatPolicy:  # pylin
     defaults there; this policy does not), a non-list, a malformed ``label=s/d`` entry, a
     cap outside 1..100, or a seat label (after ``codex_seat_aliases``) that is not a
     registered Codex seat. ``codex_debate_pause_pct`` (tp#620) is validated here too, and
-    so are ``codex_debate_five_hour_reserve_pct`` / ``codex_debate_weekly_floor_pct`` (0..100).
+    so are ``codex_debate_five_hour_reserve_pct`` / ``codex_debate_weekly_floor_pct`` (0..100)
+    and the incremental keys (tp#2992): ``codex_debate_incremental`` (a real boolean),
+    ``codex_debate_part_boxes`` (whole number 1..50), ``codex_debate_part_brief_kib`` (2..64).
 
     ``codex_debate_seats`` is a preference ORDER over all seats (tp#2672 B2), never an
     allowlist: which seat may run is the live eligibility verdict's call
@@ -932,6 +962,11 @@ def codex_debate_policy(cfg: Config | None = None) -> DebateSeatPolicy:  # pylin
         ),
         weekly_floor_pct=_debate_share(
             "codex_debate_weekly_floor_pct", cfg.codex_debate_weekly_floor_pct
+        ),
+        incremental=_debate_flag("codex_debate_incremental", cfg.codex_debate_incremental),
+        part_boxes=_debate_int("codex_debate_part_boxes", cfg.codex_debate_part_boxes, 1, 50),
+        part_brief_kib=_debate_int(
+            "codex_debate_part_brief_kib", cfg.codex_debate_part_brief_kib, 2, 64
         ),
     )
 
@@ -1402,6 +1437,9 @@ class Config:
     codex_debate_pause_pct: float = 90  # mid-debate pause point (tp#620)
     codex_debate_five_hour_reserve_pct: float = 30  # 5h percent a debate START leaves
     codex_debate_weekly_floor_pct: float = 3  # weekly percent a debate needs (to measure)
+    codex_debate_incremental: bool = False  # debate in parts near the limit (INERT: off)
+    codex_debate_part_boxes: int = 5  # boxes per incremental part, 1..50
+    codex_debate_part_brief_kib: int = 12  # KiB per incremental part brief, 2..64
     codex_model_refusal_ttl_h: float = 24  # (seat, model) refusal block, hours (tp#2672)
     relay_switch_weekly_pct: int = 98  # relay account switch threshold (tp#2149)
     relay_switch_windows: list[str] = field(default_factory=lambda: ["seven_day"])

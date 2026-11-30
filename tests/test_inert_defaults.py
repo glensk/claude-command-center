@@ -34,6 +34,7 @@ _EXPECTED_INERT_KEYS = {  # alphabetical, unlike config's grouped tuple
     "auto_switch_on_limit",
     "autoprogress",
     "claude_usage",
+    "codex_debate_incremental",
     "codex_usage",
     "copilot_usage",
     "drift_check",

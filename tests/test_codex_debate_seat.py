@@ -2060,3 +2060,46 @@ def test_continue_keeps_going_down_to_the_weekly_floor(
     assert verdict["state"] == state
     cur = _entry(verdict, "private")
     assert "5h 80 % < pause point 90 %" in cur["reason"]
+
+
+# --------------------------- incremental keys (tp#2992 B1) --------------------------- #
+def test_incremental_policy_defaults() -> None:
+    """The incremental keys default OFF / 5 boxes / 12 KiB and reach DebateSeatPolicy."""
+    assert config.DEFAULTS["codex_debate_incremental"] is False
+    assert config.DEFAULTS["codex_debate_part_boxes"] == 5
+    assert config.DEFAULTS["codex_debate_part_brief_kib"] == 12
+    policy = config.codex_debate_policy(config.Config())
+    assert (policy.incremental, policy.part_boxes, policy.part_brief_kib) == (False, 5, 12)
+
+
+def test_incremental_policy_accepts_the_bounds() -> None:
+    cfg = config.Config(
+        codex_debate_incremental=True, codex_debate_part_boxes=50, codex_debate_part_brief_kib=2
+    )
+    policy = config.codex_debate_policy(cfg)
+    assert (policy.incremental, policy.part_boxes, policy.part_brief_kib) == (True, 50, 2)
+    cfg = config.Config(codex_debate_part_boxes=1, codex_debate_part_brief_kib=64)
+    policy = config.codex_debate_policy(cfg)
+    assert (policy.part_boxes, policy.part_brief_kib) == (1, 64)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("codex_debate_incremental", "yes"),
+        ("codex_debate_incremental", 1),
+        ("codex_debate_part_boxes", 0),
+        ("codex_debate_part_boxes", 51),
+        ("codex_debate_part_boxes", 5.0),
+        ("codex_debate_part_boxes", True),
+        ("codex_debate_part_boxes", "5"),
+        ("codex_debate_part_brief_kib", 1),
+        ("codex_debate_part_brief_kib", 65),
+        ("codex_debate_part_brief_kib", 12.5),
+        ("codex_debate_part_brief_kib", None),
+    ],
+)
+def test_incremental_policy_fails_closed_naming_the_key(key: str, value: object) -> None:
+    cfg = config.Config(**{key: value})  # type: ignore[arg-type]
+    with pytest.raises(config.DebatePolicyError, match=f"^{key}: "):
+        config.codex_debate_policy(cfg)

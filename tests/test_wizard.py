@@ -96,6 +96,12 @@ def test_consent_groups_cover_every_inert_key() -> None:
     assert total == len(config.INERT_DEFAULT_KEYS)
 
 
+def test_codex_debate_incremental_is_inert_and_not_asked() -> None:
+    """tp#2992: the incremental-debate switch is inert and never a first-run question."""
+    assert "codex_debate_incremental" in config.INERT_DEFAULT_KEYS
+    assert "codex_debate_incremental" in wizard.UNMAPPED_INERT
+
+
 # ------------------------------ non-TTY exit 3 ------------------------------ #
 def test_non_tty_without_yes_or_minimal_exits_3(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)

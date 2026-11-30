@@ -79,6 +79,8 @@ GROUP_C: tuple[str, ...] = config.INERT_OFFERED_KEYS
 #: running Claude sessions (their peer name): a habit choice for a user who already sets
 #: AIMs, not a first-run one. ``auto_close_parked`` closes rows by name/cwd pattern: a
 #: cleanup habit for a user who runs canaries or agent worktrees, not a first-run one.
+#: ``codex_debate_incremental`` (tp#2992) sits beside the other ``codex_debate_*`` knobs:
+#: it only matters once Codex debates run near a seat's limit, never on a first run.
 UNMAPPED_INERT: tuple[str, ...] = config.INERT_UNASKED_KEYS
 
 #: Anchor keys always written when the user supplies a vault (even if == default).
