@@ -9700,8 +9700,9 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         action="store_true",
         help=(
             "also report the per-model debate cost (5h and weekly points: median / P95 of "
-            "a round and of a whole debate; JSON key cost_stats). Reads the whole history, "
-            "~15 s"
+            "a round and of a whole debate; JSON key cost_stats). Scoped samples count only "
+            "for attempts with one successful runner row, and the first use of an idle "
+            "window counts when the captures prove it. Reads the whole history, ~15 s"
         ),
     )
     p_debate.add_argument(

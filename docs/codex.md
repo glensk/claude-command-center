@@ -591,7 +591,9 @@ measurement for the model, a debate no longer needs a seat that can pay the WHOL
   `provenance: {kind: "codex_run", attempt_id, reply_sha256, debate_id, plan_rev}` of the
   serving attempt (`null` unless the run served a digested reply), ready to copy into a plan.
 - **Costs stay separate.** Scoped and calibration rows never feed the whole-round pause point or
-  the whole-debate sums; `debate-seat -k` reports them per scope class.
+  the whole-debate sums; `debate-seat -k` reports them per scope class. A scope observation counts
+  only when its attempt has exactly one successful runner ledger row (`outcome ok`), and the first
+  use of an idle window counts when the before/after captures prove it.
 
 | key                           | default | meaning                                                        |
 | :---------------------------- | :------ | :------------------------------------------------------------- |
