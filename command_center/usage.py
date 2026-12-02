@@ -77,6 +77,7 @@ from .codex_rollout import (
     _FIVE_HOUR_MINUTES,
     _SEVEN_DAY_MINUTES,
     _rollout_scan,
+    _window_idle_at,
     latest_refusal,
     refusal_label,
     short_refusal_label,
@@ -198,16 +199,6 @@ _WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 # ``primary``). Anything of another length is ignored rather than guessed at.
 _WHAM_FIVE_HOUR_SEC = 5 * 3600
 _WHAM_SEVEN_DAY_SEC = 7 * 86400
-# A 0%-used Codex window is NOT an open window: ``wham/usage`` (and the rollout
-# ``rate_limits`` block) then report ``reset_after_seconds == limit_window_seconds`` —
-# ``reset_at`` is just fetch time + window length and moves forward on every refresh
-# (seen 2026-09-10 on the team and de 5h windows, and on both seats' 7d windows in the
-# 09-08 rollouts, tp#226). Embossed as ``Resets in 4h 58m`` it read as two idle seats
-# resetting in lock-step. A window whose reset sits at least the window length minus
-# this slack past its capture is therefore rendered ``idle`` instead (see
-# :func:`_window_idle`); the slack absorbs the endpoint's own clock skew (18002 s seen
-# for an 18000 s window).
-_IDLE_WINDOW_SLACK_SEC = 120
 # The two Codex rows' window lengths, in ``_render_card``'s ``(session, week)`` order.
 _CODEX_IDLE_WINDOW_SEC = (_WHAM_FIVE_HOUR_SEC, _WHAM_SEVEN_DAY_SEC)
 # JSON-RPC ids for the ``codex app-server`` fallback (see _fetch_codex_usage_appserver).
@@ -2078,15 +2069,13 @@ def _bar_row(
 def _window_idle(win: Window | None, captured_at: int, window_sec: int) -> bool:
     """True when *win* has not opened yet: 0% used and its reset a full window away.
 
-    "A full window away" = ``resets_at - captured_at >= window_sec -
-    _IDLE_WINDOW_SLACK_SEC``, measured from the snapshot's OWN capture time (not the
-    render clock), so the verdict is stable across the TUI's refreshes. Such a window has
-    no reset of its own — its allowance never expires until first use.
+    The shared predicate :func:`codex_rollout._window_idle_at` (slack
+    :data:`codex_rollout._IDLE_WINDOW_SLACK_SEC`), measured from the snapshot's OWN
+    capture time (not the render clock), so the verdict is stable across the TUI's
+    refreshes.
     """
-    return (
-        win is not None
-        and win.used_percentage == 0
-        and win.resets_at - captured_at >= window_sec - _IDLE_WINDOW_SLACK_SEC
+    return win is not None and _window_idle_at(
+        win.used_percentage, win.resets_at, captured_at, window_sec
     )
 
 
@@ -2477,9 +2466,10 @@ def render_codex_usage(
     :func:`codex_exhausted_window`).
 
     A window that has not opened yet (0% used, reset a full window length past the
-    capture — the endpoint's placeholder, see :data:`_IDLE_WINDOW_SLACK_SEC`) is embossed
-    by :func:`_idle_labels` (free now; on a *rota* seat, until when and from when again)
-    instead of a ``Resets in …`` that would creep forward on every refresh.
+    capture — the endpoint's placeholder, see
+    :data:`codex_rollout._IDLE_WINDOW_SLACK_SEC`) is embossed by :func:`_idle_labels`
+    (free now; on a *rota* seat, until when and from when again) instead of a
+    ``Resets in …`` that would creep forward on every refresh.
     """
     now = int(time.time()) if now is None else now
     if usage is not None and usage.blocked:

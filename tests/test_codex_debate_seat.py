@@ -2957,3 +2957,149 @@ def test_all_failed_class_reports_n_zero(three_seats: SeatFixture) -> None:
         "five_hour": 0,
         "seven_day": 0,
     }
+
+
+# -- idle first use (tp#3095 B2): opening an idle window is no reset crossing -- #
+_5H, _7D = 5 * _HOUR, 7 * _DAY
+
+
+def _win(used: float, resets: int) -> dict[str, Any]:
+    return {"used_percent": used, "resets_at": resets}
+
+
+def _reading(five: dict, week: dict, captured_at: int | None) -> dict[str, Any]:
+    meta: dict[str, Any] = {"source": "live"}
+    if captured_at is not None:
+        meta["captured_at"] = captured_at
+    return {"300": five, "10080": week, "_meta": meta}
+
+
+def _first_use(t: int) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """The B11 shape shifted to *t*: both windows idle before, opened by the call."""
+    before = _reading(_win(0.0, t + 18004), _win(0.0, t + 604804), t)
+    after = _reading(_win(5.0, t + 18223), _win(1.0, t + 605023), t + 918)
+    return before, after, t + 918
+
+
+def _delta(before: dict, after: dict, ts: int, key: str, *, idle: bool = True) -> float | None:
+    row = {"before": before, "after": after}
+    return cic._row_window_delta(row, ts, key, idle_first_use=idle)  # noqa: SLF001
+
+
+def test_b11_first_use_row_counts_in_both_windows() -> None:
+    """The B11 attempt on the idle seat: 5h 0 → 5, weekly 0 → 1; never without the flag."""
+    before = _reading(_win(0.0, 1796210804), _win(0.0, 1796797604), 1796192800)
+    after = _reading(_win(5.0, 1796211023), _win(1.0, 1796797823), 1796193718)
+    assert _delta(before, after, 1796193718, "300") == 5.0
+    assert _delta(before, after, 1796193718, "10080") == 1.0
+    assert _delta(before, after, 1796193718, "300", idle=False) is None
+    assert _delta(before, after, 1796193718, "10080", idle=False) is None
+
+
+def test_first_use_makes_integration_measurable(
+    policy: SeatFixture, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Four ordinary integration calls plus a first-use fifth: measurable in ``-k`` and
+    admitted with an estimate."""
+    for i in range(4):
+        _scoped_cost_row(_T0 + i * 60, 2.0, 1.0, debate_id="cal", tags=_integration(i + 1))
+    before, after, ts = _first_use(_T0 + 300)
+    _runner_row("att-first")
+    assert cic.record_codex_run(
+        purpose="debate",
+        model="m",
+        effort="high",
+        before=before,
+        after=after,
+        ts=ts,
+        debate_id="cal",
+        debate_tags=_integration(5),
+        attempt_id="att-first",
+    )
+    assert _scope_n("integration") == {"five_hour": 5, "seven_day": 5}
+    real = cic.debate_estimates
+    monkeypatch.setattr(cic, "debate_estimates", lambda _model, now=None: real("m", _T0 + _DAY))
+    _set(policy, (50.0, 50.0), (99.0, 10.0))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "integration")
+    assert (code, verdict["state"]) == (0, "continue")
+    assert verdict["estimate_n"] == {"five_hour": 5, "seven_day": 5}
+    # P95 of (2, 2, 2, 2, 5) = 5 → 5.5; weekly P95 of (1, 1, 1, 1, 1) = 1 → 1.1
+    assert verdict["estimate"] == {"five_hour": pytest.approx(5.5), "seven_day": pytest.approx(1.1)}
+    _code, verdict = _run_cli(capsys, "-k")
+    cells = verdict["cost_stats"]["m"]["scopes"]["integration"]
+    assert (cells["five_hour"]["n"], cells["seven_day"]["n"]) == (5, 5)
+
+
+_T = 1_900_000_000
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "ts"),
+    [
+        pytest.param(  # two floating 0 % readings: the window never opened
+            _reading(_win(0.0, _T + _5H), _win(0.0, _T + _7D), _T),
+            _reading(_win(0.0, _T + 100 + _5H), _win(0.0, _T + 100 + _7D), _T + 100),
+            _T + 100,
+            id="floating",
+        ),
+        pytest.param(  # before reset t+360 (not idle), opening t+300 after capture t+20
+            _reading(_win(0.0, _T + 360), _win(0.0, _T + 360), _T),
+            _reading(_win(3.0, _T + 300 + _5H), _win(3.0, _T + 300 + _7D), _T + 20),
+            _T + 310,
+            id="counterexample",
+        ),
+        pytest.param(
+            _reading(_win(0.0, _T + 18004), _win(0.0, _T + 604804), None),
+            _first_use(_T)[1],
+            _T + 918,
+            id="before-capture-missing",
+        ),
+        pytest.param(
+            _first_use(_T)[0],
+            _reading(_win(5.0, _T + 18223), _win(1.0, _T + 605023), None),
+            _T + 918,
+            id="after-capture-missing",
+        ),
+        pytest.param(
+            _reading(_win(0.0, _T + 18004), _win(0.0, _T + 604804), _T + 1000),
+            _reading(_win(5.0, _T + 18223), _win(1.0, _T + 605023), _T + 918),
+            _T + 918,
+            id="misordered-captures",
+        ),
+        pytest.param(  # a shift from nonzero usage is a real reset crossing
+            _reading(_win(2.0, _T + 18004), _win(2.0, _T + 604804), _T),
+            _first_use(_T)[1],
+            _T + 918,
+            id="from-nonzero",
+        ),
+        pytest.param(  # 0 % but its reset 600 s away: an open window that then reset
+            _reading(_win(0.0, _T + 600), _win(0.0, _T + 600), _T),
+            _reading(_win(4.0, _T + 600 + _5H), _win(4.0, _T + 600 + _7D), _T + 500),
+            _T + 500,
+            id="genuine-reset-from-0-non-idle",
+        ),
+    ],
+)
+def test_moved_reset_without_proof_of_first_use_is_none(before: dict, after: dict, ts: int) -> None:
+    """Every moved reset the captures do not prove a first use stays None."""
+    assert _delta(before, after, ts, "300") is None
+    assert _delta(before, after, ts, "10080") is None
+
+
+def test_first_use_counts_only_in_the_window_it_opened() -> None:
+    """A call that opens the 5h window while the weekly one stays a floating 0 %."""
+    before = _reading(_win(0.0, _T + 18004), _win(0.0, _T + 604804), _T)
+    after = _reading(_win(5.0, _T + 18223), _win(0.0, _T + 918 + _7D), _T + 918)
+    assert _delta(before, after, _T + 918, "300") == 5.0
+    assert _delta(before, after, _T + 918, "10080") is None
+
+
+def test_unscoped_first_use_stays_out_of_whole_round_deltas(three_seats: SeatFixture) -> None:
+    """The same transition in an unscoped row is still a reset crossing for whole rounds."""
+    _ = three_seats
+    before, after, ts = _first_use(_T0)
+    assert cic.record_codex_run(
+        purpose="debate", model="m", effort="high", before=before, after=after, ts=ts
+    )
+    assert not cic._debate_cost_deltas(300, now=_T0 + _DAY)  # noqa: SLF001
+    assert not cic._debate_cost_deltas(10080, now=_T0 + _DAY)  # noqa: SLF001

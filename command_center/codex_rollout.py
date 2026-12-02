@@ -38,6 +38,27 @@ from typing import Any
 
 _FIVE_HOUR_MINUTES = 5 * 60
 _SEVEN_DAY_MINUTES = 7 * 24 * 60
+# A 0%-used Codex window is NOT an open window: ``wham/usage`` (and the rollout
+# ``rate_limits`` block) then report ``reset_after_seconds == limit_window_seconds`` —
+# ``reset_at`` is just fetch time + window length and moves forward on every refresh
+# (seen 2026-09-10 on the team and de 5h windows, and on both seats' 7d windows in the
+# 09-08 rollouts, tp#226). Embossed as ``Resets in 4h 58m`` it read as two idle seats
+# resetting in lock-step. A window whose reset sits at least the window length minus
+# this slack past its capture is therefore idle (see :func:`_window_idle_at`); the
+# slack absorbs the endpoint's own clock skew (18002 s seen for an 18000 s window).
+_IDLE_WINDOW_SLACK_SEC = 120
+
+
+def _window_idle_at(used_percent: float, resets_at: int, captured_at: int, window_sec: int) -> bool:
+    """True when a window has not opened yet: 0% used and its reset a full window away.
+
+    "A full window away" = ``resets_at - captured_at >= window_sec -
+    _IDLE_WINDOW_SLACK_SEC``, measured from the reading's OWN capture time (not a render
+    clock), so the verdict is stable. Such a window has no reset of its own — its
+    allowance never expires until first use. The one predicate behind the usage card's
+    ``idle`` emboss and the scoped debate samples' first-use rule (tp#3095).
+    """
+    return used_percent == 0 and resets_at - captured_at >= window_sec - _IDLE_WINDOW_SLACK_SEC
 
 
 @dataclass(frozen=True)

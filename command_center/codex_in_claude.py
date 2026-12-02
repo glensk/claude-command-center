@@ -154,10 +154,12 @@ from . import brokenpipe, codex_launch, codex_ledger, codex_login, codex_runlog,
 # must not import this module: tp#2522); `refusal_label` is re-exported for callers here.
 from .codex_rollout import (  # noqa: F401  # pylint: disable=unused-import  # re-exported
     _FIVE_HOUR_MINUTES,
+    _IDLE_WINDOW_SLACK_SEC,
     _SEVEN_DAY_MINUTES,
     _CodexRateSnapshot,
     _CodexRefusal,
     _rollout_scan,
+    _window_idle_at,
     latest_refusal,
     refusal_label,
     short_refusal_label,
@@ -3346,7 +3348,9 @@ def _debate_history_rows(now_ts: int) -> list[tuple[dict[str, Any], float]]:
     return out
 
 
-def _row_window_delta(row: dict[str, Any], row_ts: float, key: str) -> float | None:
+def _row_window_delta(
+    row: dict[str, Any], row_ts: float, key: str, *, idle_first_use: bool = False
+) -> float | None:
     """One cost row's MEASURED usage delta for window *key* (``"10080"``), else None.
 
     A row counts only when it was actually MEASURED (tp#227):
@@ -3358,6 +3362,10 @@ def _row_window_delta(row: dict[str, Any], row_ts: float, key: str) -> float | N
       row's own ``ts`` predates that reset, so the whole reading is old — its other
       windows included (a 38 h-old 7d 5 % against a fresh 52 % once read as a 47 %
       debate, though only the 5h window gave the age away).
+    * a moved ``resets_at`` is a reset crossing, so no delta — except, with
+      *idle_first_use* (scoped samples only, :func:`_scope_deltas`; tp#3095), the first
+      use of an idle window that the captures prove (:func:`_idle_first_use`): its
+      delta is the after usage. Whole-round readers keep the crossing rule.
     """
     before = row.get("before")
     after = row.get("after")
@@ -3372,9 +3380,60 @@ def _row_window_delta(row: dict[str, Any], row_ts: float, key: str) -> float | N
     new = _window_reading(after.get(key))
     # A changed reset boundary means the run crossed a reset, even if the new
     # window happened to climb back above the old used percentage.
-    if old is None or new is None or new[1] != old[1] or new[0] < old[0]:
+    if old is None or new is None:
+        return None
+    if new[1] != old[1]:
+        if idle_first_use and _idle_first_use(before, after, old, new, row_ts, key):
+            return new[0]
+        return None
+    if new[0] < old[0]:
         return None
     return new[0] - old[0]
+
+
+def _snapshot_captured_at(snapshot: dict[str, Any]) -> int | None:
+    """A cost snapshot's ``_meta.captured_at`` epoch, None when absent or malformed."""
+    meta = snapshot.get("_meta")
+    raw = meta.get("captured_at") if isinstance(meta, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return None
+    return int(raw)
+
+
+def _idle_first_use(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    before: dict[str, Any],
+    after: dict[str, Any],
+    old: tuple[float, int],
+    new: tuple[float, int],
+    row_ts: float,
+    key: str,
+) -> bool:
+    """True when a moved reset of window *key* is the FIRST USE of an idle window.
+
+    An idle window (:func:`codex_rollout._window_idle_at`) floats a full window ahead of
+    its capture; the call that first uses it opens it, so its ``resets_at`` moves without
+    any reset crossing (tp#3095). Proven only when the before window was idle measured
+    from ``before._meta.captured_at``, the after usage is above 0, the after reset is
+    later than the before one and than *row_ts*, both captures are present and ordered,
+    and the inferred opening (after reset minus the window) lies within the captures,
+    widened by the idle slack.
+    """
+    try:
+        window_sec = int(key) * 60
+    except ValueError:
+        return False
+    before_at = _snapshot_captured_at(before)
+    after_at = _snapshot_captured_at(after)
+    if before_at is None or after_at is None or before_at > after_at:
+        return False
+    opened = new[1] - window_sec
+    return (
+        _window_idle_at(old[0], old[1], before_at, window_sec)
+        and new[0] > 0
+        and new[1] > old[1]
+        and new[1] > row_ts
+        and before_at - _IDLE_WINDOW_SLACK_SEC <= opened <= after_at + _IDLE_WINDOW_SLACK_SEC
+    )
 
 
 def _window_reading(window: object) -> tuple[float, int] | None:
@@ -3699,7 +3758,8 @@ def _scope_deltas(
 ) -> dict[str, dict[str, list[float]]]:
     """model → scope class → the VALID measured deltas of window *key* (tp#2992 B3).
 
-    Valid = measured (:func:`_row_window_delta`, never across a reset) AND its attempt
+    Valid = measured (:func:`_row_window_delta`, never across a reset; the proven first
+    use of an idle window counts, tp#3095) AND its attempt
     completed: the row's ``attempt_id`` is in *completed*
     (:func:`_completed_scoped_attempt_ids`; tp#3095). A class with rows but no valid
     delta maps to ``[]``. The one collector behind both ``debate-seat -k`` and the
@@ -3713,7 +3773,7 @@ def _scope_deltas(
         values = scoped.setdefault(str(row.get("model") or ""), {}).setdefault(scope, [])
         if row.get("attempt_id") not in completed:
             continue
-        delta = _row_window_delta(row, ts, key)
+        delta = _row_window_delta(row, ts, key, idle_first_use=True)
         if delta is not None:
             values.append(delta)
     return scoped
