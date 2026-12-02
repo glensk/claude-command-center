@@ -1504,6 +1504,17 @@ The same selector powers **future jobs**: a `new-job -j codex` / `-j codex-write
 TUI "Run as" menu) launches straight into `/codex-implement-task-and-claude-review`, so a parked
 task gets done by Codex and verified by Claude when you start it.
 
+#### Incremental debate keys and flags (tp#2992)
+
+Keys (config): `codex_debate_incremental` (default `false`, inert; allows the `debate-seat` state
+`incremental`, exit 2, and scoped admission), `codex_debate_part_boxes` (5, range 1..50),
+`codex_debate_part_brief_kib` (12, range 2..64); malformed values fail closed.
+Flags: `codex-in-claude debate-seat -c <seat> -S {blind,part,integration}` (scoped admission;
+`part_refused` + `refusal` code, e.g. `unmeasured_scope`), `-i/--item`, `-d/--debate-id`,
+`--record-refusal <code>`; `run --debate-scope/--debate-part K/N/--debate-call/--debate-rev/--calibrate`
+(tag cost and ledger rows with `debate_kind`; `run -j` gains a `provenance` object). Details:
+[docs/codex.md](codex.md) § "Incremental debates".
+
 #### Codex launch policy — permission profiles, the `-C` root, and the session journal
 
 Every `codex exec` ccc starts — the `delegate`/scout rounds and ccc's own cheap text calls —

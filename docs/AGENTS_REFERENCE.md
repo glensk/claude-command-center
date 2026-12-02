@@ -325,6 +325,8 @@ Refusals raise `CodexLaunchError` → exit 2 at the CLI boundary (`CodexMissing`
 `tests/test_codex_launch.py`. The profile TOML lives in the user's `config.toml`, documented in
 [docs/reference.md](docs/reference.md) § "Codex launch policy".
 
+Scoped (`--debate-scope`) and calibration rows never feed whole-debate estimates or the whole-round pause point, and a scoped call never opens a second debate id (it reuses `-D`).
+
 Four more the runner owns (tests: `tests/test_codex_runner.py`, `tests/test_codex_order.py`):
 
 4. **The seat is chosen per attempt, not per process.** `codex_homes_in_order()` re-reads the

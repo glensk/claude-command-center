@@ -505,8 +505,8 @@ fail-closed `unknown`: a bad policy or tier, or a crash (`CCC_NO_CODEX` → `dis
 
 The keys are validated together and fail **closed**: a malformed entry, a cap outside
 1..100, a label naming no registered seat, or a `config.toml` that exists but does not
-parse → `unknown`. States: `allowed | capped | not_allowed | unknown | blocked |
-disabled`; exit 0 allowed, 1 a known denial, 3 unknown. The JSON (`schema_version: 1`)
+parse → `unknown`. States: `allowed | incremental | capped | not_allowed | unknown | blocked |
+disabled`; exit 0 allowed, 1 a known denial, 2 incremental, 3 unknown. The JSON (`schema_version: 1`)
 carries `state, seat, home, email, tier, cap_percent, used_percent, resets_at, reason,
 seats[]`, plus the additive weekly fields `weekly_used_percent`, `weekly_floor_percent`,
 `five_hour_reserve_percent` (`null` for a continuing seat), `weekly_resets_at` (`null`/empty
@@ -558,6 +558,49 @@ plus a `role` (`current | candidate | excluded`) on every `seats[]` entry. `seat
 the current seat (its `cap_percent` = the pause point) for continue / paused / unknown and
 the target (its start cap) for failover.
 
+#### Incremental debates — `incremental` state, scoped calls (tp#2992)
+
+Opt-in (`codex_debate_incremental`, default `false`, inert). When on AND ccc holds a whole-debate
+measurement for the model, a debate no longer needs a seat that can pay the WHOLE debate:
+
+- **Seat pick order** (start mode, routing order): the first seat whose 5h and weekly remaining
+  cover `1.10 × P95` of the model's measured whole debates → `allowed`; else the first seat that
+  admits one calibrated `part` call → new state **`incremental`** (exit **2**; additive
+  `parts_only`, `whole_estimate`, `part_estimate`); else every short seat is `capped` and today's
+  fold decides. No whole measurement, or the flag off, keeps today's verdict untouched.
+  `-i/--item <tp item>` (or `$TP_DEBATE_ITEM`) and `-d/--debate-id <id>` are recorded on the
+  verdict and its log row (`item`, `debate_id`).
+- **`debate-seat -c <seat> -S {blind,part,integration}`** admits ONE scoped call of a running
+  incremental debate on fresh 5h AND weekly readings: `used_5h + estimate < pause point` and
+  `weekly left − estimate ≥ weekly floor`. The estimate is `1.10 × P95` of at least **5** valid
+  measured observations of that scope class for the model; fewer in either window →
+  `part_refused` with `refusal: unmeasured_scope` (no seat is read). Exit 0 `continue` /
+  `failover`, 1 `part_refused`. Failover (`-p tool` only) goes to the next seat that passes the START limits
+  AND admits the call; a human pin (`-p human`) never hops. Refusal codes (`refusal` on the
+  verdict and its log row): `unmeasured_scope`, `stale_reading`, `quota_short`, `seat_blocked`,
+  `excluded`; `retry_at` is the earliest a quota-short seat clears. The JSON adds `scope`,
+  `refusal`, `estimate`, `estimate_n` and per `seats[]` entry `scope_refusal` / `scope_reason`.
+- **`debate-seat --record-refusal <code> -i <item> [-d <id>] [-S <class>] [-R <reason>]`** logs a
+  TERMINAL refusal (e.g. `oversize`) as a `kind=codex-review`, `state=part_refused` row; asks no
+  seat; exit 0 written, 1 write failed. Excludes `-c`, `-l`, `-a`.
+- **`run`** tags a call: `--debate-scope <class>`, `--debate-part K/N` (scope `part` only),
+  `--debate-call <seq>` (≥ 1, a hop keeps it), `--debate-rev <plan rev>` (≥ 0), and
+  `--calibrate` (a calibration call of its class); all need `-D <debate id>`. The cost-history
+  row and every ledger row of each attempt gain `debate_kind` (`incremental` | `calibration`),
+  `debate_scope`, `debate_part`, `debate_call`, `debate_rev`. `run -j` gains
+  `provenance: {kind: "codex_run", attempt_id, reply_sha256, debate_id, plan_rev}` of the
+  serving attempt (`null` unless the run served a digested reply), ready to copy into a plan.
+- **Costs stay separate.** Scoped and calibration rows never feed the whole-round pause point or
+  the whole-debate sums; `debate-seat -k` reports them per scope class.
+
+| key                           | default | meaning                                                        |
+| :---------------------------- | :------ | :------------------------------------------------------------- |
+| `codex_debate_incremental`    | `false` | opt-in: allow the `incremental` state and scoped admission     |
+| `codex_debate_part_boxes`     | `5`     | boxes per part (1..50)                                         |
+| `codex_debate_part_brief_kib` | `12`    | max brief size per part in KiB (2..64)                         |
+
+The keys validate fail-closed in `codex_debate_policy`.
+
 #### Debate verdict log — `debate-seat-verdicts.jsonl` (tp#2904)
 
 Every `debate-seat` verdict and every runner result that says Codex was out appends one
@@ -575,9 +618,10 @@ default). This row format is the contract tp (`tp debated`), the Agent spawn gua
 | `kind` | `start` (`debate-seat`), `continue` (`debate-seat -c`), `runner` (a `codex-in-claude run` / delegate round that ended `all_seats_unavailable` or `disabled`); `codex-review` (`debate-seat --record`, written by `codex-review.py` when it prints a mid-debate refusal: `debate_seat_<…>` or `all_seats_unavailable`). |
 | `tier` | `default` / `strict`; empty for `runner`. |
 | `repo` | `category/repo` from `-r`; empty for `runner` rows and a `debate-seat` without `-r` (seat state is global, so readers treat an empty repo as matching every repo). |
-| `state` | The verdict's `state`: start `allowed / capped / not_allowed / blocked / disabled / unknown`; continue `continue / failover / paused / disabled / unknown`; runner `all_seats_unavailable / disabled`. |
+| `state` | The verdict's `state`: start `allowed / capped / not_allowed / blocked / disabled / unknown`; continue `continue / failover / paused / part_refused / disabled / unknown`; runner `all_seats_unavailable / disabled`. |
 | `seat` | The verdict's seat label (empty when none). |
 | `reason` | The verdict's reason on one line, at most 300 characters. |
+| `item`, `debate_id`, `scope`, `refusal` | Only when non-empty (tp#2992): the debated tp item, the debate id, the scoped call's class, and a `part_refused` code. |
 
 The file is 0600, rewritten atomically under an exclusive `flock` on
 `debate-seat-verdicts.jsonl.lock` and trimmed to the newest 2000 rows. Logging is
