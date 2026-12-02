@@ -15,6 +15,7 @@ policy that does not parse, and the first-tryable rule (start and ``-c``).
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import threading
@@ -2417,6 +2418,36 @@ def _close_marker(debate_id: str) -> None:
     )
 
 
+def _runner_row(  # pylint: disable=too-many-arguments
+    attempt_id: str,
+    *,
+    outcome: str = "ok",
+    ok: bool | None = None,
+    source: str = "runner",
+    purpose: str = "debate",
+    model: str = "m",
+) -> None:
+    """One run-ledger row for *attempt_id*; the runner's own completed attempt by default
+    (a scoped cost row counts only with exactly one such row, tp#3095)."""
+    from command_center import codex_ledger  # pylint: disable=import-outside-toplevel
+
+    row: dict[str, object] = {
+        "ts": "2030-03-17T17:00:00+00:00",
+        "provider": "codex",
+        "seat": "private",
+        "id": "codex:private",
+        "attempt_id": attempt_id,
+        "purpose": purpose,
+        "outcome": outcome,
+        "ok": outcome == "ok" if ok is None else ok,
+        "ms": 1000,
+        "model": model,
+    }
+    if source:
+        row["source"] = source
+    codex_ledger._append_locked([row])  # noqa: SLF001
+
+
 def test_debate_estimates_from_the_cost_history(three_seats: SeatFixture) -> None:
     """Whole: closed debates of the model only, scoped rows excluded; a scope class is
     calibrated from 5 valid rows (1.10 x nearest-rank P95, at least 1 point)."""
@@ -2439,8 +2470,10 @@ def test_debate_estimates_from_the_cost_history(three_seats: SeatFixture) -> Non
                 debate_id=f"s{i}",
                 debate_scope="part",
                 debate_kind="incremental",
+                attempt_id=f"att-s{i}",
             )
         )
+        _runner_row(f"att-s{i}")
         _close_marker(f"s{i}")
     path = cic.codex_cost_history_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2451,8 +2484,17 @@ def test_debate_estimates_from_the_cost_history(three_seats: SeatFixture) -> Non
     assert not est.calibrated("part")  # 4 < 5 observations
     assert est.scope_n["part"] == {"five_hour": 4, "seven_day": 4}
     rows.append(
-        _cost_row(now - 6000, "m", 0.5, 3.0, debate_scope="part", debate_kind="calibration")
+        _cost_row(
+            now - 6000,
+            "m",
+            0.5,
+            3.0,
+            debate_scope="part",
+            debate_kind="calibration",
+            attempt_id="att-cal",
+        )
     )
+    _runner_row("att-cal")
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     est = cic.debate_estimates("m", now)
     assert est.calibrated("part") and not est.calibrated("integration")
@@ -2668,7 +2710,14 @@ def _scoped_cost_row(  # pylint: disable=too-many-arguments
     debate_id: str = "",
     debate_round: int | None = None,
     tags: dict[str, Any] | None = None,
-) -> None:
+    attempt_id: str = "",
+    outcome: str | None = "ok",
+) -> str:
+    """Record one cost row; a SCOPED row also gets the runner's ledger row of *outcome*
+    (None = no ledger row yet). The row's attempt id."""
+    attempt_id = attempt_id or f"att-{next(_ATTEMPT_SEQ)}"
+    if outcome is not None and (tags or {}).get("debate_scope"):
+        _runner_row(attempt_id, outcome=outcome, model=model)
     five_reset, week_reset = ts + 4 * _HOUR, ts + 3 * _DAY
     before = _snap(10.0, 20.0, five_reset=five_reset, week_reset=week_reset, tag="b")
     after = _snap(
@@ -2688,7 +2737,12 @@ def _scoped_cost_row(  # pylint: disable=too-many-arguments
         debate_id=debate_id,
         debate_round=debate_round,
         debate_tags=tags,
+        attempt_id=attempt_id,
     )
+    return attempt_id
+
+
+_ATTEMPT_SEQ = itertools.count(1)
 
 
 def _part(seq: int) -> dict[str, Any]:
@@ -2782,3 +2836,124 @@ def test_scoped_and_calibration_rows_never_feed_whole_estimates(
     assert "  m scope integration: 5h 40 / 40 (n=5); weekly 20 / 20 (n=5)" in text
     est = cic.debate_estimates("m", _T0 + _DAY)
     assert est.whole_n == {"five_hour": 0, "seven_day": 0}
+
+
+# -- completed attempts only (tp#3095): a scoped sample needs the runner's ok row -- #
+def _integration(seq: int) -> dict[str, Any]:
+    return {"debate_kind": "calibration", "debate_scope": "integration", "debate_call": seq}
+
+
+def _scope_n(scope: str) -> dict[str, int]:
+    """``n`` per window of *scope* for model ``m`` in :func:`debate_cost_stats`."""
+    cells = cic.debate_cost_stats(_T0 + _DAY)["m"]["scopes"][scope]
+    return {window: cells[window]["n"] for window in ("five_hour", "seven_day")}
+
+
+@pytest.mark.parametrize(
+    ("outcome", "n", "state"),
+    [(None, 4, "part_refused"), ("network", 4, "part_refused"), ("ok", 5, "continue")],
+)
+def test_scope_sample_needs_a_completed_attempt(  # pylint: disable=too-many-arguments
+    policy: SeatFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str | None,
+    n: int,
+    state: str,
+) -> None:
+    """Four completed integration calls plus a fifth whose before/after differ only in
+    ``_meta`` (a killed call that billed nothing reads as a 0 delta): without a ledger row
+    or with a failed one it is no sample (admission: ``unmeasured_scope``); with the
+    runner's ``ok`` row it is a genuine zero and calibrates the class."""
+    for i in range(4):
+        _scoped_cost_row(_T0 + i * 60, 2.0, 1.0, debate_id="cal", tags=_integration(i + 1))
+    _scoped_cost_row(_T0 + 300, 0.0, 0.0, debate_id="cal", tags=_integration(5), outcome=outcome)
+    real = cic.debate_estimates
+    monkeypatch.setattr(cic, "debate_estimates", lambda _model, now=None: real("m", _T0 + _DAY))
+    _set(policy, (50.0, 50.0), (99.0, 10.0))
+    code, verdict = _run_cli(capsys, "-c", "private", "-S", "integration")
+    assert verdict["state"] == state
+    assert verdict["estimate_n"] == {"five_hour": n, "seven_day": n}
+    if outcome == "ok":
+        assert code == 0 and verdict["estimate"] == {"five_hour": 2.2, "seven_day": 1.1}
+    else:
+        assert (code, verdict["refusal"]) == (1, "unmeasured_scope")
+    _code, verdict = _run_cli(capsys, "-k")
+    cells = verdict["cost_stats"]["m"]["scopes"]["integration"]
+    assert (cells["five_hour"]["n"], cells["seven_day"]["n"]) == (n, n)
+
+
+def test_failed_attempt_that_spent_quota_is_not_counted(three_seats: SeatFixture) -> None:
+    """A network-killed call that DID move the windows is still no scope sample."""
+    _ = three_seats
+    for i in range(4):
+        _scoped_cost_row(_T0 + i * 60, 2.0, 1.0, debate_id="inc", tags=_part(i + 1))
+    _scoped_cost_row(_T0 + 300, 30.0, 9.0, debate_id="inc", tags=_part(5), outcome="network")
+    assert _scope_n("part") == {"five_hour": 4, "seven_day": 4}
+    assert cic.debate_estimates("m", _T0 + _DAY).scope_n["part"]["five_hour"] == 4
+
+
+def test_completed_attempt_with_a_genuine_zero_is_counted(three_seats: SeatFixture) -> None:
+    """Two fresh readings (only ``_meta`` differs) of a completed attempt: a valid 0."""
+    _ = three_seats
+    _scoped_cost_row(_T0, 0.0, 0.0, debate_id="inc", tags=_part(1))
+    cells = cic.debate_cost_stats(_T0 + _DAY)["m"]["scopes"]["part"]
+    assert cells["five_hour"] == {"n": 1, "median": 0.0, "p95": 0.0}
+    assert cells["seven_day"] == {"n": 1, "median": 0.0, "p95": 0.0}
+
+
+def test_ambiguous_or_foreign_ledger_evidence_is_no_sample(three_seats: SeatFixture) -> None:
+    """Duplicate runner rows, a second ledger row of any kind, duplicate cost rows, a
+    hand-recorded (no ``source = runner``) row, a non-debate purpose and an ``ok`` outcome
+    with ``ok`` false all yield no sample; the clean one counts."""
+    _ = three_seats
+    _scoped_cost_row(_T0, 1.0, 1.0, debate_id="inc", tags=_part(1), attempt_id="clean")
+    dup = _scoped_cost_row(_T0 + 60, 1.0, 1.0, debate_id="inc", tags=_part(2))
+    _runner_row(dup)  # a second ok runner row for the same attempt
+    mixed = _scoped_cost_row(_T0 + 120, 1.0, 1.0, debate_id="inc", tags=_part(3))
+    _runner_row(mixed, outcome="network")
+    twice = _scoped_cost_row(_T0 + 180, 1.0, 1.0, debate_id="inc", tags=_part(4))
+    _scoped_cost_row(
+        _T0 + 240, 1.0, 1.0, debate_id="inc", tags=_part(5), attempt_id=twice, outcome=None
+    )
+    for i, kwargs in enumerate(
+        ({"source": ""}, {"purpose": "review"}, {"ok": False}),
+    ):
+        attempt = f"odd-{i}"
+        _scoped_cost_row(
+            _T0 + 300 + i,
+            1.0,
+            1.0,
+            debate_id="inc",
+            tags=_part(6 + i),
+            attempt_id=attempt,
+            outcome=None,
+        )
+        _runner_row(attempt, **kwargs)  # type: ignore[arg-type]
+    assert _scope_n("part") == {"five_hour": 1, "seven_day": 1}
+    rows = [row for row, _ts in cic._debate_history_rows(_T0 + _DAY)]  # noqa: SLF001
+    from command_center import codex_ledger  # pylint: disable=import-outside-toplevel
+
+    ledger = codex_ledger.read_runs()
+    assert cic._completed_scoped_attempt_ids(ledger, rows) == {"clean"}  # noqa: SLF001
+
+
+def test_all_failed_class_reports_n_zero(three_seats: SeatFixture) -> None:
+    """A class whose every row failed still reports ``n: 0`` with null percentiles."""
+    _ = three_seats
+    for i in range(3):
+        _scoped_cost_row(
+            _T0 + i * 60,
+            2.0,
+            1.0,
+            debate_id="inc",
+            tags={**_part(i + 1), "debate_scope": "blind"},
+            outcome="network",
+        )
+    cells = cic.debate_cost_stats(_T0 + _DAY)["m"]["scopes"]["blind"]
+    empty = {"n": 0, "median": None, "p95": None}
+    assert cells == {"five_hour": empty, "seven_day": empty}
+    assert cic.debate_estimates("m", _T0 + _DAY).scope_n["blind"] == {
+        "five_hour": 0,
+        "seven_day": 0,
+    }

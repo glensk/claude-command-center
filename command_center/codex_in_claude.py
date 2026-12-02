@@ -3610,8 +3610,9 @@ def debate_cost_stats(now: int | None = None) -> dict[str, Any]:
     (``five_hour`` / ``seven_day``). Scoped and calibration rows (tp#2992 B3) feed
     neither; they are reported per scope class under ``scopes`` (``blind`` / ``part`` /
     ``integration`` → per window ``{n, median, p95}``, ``n`` the VALID observations —
-    a reading across a reset is not counted), only for a model with such rows. Best
-    effort: an unreadable history is ``{}``.
+    a reading across a reset is not counted, nor one whose attempt did not complete
+    per :func:`_completed_scoped_attempt_ids`, tp#3095), only for a model with such rows.
+    Best effort: an unreadable history is ``{}``.
     """
     now_ts = int(time.time()) if now is None else now
     try:
@@ -3625,6 +3626,7 @@ def debate_cost_stats(now: int | None = None) -> dict[str, Any]:
             markers.setdefault(str(row.get("debate_id") or ""), row)
     markers.pop("", None)
     attempts = [r for r in ledger_rows if not codex_ledger.is_marker(r)]
+    completed = _completed_scoped_attempt_ids(attempts, [row for row, _ in rows])
     stats: dict[str, Any] = {}
     whole_rows = [(row, ts) for row, ts in rows if not _is_scoped_cost_row(row)]
     for window, minutes in (("five_hour", _FIVE_HOUR_MINUTES), ("seven_day", _SEVEN_DAY_MINUTES)):
@@ -3645,7 +3647,7 @@ def debate_cost_stats(now: int | None = None) -> dict[str, Any]:
             entry = stats.setdefault(model or "?", {"round": {}, "debate": {}})
             entry["round"][window] = _cost_summary(rounds.get(model, []))
             entry["debate"][window] = _cost_summary(debates.get(model, []))
-        for model, classes in _scope_deltas(rows, key).items():
+        for model, classes in _scope_deltas(rows, key, completed).items():
             entry = stats.setdefault(model or "?", {"round": {}, "debate": {}})
             for scope in DEBATE_SCOPE_CLASSES:
                 if scope in classes:
@@ -3654,17 +3656,63 @@ def debate_cost_stats(now: int | None = None) -> dict[str, Any]:
     return stats
 
 
+def _completed_scoped_attempt_ids(
+    ledger_rows: list[dict[str, Any]], cost_rows: list[dict[str, Any]]
+) -> set[str]:
+    """The attempt ids whose scoped cost row may count as a cost sample (tp#3095).
+
+    Positive evidence of success only: the id is carried by exactly ONE scoped cost row
+    (:func:`_is_scoped_cost_row`) and by exactly ONE run-ledger row, and that ledger row is
+    the runner's own (``source = "runner"``) record of a completed debate attempt
+    (``purpose = "debate"``, ``outcome = "ok"``, ``ok is True``). A killed or failed
+    attempt, one whose ledger row is missing or not yet written (the cost row is written
+    first), a hand-recorded row and any duplicate yield no sample.
+    """
+    ledger_count: dict[str, int] = {}
+    ledger_ok: set[str] = set()
+    for row in ledger_rows:
+        attempt_id = row.get("attempt_id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            continue
+        ledger_count[attempt_id] = ledger_count.get(attempt_id, 0) + 1
+        if (
+            row.get("source") == codex_ledger.SOURCE_RUNNER
+            and row.get("purpose") == "debate"
+            and row.get("outcome") == "ok"
+            and row.get("ok") is True
+        ):
+            ledger_ok.add(attempt_id)
+    cost_count: dict[str, int] = {}
+    for row in cost_rows:
+        attempt_id = row.get("attempt_id")
+        if isinstance(attempt_id, str) and attempt_id and _is_scoped_cost_row(row):
+            cost_count[attempt_id] = cost_count.get(attempt_id, 0) + 1
+    return {
+        attempt_id
+        for attempt_id in ledger_ok
+        if ledger_count.get(attempt_id) == 1 and cost_count.get(attempt_id) == 1
+    }
+
+
 def _scope_deltas(
-    rows: list[tuple[dict[str, Any], float]], key: str
+    rows: list[tuple[dict[str, Any], float]], key: str, completed: set[str]
 ) -> dict[str, dict[str, list[float]]]:
-    """model → scope class → the VALID measured deltas of window *key* (tp#2992 B3); a
-    class with rows but no valid delta maps to ``[]``."""
+    """model → scope class → the VALID measured deltas of window *key* (tp#2992 B3).
+
+    Valid = measured (:func:`_row_window_delta`, never across a reset) AND its attempt
+    completed: the row's ``attempt_id`` is in *completed*
+    (:func:`_completed_scoped_attempt_ids`; tp#3095). A class with rows but no valid
+    delta maps to ``[]``. The one collector behind both ``debate-seat -k`` and the
+    scoped admission (:func:`debate_estimates`).
+    """
     scoped: dict[str, dict[str, list[float]]] = {}
     for row, ts in rows:
         scope = str(row.get("debate_scope") or "")
         if scope not in DEBATE_SCOPE_CLASSES:
             continue
         values = scoped.setdefault(str(row.get("model") or ""), {}).setdefault(scope, [])
+        if row.get("attempt_id") not in completed:
+            continue
         delta = _row_window_delta(row, ts, key)
         if delta is not None:
             values.append(delta)
@@ -3726,9 +3774,10 @@ def debate_estimates(model: str, now: int | None = None) -> DebateEstimates:
     """The whole-debate and per-scope cost estimates of *model* (tp#2992 B2).
 
     Whole debates: the :func:`_closed_debate_sums` / :func:`_legacy_debate_sums` data keyed
-    by model, scoped and calibration rows left out. Scopes: one valid measured row
-    (:func:`_row_window_delta`, so a reading across a reset never counts) per
-    observation, same model. Best effort: an unreadable history estimates nothing.
+    by model, scoped and calibration rows left out. Scopes: one valid row per observation,
+    same model, collected by :func:`_scope_deltas` (measured, so a reading across a reset
+    never counts, and its attempt completed — tp#3095). Best effort: an unreadable
+    history estimates nothing.
     """
     now_ts = int(time.time()) if now is None else now
     empty_whole: dict[str, float | None] = {name: None for name, _ in _DEBATE_WINDOWS}
@@ -3752,6 +3801,7 @@ def debate_estimates(model: str, now: int | None = None) -> DebateEstimates:
             markers.setdefault(str(row.get("debate_id") or ""), row)
     markers.pop("", None)
     attempts = [r for r in ledger_rows if not codex_ledger.is_marker(r)]
+    completed = _completed_scoped_attempt_ids(attempts, [row for row, _ in rows])
     whole_rows = [(row, ts) for row, ts in rows if not _is_scoped_cost_row(row)]
     for name, minutes in _DEBATE_WINDOWS:
         key = str(minutes)
@@ -3761,14 +3811,9 @@ def debate_estimates(model: str, now: int | None = None) -> DebateEstimates:
         estimates.whole_n[name] = len(costs)
         if costs:
             estimates.whole[name] = round(_DEBATE_RESERVE_MARGIN * _nearest_rank_p95(costs), 2)
+        classes = _scope_deltas(rows, key, completed).get(model, {})
         for scope in DEBATE_SCOPE_CLASSES:
-            deltas = [
-                delta
-                for row, ts in rows
-                if row.get("debate_scope") == scope and str(row.get("model") or "") == model
-                for delta in (_row_window_delta(row, ts, key),)
-                if delta is not None
-            ]
+            deltas = classes.get(scope, [])
             estimates.scope_n[scope][name] = len(deltas)
             if len(deltas) >= _SCOPE_MIN_OBSERVATIONS:
                 estimates.scopes[scope][name] = round(

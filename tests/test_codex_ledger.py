@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import itertools
 import json
 import time
 from datetime import datetime
@@ -694,8 +695,21 @@ _TAG_KEYS = ("debate_kind", "debate_scope", "debate_part", "debate_call", "debat
 
 
 def test_scoped_call_tags_every_attempt_and_a_hop_keeps_the_call_sequence(
-    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
+    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    reading = itertools.count()
+    resets5, resets7 = int(time.time()) + 4 * 3600, int(time.time()) + 3 * 86400
+
+    def _snapshot(_home: object = None) -> dict:
+        """Each reading one point above the last: every attempt measures a 1-point delta."""
+        n = next(reading)
+        return {
+            "300": {"used_percent": 10.0 + n, "resets_at": resets5},
+            "10080": {"used_percent": 20.0 + n, "resets_at": resets7},
+            "_meta": {"n": n},
+        }
+
+    monkeypatch.setattr(cic, "codex_cost_snapshot", _snapshot)
     three_seats.scenarios(private="refuse_quota", de={"scenario": "ok", "reply": "de answered"})
     args = _scoped_args(
         three_seats,
@@ -717,6 +731,16 @@ def test_scoped_call_tags_every_attempt_and_a_hop_keeps_the_call_sequence(
     costs = _cost_rows()
     assert [tuple(c[k] for k in _TAG_KEYS) for c in costs] == [want, want]
     assert [c["attempt_id"] for c in costs] == [r["attempt_id"] for r in ledger]
+    # tp#3095: both attempts measured a delta, but only the serving (ok) attempt is a
+    # scope sample; the refused one has no successful runner row.
+    for cost in costs:
+        assert cic._row_window_delta(cost, float(cost["ts"]), "300") == 1.0  # noqa: SLF001
+    assert cic._completed_scoped_attempt_ids(ledger, costs) == {  # noqa: SLF001
+        ledger[1]["attempt_id"]
+    }
+    part = cic.debate_cost_stats()[_MODEL]["scopes"]["part"]
+    assert part["five_hour"] == {"n": 1, "median": 1.0, "p95": 1.0}
+    assert part["seven_day"] == {"n": 1, "median": 1.0, "p95": 1.0}
 
 
 def test_calibration_call_is_tagged_calibration(
