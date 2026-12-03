@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,8 @@ from bridgestub import (
 )
 
 from command_center import bridge_delivery
+from command_center.adapters import claude_bridge as cb
+from command_center.bridge_store import Delivery
 from command_center.store import Store
 
 HOUR_MS = 3600 * 1000
@@ -273,3 +276,132 @@ def test_unknown_delivery_id(
     world = World(tmp_path)
     code, env, _err = run_cli(monkeypatch, capsys, world, ["delivery", "-i", "nope", "-j"])
     assert code == 1 and env is not None and env["error"]["code"] == "unknown_delivery"
+
+
+# --------------------------------------------------------------------------- positive consume
+# A queued (``enqueue``) delivery is consumed ONLY by a later record carrying its own text
+# (same sha under ccc-text-sha-v1, raw or flattened). No FIFO fallback: a bare ``remove`` /
+# ``dequeue`` never says which queued message was drained.
+
+
+def _absorbing(text: str) -> dict[str, Any]:
+    """The full shape Claude Code writes when a prompt queued mid-turn is absorbed into the
+    running turn (de-personalised: fake user, ids and timestamps)."""
+    return {
+        "parentUuid": "00000000-0000-4000-8000-0000000000a1",
+        "isSidechain": False,
+        "attachment": {
+            "type": "queued_command",
+            "prompt": text,
+            "source_uuid": "00000000-0000-4000-8000-0000000000a2",
+            "delivery_id": "00000000-0000-4000-8000-0000000000a3",
+            "commandMode": "prompt",
+            "origin": {"kind": "human"},
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "humanTurn": True,
+        },
+        "type": "attachment",
+        "uuid": "00000000-0000-4000-8000-0000000000a4",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "rendered": [],
+        "renderedRole": "system",
+        "session_id": SID,
+        "userType": "external",
+        "entrypoint": "cli",
+        "cwd": "/Users/alice",
+        "sessionId": SID,
+        "version": "2.0.0",
+        "gitBranch": "",
+    }
+
+
+def _located(*records: dict[str, Any], base: int = 1000) -> list[cb.Located]:
+    return [cb.Located(base + 100 * i, base + 100 * i + 99, r) for i, r in enumerate(records)]
+
+
+def _queued_delivery(did: str, text: str, matched_offset: int, **extra: Any) -> Delivery:
+    """An ``accepted`` delivery whose enqueue was matched and not yet consumed."""
+    return Delivery(
+        delivery_id=did,
+        session_id=SID,
+        anchor_offset=0,
+        content_sha=cb.text_sha(text),
+        state="accepted",
+        matched_kind=cb.KIND_ENQUEUE,
+        matched_offset=matched_offset,
+        **extra,
+    )
+
+
+def test_absorbing_record_shape_consumes_its_queued_delivery() -> None:
+    text = "please relay the card\nsecond line"
+    located = _located(enqueue(text), _absorbing(text))
+    d = _queued_delivery("d-q", text, located[0].start)
+    a = bridge_delivery.assign([d], located)["d-q"]
+    assert a.consumed is located[1]
+
+
+def test_absorbing_record_in_flattened_form_consumes_via_alt_sha() -> None:
+    text = "line one\nline two"
+    flat = "line one line two"
+    located = _located(enqueue(flat), _absorbing(flat))
+    d = _queued_delivery("d-q", text, located[0].start, alt_sha=cb.text_sha(flat))
+    a = bridge_delivery.assign([d], located)["d-q"]
+    assert a.consumed is located[1]
+
+
+def test_two_queued_deliveries_one_absorbing_record_consumes_only_the_match() -> None:
+    located = _located(
+        enqueue("first queued"), enqueue("second queued"), _absorbing("second queued")
+    )
+    first = _queued_delivery("d-1", "first queued", located[0].start)
+    second = _queued_delivery("d-2", "second queued", located[1].start)
+    out = bridge_delivery.assign([first, second], located)
+    assert out["d-1"].consumed is None  # never the "next queued command"
+    assert out["d-2"].consumed is located[2]
+
+
+def test_bare_dequeue_or_remove_consumes_nothing() -> None:
+    located = _located(
+        enqueue("queued text"),
+        dequeue(),
+        {"type": "queue-operation", "operation": "remove"},
+        _absorbing("some other text"),
+        user("typed by hand"),
+    )
+    d = _queued_delivery("d-q", "queued text", located[0].start)
+    assert bridge_delivery.assign([d], located)["d-q"].consumed is None
+
+
+def test_stuck_queued_delivery_is_consumed_and_completed_by_a_later_advance(
+    tmp_path: Path,
+) -> None:
+    """A row accepted on its enqueue while nothing advanced it: the absorbing record and
+    the turn end are already on disk; one later pass, through a symlinked projects
+    directory, consumes it at its own record and completes it."""
+    world = World(tmp_path, status="busy")
+    world.write(user("long running job"))
+    anchor = world.transcript.stat().st_size
+    world.write(enqueue("queued while busy"), _absorbing("unrelated queued text"))
+    absorb_at = world.transcript.stat().st_size
+    world.write(_absorbing("queued while busy"), *turn_end())
+    link = tmp_path / "linked-home"
+    link.symlink_to(world.config_dir, target_is_directory=True)
+    via_link = link / world.transcript.relative_to(world.config_dir)
+    assert os.path.realpath(via_link) == os.path.realpath(world.transcript)
+    with Store(world.db) as store:
+        store.insert_delivery(
+            _queued_delivery(
+                "d-stuck",
+                "queued while busy",
+                anchor,
+                transcript_path=str(via_link),
+                transcript_inode=world.transcript.stat().st_ino,
+                created_at=world.clock_ms - 60_000,
+                accepted_at=world.clock_ms - 59_000,
+            )
+        )
+        changes = bridge_delivery.advance_all(store, world.deps())
+        row = store.get_delivery("d-stuck")
+    assert changes == [("d-stuck", "completed")]
+    assert row is not None and row.consumed_offset == absorb_at and row.state == "completed"

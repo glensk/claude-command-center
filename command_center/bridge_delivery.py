@@ -19,7 +19,11 @@ A delivery is one ``ccc send`` (or ``ccc answer``) row. States::
   at least :data:`STRAY_MIN_LEN` characters (:func:`stray_prefix`).
 - **Consumption**: a ``user`` / ``queued_command`` match is consumed where it stands; an
   ``enqueue`` is consumed by the first later unclaimed ``user`` / ``queued_command``
-  record with the same sha (the queue draining it, or absorbing it mid-turn).
+  record with the same sha (the queue draining it, or absorbing it mid-turn). Only such a
+  positive match consumes: a bare ``remove`` / ``dequeue`` or "the next queued command"
+  never says which message left the queue, so an unmatched enqueue stays open. The
+  consumption is recorded by the next advance (``ccc delivery -i`` / ``ccc events``),
+  which also picks up a record written long before it ran.
 - **Terminal states**, each written once (CAS) together with its event:
   ``completed`` — the first turn end (an end-of-turn assistant record followed by
   ``system/stop_hook_summary`` or ``turn_duration``; or an interrupt) after the
