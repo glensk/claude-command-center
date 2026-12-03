@@ -1924,7 +1924,7 @@ ccc lock-release [file|--all]  # force-release without committing (escape hatch)
 
 ```commands
 ccc daemon --dry-run -v            # preview: what would be reaped/summarized/alerted
-ccc daemon                         # one pass: reap idle, done-check, summaries, alerts
+ccc daemon                         # one pass: delivery sweep, reap idle, done-check, summaries, alerts
 ccc daemon --install               # load the launchd agents (daemon every 5 min, await poller, hourly quota probe, future-sync watcher, tab-title watcher)
 ccc daemon --uninstall             # remove them
 ccc daemon --print <prefix>.ccc-future-sync     # print one agent's plist; writes and loads nothing
@@ -1946,6 +1946,37 @@ aim), and *dead-launched* jobs (a `start-job` that never had a turn: parked,
 `prompt_count == 0`, no transcript, despite an inherited aim) — never a row that is
 live, done, or kept. Transcripts persist — resume any reaped session by id.
 Tunables live in `~/.claude/command-center/config.toml`.
+
+#### The delivery sweep (every pass)
+
+The FIRST step of each pass, right after the store opens (before reconcile, so a raising
+step later in the pass cannot starve it), advances every open `ccc send` / `ccc answer`
+delivery through the same engine `ccc delivery -i` and `ccc events` use; it adds no matching
+of its own. The open-delivery query is isolated, and so is each session: a lock timeout or
+a failed write in one session costs only that session, and a later pass retries it.
+`--dry-run` skips the sweep. At the configured `daemon_interval_sec` (default 300 s) a
+healthy service therefore moves a delivery within about five minutes without any client
+polling. Each move is one stdout line in the daemon log, `ccc daemon: delivery <id> ->
+<state> at=<epoch ms>`, where `at` equals the `terminal_at` (or `accepted_at`) written
+(errors go to the error log). What the daemon now writes on its own:
+
+| Row write                                                     | Event written with it                               |
+| :------------------------------------------------------------ | :-------------------------------------------------- |
+| `sending` older than 60 s → `unknown` (`sender_vanished`)     | none (not logged either)                            |
+| `unknown` → `accepted` (a later matching record)              | none                                                |
+| `consumed_offset` set on an `accepted` row (its own absorber) | none (not logged either)                            |
+| `completed`                                                   | none (successes are silent)                         |
+| `needs_input`                                                 | `needs_input`                                       |
+| `failed` / `timed_out`                                        | `delivery_failed` (`detail.state`, `detail.reason`) |
+
+Effect on clients: these states and events used to appear only when a client called
+`ccc delivery -i` or `ccc events`; now they can be persisted up to one pass earlier. An
+events consumer (the voice bridge) finds a `needs_input` / `delivery_failed` event already
+in the log at its next cursor read, exactly once; a `needs_input` may by then already have
+been answered in the tab, so treat it as "was asked", not "is waiting". A client that polls
+`ccc delivery -i` for a silent completion (the voice bridge, a follow-up worker reading the
+delivery status) sees `completed` earlier, with `terminal_at` set by the daemon pass, not by
+its own read.
 
 #### Auto-close throwaway parked sessions (`auto_close_parked`)
 
@@ -4552,8 +4583,9 @@ channel, matched_kind, reason, created_at, accepted_at, terminal_at}`. States: `
 `accepted` | `unknown` (a later matching record promotes it) | `failed`; from `accepted`:
 `completed` (the first turn end after the prompt was consumed), `needs_input` (an
 AskUserQuestion after it), `failed` (a StopFailure after it, process gone, transcript replaced)
-or `timed_out` (no turn end within 6 h). Each terminal state is written once. Code:
-`unknown_delivery`.
+or `timed_out` (no turn end within 6 h). Each terminal state is written once — by this
+command, `ccc events` or the daemon's delivery sweep, whichever advances first (see "The
+delivery sweep"). Code: `unknown_delivery`.
 
 ### `ccc events` (`-a/--after CURSOR`, default 0; `-l/--limit N`, default 200; `-j/--json`)
 
@@ -4561,7 +4593,9 @@ Advances every open delivery, then returns `{events: [{cursor, kind, session_id,
 next_cursor}`. `kind`: `stop_failure` (one per failed turn, from the StopFailure hook, every
 error kind; `detail.error`), `needs_input`, `delivery_failed` (a delivery `failed` or
 `timed_out`; `detail` carries `delivery_id`, `state`, `reason`). Successes emit no event;
-details never carry message text. Code: `invalid_cursor` (a negative cursor, exit 2).
+details never carry message text. The daemon's delivery sweep writes the same events every
+pass, so one can already be in the log before any `ccc events` call; each still appears
+once as the cursor advances. Code: `invalid_cursor` (a negative cursor, exit 2).
 
 ### `ccc sent` (`-s/--session ID`, `-a/--after SINCE`, `-u/--until UNTIL`, `-j/--json`)
 

@@ -22,8 +22,9 @@ A delivery is one ``ccc send`` (or ``ccc answer``) row. States::
   record with the same sha (the queue draining it, or absorbing it mid-turn). Only such a
   positive match consumes: a bare ``remove`` / ``dequeue`` or "the next queued command"
   never says which message left the queue, so an unmatched enqueue stays open. The
-  consumption is recorded by the next advance (``ccc delivery -i`` / ``ccc events``),
-  which also picks up a record written long before it ran.
+  consumption is recorded by the next advance (``ccc delivery -i`` / ``ccc events`` /
+  the daemon's per-pass sweep, ``daemon._sweep_deliveries``), which also picks up a
+  record written long before it ran.
 - **Terminal states**, each written once (CAS) together with its event:
   ``completed`` — the first turn end (an end-of-turn assistant record followed by
   ``system/stop_hook_summary`` or ``turn_duration``; or an interrupt) after the

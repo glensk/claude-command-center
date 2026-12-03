@@ -4,6 +4,8 @@
 Designed for launchd ``StartInterval`` (run ``ccc daemon`` every few minutes);
 ``--loop`` runs it continuously for manual use. Each pass:
 
+0. advance every open ``ccc send`` / ``ccc answer`` delivery (right after the store
+   opens; skipped on dry-run; see :func:`_sweep_deliveries`),
 1. reconcile the store with the live registry,
 2. reap interactive sessions idle past the timeout (SIGTERM, keep the tab),
 3. run done-check commands and flip finished sessions to done,
@@ -97,6 +99,9 @@ class DaemonReport:  # pylint: disable=too-many-instance-attributes  # pure per-
     # routine bookkeeping, deliberately excluded from is_empty().
     inputs_matched: list[str] = field(default_factory=list)
     inputs_unmatched: list[str] = field(default_factory=list)
+    # tp#3135 B11: "<short delivery id>:<new state>" per delivery the sweep moved this pass;
+    # routine bookkeeping (the terminal ones carry their own events), excluded from is_empty().
+    deliveries: list[str] = field(default_factory=list)
 
     def is_empty(self) -> bool:
         return not (
@@ -207,6 +212,12 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
         report.temps_swept = usage.sweep_stale_temps()
 
     with Store() as store:
+        # Delivery sweep (tp#3135 B11) — FIRST, right after the store opens and before
+        # `reconcile`, which can raise: anything behind it would then never run. Nothing
+        # holds a transaction yet (the engine's commit refuses an open one); each session
+        # and the candidate query are isolated; skipped on dry-run.
+        _sweep_deliveries(store, report, dry_run)
+
         reconcile(store, adapter)
         live = {ls.session_id: ls for ls in adapter.discover()}
         now = now_ms()
@@ -861,6 +872,47 @@ def _run_await_backstop(store: Store, report: DaemonReport, dry_run: bool) -> No
         print(f"ccc daemon: await pass failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return
     report.awaited.extend(result.fired)
+
+
+def _sweep_deliveries(store: Store, report: DaemonReport, dry_run: bool) -> None:
+    """Advance every open ``ccc send`` / ``ccc answer`` delivery once; never raises.
+
+    Only calls the delivery engine (``bridge_delivery.advance_session``): no matching of
+    its own. The candidate query comes first and is isolated, then each session is: a lock
+    timeout or a failed write in one costs only that session (the engine rolled its own
+    transaction back; a later pass retries). One registry read and at most one lazy
+    ``ps`` read for the whole sweep, and only when a delivery is open. Skipped on dry-run
+    (the engine has no plan-only mode). Every move goes to stdout (the daemon log) as
+    ``delivery <id> -> <state> at=<ms>``; ``at`` equals the ``terminal_at`` (or
+    ``accepted_at``) the sweep wrote, so a row can be attributed to the daemon.
+    """
+    if dry_run:
+        return
+    from . import bridge_delivery, bridge_target  # pylint: disable=import-outside-toplevel
+
+    try:
+        sessions = store.open_delivery_sessions()
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        print(f"ccc daemon: delivery sweep failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return
+    if not sessions:
+        return
+    deps = bridge_target.default_deps()
+    live = bridge_delivery.live_map(deps)
+    gone = bridge_delivery.ProcessGone(deps.ps_table)
+    now = deps.now_ms()
+    for session_id in sessions:
+        try:
+            moves = bridge_delivery.advance_session(store, session_id, now, live, gone)
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            print(
+                f"ccc daemon: delivery sweep {session_id[:8]}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        for delivery_id, state in moves:
+            report.deliveries.append(f"{delivery_id[:8]}:{state}")
+            print(f"ccc daemon: delivery {delivery_id} -> {state} at={now}")
 
 
 def _advance_inputs(
