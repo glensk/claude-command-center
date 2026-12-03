@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
 from bridgestub import (
+    PID,
     SID,
     World,
     answer,
@@ -160,6 +163,8 @@ def test_process_death_fails_the_delivery(
     world.on_text = lambda w, text: w.write(user(text))
     did = _send(world, monkeypatch, capsys, "work")
     world.registered = False
+    # process-death evidence: the claude pid is gone from a readable ps table too (B10)
+    world.ps_queue = [{pid: row for pid, row in world.table().items() if pid != PID}]
     assert _state(world, monkeypatch, capsys, did) == "failed"
     (event,) = _events(world)
     assert event.kind == "delivery_failed"
@@ -324,7 +329,7 @@ def _queued_delivery(did: str, text: str, matched_offset: int, **extra: Any) -> 
     return Delivery(
         delivery_id=did,
         session_id=SID,
-        anchor_offset=0,
+        anchor_offset=extra.pop("anchor_offset", 0),
         content_sha=cb.text_sha(text),
         state="accepted",
         matched_kind=cb.KIND_ENQUEUE,
@@ -405,3 +410,343 @@ def test_stuck_queued_delivery_is_consumed_and_completed_by_a_later_advance(
         row = store.get_delivery("d-stuck")
     assert changes == [("d-stuck", "completed")]
     assert row is not None and row.consumed_offset == absorb_at and row.state == "completed"
+
+
+# --------------------------------------------------------------------------- unattended safety
+# tp#3135 B10: the engine must be safe to run without a caller watching — evidence and
+# claims are scoped to the physical transcript file, writes revalidate the snapshot they
+# were computed from, and a fresh sender owns its row.
+
+
+def _write_to(path: Path, *records: dict[str, Any] | list[dict[str, Any]]) -> None:
+    """Append *records* to *path* (a second transcript of the world's session)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        for rec in records:
+            for one in rec if isinstance(rec, list) else [rec]:
+                handle.write(json.dumps(one) + "\n")
+
+
+def _row(world: World, did: str) -> Delivery:
+    with Store(world.db) as store:
+        row = store.get_delivery(did)
+    assert row is not None
+    return row
+
+
+def _other_transcript(world: World) -> Path:
+    """The session's transcript under a second account's tree (a resume moved it)."""
+    return world.config_dir.parent / "claude-two" / "projects" / "-repo" / f"{SID}.jsonl"
+
+
+def test_offset_in_another_transcript_never_completes_a_delivery(tmp_path: Path) -> None:
+    """O1: delivery A (transcript A) must not be consumed by an absorber of its text in
+    transcript B, then completed by A's own turn end."""
+    world = World(tmp_path, status="busy")
+    world.write(enqueue("text for a"), *turn_end())
+    other = _other_transcript(world)
+    _write_to(other, {"type": "x"}, _absorbing("text for a"))
+    with Store(world.db) as store:
+        store.insert_delivery(
+            _queued_delivery(
+                "d-a",
+                "text for a",
+                0,
+                transcript_path=str(world.transcript),
+                transcript_inode=world.transcript.stat().st_ino,
+                created_at=world.clock_ms - 60_000,
+            )
+        )
+        store.insert_delivery(
+            Delivery(
+                delivery_id="d-b",
+                session_id=SID,
+                transcript_path=str(other),
+                transcript_inode=other.stat().st_ino,
+                anchor_offset=0,
+                content_sha=cb.text_sha("x"),
+                state="accepted",
+                matched_kind=cb.KIND_USER,
+                matched_offset=0,
+                consumed_offset=0,
+                created_at=world.clock_ms - 60_000,
+            )
+        )
+        changes = bridge_delivery.advance_all(store, world.deps())
+    assert ("d-a", "completed") not in changes
+    row = _row(world, "d-a")
+    assert row.state == "accepted" and row.consumed_offset == -1
+
+
+def test_a_claim_in_another_transcript_does_not_block_this_one(tmp_path: Path) -> None:
+    """O1: a terminal row of transcript B whose consumed offset equals the absorber's
+    offset in A claims nothing in A."""
+    world = World(tmp_path, status="busy")
+    world.write(enqueue("text for a"))
+    absorb_at = world.transcript.stat().st_size
+    world.write(_absorbing("text for a"), *turn_end())
+    other = _other_transcript(world)
+    _write_to(other, {"type": "x"})
+    with Store(world.db) as store:
+        store.insert_delivery(
+            _queued_delivery(
+                "d-a",
+                "text for a",
+                0,
+                transcript_path=str(world.transcript),
+                transcript_inode=world.transcript.stat().st_ino,
+                created_at=world.clock_ms - 60_000,
+            )
+        )
+        store.insert_delivery(
+            Delivery(
+                delivery_id="d-done",
+                session_id=SID,
+                transcript_path=str(other),
+                transcript_inode=other.stat().st_ino,
+                content_sha=cb.text_sha("x"),
+                state="completed",
+                matched_kind=cb.KIND_USER,
+                matched_offset=absorb_at,
+                consumed_offset=absorb_at,
+                created_at=world.clock_ms - 120_000,
+            )
+        )
+        changes = bridge_delivery.advance_all(store, world.deps())
+    assert changes == [("d-a", "completed")]
+    assert _row(world, "d-a").consumed_offset == absorb_at
+
+
+def test_two_symlink_aliases_of_one_transcript_coalesce(tmp_path: Path) -> None:
+    """E1: rows reaching ONE file through two paths share its records and its claims:
+    two identical queued messages each take their own absorber, in order."""
+    world = World(tmp_path, status="busy")
+    world.write(user("long running job"))
+    first_at = world.transcript.stat().st_size
+    world.write(enqueue("same text"))
+    second_at = world.transcript.stat().st_size
+    world.write(enqueue("same text"))
+    absorb1 = world.transcript.stat().st_size
+    world.write(_absorbing("same text"), *turn_end())
+    absorb2 = world.transcript.stat().st_size
+    world.write(_absorbing("same text"))
+    link = tmp_path / "linked-home"
+    link.symlink_to(world.config_dir, target_is_directory=True)
+    via_link = link / world.transcript.relative_to(world.config_dir)
+    inode = world.transcript.stat().st_ino
+    with Store(world.db) as store:
+        for did, path, matched in (
+            ("d-1", via_link, first_at),
+            ("d-2", world.transcript, second_at),
+        ):
+            store.insert_delivery(
+                _queued_delivery(
+                    did,
+                    "same text",
+                    matched,
+                    anchor_offset=matched,
+                    transcript_path=str(path),
+                    transcript_inode=inode,
+                    created_at=world.clock_ms - 60_000,
+                )
+            )
+        changes = bridge_delivery.advance_all(store, world.deps())
+    assert changes == [("d-1", "completed")]
+    assert _row(world, "d-1").consumed_offset == absorb1
+    second = _row(world, "d-2")
+    assert second.state == "accepted" and second.consumed_offset == absorb2
+
+
+def _queued_world(tmp_path: Path) -> tuple[World, int]:
+    """A busy session with one accepted queued delivery ``d-q`` whose absorber is on disk
+    (no turn end yet); returns the world and the absorber's offset."""
+    world = World(tmp_path, status="busy")
+    world.write(user("long running job"))
+    anchor = world.transcript.stat().st_size
+    world.write(enqueue("queued text"))
+    absorb_at = world.transcript.stat().st_size
+    world.write(_absorbing("queued text"))
+    with Store(world.db) as store:
+        store.insert_delivery(
+            _queued_delivery(
+                "d-q",
+                "queued text",
+                anchor,
+                anchor_offset=anchor,
+                transcript_path=str(world.transcript),
+                transcript_inode=world.transcript.stat().st_ino,
+                created_at=world.clock_ms - 60_000,
+                updated_at=world.clock_ms - 60_000,
+            )
+        )
+    return world, absorb_at
+
+
+def test_stale_consumption_write_never_moves_updated_at_backwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O2: another connection publishes the same consumption (later clock) after this
+    pass read its snapshot; this pass must not publish it again with an older time."""
+    world, absorb_at = _queued_world(tmp_path)
+    later = world.clock_ms + 5_000
+    real_assign = bridge_delivery.assign
+    calls: list[int] = []
+
+    def _racing_assign(
+        deliveries: list[Delivery], located: list[cb.Located]
+    ) -> dict[str, bridge_delivery.Assignment]:
+        calls.append(1)
+        if len(calls) == 1:  # a peer (another `ccc events`) wins the race to the row
+            with Store(world.db) as peer:
+                assert peer.update_delivery(
+                    "d-q", "accepted", consumed_offset=absorb_at, updated_at=later
+                )
+        return real_assign(deliveries, located)
+
+    monkeypatch.setattr(bridge_delivery, "assign", _racing_assign)
+    with Store(world.db) as store:
+        bridge_delivery.advance_all(store, world.deps())
+    row = _row(world, "d-q")
+    assert row.consumed_offset == absorb_at and row.state == "accepted"
+    assert row.updated_at == later  # never moved back to the stale pass's clock
+
+
+def test_one_second_old_sending_row_survives_a_sweep_with_a_read_error(tmp_path: Path) -> None:
+    """O3: the 60 s sender guard comes before ANY sweep transition — a transcript the
+    sweep cannot use (here: another inode at the path) leaves a fresh row alone."""
+    world = World(tmp_path)
+    world.write(user("x"))
+    with Store(world.db) as store:
+        store.insert_delivery(
+            Delivery(
+                delivery_id="d-fresh",
+                session_id=SID,
+                transcript_path=str(world.transcript),
+                transcript_inode=world.transcript.stat().st_ino + 1,
+                anchor_offset=0,
+                content_sha="0" * 64,
+                state="sending",
+                created_at=world.clock_ms - 1_000,
+            )
+        )
+        changes = bridge_delivery.advance_all(store, world.deps())
+    assert not changes
+    assert _row(world, "d-fresh").state == "sending"
+    assert _events(world) == []
+
+
+def test_transient_read_error_leaves_the_row_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """O3: an I/O error that is neither "missing" nor "replaced" defers the row."""
+    world, _absorb_at = _queued_world(tmp_path)
+
+    def _eio(*_args: Any, **_kw: Any) -> list[cb.Located]:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(cb, "read_appended", _eio)
+    with Store(world.db) as store:
+        changes = bridge_delivery.advance_all(store, world.deps())
+    assert not changes
+    assert _row(world, "d-q").state == "accepted"
+    assert _events(world) == []
+
+
+def test_missing_registry_entry_without_process_death_evidence_stays_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """O3: discovery skips an unreadable registry file silently; while ``ps`` still lists
+    the session's pid, its absence from the registry is not a process exit."""
+    world = World(tmp_path)
+    world.on_text = lambda w, text: w.write(user(text))
+    did = _send(world, monkeypatch, capsys, "work")
+    world.registered = False  # the ps table still lists the claude pid
+    assert _state(world, monkeypatch, capsys, did) == "accepted"
+    world.ps_queue = [{}]  # an unreadable ps table is no evidence either
+    assert _state(world, monkeypatch, capsys, did) == "accepted"
+    assert _events(world) == []
+
+
+def _live(world: World) -> dict[str, Any]:
+    return {s.session_id: s for s in world.discover()}
+
+
+def test_two_connections_one_consumption_the_loser_writes_nothing(tmp_path: Path) -> None:
+    """E2: two writers plan the same consumption from one snapshot; the second commit
+    finds the snapshot changed and writes nothing (its re-plan then has nothing to do)."""
+    world, absorb_at = _queued_world(tmp_path)
+    live = _live(world)
+    with Store(world.db) as first, Store(world.db) as second:
+        early = bridge_delivery.plan_session(first, SID, world.clock_ms, live)
+        late = bridge_delivery.plan_session(second, SID, world.clock_ms + 5_000, live)
+        assert early is not None and late is not None
+        assert bridge_delivery.commit_plan(second, late)
+        assert not bridge_delivery.commit_plan(first, early)
+        again = bridge_delivery.plan_session(first, SID, world.clock_ms, live)
+        assert again is not None and not again.writes
+    row = _row(world, "d-q")
+    assert row.consumed_offset == absorb_at and row.updated_at == world.clock_ms + 5_000
+
+
+def test_updated_at_only_moves_forward_on_a_plain_cas(tmp_path: Path) -> None:
+    """E2: even a CAS that wins never turns ``updated_at`` back to an older clock."""
+    world, absorb_at = _queued_world(tmp_path)
+    with Store(world.db) as store:
+        assert store.update_delivery("d-q", "accepted", updated_at=world.clock_ms + 9_000)
+        assert store.update_delivery(
+            "d-q", "accepted", consumed_offset=absorb_at, updated_at=world.clock_ms
+        )
+    assert _row(world, "d-q").updated_at == world.clock_ms + 9_000
+
+
+def test_planning_runs_while_a_peer_holds_the_write_lock(tmp_path: Path) -> None:
+    """E2: transcript I/O and the snapshot read take no write lock; the commit waits for
+    the peer's lock (busy timeout), fails cleanly while it is held, lands after."""
+    world, absorb_at = _queued_world(tmp_path)
+    live = _live(world)
+    with Store(world.db) as holder, Store(world.db) as store:
+        holder.conn.execute("BEGIN IMMEDIATE")
+        plan = bridge_delivery.plan_session(store, SID, world.clock_ms, live)
+        assert plan is not None and len(plan.writes) == 1
+        store.conn.execute("PRAGMA busy_timeout=50")
+        with pytest.raises(sqlite3.OperationalError):
+            bridge_delivery.commit_plan(store, plan)
+        assert not store.conn.in_transaction
+        holder.conn.rollback()
+        assert bridge_delivery.commit_plan(store, plan)
+    assert _row(world, "d-q").consumed_offset == absorb_at
+
+
+def test_failed_event_insert_rolls_the_row_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2: a terminal row change and its event land together or not at all."""
+    world, _absorb_at = _queued_world(tmp_path)
+    world.write(ask("toolu_q", [question("Which?", ["a", "b"])]))
+    with Store(world.db) as store:
+        plan = bridge_delivery.plan_session(store, SID, world.clock_ms, _live(world))
+        assert plan is not None and plan.changes == [("d-q", "needs_input")]
+
+        def _boom(*_args: Any) -> int | None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(store, "_insert_event", _boom)
+        with pytest.raises(sqlite3.OperationalError):
+            bridge_delivery.commit_plan(store, plan)
+        assert not store.conn.in_transaction
+    row = _row(world, "d-q")
+    assert row.state == "accepted" and row.consumed_offset == -1
+    assert _events(world) == []
+
+
+def test_commit_refuses_inside_an_outer_transaction(tmp_path: Path) -> None:
+    """E2: the validated commit never ends a transaction its caller opened."""
+    world, _absorb_at = _queued_world(tmp_path)
+    with Store(world.db) as store:
+        plan = bridge_delivery.plan_session(store, SID, world.clock_ms, _live(world))
+        assert plan is not None
+        store.conn.execute("BEGIN")
+        with pytest.raises(RuntimeError):
+            bridge_delivery.commit_plan(store, plan)
+        assert store.conn.in_transaction
+        store.conn.rollback()

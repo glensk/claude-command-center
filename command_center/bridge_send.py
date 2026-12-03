@@ -29,10 +29,15 @@ appended after that are scanned (a FRESH session has no transcript until its fir
 prompt — spike S-SEND — so its anchor is ``(inode 0, size 0)`` on the path Claude Code
 will create, :func:`claude_bridge.expected_transcript_path`, and the file appearing with
 any inode is accepted), and the first unclaimed record whose normalised text
-sha256 matches is this delivery's (FIFO across the session's deliveries — no marker is
-ever added to the text). A record that holds the message behind one or two stray
-characters glued to its start (a byte already in the composer — a late terminal reply
-or a key pressed into the fresh tab; never typed by ccc, tp#1836) is accepted too, with
+sha256 matches is this delivery's (FIFO across the deliveries of that one physical
+transcript file — another file's claims never count, tp#3135 B10; no marker is ever
+added to the text). The ``accepted`` write lands only while the session's deliveries
+still equal the snapshot the match used (:meth:`Store.commit_delivery_writes`); a peer
+that changed them makes the sender correlate again within its deadline, and a peer that
+already settled the row wins: the sender reports that verdict, never ``accepted`` over
+it. A record that holds the message behind one or two stray characters glued to its
+start (a byte already in the composer — a late terminal reply or a key pressed into the
+fresh tab; never typed by ccc, tp#1836) is accepted too, with
 ``data.stray_prefix`` and the row's ``reason`` = ``stray_prefix`` saying so.
 The outcome — ``accepted`` / ``failed`` (nothing typed) /
 ``unknown`` (typed, but no matching record within :data:`CORRELATE_SEC`, or a paste
@@ -56,15 +61,17 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 
+import os
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import input_ledger
 from .adapters import claude_bridge as cb
-from .bridge_delivery import assign, finish, stray_prefix
+from .bridge_delivery import FileId, assign, file_of, finish, read_file, rows_in_file, stray_prefix
 from .bridge_json import BridgeError, validate_message
-from .bridge_store import Delivery
+from .bridge_store import Delivery, DeliveryWrite
 from .bridge_target import (
     guard_input_empty,
     guard_user_active,
@@ -125,14 +132,6 @@ def _alt_sha(text: str) -> str:
     return cb.text_sha(flat) if cb.normalise(flat) != cb.normalise(text) else ""
 
 
-def _inode(path: Path) -> int:
-    """The inode a fresh-session transcript appeared with (0 when it is gone again)."""
-    try:
-        return path.stat().st_ino
-    except OSError:
-        return 0
-
-
 def _stray_of(d: Delivery, loc: cb.Located) -> str:
     """The stray characters the matched record carries in front of the message (``""``
     for an exact match): a byte that sat in the composer before the paste (tp#1836)."""
@@ -140,22 +139,107 @@ def _stray_of(d: Delivery, loc: cb.Located) -> str:
     return (stray_prefix(d, found[1]) or "") if found is not None else ""
 
 
-def _correlate(deps: BridgeDeps, d: Delivery, deadline: float) -> tuple[cb.Located, str] | None:
-    """Poll the appended records until this delivery's record shows up (or *deadline*)."""
-    path = Path(d.transcript_path)
+@dataclass(frozen=True)
+class _Hit:
+    """This delivery's record, the file it is in and the session rows the match used."""
+
+    loc: cb.Located
+    kind: str
+    fid: FileId
+    snapshot: list[Delivery]
+
+
+def _correlate(deps: BridgeDeps, d: Delivery, deadline: float) -> _Hit | None:
+    """Poll the appended records until this delivery's record shows up (or *deadline*).
+
+    Records and claims are those of the ONE physical file the transcript path leads to
+    (:func:`bridge_delivery.rows_in_file`): a claim another file's row persisted never
+    hides a record here.
+    """
     while True:
-        try:
-            located = cb.read_appended(path, d.transcript_inode, d.anchor_offset)
-        except (cb.TranscriptReplaced, OSError):
+        cache: dict[str, os.stat_result | OSError] = {}
+        fid = file_of(d, cache)
+        if isinstance(fid, str):
+            return None
+        located = read_file(d.transcript_path, fid, d.anchor_offset) if fid else []
+        if located is None:
             return None
         with deps.store() as store:
-            deliveries = store.deliveries_for(d.session_id)
-        hit = assign(deliveries, located).get(d.delivery_id)
-        if hit is not None and hit.matched is not None:
-            return hit.matched, hit.matched_kind
+            snapshot = store.deliveries_for(d.session_id)
+        if fid is not None:
+            hit = assign(rows_in_file(snapshot, fid, cache), located).get(d.delivery_id)
+            if hit is not None and hit.matched is not None:
+                return _Hit(hit.matched, hit.matched_kind, fid, snapshot)
         if deps.monotonic() >= deadline:
             return None
         deps.sleep(POLL_SEC)
+
+
+def _publish(deps: BridgeDeps, d: Delivery, hit: _Hit, columns: dict[str, Any]) -> bool | Delivery:
+    """Write the accepted match iff the session's rows still equal the snapshot the match
+    used: True = written; False = a peer changed the session (re-correlate); a
+    :class:`Delivery` = a peer already moved this row out of ``sending`` (its verdict)."""
+    write = DeliveryWrite(d.delivery_id, "sending", columns)
+    with deps.store() as store:
+        if store.commit_delivery_writes(d.session_id, hit.snapshot, [write]):
+            return True
+        row = store.get_delivery(d.delivery_id)
+    return row if row is not None and row.state != "sending" else False
+
+
+def _accept(
+    deps: BridgeDeps, d: Delivery, deadline: float, channel: str
+) -> tuple[_Hit, str] | Delivery | None:
+    """Correlate and publish the match within *deadline*.
+
+    ``(hit, stray prefix)`` once the ``accepted`` write landed; a :class:`Delivery` when a
+    peer settled the row first (its verdict stands); ``None`` when no match was written
+    in time. A write refused because a peer changed the session re-correlates.
+    """
+    while True:
+        hit = _correlate(deps, d, deadline)
+        if hit is None:
+            return None
+        stray = _stray_of(d, hit.loc)
+        done = deps.now_ms()
+        columns: dict[str, Any] = {
+            # a fresh-session anchor (inode 0) is pinned to the file that appeared
+            "transcript_inode": d.transcript_inode or hit.fid[1],
+            "state": "accepted",
+            "outcome": "accepted",
+            "channel": channel,
+            "matched_kind": hit.kind,
+            "matched_offset": hit.loc.start,
+            "accepted_at": done,
+            "updated_at": done,
+        }
+        if stray:
+            columns["reason"] = "stray_prefix"
+        result = _publish(deps, d, hit, columns)
+        if isinstance(result, Delivery):
+            return result
+        if result:
+            return hit, stray
+        if deps.monotonic() >= deadline:
+            return None
+
+
+def _settled_elsewhere(row: Delivery, data: dict[str, Any]) -> dict[str, Any]:
+    """Report the verdict a peer wrote on this row instead of the sender's own.
+
+    Accepted (or already further on) → the data as ``accepted``; else a refusal carrying
+    the row's state. The input ledger row stays ``pending`` (the daemon matcher follows it).
+    """
+    if row.state in ("accepted", "completed", "needs_input"):
+        data["outcome"] = "accepted"
+        return data
+    failed = row.state in ("failed", "timed_out")
+    data["outcome"] = "failed" if failed else "unknown"
+    raise BridgeError(
+        "delivery_failed" if failed else "delivery_unknown",
+        f"the delivery was settled meanwhile: {row.state} ({row.reason or 'no reason'})",
+        data=data,
+    )
 
 
 def _ledger_match(
@@ -262,46 +346,32 @@ def run_send(deps: BridgeDeps, session_id: str, text: str) -> dict[str, Any]:  #
                 deps.store, input_id, input_ledger.REASON_NOT_TYPED, now_ms=deps.now_ms()
             )
             raise BridgeError("delivery_failed", "nothing reached the tab", data=data)
-        hit = _correlate(deps, d, deadline)
-        done = deps.now_ms()
-        stray = ""
+        accepted = _accept(deps, d, deadline, channel)
+        if isinstance(accepted, Delivery):
+            return _settled_elsewhere(accepted, data)
+        if accepted is not None:
+            hit, stray = accepted
+            data["outcome"] = "accepted"
+            if stray:
+                data["stray_prefix"] = stray
+            # Outside the delivery's store context: the ledger opens its own connection.
+            _ledger_match(deps, input_id, hit.loc, hit.kind, len(stray))
+            return data
         reason = "partial_paste" if sent == "partial" else "no_matching_record"
         with deps.store() as store:
-            if hit is not None:
-                loc, kind = hit
-                stray = _stray_of(d, loc)
-                noted: dict[str, Any] = {"reason": "stray_prefix"} if stray else {}
-                store.update_delivery(
-                    d.delivery_id,
-                    "sending",
-                    # a fresh-session anchor (inode 0) is pinned to the file that appeared
-                    transcript_inode=d.transcript_inode or _inode(path),
-                    state="accepted",
-                    outcome="accepted",
-                    channel=channel,
-                    matched_kind=kind,
-                    matched_offset=loc.start,
-                    accepted_at=done,
-                    updated_at=done,
-                    **noted,
-                )
-                data["outcome"] = "accepted"
-                if stray:
-                    data["stray_prefix"] = stray
-            else:
-                store.update_delivery(
-                    d.delivery_id,
-                    "sending",
-                    state="unknown",
-                    outcome="unknown",
-                    channel=channel,
-                    reason=reason,
-                    updated_at=done,
-                )
-        if hit is not None:
-            # Outside the delivery's store context: the ledger opens its own connection.
-            _ledger_match(deps, input_id, hit[0], hit[1], len(stray))
-            return data
+            moved = None
+            if not store.update_delivery(
+                d.delivery_id,
+                "sending",
+                state="unknown",
+                outcome="unknown",
+                channel=channel,
+                reason=reason,
+                updated_at=deps.now_ms(),
+            ):
+                moved = store.get_delivery(d.delivery_id)
+        if moved is not None and moved.state != "sending":
+            return _settled_elsewhere(moved, data)
         # Not correlated (or a partial paste): the ledger row stays ``pending`` — the
         # text may still land (Return pressed by hand); the daemon matcher follows it up.
         data["outcome"] = "unknown"

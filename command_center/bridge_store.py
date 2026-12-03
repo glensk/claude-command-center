@@ -157,6 +157,17 @@ class Delivery:  # pylint: disable=too-many-instance-attributes  # one row, flat
     updated_at: int = 0
 
 
+@dataclass(frozen=True)
+class DeliveryWrite:
+    """One planned CAS on a ``deliveries`` row: *changes* while it is in *expect_state*,
+    with its terminal *event* (``kind, session_id, at_ms, detail, dedupe_key``) if any."""
+
+    delivery_id: str
+    expect_state: str
+    changes: dict[str, Any]
+    event: tuple[str, str, int, dict[str, Any], str | None] | None = None
+
+
 @dataclass
 class Event:
     """One ``events`` row."""
@@ -267,6 +278,30 @@ class BridgeStoreMixin:
         ).fetchall()
         return [str(r[0]) for r in rows]
 
+    def _apply_delivery_write(self, write: DeliveryWrite) -> bool:
+        """The CAS ``UPDATE`` of *write* plus its event, inside the CALLER's transaction.
+
+        Never commits or rolls back: :meth:`update_delivery` and
+        :meth:`commit_delivery_writes` own the transaction. ``updated_at`` only moves
+        forward (``MAX``): a writer with an older clock never turns it back.
+        """
+        unknown = set(write.changes) - set(_DELIVERY_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown delivery fields: {sorted(unknown)}")
+        sets = ", ".join(
+            "updated_at = MAX(updated_at, ?)" if k == "updated_at" else f"{k} = ?"
+            for k in write.changes
+        )
+        cur = self.conn.execute(
+            f"UPDATE deliveries SET {sets} WHERE delivery_id = ? AND state = ?",
+            (*write.changes.values(), write.delivery_id, write.expect_state),
+        )
+        if cur.rowcount != 1:
+            return False
+        if write.event is not None:
+            self._insert_event(*write.event)
+        return True
+
     def update_delivery(
         self,
         delivery_id: str,
@@ -278,22 +313,39 @@ class BridgeStoreMixin:
 
         *event* (``kind, session_id, at_ms, detail, dedupe_key``) is inserted in the
         SAME transaction, so a terminal state and its one event land together or not at
-        all. False when another process moved the row first.
+        all. False when another process moved the row first. For a write that claims a
+        transcript record use :meth:`commit_delivery_writes` (snapshot-validated).
         """
-        unknown = set(changes) - set(_DELIVERY_FIELDS)
-        if unknown:
-            raise ValueError(f"unknown delivery fields: {sorted(unknown)}")
-        sets = ", ".join(f"{k} = ?" for k in changes)
+        write = DeliveryWrite(delivery_id, expect_state, dict(changes), event)
         with self.conn:
-            cur = self.conn.execute(
-                f"UPDATE deliveries SET {sets} WHERE delivery_id = ? AND state = ?",
-                (*changes.values(), delivery_id, expect_state),
+            return self._apply_delivery_write(write)
+
+    def commit_delivery_writes(
+        self, session_id: str, snapshot: list[Delivery], writes: list[DeliveryWrite]
+    ) -> bool:
+        """Apply *writes* in ONE short ``BEGIN IMMEDIATE`` iff the session's rows still
+        equal *snapshot* (what the caller's assignment was computed from).
+
+        All rows and their events land together or none does: False (nothing written)
+        when the snapshot changed or any per-row CAS lost; an exception (a lock wait past
+        the busy timeout, a failed event insert) rolls back and propagates. The caller
+        must not hold a transaction of its own (``RuntimeError``): this commit would end it.
+        """
+        if self.conn.in_transaction:
+            raise RuntimeError("commit_delivery_writes needs a connection without a transaction")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            ok = self.deliveries_for(session_id) == snapshot and all(
+                self._apply_delivery_write(w) for w in writes
             )
-            if cur.rowcount != 1:
-                return False
-            if event is not None:
-                self._insert_event(*event)
-        return True
+        except BaseException:
+            self.conn.rollback()
+            raise
+        if ok:
+            self.conn.commit()
+        else:
+            self.conn.rollback()
+        return ok
 
     # ----------------------------------------------------------------- events
 

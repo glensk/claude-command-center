@@ -8,7 +8,7 @@ A delivery is one ``ccc send`` (or ``ccc answer``) row. States::
         └► unknown ┘  (a later matching record promotes it)
         └► failed     (nothing was typed)
 
-- **Matching** (FIFO): every delivery of a session claims the FIRST record at or after
+- **Matching** (FIFO): every delivery of a session file claims the FIRST record at or after
   its anchor offset whose normalised text sha256 matches and that no earlier delivery
   claimed — a ``user`` record (typed while idle), a ``queue-operation/enqueue`` (typed
   while busy) or an ``attachment/queued_command``. Two identical messages therefore
@@ -36,6 +36,25 @@ A delivery is one ``ccc send`` (or ``ccc answer``) row. States::
 
 The transcript is authoritative for completion and needs_input; the hooks only add the
 StopFailure evidence.
+
+Safe to run unattended (tp#3135 B10):
+
+- **One file, one claim space**: records are matched per physical transcript file
+  (``st_dev`` + ``st_ino`` of what the path leads to; symlink aliases coalesce), only
+  against the rows of that file, and only those rows' persisted offsets (terminal rows
+  included) are claims in it. An offset seen in one file never consumes or completes a
+  delivery of another (:func:`file_of`, :func:`rows_in_file`).
+- **Validated writes**: :func:`plan_session` computes every row change outside any lock
+  (transcript I/O included); :func:`commit_plan` publishes them in one short
+  ``BEGIN IMMEDIATE`` only if the session's rows still equal the snapshot the plan used,
+  row changes and terminal events together; a lost race re-plans. ``updated_at`` never
+  moves backwards. The sender (:mod:`command_center.bridge_send`) publishes its match the
+  same way.
+- **The sender owns a fresh row**: a ``sending`` row younger than
+  :data:`SENDING_STALE_MS` sees no transition at all. A transcript ``stat``/read error
+  other than "missing" / "replaced" defers the row (:data:`DEFERRED`); a session missing
+  from the registry fails ``process_exited`` only when its pid is also absent from a
+  readable ``ps`` table (:class:`ProcessGone`).
 """
 
 from __future__ import annotations
@@ -52,12 +71,13 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 
 import dataclasses
-from collections.abc import Iterable
+import os
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .adapters import claude_bridge as cb
-from .bridge_store import DELIVERY_STATES_OPEN, Delivery
+from .bridge_store import DELIVERY_STATES_OPEN, Delivery, DeliveryWrite
 
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
@@ -276,115 +296,273 @@ def finish(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     )
 
 
-def _read(d: Delivery, start: int) -> list[cb.Located] | str:
-    """Records from *start*, or the failure reason (``transcript_missing`` / ``…replaced``)."""
-    try:
-        return cb.read_appended(Path(d.transcript_path), d.transcript_inode, start)
-    except cb.TranscriptReplaced:
-        return "transcript_replaced"
-    except OSError:
-        return "transcript_missing"
+#: ``(st_dev, st_ino)`` of the file a transcript path leads to: the physical file every
+#: piece of evidence and every persisted offset claim belongs to (symlink aliases of one
+#: file share it; another account's tree after a resume is another file).
+FileId = tuple[int, int]
+
+#: The evidence of a row whose transcript could not be read for a reason that is neither
+#: "missing" nor "replaced" (permissions, I/O, a race with a rewrite): no transition this
+#: pass, a later pass decides.
+DEFERRED = "deferred"
+
+#: A row's evidence: its file's records, a confirmed failure reason
+#: (``transcript_missing`` / ``transcript_replaced``) or :data:`DEFERRED`.
+Evidence = list[cb.Located] | str
+
+#: How often one advance re-plans after a peer changed the session's rows under it.
+COMMIT_ATTEMPTS = 3
 
 
-def advance_session(
-    store: Store, session_id: str, now: int, live: dict[str, LiveSession] | None
-) -> list[tuple[str, str]]:
-    """Move every open delivery of *session_id* forward; ``[(delivery_id, new_state)]``.
+def _stat(path: str, cache: dict[str, os.stat_result | OSError]) -> os.stat_result | OSError:
+    if path not in cache:
+        try:
+            cache[path] = os.stat(path)
+        except OSError as exc:
+            cache[path] = exc
+    return cache[path]
 
-    *live* maps session id → registry entry (``None`` = the registry could not be read:
-    process death is then not judged this pass).
+
+def file_of(d: Delivery, cache: dict[str, os.stat_result | OSError]) -> FileId | str | None:
+    """The physical file *d*'s evidence lives in, ``(st_dev, st_ino)``.
+
+    ``None``: a fresh-session anchor (inode 0) whose file has not appeared yet. Else a
+    reason: ``transcript_missing`` / ``transcript_replaced`` (an anchored file gone, or
+    another inode at the path) or :data:`DEFERRED` (any other ``stat`` error). *cache*
+    holds one ``stat`` per path for the pass.
     """
-    deliveries = store.deliveries_for(session_id)
-    open_ = [d for d in deliveries if d.state in DELIVERY_STATES_OPEN]
+    st = _stat(d.transcript_path, cache)
+    if isinstance(st, FileNotFoundError):
+        return None if d.transcript_inode == 0 else "transcript_missing"
+    if isinstance(st, OSError):
+        return DEFERRED
+    if d.transcript_inode and st.st_ino != d.transcript_inode:
+        return "transcript_replaced"
+    return (st.st_dev, st.st_ino)
+
+
+def rows_in_file(
+    rows: Iterable[Delivery], fid: FileId, cache: dict[str, os.stat_result | OSError]
+) -> list[Delivery]:
+    """The rows of *rows* (any state) whose transcript is the file *fid*: only their
+    persisted offsets are claims in it, only they may claim its records."""
+    return [d for d in rows if file_of(d, cache) == fid]
+
+
+def read_file(path: str, fid: FileId, start: int) -> list[cb.Located] | None:
+    """The complete records of the file *fid* from byte *start*, read through *path*;
+    ``None`` when the path no longer leads to that inode or the read failed (deferred)."""
+    try:
+        return cb.read_appended(Path(path), fid[1], start)
+    except (cb.TranscriptReplaced, OSError):
+        return None
+
+
+class ProcessGone:  # pylint: disable=too-few-public-methods  # a lazy, cached probe
+    """Process-death evidence for a session the registry no longer lists.
+
+    Registry discovery silently skips an entry it cannot read, so absence alone proves
+    nothing: the delivery's recorded pid must also be missing from a READABLE ``ps``
+    table. The table is read once per pass and only when asked; an empty table (``ps``
+    failed or timed out) is no evidence.
+    """
+
+    def __init__(self, ps_table: Callable[[], dict[int, Any]]) -> None:
+        self._ps_table = ps_table
+        self._table: dict[int, Any] | None = None
+
+    def __call__(self, pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if self._table is None:
+            try:
+                self._table = dict(self._ps_table())
+            except Exception:  # pylint: disable=broad-exception-caught  # no evidence
+                self._table = {}
+        return bool(self._table) and pid not in self._table
+
+
+@dataclasses.dataclass
+class SessionPlan:
+    """The row writes one advance computed for a session, and the snapshot they rest on."""
+
+    session_id: str
+    snapshot: list[Delivery]
+    writes: list[DeliveryWrite] = dataclasses.field(default_factory=list)
+    changes: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+
+
+def plan_session(  # pylint: disable=too-many-locals
+    store: Store,
+    session_id: str,
+    now: int,
+    live: dict[str, LiveSession] | None,
+    gone: Callable[[int], bool] | None = None,
+) -> SessionPlan | None:
+    """What one advance of *session_id* would write, computed WITHOUT a write lock.
+
+    Reads the session's rows (the snapshot), then each physical transcript file once, and
+    assigns records per file to the rows of that file only. ``None`` when nothing is open.
+    *live*: session id → registry entry (``None`` = the registry could not be read:
+    process death is not judged). *gone*: process-death evidence for a session missing
+    from *live* (``None`` = none available: a missing entry fails nothing).
+    """
+    snapshot = store.deliveries_for(session_id)
+    open_ = [d for d in snapshot if d.state in DELIVERY_STATES_OPEN]
     if not open_:
-        return []
-    changes: list[tuple[str, str]] = []
-    start = min(d.anchor_offset for d in open_)
-    # One read per transcript: the deliveries of one session share it (unless a
-    # resume moved it to another account's tree — then each path is read separately).
-    reads: dict[tuple[str, int], list[cb.Located] | str] = {}
+        return None
+    cache: dict[str, os.stat_result | OSError] = {}
+    files = {d.delivery_id: file_of(d, cache) for d in open_}
+    evidence: dict[str, Evidence] = {}
+    assignments: dict[str, Assignment] = {}
     for d in open_:
-        key = (d.transcript_path, d.transcript_inode)
-        if key not in reads:
-            reads[key] = _read(d, start)
-    located_all: list[cb.Located] = []
-    for value in reads.values():
-        if isinstance(value, list):
-            located_all.extend(value)
-    assignments = assign(deliveries, located_all)
+        fid = files[d.delivery_id]
+        if fid is None:
+            evidence[d.delivery_id] = []  # the fresh session's file is not there yet
+        elif isinstance(fid, str):
+            evidence[d.delivery_id] = fid
+    for fid in dict.fromkeys(f for f in files.values() if isinstance(f, tuple)):
+        group = [d for d in open_ if files[d.delivery_id] == fid]
+        located = read_file(group[0].transcript_path, fid, min(d.anchor_offset for d in group))
+        for d in group:
+            evidence[d.delivery_id] = DEFERRED if located is None else located
+        if located is not None:
+            assignments.update(assign(rows_in_file(snapshot, fid, cache), located))
     entry = live.get(session_id) if live is not None else None
+    plan = SessionPlan(session_id, snapshot)
     for d in open_:
-        new = _advance_one(store, d, assignments[d.delivery_id], reads, now, live, entry)
+        fid = files[d.delivery_id]
+        write, new = _plan_one(
+            store,
+            d,
+            assignments.get(d.delivery_id, Assignment()),
+            evidence[d.delivery_id],
+            fid if isinstance(fid, tuple) else None,
+            now,
+            live,
+            entry,
+            gone,
+        )
+        if write is not None:
+            plan.writes.append(write)
         if new:
-            changes.append((d.delivery_id, new))
-    return changes
+            plan.changes.append((d.delivery_id, new))
+    return plan
 
 
-def _advance_one(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements,too-many-branches
+def commit_plan(store: Store, plan: SessionPlan) -> bool:
+    """Publish *plan* in one short ``BEGIN IMMEDIATE`` iff the session's rows still equal
+    its snapshot (row changes and terminal events land together); False = a peer moved
+    first, nothing written. Exceptions (lock timeout, event insert) roll back and raise."""
+    if not plan.writes:
+        return True
+    return store.commit_delivery_writes(plan.session_id, plan.snapshot, plan.writes)
+
+
+def _terminal(
+    d: Delivery, changes: dict[str, Any], verdict: Verdict, now: int
+) -> tuple[DeliveryWrite, str]:
+    """*changes* plus terminal *verdict*: ONE write with its event, CAS on *d*'s state."""
+    changes.update(state=verdict.state, reason=verdict.reason, terminal_at=now, updated_at=now)
+    event = terminal_event(d, verdict.state, verdict.reason, now, verdict.detail)
+    return DeliveryWrite(d.delivery_id, d.state, changes, event), verdict.state
+
+
+def _process_died(
+    live: dict[str, LiveSession] | None,
+    entry: LiveSession | None,
+    gone: Callable[[int], bool] | None,
+    pid: int,
+) -> bool:
+    """Process-death evidence: the registry entry says dead, or the session is missing
+    from a readable registry AND *gone* confirms its pid is gone (never absence alone)."""
+    if live is None:
+        return False  # the registry could not be read: not judged this pass
+    if entry is not None:
+        return not entry.alive
+    return gone is not None and gone(pid)
+
+
+def _plan_one(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements,too-many-branches
     store: Store,
     d: Delivery,
     a: Assignment,
-    reads: dict[tuple[str, int], list[cb.Located] | str],
+    evidence: Evidence,
+    fid: FileId | None,
     now: int,
     live: dict[str, LiveSession] | None,
     entry: LiveSession | None,
-) -> str:
-    read = reads[(d.transcript_path, d.transcript_inode)]
-    if isinstance(read, str):
-        return "failed" if finish(store, d, "failed", read, now) else ""
-    if d.state == "sending":
-        if now - d.created_at <= SENDING_STALE_MS:
-            return ""  # the sender is still correlating; it records its own outcome
-        if not store.update_delivery(
-            d.delivery_id, "sending", state="unknown", reason="sender_vanished", updated_at=now
-        ):
-            return ""
-        d = dataclasses.replace(d, state="unknown")
-    if d.state == "unknown" and a.matched is not None:
-        if not store.update_delivery(
-            d.delivery_id,
-            "unknown",
+    gone: Callable[[int], bool] | None,
+) -> tuple[DeliveryWrite | None, str]:
+    """The ONE write of row *d* (all its steps merged, CAS on its snapshot state) and the
+    state to report (``""`` = nothing worth reporting)."""
+    if d.state == "sending" and now - d.created_at <= SENDING_STALE_MS:
+        return None, ""  # the sender is still correlating; it records its own outcome
+    if evidence == DEFERRED:
+        return None, ""
+    if isinstance(evidence, str):
+        return _terminal(d, {}, Verdict("failed", evidence), now)
+    changes: dict[str, Any] = {}
+    state, matched, consumed = d.state, d.matched_offset, d.consumed_offset
+    reported = ""
+    if state == "sending":
+        changes.update(state="unknown", reason="sender_vanished", updated_at=now)
+        state = "unknown"
+    if state == "unknown" and a.matched is not None:
+        changes.update(
             state="accepted",
             outcome="accepted",
             matched_kind=a.matched_kind,
             matched_offset=a.matched.start,
             accepted_at=now,
             updated_at=now,
-        ):
-            return ""
-        d = dataclasses.replace(
-            d, state="accepted", matched_kind=a.matched_kind, matched_offset=a.matched.start
         )
-        changes_state = "accepted"
-    else:
-        changes_state = ""
-    if d.state == "accepted":
-        if a.consumed is not None and d.consumed_offset < 0:
-            if store.update_delivery(
-                d.delivery_id, "accepted", consumed_offset=a.consumed.start, updated_at=now
-            ):
-                d = dataclasses.replace(d, consumed_offset=a.consumed.start)
-        verdict = transcript_verdict(
-            read, d.matched_offset, d.consumed_offset if d.consumed_offset >= 0 else None
-        )
+        if not d.transcript_inode and fid is not None:
+            changes["transcript_inode"] = fid[1]  # pin a fresh anchor to the file it claimed
+        state, matched, reported = "accepted", a.matched.start, "accepted"
+    if state == "accepted":
+        if a.consumed is not None and consumed < 0:
+            changes.update(consumed_offset=a.consumed.start, updated_at=now)
+            consumed = a.consumed.start
+        verdict = transcript_verdict(evidence, matched, consumed if consumed >= 0 else None)
         if verdict.state:
-            ok = finish(store, d, verdict.state, verdict.reason, now, **verdict.detail)
-            return verdict.state if ok else changes_state
-    if d.state not in ("accepted", "unknown"):
-        return changes_state
+            return _terminal(d, changes, verdict, now)
+    write = DeliveryWrite(d.delivery_id, d.state, changes) if changes else None
+    if state not in ("accepted", "unknown"):
+        return write, reported
     failures = store.stop_failures_since(d.session_id, d.created_at)
     if failures:
         error = str(failures[0].detail_obj().get("error") or "unknown")
-        ok = finish(store, d, "failed", "stop_failure", now, error=error)
-        return "failed" if ok else changes_state
-    if live is not None and (entry is None or not entry.alive):
-        ok = finish(store, d, "failed", "process_exited", now)
-        return "failed" if ok else changes_state
+        return _terminal(d, changes, Verdict("failed", "stop_failure", {"error": error}), now)
+    if _process_died(live, entry, gone, d.pid):
+        return _terminal(d, changes, Verdict("failed", "process_exited"), now)
     if now - d.created_at > TIMEOUT_MS:
-        reason = "no_turn_end" if d.state == "accepted" else "unconfirmed"
-        ok = finish(store, d, "timed_out", reason, now)
-        return "timed_out" if ok else changes_state
-    return changes_state
+        reason = "no_turn_end" if state == "accepted" else "unconfirmed"
+        return _terminal(d, changes, Verdict("timed_out", reason), now)
+    return write, reported
+
+
+def advance_session(
+    store: Store,
+    session_id: str,
+    now: int,
+    live: dict[str, LiveSession] | None,
+    gone: Callable[[int], bool] | None = None,
+) -> list[tuple[str, str]]:
+    """Move every open delivery of *session_id* forward; ``[(delivery_id, new_state)]``.
+
+    :func:`plan_session` (transcript I/O, no lock) then :func:`commit_plan` (one short
+    ``BEGIN IMMEDIATE``); a peer that changed the session's rows in between makes it
+    re-plan, at most :data:`COMMIT_ATTEMPTS` times (then a later pass retries). Errors
+    (a lock wait past the busy timeout, a failed write) roll back and propagate.
+    """
+    for _ in range(COMMIT_ATTEMPTS):
+        plan = plan_session(store, session_id, now, live, gone)
+        if plan is None:
+            return []
+        if commit_plan(store, plan):
+            return plan.changes
+    return []
 
 
 def live_map(deps: BridgeDeps) -> dict[str, LiveSession] | None:
@@ -398,15 +576,20 @@ def live_map(deps: BridgeDeps) -> dict[str, LiveSession] | None:
 def advance_all(
     store: Store, deps: BridgeDeps, session_ids: Iterable[str] | None = None
 ) -> list[tuple[str, str]]:
-    """Advance the open deliveries of *session_ids* (default: every session with one)."""
+    """Advance the open deliveries of *session_ids* (default: every session with one).
+
+    One registry read and at most one ``ps`` read (:class:`ProcessGone`) per call. Does
+    not isolate sessions: the first exception propagates (the remaining sessions wait).
+    """
     ids = list(session_ids) if session_ids is not None else store.open_delivery_sessions()
     if not ids:
         return []
     live = live_map(deps)
+    gone = ProcessGone(deps.ps_table)
     now = deps.now_ms()
     out: list[tuple[str, str]] = []
     for sid in ids:
-        out.extend(advance_session(store, sid, now, live))
+        out.extend(advance_session(store, sid, now, live, gone))
     return out
 
 

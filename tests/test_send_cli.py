@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -730,3 +731,78 @@ def test_ledger_busy_send_enqueue_leaves_the_row_pending(
     assert code == 0 and env is not None and env["data"]["outcome"] == "accepted"
     (row,) = _input_rows(world)
     assert (row["kind"], row["state"], row["line_uuid"]) == ("send", "pending", "")
+
+
+# ------------------------------------------------------- the sender's write (tp#3135 B10)
+def _race_first_assign(
+    monkeypatch: pytest.MonkeyPatch, world: World, peer_write: Callable[[Store, Delivery], None]
+) -> list[int]:
+    """The sender's matcher, raced: right after its FIRST snapshot read a peer connection
+    runs ``peer_write(peer_store, sending_row)``; returns the call counter."""
+    from command_center import bridge_send
+
+    real = bridge_send.assign
+    calls: list[int] = []
+
+    def _assign(
+        deliveries: list[Delivery], located: list[cb.Located]
+    ) -> dict[str, bridge_delivery.Assignment]:
+        calls.append(len(calls))
+        if len(calls) == 1:
+            mine = next(d for d in deliveries if d.state == "sending")
+            with Store(world.db) as peer:
+                peer_write(peer, mine)
+        return real(deliveries, located)
+
+    monkeypatch.setattr(bridge_send, "assign", _assign)
+    return calls
+
+
+def test_sender_losing_its_snapshot_re_correlates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """E2: a peer changed the session's deliveries between the sender's scan and its
+    write; the write is refused and the sender scans again inside its deadline."""
+    world = _idle_world(tmp_path)
+    world.on_text = lambda w, text: w.write(user(text))
+
+    def _peer(peer: Store, mine: Delivery) -> None:
+        peer.insert_delivery(
+            Delivery(
+                delivery_id="d-peer",
+                session_id=SID,
+                transcript_path=mine.transcript_path,
+                transcript_inode=mine.transcript_inode,
+                content_sha="0" * 64,
+                state="failed",
+                created_at=world.clock_ms,
+            )
+        )
+
+    calls = _race_first_assign(monkeypatch, world, _peer)
+    code, env, _err = _send(world, monkeypatch, capsys, "hello")
+    assert code == 0 and env is not None and env["data"]["outcome"] == "accepted", env
+    assert len(calls) == 2  # the first plan was discarded, the second one landed
+    mine = next(d for d in _deliveries(world) if d.delivery_id != "d-peer")
+    assert mine.state == "accepted" and mine.matched_offset >= 0
+
+
+def test_sender_never_reports_accepted_over_another_writers_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """O3: a peer settled the row while the sender correlated; the sender reports that
+    verdict instead of ``accepted`` and does not mark the input ledger matched."""
+    world = _idle_world(tmp_path)
+    world.on_text = lambda w, text: w.write(user(text))
+
+    def _peer(peer: Store, mine: Delivery) -> None:
+        assert bridge_delivery.finish(peer, mine, "failed", "process_exited", world.clock_ms)
+
+    _race_first_assign(monkeypatch, world, _peer)
+    code, env, _err = _send(world, monkeypatch, capsys, LEDGER_TEXT)
+    assert code == 1 and env is not None and env["ok"] is False, env
+    assert env["error"]["code"] == "delivery_failed" and env["data"]["outcome"] == "failed"
+    (d,) = _deliveries(world)
+    assert d.state == "failed" and d.reason == "process_exited"
+    (row,) = _input_rows(world)
+    assert row["state"] == "pending"
