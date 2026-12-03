@@ -15,6 +15,7 @@ policy that does not parse, and the first-tryable rule (start and ``-c``).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import itertools
 import json
 import os
@@ -2065,12 +2066,16 @@ def test_continue_keeps_going_down_to_the_weekly_floor(
 
 # --------------------------- incremental keys (tp#2992 B1) --------------------------- #
 def test_incremental_policy_defaults() -> None:
-    """The incremental keys default OFF / 5 boxes / 12 KiB and reach DebateSeatPolicy."""
+    """The incremental keys default OFF / 5 boxes / 32 KiB and reach DebateSeatPolicy."""
     assert config.DEFAULTS["codex_debate_incremental"] is False
     assert config.DEFAULTS["codex_debate_part_boxes"] == 5
-    assert config.DEFAULTS["codex_debate_part_brief_kib"] == 12
+    assert config.CODEX_DEBATE_PART_BRIEF_KIB_DEFAULT == 32
+    assert config.DEFAULTS["codex_debate_part_brief_kib"] == 32
+    assert config.Config().codex_debate_part_brief_kib == 32
+    policy_fields = {f.name: f.default for f in dataclasses.fields(config.DebateSeatPolicy)}
+    assert policy_fields["part_brief_kib"] == 32
     policy = config.codex_debate_policy(config.Config())
-    assert (policy.incremental, policy.part_boxes, policy.part_brief_kib) == (False, 5, 12)
+    assert (policy.incremental, policy.part_boxes, policy.part_brief_kib) == (False, 5, 32)
 
 
 def test_incremental_policy_accepts_the_bounds() -> None:

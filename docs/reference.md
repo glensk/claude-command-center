@@ -1508,7 +1508,7 @@ task gets done by Codex and verified by Claude when you start it.
 
 Keys (config): `codex_debate_incremental` (default `false`, inert; allows the `debate-seat` state
 `incremental`, exit 2, and scoped admission), `codex_debate_part_boxes` (5, range 1..50),
-`codex_debate_part_brief_kib` (12, range 2..64); malformed values fail closed.
+`codex_debate_part_brief_kib` (32, range 2..64; caps the assembled part brief); malformed values fail closed.
 Flags: `codex-in-claude debate-seat -c <seat> -S {blind,part,integration}` (scoped admission;
 `part_refused` + `refusal` code, e.g. `unmeasured_scope`), `-i/--item`, `-d/--debate-id`,
 `--record-refusal <code>`; `run --debate-scope/--debate-part K/N/--debate-call/--debate-rev/--calibrate`

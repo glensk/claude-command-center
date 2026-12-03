@@ -56,6 +56,14 @@ AUTO_CLOSE_PARKED_PATTERNS: tuple[str, ...] = (
     "cwd:*.noindex*",
 )
 
+#: Default ``codex_debate_part_brief_kib``: the cap on one ASSEMBLED incremental part brief
+#: (plan excerpt plus round brief) in KiB. Every part excerpt repeats the plan's context,
+#: verification and box index, so a typical plan's parts outgrow a smaller cap at any
+#: chunk size. Observed cost: a median of about 5 % of the 5-hour window per call for
+#: 0.5 KB and 10.7 KB briefs alike (small sample, an observation, not a guarantee). The
+#: runner's own fallback must say the same value.
+CODEX_DEBATE_PART_BRIEF_KIB_DEFAULT = 32
+
 DEFAULTS: dict[str, object] = {
     "idle_timeout_min": 60,  # auto-close interactive sessions idle longer than this
     "kill_closes_tab": False,  # also close the iTerm tab / tmux pane when reaping
@@ -306,11 +314,12 @@ DEFAULTS: dict[str, object] = {
     # INCREMENTAL debate (tp#2992): when a whole-plan debate would not fit the seats'
     # windows, debate the plan in PARTS instead of refusing. INERT: off until the
     # calibration lands. ``codex_debate_part_boxes`` caps the boxes of one part (1..50),
-    # ``codex_debate_part_brief_kib`` the size of one part's brief in KiB (2..64); both
-    # validated with the keys above (fail closed).
+    # ``codex_debate_part_brief_kib`` the size of one assembled part brief in KiB (2..64,
+    # default :data:`CODEX_DEBATE_PART_BRIEF_KIB_DEFAULT`, which documents the measured
+    # cost); both validated with the keys above (fail closed).
     "codex_debate_incremental": False,
     "codex_debate_part_boxes": 5,
-    "codex_debate_part_brief_kib": 12,
+    "codex_debate_part_brief_kib": CODEX_DEBATE_PART_BRIEF_KIB_DEFAULT,
     # MODEL REFUSAL TTL (tp#2672 B1): a ``refused:model`` attempt keeps THAT (seat, model)
     # pair out of routing for this many hours — never the whole seat. A later ``ok`` run
     # of the same model on the seat clears it early; after half the TTL the pair gets ONE
@@ -820,7 +829,7 @@ class DebateSeatPolicy:
     weekly_floor_pct: float = 3.0  # weekly percent a start / continue needs left
     incremental: bool = False  # debate in parts when the whole plan does not fit (tp#2992)
     part_boxes: int = 5  # boxes per incremental part, 1..50
-    part_brief_kib: int = 12  # KiB per incremental part brief, 2..64
+    part_brief_kib: int = CODEX_DEBATE_PART_BRIEF_KIB_DEFAULT  # KiB per assembled part brief, 2..64
 
     def cap_for(self, label: str, tier: str) -> float:
         """The cap *label* is judged by in *tier* (``strict`` | ``default``)."""
@@ -1439,7 +1448,9 @@ class Config:
     codex_debate_weekly_floor_pct: float = 3  # weekly percent a debate needs (to measure)
     codex_debate_incremental: bool = False  # debate in parts near the limit (INERT: off)
     codex_debate_part_boxes: int = 5  # boxes per incremental part, 1..50
-    codex_debate_part_brief_kib: int = 12  # KiB per incremental part brief, 2..64
+    codex_debate_part_brief_kib: int = (
+        CODEX_DEBATE_PART_BRIEF_KIB_DEFAULT  # KiB per assembled part brief, 2..64
+    )
     codex_model_refusal_ttl_h: float = 24  # (seat, model) refusal block, hours (tp#2672)
     relay_switch_weekly_pct: int = 98  # relay account switch threshold (tp#2149)
     relay_switch_windows: list[str] = field(default_factory=lambda: ["seven_day"])

@@ -599,7 +599,7 @@ measurement for the model, a debate no longer needs a seat that can pay the WHOL
 | :---------------------------- | :------ | :------------------------------------------------------------- |
 | `codex_debate_incremental`    | `false` | opt-in: allow the `incremental` state and scoped admission     |
 | `codex_debate_part_boxes`     | `5`     | boxes per part (1..50)                                         |
-| `codex_debate_part_brief_kib` | `12`    | max brief size per part in KiB (2..64)                         |
+| `codex_debate_part_brief_kib` | `32`    | max assembled brief size per part in KiB (2..64)               |
 
 The keys validate fail-closed in `codex_debate_policy`.
 
