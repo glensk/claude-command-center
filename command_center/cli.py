@@ -6923,6 +6923,13 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     return snapshot.run_snapshot(args)
 
 
+def cmd_reboot_park(args: argparse.Namespace) -> int:
+    """``ccc reboot-park`` — see :mod:`command_center.reboot_park`."""
+    from . import reboot_park
+
+    return reboot_park.run(args)
+
+
 def cmd_restore_snapshot(args: argparse.Namespace) -> int:
     """Rebuild a saved iTerm layout: resume the Claude sessions, re-run the rest."""
     from . import snapshot
@@ -9128,6 +9135,51 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         help="restore even though iTerm2 already has other panes open (duplicates the layout)",
     )
     p_restore.set_defaults(func=cmd_restore_snapshot)
+
+    p_rpark = sub.add_parser(
+        "reboot-park",
+        help="park every live interactive Claude session before a macOS update restart",
+        description=(
+            "Snapshot the iTerm layout, write a manifest of every live interactive Claude "
+            "session, then ask each (only into a provably empty input box) to write a "
+            "handoff and end its turn; close the ones that did, after revalidating them. "
+            "Sessions still busy at the deadline are left running and recorded `hard`. "
+            "`ccc reboot-resume` brings them back."
+        ),
+    )
+    p_rpark.add_argument(
+        "-n", "--dry-run", action="store_true", help="print the inventory, change nothing"
+    )
+    p_rpark.add_argument(
+        "-d",
+        "--deadline",
+        type=float,
+        default=20,
+        metavar="MIN",
+        help="minutes before unfinished sessions are recorded hard (default 20)",
+    )
+    p_rpark.add_argument(
+        "-o",
+        "--only",
+        action="append",
+        default=[],
+        metavar="SID",
+        help="park only this session id (repeatable)",
+    )
+    p_rpark.add_argument(
+        "-g",
+        "--generation",
+        metavar="ID",
+        help="generation id (default: a fresh one); an existing manifest of this boot is continued",
+    )
+    p_rpark.add_argument(
+        "-t",
+        "--hold-token",
+        metavar="TOKEN",
+        help="the tp dispatcher hold token to record in the manifest (for reboot-resume)",
+    )
+    p_rpark.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
+    p_rpark.set_defaults(func=cmd_reboot_park)
 
     p_demo = sub.add_parser(
         "demo",

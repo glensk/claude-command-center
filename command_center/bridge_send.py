@@ -258,8 +258,13 @@ def _ledger_match(
     input_ledger.mark_matched(deps.store, input_id, match, now_ms=deps.now_ms())
 
 
-def run_send(deps: BridgeDeps, session_id: str, text: str) -> dict[str, Any]:  # pylint: disable=too-many-statements
+def run_send(  # pylint: disable=too-many-statements
+    deps: BridgeDeps, session_id: str, text: str, *, strict_input: bool = False
+) -> dict[str, Any]:
     """Deliver *text*; the §6 ``data`` object (raises :class:`BridgeError` on refusal).
+
+    *strict_input* (``ccc reboot-park``): the input-box guard demands a provably empty box
+    (:func:`bridge_target.guard_input_empty` ``strict``); everything else is unchanged.
 
     A delivery that was attempted but not accepted raises with ``data`` attached, so
     the caller still gets the ``delivery_id`` to follow up.
@@ -286,7 +291,7 @@ def run_send(deps: BridgeDeps, session_id: str, text: str) -> dict[str, Any]:  #
                 f"session {session_id} reports status {target.raw_status!r}",
             )
         guard_user_active(deps, tab)
-        input_check = guard_input_empty(deps, tab, target.live, fresh)
+        input_check = guard_input_empty(deps, tab, target.live, fresh, strict=strict_input)
         anchor = cb.Anchor.take_or_fresh(path)
         now = deps.now_ms()
         d = Delivery(

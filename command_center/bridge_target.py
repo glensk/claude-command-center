@@ -471,7 +471,12 @@ def _just_started(deps: BridgeDeps, live: LiveSession) -> bool:
 
 
 def guard_input_empty(
-    deps: BridgeDeps, iterm_session_id: str, live: LiveSession, fresh: bool
+    deps: BridgeDeps,
+    iterm_session_id: str,
+    live: LiveSession,
+    fresh: bool,
+    *,
+    strict: bool = False,
 ) -> str | None:
     """Refuse when the target's input box is not empty; the ``input_check`` note otherwise.
 
@@ -489,11 +494,15 @@ def guard_input_empty(
 
     ``bridge_input_guard = false`` skips the read (``None``). The draft text never leaves
     this function: refusals carry a count and a mode, the log line only an exception type.
+
+    *strict* (``ccc reboot-park``, tp#3247): only a PROVABLY empty box lets the send go —
+    the read happens regardless of ``bridge_input_guard``, and an unrecognised or
+    unreadable box refuses with ``input_unknown`` (nothing typed; the caller retries).
     """
     from . import composer
     from .bridge_json import log
 
-    if not deps.input_guard():
+    if not strict and not deps.input_guard():
         return None
     try:
         box = composer.parse_screen(deps.screen(iterm_session_id))
@@ -511,6 +520,11 @@ def guard_input_empty(
         )
     if box.state == "empty":
         return None
+    if strict:
+        raise BridgeError(
+            "input_unknown",
+            f"the target's input box is {box.state} — nothing was typed; retry shortly",
+        )
     if fresh or _just_started(deps, live):
         raise BridgeError(
             "input_not_ready", "the target's input box is not drawn yet — retry shortly"
