@@ -6930,6 +6930,13 @@ def cmd_reboot_park(args: argparse.Namespace) -> int:
     return reboot_park.run(args)
 
 
+def cmd_reboot_resume(args: argparse.Namespace) -> int:
+    """``ccc reboot-resume`` — see :mod:`command_center.reboot_resume`."""
+    from . import reboot_resume
+
+    return reboot_resume.run(args)
+
+
 def cmd_restore_snapshot(args: argparse.Namespace) -> int:
     """Rebuild a saved iTerm layout: resume the Claude sessions, re-run the rest."""
     from . import snapshot
@@ -9180,6 +9187,33 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     )
     p_rpark.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
     p_rpark.set_defaults(func=cmd_reboot_park)
+
+    p_rresume = sub.add_parser(
+        "reboot-resume",
+        help="reopen the sessions `ccc reboot-park` parked (after the restart, or when none came)",
+        description=(
+            "Walk every open reboot-park manifest. After a restart (boot id changed, or -f): "
+            "wait for iTerm to open tabs, then reopen each parked session (same UUID, its "
+            "pinned account) unless it is live already, and tell it where its handoff is. "
+            "Same boot: only the sessions the park closed are reopened. When every entry is "
+            "resolved the tp dispatcher hold is released, the manifest marked done and one "
+            "notification sent; unresolved entries wait for the next run."
+        ),
+    )
+    p_rresume.add_argument(
+        "-n", "--dry-run", action="store_true", help="print the open manifests, change nothing"
+    )
+    p_rresume.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="treat every manifest as post-restart (ignore the boot-id check)",
+    )
+    p_rresume.add_argument(
+        "-m", "--manifest", metavar="PATH", help="resume only this manifest file"
+    )
+    p_rresume.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
+    p_rresume.set_defaults(func=cmd_reboot_resume)
 
     p_demo = sub.add_parser(
         "demo",
