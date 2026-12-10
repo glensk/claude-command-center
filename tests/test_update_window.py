@@ -589,3 +589,40 @@ def test_install_writes_and_uninstall_removes(
     assert not path.exists()
     assert [c[0] for c in calls] == ["print", "bootout"]
     assert "com.test.ccc-update-window" not in launchd.plists(_cfg())  # never part of install()
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B5i: the reboot reservation release queue
+# --------------------------------------------------------------------------- #
+def test_real_tick_drains_the_release_queue_with_no_open_manifest(fake: Fake) -> None:
+    from tpfake import FakeTp
+
+    from command_center.store import Store
+
+    fake.now = _at(14)  # outside the window, nothing parked: an idle tick
+    tp = FakeTp(now=lambda: datetime.now(UTC))
+    res = tp.reservations()
+    src, tgt = "11111111-0000-4000-8000-0000000000aa", "22222222-0000-4000-8000-0000000000aa"
+    assert res.reserve(transfer="t-q1", source=src, target=tgt, generation="g", role="clean").ok
+    with Store() as store:
+        store.enqueue_terminal_release("t-q1", "", 1)  # a terminal outcome queued it
+    deps = fake.deps()
+    deps.drain_reservations = lambda: rr.drain_reservations(res)
+    rc, rec = uw.tick(deps, dry_run=True)
+    assert "reservation_cleanup" not in rec and tp.releases() == []  # a dry run drains nothing
+    rc, rec = uw.tick(deps)
+    assert rc == 0 and rec["action"] == "idle" and not rr.open_manifests(fake.root)
+    assert rec["reservation_cleanup"] == {"due": 1, "results": {"t-q1": "released"}}
+    assert not tp.slots and len(tp.releases()) == 1
+
+
+def test_a_failing_drain_never_fails_the_tick(fake: Fake) -> None:
+    fake.now = _at(14)
+    deps = fake.deps()
+
+    def boom() -> dict[str, Any]:
+        raise RuntimeError("store unreadable")
+
+    deps.drain_reservations = boom
+    rc, rec = uw.tick(deps)
+    assert rc == 0 and rec["reservation_cleanup"] == {"error": "RuntimeError: store unreadable"}

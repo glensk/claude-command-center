@@ -50,6 +50,19 @@ Which transfer an entry launches:
   (``continue-session start -L -G -K <generation>:<sid> -f <handoff>``) and launched;
   anything else ``blocked``.
 
+tp#3247 B5i, tp's reboot reservation (:mod:`reboot_reservations`): after the source-liveness
+check and before authorization or launch (the proven-unclaimed launch retry included), an
+entry's transfer must hold a confirmed reservation — a pre-wiring v2, legacy or salvage one
+gets it now, recorded ``late``; still unavailable, the entry waits and meets the two-hour
+incident. A successor that already claimed its draft is reconciled without a new reserve
+(its ``accept`` hook moves the claims). A lost preparation (``prep_key`` without a
+transfer) is looked up by its key, source and generation validated. The terminal outcomes
+``incident``, ``live_found``, ``left_running`` and ``blocked`` enqueue the release of every
+recorded reservation of the entry (revoked clean transfers included) once the outcome is
+saved; a transfer that can still accept keeps its protection, an accepted one is tp's.
+Every non-dry run then drains the release queue (bounded), with or without an open
+manifest; the drain never holds up an outcome, ``done`` or the hold release.
+
 When every entry is resolved: the tp hold is released with the manifest's token (a
 transient failure is retried by the next run; a hold already expired or released is a
 terminal result), ONE notification with clean / degraded / hard / headless / incident /
@@ -89,6 +102,7 @@ from . import reboot_park as rp
 
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
+    from .reboot_reservations import Reservations
 
 #: Exit status when iTerm cannot open a tab yet (EX_TEMPFAIL: the next tick retries).
 EXIT_NOT_READY = 75
@@ -121,6 +135,8 @@ RS_BLOCKED = "blocked"
 RESOLVED = frozenset(
     {RS_ACCEPTED, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_INCIDENT, RS_HEADLESS, RS_BLOCKED}
 )
+#: Outcomes that release every recorded reboot reservation of the entry (tp#3247 B5i).
+RELEASING = frozenset({RS_INCIDENT, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_BLOCKED})
 
 KIND_CLEAN = "clean"
 KIND_DEGRADED = "degraded"
@@ -230,6 +246,12 @@ def _default_notify(message: str) -> None:
     notify("ccc reboot-resume", message, list(config.load_config().notify))
 
 
+def _default_reservations() -> Reservations:
+    from .reboot_reservations import Reservations
+
+    return Reservations()
+
+
 @dataclass
 class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam per side effect
     """Every side effect of ``ccc reboot-resume`` (replaced wholesale in tests)."""
@@ -249,6 +271,7 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
     sleep: Callable[[float], None] = time.sleep
     monotonic: Callable[[], float] = time.monotonic
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    reservations: Reservations = field(default_factory=_default_reservations)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -351,6 +374,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         rec["since"] = self._stamp()
         rec.setdefault("history", []).append({"state": state, "at": rec["since"], "reason": reason})
         self.save()
+        if state in RELEASING:  # after the outcome is durable (tp#3247 B5i)
+            self._release_reservations(entry)
 
     def block(self, entry: dict[str, Any], reason: str) -> None:
         self._abort_unlaunched(entry, f"blocked: {reason}")
@@ -407,6 +432,76 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             str(rec.get("transfer") or ""),
         ]
         return list(dict.fromkeys(t for t in found if t))
+
+    # -- tp's reboot reservation (tp#3247 B5i) ------------------------------ #
+    def _all_transfers(self, entry: dict[str, Any]) -> list[str]:
+        """Every transfer the entry ever named, revoked clean ones included."""
+        rec = self.rec(entry)
+        found = [entry.get("transfer_id"), entry.get("salvage_transfer"), rec.get("transfer")]
+        return list(dict.fromkeys(str(t) for t in found if t))
+
+    def _release_reservations(self, entry: dict[str, Any]) -> None:
+        """Enqueue the release of every managed reservation of *entry* (never raises)."""
+        done = self.rec(entry).setdefault("reservation_release", {})
+        for tid in self._all_transfers(entry):
+            try:
+                info = self.deps.transfer(tid)
+                state = str(info.get("state") or "") if info is not None else ""
+                got = self.deps.reservations.enqueue_terminal(tid, state)
+            except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+                got = f"error: {type(exc).__name__}: {exc}"[:200]
+            if got:
+                done[tid] = got
+        self.save()
+
+    def _protect(self, entry: dict[str, Any], tid: str) -> bool:
+        """*tid* holds a confirmed reservation, or one is taken now (``late``); False =
+        unavailable, the entry waits (the two-hour incident bounds it)."""
+        info = self.deps.transfer(tid)
+        if info is None or info.get("state") == "failed":
+            return True  # _authorize / _reconcile judge it
+        claimed = info.get("target_row") == "claimed" or int(info.get("target_launched_at") or 0)
+        if claimed or info.get("state") in ("accepted", "finalized"):
+            return True  # the successor's accept hook moves the claims: no new reserve
+        res = self.deps.reservations
+        rec = self.rec(entry)
+        try:
+            if res.confirmed(tid) is not None:
+                return True
+            outcome = res.reserve(
+                transfer=tid,
+                source=str(entry["session_id"]),
+                target=str(info.get("target_session") or ""),
+                generation=self.gen,
+                role=str(rec.get("kind") or "clean"),
+                late=True,
+            )
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            self.note(entry, f"protection_pending: {type(exc).__name__}: {exc}"[:300])
+            return False
+        rec["reservation"] = {
+            "transfer": tid,
+            **outcome.to_dict(),
+            **({"state": "late"} if outcome.ok else {}),
+        }
+        self.save()
+        if not outcome.ok:
+            self.note(entry, f"protection_pending: {outcome.error}"[:300])
+            return False
+        if entry.pop("reservation_missing", None):
+            self.save()
+        return True
+
+    def _lost_prepare(self, entry: dict[str, Any], key: str) -> dict[str, Any] | None:
+        """The transfer a lost ``start`` reply stored under *key* (source and generation
+        validated), or ``None``."""
+        try:
+            doc = self.deps.reservations.lookup_key(key)
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            return None
+        if doc is None or doc.get("source_session") != entry["session_id"]:
+            return None
+        return doc if doc.get("park_generation") == self.gen else None
 
     # -- aborts ------------------------------------------------------------ #
     def _abort(self, entry: dict[str, Any], tid: str, why: str) -> bool:
@@ -485,6 +580,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         rec = self.rec(entry)
         rec.update(kind=kind, transfer=tid)
         self.save()
+        if not self._protect(entry, tid):
+            return
         problem = self._authorize(entry, tid, receipt)
         if problem is None:
             return
@@ -531,6 +628,11 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
                 salvage,
                 self._evidence_receipt(entry, entry.get("salvage_digest"), evidence),
             )
+        if not tid and entry.get("prep_key") and not self.rec(entry).get("transfer"):
+            lost = self._lost_prepare(entry, str(entry["prep_key"]))
+            if lost is not None:  # recorded, so the outcome below aborts and releases it
+                self.rec(entry)["transfer"] = str(lost["transfer"])
+                self.save()
         if self.mode == MODE_SAME_BOOT and not self.exit_evidence(entry):
             self._source_running(entry)
             return None
@@ -578,6 +680,16 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         if not rec.get("prep_key"):
             rec["prep_key"] = f"{self.gen}:{sid}"
             self.save()  # durable BEFORE the call: a retry repeats the same key
+        lost = self._lost_prepare(entry, str(rec["prep_key"]))
+        if lost is not None and lost.get("state") in ("deferred", "authorized"):
+            rec.update(
+                transfer=str(lost["transfer"]),
+                target=str(lost.get("target_session") or ""),
+                payload_digest=str(lost.get("prompt_sha256") or ""),
+                prepare_recovered=True,
+            )
+            self.save()
+            return True
         argv = ["start", "-s", sid, "-A", label, "-L", "-G", "-K", str(rec["prep_key"])]
         argv += ["-f", str(handoff), "-j"]
         code, out, err = self.deps.ccc(argv)
@@ -693,6 +805,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         if state == "authorized" and self.source_live(entry):
             self._source_running(entry)
             return
+        if not self._protect(entry, tid):
+            return
         self._launch(entry, tid)  # proven unclaimed: nothing can have opened
 
     # -- the run ----------------------------------------------------------- #
@@ -801,6 +915,13 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
     ]
     if live:
         text += f"; old session(s) live again, left running, no successor: {', '.join(live)}"
+    missing = [
+        str(e.get("session_id"))[:8]
+        for e in data.get("entries", [])
+        if e.get("reservation_missing")
+    ]
+    if missing:
+        text += f"; tp reboot reservation missing (degraded): {', '.join(missing)}"
     return text
 
 
@@ -881,7 +1002,16 @@ def resume(
             if mode is not None and bridge is not None:
                 Resumer(deps, bridge, path, data, mode).run(until)
             result["manifests"].append(_summary(path, data, mode))
+    result["reservation_cleanup"] = drain_reservations(deps.reservations)
     return result
+
+
+def drain_reservations(reservations: Reservations) -> dict[str, Any]:
+    """One bounded pass over the reboot reservation release queue (never raises)."""
+    try:
+        return reservations.drain()
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return {"error": f"{type(exc).__name__}: {exc}"[:200]}
 
 
 def _print(result: dict[str, Any], as_json: bool, out: Any) -> None:

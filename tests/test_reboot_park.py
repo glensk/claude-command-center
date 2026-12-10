@@ -18,10 +18,13 @@ from typing import Any
 
 import pytest
 from bridgestub import PID, SID, TAB, TTY, World, fixture_screen, turn_end, user
+from tpfake import FakeTp
 
 from command_center import reboot_park as rp
 from command_center.models import LiveSession
 from command_center.snapshot import PsRow
+from command_center.store import Store
+from command_center.transfer_store import DEFERRED, FAILED, Transfer
 
 GEN = "gen-test-1"
 BOOT = "1765000000.1"
@@ -57,6 +60,10 @@ class Machine:  # pylint: disable=too-many-instance-attributes  # one fake machi
     start_code: int = 0
     #: After the SIGTERM another claude takes the pane over.
     pane_taken: bool = False
+    #: tp's reboot reservation (one slot per source; tp#3247 B5i).
+    tp: FakeTp = dataclasses.field(default_factory=lambda: FakeTp(now=lambda: NOW))
+    #: The next N ``start`` calls store the transfer, then lose their reply.
+    lose_start_reply: int = 0
 
     def __post_init__(self) -> None:
         self.world.write(user("earlier"), *turn_end())
@@ -93,19 +100,45 @@ class Machine:  # pylint: disable=too-many-instance-attributes  # one fake machi
         return self.close_result
 
     def ccc(self, argv: list[str]) -> tuple[int, str, str]:
+        """``continue-session`` on the REAL transfer store (the B5i release queue rides on
+        its ``failed`` CAS): ``start -L -K`` stores a deferred row, ``abort`` fails it."""
         self.calls.append(list(argv))
         if argv[0] == "abort":
             self.aborted.append(argv[1])
+            with Store() as store:
+                won = store.transition_transfer(argv[1], FAILED, 1, failure="aborted: fake")
+                state = getattr(store.get_transfer(argv[1]), "state", "missing")
+            if not won and state != FAILED:
+                return 1, "", f"error: transfer {argv[1]} is {state}"
             return 0, json.dumps({"code": 0, "message": "aborted"}), ""
         if self.start_code:
             return self.start_code, "", "error: refused by the fake"
         key = argv[argv.index("-K") + 1]
         tid = self.transfers.setdefault(key, f"t{len(self.transfers) + 1:012d}")
+        sid = argv[argv.index("-s") + 1]
+        digest = "sha-salvage" if "-F" in argv else "sha-clean"
+        with Store() as store:
+            if store.get_transfer(tid) is None:
+                store.create_transfer(
+                    Transfer(
+                        transfer_id=tid,
+                        source_session=sid,
+                        target_session=f"target-{tid}",
+                        prompt_sha256=digest,
+                        prep_key=key,
+                        park_generation=key.split(":", 1)[0],
+                    ),
+                    1,
+                    state=DEFERRED,
+                )
+        if self.lose_start_reply:
+            self.lose_start_reply -= 1
+            return 1, "", "TimeoutExpired: the reply was lost"
         doc = {
             "transfer": tid,
             "target_session": f"target-{tid}",
             "state": "deferred",
-            "prompt_sha256": "sha-salvage" if "-F" in argv else "sha-clean",
+            "prompt_sha256": digest,
         }
         return 0, json.dumps(doc), ""
 
@@ -126,6 +159,7 @@ class Machine:  # pylint: disable=too-many-instance-attributes  # one fake machi
             sleep=self.world.sleep,
             monotonic=self.world.monotonic,
             now=lambda: NOW,
+            reservations=self.tp.reservations(),
         )
 
     def park(self, **kw: Any) -> dict[str, Any]:
@@ -711,3 +745,252 @@ def test_fields_are_recorded_once_and_on_open_runs_before_the_first_pass(
     machine.park(fields={"window_end": "2026-12-10T09:00:00+01:00"}, on_open=on_open)
     assert machine.manifest()["window_end"] == "2026-12-10T06:00:00+01:00"  # never extended
     assert len(seen) == 2
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B5i: tp's reboot reservation
+# --------------------------------------------------------------------------- #
+def _intent(tid: str) -> Any:
+    with Store() as store:
+        return store.reboot_reservation(tid)
+
+
+def _transfer_state(tid: str) -> str:
+    with Store() as store:
+        got = store.get_transfer(tid)
+    return got.state if got is not None else "missing"
+
+
+def test_prepare_intent_confirmed_reserve_acknowledgment_then_sigterm(machine: Machine) -> None:
+    seen: list[tuple[int, Any]] = []
+    real_kill = machine.kill
+
+    def kill(pid: int, sig: int) -> None:
+        seen.append((len(machine.tp.reserves()), _intent("t000000000001")))
+        real_kill(pid, sig)
+
+    machine.kill = kill  # type: ignore[method-assign]
+    result = machine.park()
+    assert result["counts"] == {rp.ST_PANE_CLOSED: 1}
+    entry = machine.entry()
+    tid = entry["transfer_id"]
+    assert machine.tp.reserves() == [
+        ["handoff", "-S", SID, "-t", f"target-{tid}", "-R", tid, "-g", GEN, "-j"]
+    ]
+    (reserves, intent) = seen[0]
+    assert reserves == 1 and intent.state == "reserved" and intent.role == "clean"
+    assert intent.source_session == SID and intent.generation == GEN
+    assert entry["reservation"]["state"] == "reserved"
+    assert entry["reservation"]["expires"] == intent.expires
+    assert entry["ack"]["reservation_transfer"] == tid
+    assert machine.tp.slots[SID]["transfer"] == tid  # kept for the successor's accept
+    assert machine.tp.releases() == []
+
+
+def test_lost_prepare_reply_is_recovered_by_its_key(machine: Machine) -> None:
+    machine.lose_start_reply = 1
+    machine.park()
+    entry = machine.entry()
+    assert len(machine.starts()) == 1  # never a second prepare
+    assert entry["prepare_recovered"] is True and entry["transfer_id"] == "t000000000001"
+    assert rp.ST_TRANSFER_DEFERRED in _states(machine)
+    assert entry["state"] == rp.ST_PANE_CLOSED and machine.killed
+
+
+def test_lost_prepare_reply_then_source_exit_is_revoked_and_salvaged(machine: Machine) -> None:
+    machine.lose_start_reply = 1
+    real_ccc = machine.ccc
+
+    def ccc(argv: list[str]) -> tuple[int, str, str]:
+        got = real_ccc(argv)
+        if argv[0] == "start" and "-X" in argv:
+            machine.world.alive = False  # the source exits right after the lost reply
+        return got
+
+    machine.ccc = ccc  # type: ignore[method-assign]
+    machine.park()
+    entry = machine.entry()
+    assert entry["prepare_recovered"] is True and entry["transfer_revoked"] is True
+    assert _transfer_state("t000000000001") == FAILED
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED and not machine.killed
+    assert machine.tp.slots[SID]["transfer"] == entry["salvage_transfer"]
+    assert _intent("t000000000001").release_state in ("released", "none")
+
+
+def test_lost_reserve_reply_after_the_write_is_confirmed_by_the_retry(machine: Machine) -> None:
+    machine.tp.lose_reply = 1
+    machine.park()
+    entry = machine.entry()
+    assert len(machine.tp.reserves()) == 2  # the lost one, then the retry
+    assert entry["state"] == rp.ST_PANE_CLOSED and len(machine.killed) == 1
+    assert _intent(entry["transfer_id"]).state == "reserved"
+    assert entry["reservation"]["at"] == machine.tp.slots[SID]["at"]
+
+
+@pytest.mark.parametrize("knob", ["refuse", "expired", "down"])
+def test_unconfirmed_reservation_never_closes_the_source(machine: Machine, knob: str) -> None:
+    if knob == "refuse":
+        machine.tp.refuse = "tp handoff: refused — not a session uuid; nothing written"
+    elif knob == "expired":
+        machine.tp.expired = True
+    else:
+        machine.tp.down = True
+    machine.park(deadline_min=1)
+    entry = machine.entry()
+    assert machine.killed == [] and machine.closed == []
+    assert rp.ST_CLOSE_INTENT not in _states(machine)
+    assert entry["hard_reason"].startswith("deadline (transfer_deferred: reservation_unconfirmed")
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED and entry["transfer_revoked"] is True
+    assert entry["reservation_missing"] is True and entry["degraded"] is True
+    summary = rp.summary(machine.manifest(), None)
+    assert summary["reservation_missing"] == [SID]
+
+
+def test_abort_between_acknowledgment_and_signal_refuses_the_sigterm(machine: Machine) -> None:
+    calls: list[int] = []
+
+    def inflight(entry: dict[str, Any]) -> list[str]:
+        calls.append(1)
+        if len(calls) == 2:  # the pre-SIGTERM re-check: a local abort lands right here
+            with Store() as store:
+                store.transition_transfer(entry["transfer_id"], FAILED, 2, failure="aborted: x")
+        return []
+
+    deps = machine.deps()
+    deps.inflight = inflight
+    rp.park(deps, generation=GEN)
+    entry = machine.entry()
+    assert machine.killed == []
+    assert entry["hard_reason"].startswith("before the SIGTERM: transfer t000000000001 is failed")
+    assert _intent(entry["transfer_id"]).release_state in ("released", "none")
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED
+
+
+def test_crash_after_a_protected_sigterm_finishes_clean(machine: Machine) -> None:
+    real_kill = machine.kill
+
+    def kill(pid: int, sig: int) -> None:
+        real_kill(pid, sig)
+        raise _Crash("killed right after the SIGTERM")
+
+    machine.kill = kill  # type: ignore[method-assign]
+    with pytest.raises(_Crash):
+        machine.park()
+    assert machine.entry()["state"] == rp.ST_CLOSE_INTENT
+    machine.kill = real_kill  # type: ignore[method-assign]
+    machine.park()
+    entry = machine.entry()
+    assert entry["state"] == rp.ST_PANE_CLOSED and entry["exit_receipt"]["pid"] == PID
+    assert len(machine.killed) == 1 and len(machine.tp.reserves()) == 1
+
+
+def test_gone_source_without_protection_is_not_a_clean_park(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-wiring acknowledgment (no reservation) whose source is already gone."""
+    _crash_after_ack: list[bool] = []
+    real = rp.write_manifest
+
+    def write(path: Path, data: dict[str, Any]) -> None:
+        entries = data.get("entries") or []
+        if entries and entries[0]["state"] == rp.ST_CLOSE_INTENT and not _crash_after_ack:
+            _crash_after_ack.append(True)
+            entries[0]["ack"].pop("reservation_transfer")  # as B5b wrote it
+            real(path, data)
+            raise _Crash("close_intent")
+        real(path, data)
+
+    monkeypatch.setattr(rp, "write_manifest", write)
+    with pytest.raises(_Crash):
+        machine.park()
+    monkeypatch.setattr(rp, "write_manifest", real)
+    machine.world.alive = False
+    machine.park()
+    entry = machine.entry()
+    assert machine.killed == []
+    assert entry["hard_reason"] == "exited without a confirmed reboot reservation (not clean)"
+    assert "exit_receipt" not in entry and entry["state"] == rp.ST_SALVAGE_DEFERRED
+
+
+def test_pre_wiring_close_intent_with_a_live_source_acquires_protection(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = rp.write_manifest
+    fired: list[bool] = []
+
+    def write(path: Path, data: dict[str, Any]) -> None:
+        entries = data.get("entries") or []
+        if entries and entries[0]["state"] == rp.ST_CLOSE_INTENT and not fired:
+            fired.append(True)
+            entries[0]["ack"].pop("reservation_transfer")
+            real(path, data)
+            raise _Crash("close_intent")
+        real(path, data)
+
+    monkeypatch.setattr(rp, "write_manifest", write)
+    with pytest.raises(_Crash):
+        machine.park()
+    monkeypatch.setattr(rp, "write_manifest", real)
+    machine.park()
+    entry = machine.entry()
+    assert entry["ack"]["reservation_transfer"] == entry["transfer_id"]
+    assert entry["state"] == rp.ST_PANE_CLOSED and len(machine.killed) == 1
+
+
+def test_clean_to_salvage_ordering_during_a_release_outage(machine: Machine) -> None:
+    machine.in_flight = ["a background task"]  # never closable: hard at the deadline
+    real_run = machine.tp.run
+
+    def run(argv: list[str], timeout: float, lock_fd: int) -> tuple[int, str, str]:
+        if "-x" in argv:
+            machine.tp.calls.append(list(argv))
+            return 2, "", "error: tp store unavailable"
+        return real_run(argv, timeout, lock_fd)
+
+    machine.tp.run = run  # type: ignore[method-assign]
+    deps = machine.deps()
+    deps.reservations = dataclasses.replace(deps.reservations, runner=run)
+    rp.park(deps, generation=GEN, deadline_min=1)
+    entry = machine.entry()
+    clean = entry["transfer_id"]
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED and entry["transfer_revoked"] is True
+    assert entry["salvage_reservation"]["state"] == "pending"
+    assert entry["reservation_missing"] is True
+    assert machine.tp.slots[SID]["transfer"] == clean  # never overwritten by the salvage
+    assert len(machine.tp.reserves()) == 1  # the clean reserve only
+    assert _intent(clean).release_state == "pending" and _intent(clean).attempts == 1
+
+
+def test_another_owner_reported_by_tp_is_never_overwritten(machine: Machine) -> None:
+    machine.in_flight = ["a background task"]
+    real_run = machine.tp.run
+
+    def run(argv: list[str], timeout: float, lock_fd: int) -> tuple[int, str, str]:
+        if "-x" in argv:  # meanwhile tp holds another transfer's reservation
+            machine.tp.slots[SID] = {**machine.tp.slots[SID], "transfer": "t-other"}
+        return real_run(argv, timeout, lock_fd)
+
+    deps = machine.deps()
+    deps.reservations = dataclasses.replace(deps.reservations, runner=run)
+    rp.park(deps, generation=GEN, deadline_min=1)
+    entry = machine.entry()
+    assert entry["salvage_reservation"]["state"] == "owner_kept"
+    assert machine.tp.slots[SID]["transfer"] == "t-other"
+    intent = _intent(entry["transfer_id"])
+    assert intent.release_state == "foreign" and intent.release_owner == "t-other"
+
+
+def test_failed_salvage_reserve_is_retried_once_tp_recovers(machine: Machine) -> None:
+    machine.obeys = False  # never writes a handoff: no clean transfer, no clean intent
+    machine.tp.down = True
+    machine.park(deadline_min=1)
+    entry = machine.entry()
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED and entry["reservation_missing"] is True
+    assert entry["salvage_reservation"]["state"] == "reserve_error"
+    machine.tp.down = False
+    machine.park()  # the recovery run of the same generation
+    entry = machine.entry()
+    assert "reservation_missing" not in entry
+    assert entry["salvage_reservation"]["state"] == "reserved"
+    assert machine.tp.slots[SID]["transfer"] == entry["salvage_transfer"]
+    assert _intent(entry["salvage_transfer"]).role == "salvage"

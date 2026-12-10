@@ -5308,3 +5308,121 @@ def test_source_gone_usage(
         argv += ["-f", str(harness.file)]
     assert cli.main(argv) == 2
     assert "-G/--source-gone" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B5i: an abort releases tp's reboot reservation
+# --------------------------------------------------------------------------- #
+B5I_SRC = "11111111-0000-4000-8000-0000000000b5"
+B5I_TGT = "22222222-0000-4000-8000-0000000000b5"
+
+
+def _b5i_reserved(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, str]:
+    """A deferred transfer of the park whose reboot reservation tp confirmed."""
+    from datetime import UTC, datetime
+
+    from tpfake import FakeTp
+
+    from command_center import reboot_reservations
+    from command_center.transfer_store import DEFERRED, Transfer
+
+    tp = FakeTp(now=lambda: datetime.now(UTC))
+    monkeypatch.setattr(reboot_reservations, "spawn_tp", tp.run)
+    tid = "tb5i00000001"
+    with Store() as store:
+        store.create_transfer(
+            Transfer(
+                transfer_id=tid,
+                source_session=B5I_SRC,
+                target_session=B5I_TGT,
+                prompt_sha256="ab" * 32,
+                prep_key=f"gen-b5i:{B5I_SRC}",
+                park_generation="gen-b5i",
+            ),
+            1,
+            state=DEFERRED,
+        )
+    got = reboot_reservations.Reservations().reserve(
+        transfer=tid, source=B5I_SRC, target=B5I_TGT, generation="gen-b5i", role="clean"
+    )
+    assert got.ok and tp.slots[B5I_SRC]["transfer"] == tid
+    return tp, tid
+
+
+def _b5i_abort(capsys: pytest.CaptureFixture[str], tid: str) -> tuple[int, dict[str, Any]]:
+    code = continue_session.cmd_abort(argparse.Namespace(transfer=tid, reason="test", json=True))
+    return code, json.loads(capsys.readouterr().out)
+
+
+def _b5i_intent(tid: str) -> Any:
+    with Store() as store:
+        return store.reboot_reservation(tid)
+
+
+def test_manual_abort_releases_the_reboot_reservation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tp, tid = _b5i_reserved(monkeypatch)
+    code, doc = _b5i_abort(capsys, tid)
+    assert code == 0 and doc["state"] == "failed"
+    assert doc["reservation_cleanup"] == "tp reboot reservation released"
+    assert not tp.slots and _b5i_intent(tid).release_state == "released"
+    assert tp.releases() == [["handoff", "-S", B5I_SRC, "-t", B5I_TGT, "-R", tid, "-x", "-j"]]
+
+
+def test_daemon_sweep_abort_enqueues_the_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    tp, tid = _b5i_reserved(monkeypatch)
+    with Store() as store:  # the sweep's core: no tp call of its own
+        code, _message = continue_session.abort_transfer(store, tid, "dead successor", 5)
+    assert code == 0 and tp.releases() == []
+    intent = _b5i_intent(tid)
+    assert intent.release_state == "pending" and intent.next_attempt == 0
+
+
+def test_repeated_abort_reports_the_pending_cleanup(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tp, tid = _b5i_reserved(monkeypatch)
+    tp.fail = 1
+    _b5i_abort(capsys, tid)
+    code, doc = _b5i_abort(capsys, tid)
+    assert code == 0 and doc["changed"] is False
+    assert doc["reservation_cleanup"].startswith("tp reboot reservation release pending (attempt 1")
+    assert len(tp.releases()) == 1  # a repeated abort only reports
+    assert B5I_SRC in tp.slots
+
+
+def test_lost_abort_cas_keeps_the_protection(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tp, tid = _b5i_reserved(monkeypatch)
+    real = Store.transition_transfer
+
+    def moved_first(self: Store, transfer_id: str, to_state: str, now: int, **kw: Any) -> bool:
+        self.conn.execute(  # the successor's accept won the race
+            "UPDATE transfers SET state = 'accepted' WHERE transfer_id = ?", (transfer_id,)
+        )
+        self.conn.commit()
+        return real(self, transfer_id, to_state, now, **kw)
+
+    monkeypatch.setattr(Store, "transition_transfer", moved_first)
+    code, doc = _b5i_abort(capsys, tid)
+    assert code == 1 and doc["state"] == "accepted"
+    assert doc["reservation_cleanup"] == ""
+    assert _b5i_intent(tid).release_state == "" and tp.releases() == []
+    assert tp.slots[B5I_SRC]["transfer"] == tid
+
+
+def test_tp_failure_after_the_local_abort_committed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tp, tid = _b5i_reserved(monkeypatch)
+    tp.down = True
+    code, doc = _b5i_abort(capsys, tid)
+    assert code == 0 and doc["changed"] is True and doc["state"] == "failed"
+    assert "release pending" in doc["reservation_cleanup"]
+    with Store() as store:
+        assert store.get_transfer(tid).state == "failed"  # type: ignore[union-attr]
+    intent = _b5i_intent(tid)
+    assert intent.release_state == "pending" and intent.attempts == 1
+    assert intent.next_attempt > 0

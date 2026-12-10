@@ -398,6 +398,20 @@ def _stub_agents_roster(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _stub_reboot_reservation_tp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never run the real ``tp handoff -R`` (tp#3247 B5i): tp's store is not under the
+    test's ``$HOME``. The default runner reports tp missing; a test injects its own
+    ``Reservations(runner=…)`` (``tests/tpfake.py``)."""
+    from command_center import reboot_reservations
+
+    def _no_tp(argv: list[str], timeout: float, lock_fd: int) -> tuple[int, str, str]:
+        del argv, timeout, lock_fd
+        raise FileNotFoundError("tp is stubbed out in the test suite")
+
+    monkeypatch.setattr(reboot_reservations, "spawn_tp", _no_tp)
+
+
+@pytest.fixture(autouse=True)
 def _stub_channel_probe(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never let a test probe the developer's real iTerm2 for delivery-channel health.
 

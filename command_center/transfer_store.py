@@ -39,6 +39,13 @@ wake is never lost and never delivered to both sessions. A group the source arms
 joins the reservation at arm time; :meth:`prepare_accept` (before any hook) sweeps any
 straggler in and refuses an await collision while nothing has moved yet.
 
+tp#3247 B5i, ``reboot_reservations``: one intent row per transfer whose tp reboot reservation
+(``tp handoff -R``) ccc manages — reserve state (``intent`` / ``reserved`` / ``reserve_error``
+with tp's ``at`` and ``expires``) and release state (``pending`` / ``released`` / ``none`` /
+``foreign`` / ``consumed``, attempts, next attempt). The ``failed`` CAS enqueues the release
+in its own transaction and the ``accepted`` CAS marks it ``consumed`` (tp's own); the tp calls
+themselves live in :mod:`reboot_reservations`.
+
 Additive only, like every ccc migration: ``CREATE … IF NOT EXISTS``, no CHECK constraints,
 and rows are read BY NAME (a column a newer build added is ignored here).
 """
@@ -55,6 +62,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
+# pylint: disable=too-many-lines  # one table family (transfers + their reboot reservations)
 
 import dataclasses
 import functools
@@ -173,7 +181,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_active_source ON transfers(sourc
 CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_live_source ON transfers(source_session)
     WHERE state IN ('prepared', 'opened', 'accepted', 'deferred', 'authorized');
 CREATE INDEX IF NOT EXISTS idx_transfers_target ON transfers(target_session);
+CREATE TABLE IF NOT EXISTS reboot_reservations (
+    transfer_id    TEXT    PRIMARY KEY,
+    source_session TEXT    NOT NULL,
+    target_session TEXT    NOT NULL DEFAULT '',
+    generation     TEXT    NOT NULL DEFAULT '',
+    role           TEXT    NOT NULL DEFAULT '',
+    state          TEXT    NOT NULL DEFAULT 'intent',
+    reserved_at    TEXT    NOT NULL DEFAULT '',
+    expires        TEXT    NOT NULL DEFAULT '',
+    error          TEXT    NOT NULL DEFAULT '',
+    late           INTEGER NOT NULL DEFAULT 0,
+    release_state  TEXT    NOT NULL DEFAULT '',
+    release_owner  TEXT    NOT NULL DEFAULT '',
+    release_error  TEXT    NOT NULL DEFAULT '',
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    next_attempt   INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL DEFAULT 0,
+    updated_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_reboot_reservations_pending ON reboot_reservations(next_attempt)
+    WHERE release_state = 'pending';
 """
+
+#: tp#3247 B5i: a reboot reservation intent's reserve state (``reboot_reservations.state``).
+RES_INTENT = "intent"  # recorded, no confirmed tp reply yet
+RES_RESERVED = "reserved"  # tp confirmed it (``reserved_at`` / ``expires`` are tp's)
+RES_ERROR = "reserve_error"  # the last reserve was not confirmed (``error`` says why)
+#: ... and its release state (``release_state``): ``""`` = none due.
+REL_PENDING = "pending"  # enqueued (the ``failed`` CAS or a terminal outcome), not done
+REL_RELEASED = "released"
+REL_NONE = "none"  # tp held no reservation (consumed by an accept, or never written)
+REL_FOREIGN = "foreign"  # tp's reservation belongs to another transfer: kept, owner logged
+REL_CONSUMED = "consumed"  # the transfer was accepted: tp's own consumption, never released
+#: Release states that complete the entry (no further tp call).
+RELEASE_DONE = (REL_RELEASED, REL_NONE, REL_FOREIGN, REL_CONSUMED)
 
 
 class TransferConflict(Exception):
@@ -259,6 +301,56 @@ class Transfer:  # pylint: disable=too-many-instance-attributes
 
 
 _FIELDS = frozenset(f.name for f in dataclasses.fields(Transfer))
+
+
+@dataclass(frozen=True)
+class RebootReservation:  # pylint: disable=too-many-instance-attributes  # one table row
+    """One ``reboot_reservations`` row (tp#3247 B5i): ccc's intent for tp's reboot
+    reservation of *transfer_id* (``tp handoff -R``) and its cleanup. The row, never a
+    transfer's ``park_generation``, marks a managed reservation."""
+
+    transfer_id: str
+    source_session: str
+    target_session: str = ""
+    generation: str = ""
+    role: str = ""
+    state: str = RES_INTENT
+    reserved_at: str = ""
+    expires: str = ""
+    error: str = ""
+    late: bool = False
+    release_state: str = ""
+    release_owner: str = ""
+    release_error: str = ""
+    attempts: int = 0
+    next_attempt: int = 0
+    created_at: int = 0
+    updated_at: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+_RES_FIELDS = frozenset(f.name for f in dataclasses.fields(RebootReservation))
+
+
+def _row_to_reservation(row: sqlite3.Row) -> RebootReservation:
+    data = {k: row[k] for k in row.keys() if k in _RES_FIELDS}
+    data["late"] = bool(data.get("late"))
+    return RebootReservation(**data)
+
+
+def enqueue_reservation_release(conn: sqlite3.Connection, transfer_id: str, now: int) -> bool:
+    """Mark *transfer_id*'s reboot reservation release ``pending`` (no commit: the caller's
+    transaction, the ``failed`` CAS's, owns it). Only a managed reservation (an intent row)
+    whose release is not due yet; True when this call enqueued it."""
+    cur = conn.execute(
+        "UPDATE reboot_reservations SET release_state = 'pending', next_attempt = 0, "
+        "updated_at = ? WHERE transfer_id = ? AND release_state = ''",
+        (now, transfer_id),
+    )
+    return cur.rowcount == 1
+
 
 #: ``close_bound`` prefix of a kept handoff close debt (signal sent, pane still open) — the
 #: same value as ``handoff_close.DEBT_PREFIX``, repeated here to keep this module leaf-level.
@@ -459,6 +551,149 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
         ).fetchone()
         return _row_to_transfer(row) if row is not None else None
 
+    # -- tp#3247 B5i: the reboot reservation intents ---------------------- #
+    @_locked_retried(writes=True)
+    def record_reservation_intent(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        transfer_id: str,
+        source_session: str,
+        target_session: str,
+        generation: str,
+        role: str,
+        now: int,
+    ) -> RebootReservation:
+        """The intent for *transfer_id*'s reboot reservation, durable BEFORE any tp call.
+
+        Idempotent (an existing row is kept). In the same transaction: a transfer that is
+        already ``failed`` gets its release enqueued at once (a reserve racing an abort is
+        released, never leaked); an ``accepted``/``finalized`` one is ``consumed``."""
+        with immediate(self.conn):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO reboot_reservations (transfer_id, source_session, "
+                "target_session, generation, role, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (transfer_id, source_session, target_session, generation, role, now, now),
+            )
+            row = self.conn.execute(
+                "SELECT state FROM transfers WHERE transfer_id = ?", (transfer_id,)
+            ).fetchone()
+            state = str(row[0]) if row is not None else ""
+            if state == FAILED:
+                enqueue_reservation_release(self.conn, transfer_id, now)
+            elif state in (ACCEPTED, FINALIZED):
+                self.conn.execute(
+                    "UPDATE reboot_reservations SET release_state = 'consumed', updated_at = ? "
+                    "WHERE transfer_id = ? AND release_state = ''",
+                    (now, transfer_id),
+                )
+        got = self.reboot_reservation(transfer_id)
+        assert got is not None
+        return got
+
+    @_locked_retried(writes=False)
+    def reboot_reservation(self, transfer_id: str) -> RebootReservation | None:
+        """The reservation intent of *transfer_id*, or ``None`` (not a managed one)."""
+        row = self.conn.execute(
+            "SELECT * FROM reboot_reservations WHERE transfer_id = ?", (transfer_id,)
+        ).fetchone()
+        return _row_to_reservation(row) if row is not None else None
+
+    @_locked_retried(writes=True)
+    def set_reservation_result(  # pylint: disable=too-many-arguments
+        self,
+        transfer_id: str,
+        state: str,
+        now: int,
+        *,
+        reserved_at: str = "",
+        expires: str = "",
+        error: str = "",
+        late: bool = False,
+    ) -> None:
+        """Record a reserve's outcome: ``reserved`` (tp's ``at``/``expires``) or
+        ``reserve_error``. A confirmed one is never downgraded by a later error."""
+        if state == RES_RESERVED:
+            self.conn.execute(
+                "UPDATE reboot_reservations SET state = 'reserved', reserved_at = ?, "
+                "expires = ?, error = '', late = MAX(late, ?), updated_at = ? "
+                "WHERE transfer_id = ?",
+                (reserved_at, expires, int(late), now, transfer_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE reboot_reservations SET state = CASE WHEN state = 'reserved' "
+                "THEN state ELSE ? END, error = ?, updated_at = ? WHERE transfer_id = ?",
+                (state, error[:300], now, transfer_id),
+            )
+        self.conn.commit()
+
+    @_locked_retried(writes=True)
+    def enqueue_terminal_release(self, transfer_id: str, transfer_state: str, now: int) -> str:
+        """A terminal recovery outcome's release of *transfer_id*'s reservation; the
+        release state after the call (``""`` = no managed reservation).
+
+        *transfer_state* is the transfer's state as the caller saw it (``""`` = missing):
+        ``failed``/missing = enqueued; ``accepted``/``finalized`` = ``consumed`` (tp's
+        own); anything else can still accept, so the protection is ``retained``."""
+        current = self.reboot_reservation(transfer_id)
+        if current is None:
+            return ""
+        if current.release_state:
+            return current.release_state
+        if transfer_state in ("", FAILED):
+            with immediate(self.conn):
+                enqueue_reservation_release(self.conn, transfer_id, now)
+        elif transfer_state in (ACCEPTED, FINALIZED):
+            self.conn.execute(
+                "UPDATE reboot_reservations SET release_state = 'consumed', updated_at = ? "
+                "WHERE transfer_id = ? AND release_state = ''",
+                (now, transfer_id),
+            )
+            self.conn.commit()
+        else:
+            return "retained"
+        again = self.reboot_reservation(transfer_id)
+        return again.release_state if again is not None else ""
+
+    @_locked_retried(writes=False)
+    def pending_reservation_releases(self, now: int, limit: int) -> list[RebootReservation]:
+        """Releases due at *now* (epoch ms), oldest attempt first, at most *limit*."""
+        rows = self.conn.execute(
+            "SELECT * FROM reboot_reservations WHERE release_state = 'pending' "
+            "AND next_attempt <= ? ORDER BY next_attempt, transfer_id LIMIT ?",
+            (now, limit),
+        ).fetchall()
+        return [_row_to_reservation(row) for row in rows]
+
+    @_locked_retried(writes=True)
+    def set_reservation_release(  # pylint: disable=too-many-arguments
+        self,
+        transfer_id: str,
+        release_state: str,
+        now: int,
+        *,
+        owner: str = "",
+        error: str = "",
+        next_attempt: int = 0,
+    ) -> None:
+        """A release attempt's outcome: a :data:`RELEASE_DONE` state completes the row;
+        ``pending`` with *error* counts the attempt and schedules the next one."""
+        if release_state == REL_PENDING:
+            self.conn.execute(
+                "UPDATE reboot_reservations SET release_error = ?, attempts = attempts + 1, "
+                "next_attempt = ?, updated_at = ? "
+                "WHERE transfer_id = ? AND release_state = 'pending'",
+                (error[:300], next_attempt, now, transfer_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE reboot_reservations SET release_state = ?, release_owner = ?, "
+                "release_error = ?, attempts = attempts + 1, updated_at = ? "
+                "WHERE transfer_id = ? AND release_state = 'pending'",
+                (release_state, owner, error[:300], now, transfer_id),
+            )
+        self.conn.commit()
+
     def deferred_transfer(self, source_session: str) -> Transfer | None:
         """The one ``deferred`` / ``authorized`` transfer of *source_session*, if any."""
         row = self.conn.execute(
@@ -565,6 +800,8 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
                 won = self._cas_transfer(transfer_id, to_state, now, failure=failure)
                 if won:
                     release_groups(self.conn, transfer_id, now // 1000)
+                    # tp#3247 B5i: every failed transfer's reboot reservation is released
+                    enqueue_reservation_release(self.conn, transfer_id, now)
             return won
         won = self._cas_transfer(transfer_id, to_state, now, failure=failure)
         self.conn.commit()
@@ -645,6 +882,13 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
                 self._cas_transfer(transfer_id, OPENED, now)  # a launcher race
                 if not self._cas_transfer(transfer_id, ACCEPTED, now):
                     raise _CasLost
+                # tp#3247 B5i: tp's accept consumes the reboot reservation (or keeps it for
+                # its ledger-write retry): ccc never releases an accepted one.
+                self.conn.execute(
+                    "UPDATE reboot_reservations SET release_state = 'consumed', "
+                    "updated_at = ? WHERE transfer_id = ? AND release_state = ''",
+                    (now, transfer_id),
+                )
         except _CasLost:
             return None
         return moved

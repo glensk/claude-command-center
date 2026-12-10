@@ -32,6 +32,9 @@ open ``ccc reboot-park`` manifests:
 
 * **No open manifest, outside the window** — nothing (a late wake never parks).
 
+Every real tick (not ``-n``), open manifest or not, then drains tp's reboot reservation
+release queue once, bounded (``reservation_cleanup`` in the log line; tp#3247 B5i).
+
 **Coverage failures** (``coverage_failures`` in the log line): a gate probe or headless
 census that failed, a failed headless checkpoint request, a late wake (no tick for more
 than :data:`LATE_GAP` across the window opening) and a session discovered after the
@@ -258,6 +261,13 @@ def _default_resume(manifest: Path) -> tuple[int, dict[str, Any] | str]:
         return 1, f"error: {exc}"
 
 
+def _default_drain() -> dict[str, Any]:
+    """One bounded pass over tp's reboot reservation release queue (tp#3247 B5i)."""
+    from .reboot_reservations import Reservations
+
+    return rr.drain_reservations(Reservations())
+
+
 def _default_log_path() -> Path:
     from . import config
 
@@ -282,6 +292,7 @@ class TickDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     boot_id: Callable[[], str] = rp.boot_id
     root: Callable[[], Path] = rp._default_root  # pylint: disable=protected-access
     log_path: Callable[[], Path] = _default_log_path
+    drain_reservations: Callable[[], dict[str, Any]] = _default_drain
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     tz: tzinfo | None = None  # None = the system's local zone
 
@@ -550,9 +561,14 @@ def tick(
     ctx = _Ctx(deps, window, now_local, boot, dry_run, record)
     _check_late_wake(ctx)
     opened = rr.open_manifests(deps.root())
-    if opened:
-        return _reconcile(ctx, opened), record
-    return _no_manifest(ctx, force), record
+    rc = _reconcile(ctx, opened) if opened else _no_manifest(ctx, force)
+    if not dry_run:
+        # tp#3247 B5i: the release queue drains on every real tick, open manifest or not
+        try:
+            record["reservation_cleanup"] = deps.drain_reservations()
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            record["reservation_cleanup"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    return rc, record
 
 
 def _reconcile(ctx: _Ctx, opened: list[tuple[Path, dict[str, Any]]]) -> int:

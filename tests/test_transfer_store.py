@@ -407,3 +407,47 @@ def test_deferred_abort_releases_the_await_reservation(tmp_path: Path) -> None:
         assert [g.id for g in store.reserved_awaits(deferred.transfer_id)] == [gid]
         assert store.transition_transfer(deferred.transfer_id, FAILED, NOW, failure="aborted: x")
         assert store.reserved_awaits(deferred.transfer_id) == []
+
+
+def test_reboot_reservation_release_rides_on_the_failed_cas(tmp_path: Path) -> None:
+    """tp#3247 B5i: the intent row marks a managed reservation; the ``failed`` CAS enqueues
+    its release in the same transaction, an accept consumes it, a lost CAS leaves it."""
+    with Store(tmp_path / "s.db") as store:
+        first = store.create_transfer(_transfer("src-1", park_generation=GEN), NOW, state=DEFERRED)
+        second = store.create_transfer(_transfer("src-2"), NOW)
+        plain = store.create_transfer(_transfer("src-3"), NOW)
+        for t in (first, second):
+            got = store.record_reservation_intent(
+                t.transfer_id, t.source_session, "tgt-1", GEN, "clean", NOW
+            )
+            assert got.state == "intent" and got.release_state == ""
+        assert store.transition_transfer(first.transfer_id, FAILED, NOW + 1, failure="x")
+        queued = store.reboot_reservation(first.transfer_id)
+        assert queued is not None and queued.release_state == "pending"
+        assert not store.transition_transfer(first.transfer_id, FAILED, NOW + 2)  # lost CAS
+        assert store.accept_transfer(second.transfer_id, NOW + 3) is not None
+        consumed = store.reboot_reservation(second.transfer_id)
+        assert consumed is not None and consumed.release_state == "consumed"
+        assert store.transition_transfer(plain.transfer_id, FAILED, NOW + 4)
+        assert store.reboot_reservation(plain.transfer_id) is None  # never a managed one
+        late = store.record_reservation_intent(
+            first.transfer_id, "src-1", "tgt-1", GEN, "clean", NOW + 5
+        )
+        assert late.release_state == "pending"  # idempotent, still queued
+        due = store.pending_reservation_releases(NOW + 6, 10)
+        assert [r.transfer_id for r in due] == [first.transfer_id]
+        assert store.enqueue_terminal_release(second.transfer_id, ACCEPTED, NOW) == "consumed"
+
+
+def test_reservation_intent_on_an_already_failed_transfer_is_queued_at_once(
+    tmp_path: Path,
+) -> None:
+    with Store(tmp_path / "s.db") as store:
+        t = store.create_transfer(_transfer("src-1"), NOW, state=DEFERRED)
+        assert store.transition_transfer(t.transfer_id, FAILED, NOW, failure="aborted")
+        got = store.record_reservation_intent(t.transfer_id, "src-1", "tgt-1", GEN, "clean", NOW)
+        assert got.release_state == "pending"
+        other = store.create_transfer(_transfer("src-2"), NOW, state=DEFERRED)
+        store.record_reservation_intent(other.transfer_id, "src-2", "tgt-1", GEN, "salvage", NOW)
+        assert store.enqueue_terminal_release(other.transfer_id, DEFERRED, NOW) == "retained"
+        assert store.enqueue_terminal_release(other.transfer_id, "", NOW) == "pending"

@@ -43,10 +43,23 @@ One run (a *generation*) does, in this order:
 
    Any mismatch leaves the session running as ``hard`` with the reason, and its clean
    transfer is revoked (``continue-session abort``), so a stale handoff is never replayed.
+
+   tp#3247 B5i, tp's reboot reservation (:mod:`reboot_reservations`): once the transfer is
+   deferred the park reserves the source's tp holdings for its fixed target (``tp handoff
+   -R``), retried from the step dispatch while unconfirmed; a lost prepare reply is
+   recovered by the preparation key (source and generation validated). ``close_intent``
+   records the confirmed reservation's transfer, and both SIGTERM branches (also the
+   already-gone pid) require that confirmation, unexpired; the final deferred-state check
+   and the SIGTERM hold the store's write lock, so a local abort cannot slip in between.
+   Unconfirmed, the session keeps running (``transfer_deferred``) and turns ``hard`` at
+   the deadline, never closed as clean.
 4. **Deadline** (``-d``, default 20 min) — or the end of the run: every entry without a
    clean-exit receipt is ``hard`` (left running) and gets a bounded facts-only salvage
    payload stored as a deferred transfer (``continue-session start -L -F``), flagged
-   ``degraded`` in the manifest (state ``salvage_deferred``).
+   ``degraded`` in the manifest (state ``salvage_deferred``). Its reservation waits
+   (``pending``) until the clean one's release is confirmed (``released``/``none``) or no
+   clean intent existed; tp's report of another owner is kept, never overwritten; a
+   salvage left without one is flagged ``reservation_missing``.
 
 ``-g ID`` naming an existing manifest of THIS boot continues it from its recorded states (no
 new snapshot, no new inventory) — the recovery path after an interrupted run.
@@ -91,6 +104,7 @@ from .bridge_json import BridgeError
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
     from .models import LiveSession
+    from .reboot_reservations import Reservations
 
 #: Manifest schema version (2 = tp#3247 B5b: deferred transfers; 1 = B3, read only).
 VERSION = 2
@@ -104,6 +118,8 @@ PASS_SEC = 10.0
 EXIT_WAIT_SEC = 10.0
 #: Seconds one ``ccc continue-session`` call may take (``start -X`` waits ≤ 120 s for idle).
 CCC_TIMEOUT_SEC = 300.0
+#: Seconds the end of the run (revoke, salvage, their reservations) may spend on tp calls.
+FINISH_BUDGET_SEC = 120.0
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 
@@ -244,6 +260,12 @@ def _default_ccc(argv: list[str]) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
+def _default_reservations() -> Reservations:
+    from .reboot_reservations import Reservations
+
+    return Reservations()
+
+
 def _default_inflight(entry: dict[str, Any]) -> list[str]:
     """What the session still has in flight (``[]`` = nothing): the in-flight inventory
     ``continue-session`` uses (``inflight.inventory``), read-only."""
@@ -311,6 +333,7 @@ class ParkDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     account_label: Callable[[str], tuple[str, str]] = _default_account_label
     ccc: Callable[[list[str]], tuple[int, str, str]] = _default_ccc
     inflight: Callable[[dict[str, Any]], list[str]] = _default_inflight
+    reservations: Reservations = field(default_factory=_default_reservations)
     sleep: Callable[[float], None] = time.sleep
     monotonic: Callable[[], float] = time.monotonic
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -667,6 +690,7 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         self.data = data
         self.root = path.parent
         self.gen = str(data["generation"])
+        self._until: float | None = None  # the end of the current tp budget (monotonic)
 
     # -- persistence ------------------------------------------------------- #
     def _stamp(self) -> str:
@@ -739,6 +763,8 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
 
     def _revoke(self, entry: dict[str, Any], why: str) -> None:
         """Abort the entry's clean transfer (reservations released); idempotent."""
+        if not entry.get("transfer_id"):
+            self._adopt_lost(entry)  # a prepare whose reply was lost: abort it all the same
         tid = str(entry.get("transfer_id") or "")
         if not tid or entry.get("transfer_revoked"):
             return
@@ -751,6 +777,135 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         else:
             entry["revoke_error"] = _tail(err) or _json_doc(out).get("message") or f"exit {code}"
         self.save()
+
+    # -- tp's reboot reservation (tp#3247 B5i) ------------------------------ #
+    def _budget(self) -> float:
+        """Seconds left for one tp call (the park deadline, then the finish budget)."""
+        if self._until is None:
+            return FINISH_BUDGET_SEC
+        return self._until - self.deps.monotonic()
+
+    def _lost_prepare(self, entry: dict[str, Any]) -> dict[str, Any] | None:
+        """The transfer stored under the entry's preparation key when the ``start`` reply
+        was lost — only with the entry's source and this generation."""
+        key = str(entry.get("prep_key") or "")
+        if not key:
+            return None
+        try:
+            doc = self.deps.reservations.lookup_key(key)
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            return None  # an unreadable store: the next pass looks again
+        if doc is None:
+            return None
+        if doc.get("source_session") != entry["session_id"] or doc.get("park_generation") != (
+            self.gen
+        ):
+            self.note(entry, f"prep_key {key} names another source or generation")
+            return None
+        return doc
+
+    def _adopt_lost(self, entry: dict[str, Any]) -> bool:
+        """Record a lost prepare's transfer on the entry (state unchanged); True if found."""
+        doc = self._lost_prepare(entry)
+        if doc is None:
+            return False
+        entry.update(
+            transfer_id=str(doc["transfer"]),
+            target_session=str(doc.get("target_session") or ""),
+            payload_digest=str(doc.get("prompt_sha256") or ""),
+            prepare_recovered=True,
+        )
+        self.save()
+        return True
+
+    def _protect(self, entry: dict[str, Any]) -> bool:
+        """The clean transfer's reservation confirmed (reserving it when it is not)."""
+        tid = str(entry.get("transfer_id") or "")
+        if not tid:
+            return False
+        res = self.deps.reservations
+        have = res.confirmed(tid)
+        if have is not None:
+            if (entry.get("reservation") or {}).get("state") != "reserved":
+                entry["reservation"] = {
+                    "transfer": tid,
+                    "state": "reserved",
+                    "at": have.reserved_at,
+                    "expires": have.expires,
+                }
+                self.save()
+            return True
+        outcome = res.reserve(
+            transfer=tid,
+            source=str(entry["session_id"]),
+            target=str(entry.get("target_session") or ""),
+            generation=self.gen,
+            role="clean",
+            budget=self._budget(),
+        )
+        entry["reservation"] = {"transfer": tid, **outcome.to_dict()}
+        self.save()
+        return outcome.ok
+
+    def _ack_protected(self, entry: dict[str, Any]) -> bool:
+        """The acknowledgment names THIS transfer's reservation, confirmed and unexpired."""
+        tid = str(entry.get("transfer_id") or "")
+        ack = entry.get("ack") or {}
+        return (
+            bool(tid)
+            and ack.get("reservation_transfer") == tid
+            and self.deps.reservations.confirmed(tid) is not None
+        )
+
+    def _salvage_missing(self, entry: dict[str, Any], state: str, why: str) -> None:
+        entry["salvage_reservation"] = {"state": state, "error": why}
+        entry["reservation_missing"] = True
+        entry["degraded"] = True
+        self.save()
+
+    def _protect_salvage(self, entry: dict[str, Any]) -> None:
+        """The salvage transfer's reservation — only once the clean one's release is
+        confirmed (tp keeps ONE per source; a second reserve would overwrite it)."""
+        stid = str(entry.get("salvage_transfer") or "")
+        if not stid:
+            return
+        res = self.deps.reservations
+        if res.confirmed(stid) is not None:
+            entry.pop("reservation_missing", None)
+            return
+        clean = str(entry.get("transfer_id") or "")
+        intent = res.get(clean) if clean else None
+        if intent is not None:
+            if intent.release_state in ("", "pending"):
+                res.release(clean, budget=self._budget())
+                intent = res.get(clean) or intent
+            owner = intent.release_owner
+            if intent.release_state == "foreign" and owner != stid:
+                self._salvage_missing(
+                    entry,
+                    "owner_kept",
+                    f"tp keeps {entry['session_id'][:8]}'s reservation "
+                    f"for transfer {owner}; never overwritten",
+                )
+                return
+            if intent.release_state not in ("released", "none", "foreign"):
+                why = intent.release_error or "not confirmed yet"
+                self._salvage_missing(entry, "pending", f"clean release pending: {why}")
+                return
+        outcome = res.reserve(
+            transfer=stid,
+            source=str(entry["session_id"]),
+            target=str(entry.get("salvage_target") or ""),
+            generation=self.gen,
+            role="salvage",
+            budget=self._budget(),
+        )
+        entry["salvage_reservation"] = {"transfer": stid, **outcome.to_dict()}
+        if outcome.ok:
+            entry.pop("reservation_missing", None)
+            self.save()
+        else:
+            self._salvage_missing(entry, outcome.state, outcome.error)
 
     # -- late arrivals ------------------------------------------------------ #
     def rescan(self) -> int:
@@ -843,6 +998,8 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         if entry["state"] == ST_HANDOFF_VALID:
             self._prepare(entry)
         if entry["state"] == ST_TRANSFER_DEFERRED:
+            self._protect(entry)  # every pass while unconfirmed, not only after _prepare
+        if entry["state"] == ST_TRANSFER_DEFERRED:
             self._intend_close(entry)
         if entry["state"] == ST_CLOSE_INTENT:
             self._terminate(entry)
@@ -910,6 +1067,19 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         if not entry.get("prep_key"):
             entry["prep_key"] = f"{self.gen}:{sid}"
             self.save()  # durable BEFORE the call: a retry repeats the same key
+        lost = self._lost_prepare(entry)
+        if lost is not None and lost.get("state") in ("deferred", "authorized"):
+            # an earlier call stored it but its reply was lost (B5i)
+            self.set_state(
+                entry,
+                ST_TRANSFER_DEFERRED,
+                "prepare recovered by its key",
+                transfer_id=str(lost["transfer"]),
+                target_session=str(lost.get("target_session") or ""),
+                payload_digest=str(lost.get("prompt_sha256") or ""),
+                prepare_recovered=True,
+            )
+            return
         try:
             target = self._target(entry)
         except BridgeError as exc:
@@ -939,7 +1109,14 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         self.note(entry, f"transfer_refused: {why}")
 
     def _intend_close(self, entry: dict[str, Any]) -> None:
-        """The acknowledgment: generation, incarnation, payload digest, transcript stamp."""
+        """The acknowledgment: generation, incarnation, payload digest, transcript stamp
+        and the confirmed reboot reservation's transfer (B5i: none = no close)."""
+        tid = str(entry.get("transfer_id") or "")
+        have = self.deps.reservations.confirmed(tid)
+        if have is None:
+            why = (entry.get("reservation") or {}).get("error") or "not confirmed"
+            self.note(entry, f"reservation_unconfirmed: {why}"[:300])
+            return
         try:
             target = self._target(entry)
             if target.status != "idle":
@@ -972,6 +1149,8 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
             "process_start": start,
             "payload_digest": str(entry.get("payload_digest") or ""),
             "transcript_stamp": stamp,
+            "reservation_transfer": tid,
+            "reservation_expires": have.expires,
         }
         self.set_state(entry, ST_CLOSE_INTENT, "", ack=ack)
 
@@ -1013,17 +1192,33 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         now_start = self.deps.pid_start(pid)
         return bool(now_start) and now_start != start
 
-    def _terminate(self, entry: dict[str, Any]) -> None:
+    def _terminate(  # pylint: disable=too-many-return-statements,too-many-branches  # one per refusal
+        self, entry: dict[str, Any]
+    ) -> None:
         ack = entry["ack"]
         pid, start = int(ack["pid"]), str(ack["process_start"])
+        tid = str(entry.get("transfer_id") or "")
         if not self.deps.pid_alive(pid):
             # Gone already (an interrupted run signalled it, or it ended by itself): a clean
-            # exit only when its transcript did not move after the acknowledgment.
+            # exit only with the confirmed reservation and an unmoved transcript.
+            if not self._ack_protected(entry):
+                self.hard(entry, "exited without a confirmed reboot reservation (not clean)")
+                return
             if self._transcript_stamp(entry) != ack["transcript_stamp"]:
                 self.hard(entry, "exited after a transcript change (not a clean park)")
                 return
             self.set_state(entry, ST_EXITED, "", exit_receipt=self._receipt(entry))
             return
+        if not self._ack_protected(entry):
+            # A pre-wiring acknowledgment (or a lapsed confirmation): protection first.
+            if not self._protect(entry):
+                why = (entry.get("reservation") or {}).get("error") or "not confirmed"
+                self.note(entry, f"reservation_unconfirmed: {why}"[:300])
+                return
+            have = self.deps.reservations.confirmed(tid)
+            ack["reservation_transfer"] = tid
+            ack["reservation_expires"] = have.expires if have is not None else ""
+            self.save()
         refusal = self._close_refusal(entry)
         if refusal.startswith("transient:"):
             self.note(entry, refusal)
@@ -1031,11 +1226,19 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         if refusal:
             self.hard(entry, f"revalidation: {refusal}")
             return
-        try:
-            self.deps.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
+        denied = False
+        with self.deps.reservations.signal_guard(tid) as problem:
+            if not problem:  # the store's write lock: no abort between check and signal
+                try:
+                    self.deps.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    denied = True
+        if problem:
+            self.hard(entry, f"before the SIGTERM: {problem}")
+            return
+        if denied:
             self.hard(entry, "SIGTERM not permitted")
             return
         waited = self.deps.monotonic() + EXIT_WAIT_SEC
@@ -1115,6 +1318,7 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
 
     def finish(self) -> None:
         """Every entry without a clean-exit receipt is ``hard`` and gets its salvage."""
+        self._until = self.deps.monotonic() + FINISH_BUDGET_SEC
         for entry in self.data["entries"]:
             if entry["state"] in RUNNING_STATES:
                 last = entry.get("reason") or entry["state"]
@@ -1124,6 +1328,9 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
                 continue
             self._revoke(entry, str(entry.get("hard_reason") or "hard"))
             self._salvage(entry)
+        for entry in self.data["entries"]:
+            if entry["state"] == ST_SALVAGE_DEFERRED:
+                self._protect_salvage(entry)
 
     # -- the run ----------------------------------------------------------- #
     def pending(self) -> list[dict[str, Any]]:
@@ -1137,6 +1344,7 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         return any(e["state"] in RUNNING_STATES for e in self.data["entries"])
 
     def run(self, deadline_mono: float) -> None:
+        self._until = deadline_mono
         while True:
             self.rescan()
             for entry in self.pending():
@@ -1171,10 +1379,16 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
         "boot_id": data.get("boot_id"),
         "snapshot": data.get("snapshot"),
         "counts": counts,
+        "degraded": sum(1 for e in data.get("entries", []) if e.get("degraded")),
+        "reservation_missing": [
+            e.get("session_id") for e in data.get("entries", []) if e.get("reservation_missing")
+        ],
         "entries": [
             {
                 **{k: e.get(k) for k in keys},
                 "salvage_transfer": e.get("salvage_transfer"),
+                "reservation": (e.get("reservation") or {}).get("state"),
+                "salvage_reservation": (e.get("salvage_reservation") or {}).get("state"),
             }
             for e in data.get("entries", [])
         ],

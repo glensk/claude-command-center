@@ -3348,9 +3348,11 @@ class _Abort:  # pylint: disable=too-many-instance-attributes  # one report row
     released: list[int] = field(default_factory=list)  # await groups handed back to the source
     archived: bool = False  # the draft successor row was archived
     next_step: str = ""
+    cleanup: str = ""  # tp#3247 B5i: the reboot reservation's release ("" = none managed)
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "reservation_cleanup": self.cleanup,
             "ok": self.code == 0,
             "transfer": self.transfer,
             "state": self.state,
@@ -3526,6 +3528,10 @@ def cmd_abort(args: argparse.Namespace) -> int:
 
     with Store() as store:
         done = _abort(store, args.transfer, args.reason or "", now_ms())
+    if done.state == "failed":  # after the local abort committed, never before
+        done.cleanup = reservation_cleanup(done.transfer, attempt=done.changed)
+        if done.cleanup:
+            done.message += f"; {done.cleanup}"
     if args.json:
         print(json.dumps(done.to_dict()))
         return done.code
@@ -3534,6 +3540,37 @@ def cmd_abort(args: argparse.Namespace) -> int:
     if done.next_step:
         print(f"next: {done.next_step}", file=stream)
     return done.code
+
+
+def reservation_cleanup(transfer_id: str, *, attempt: bool) -> str:
+    """The failed transfer's tp reboot reservation release (tp#3247 B5i), as one phrase
+    (``""`` = no managed reservation). The release was enqueued by the ``failed`` CAS's
+    transaction; *attempt* runs one bounded tp call now (a fresh abort), else the pending
+    state is only reported (a repeated abort). Never raises: tp never fails an abort."""
+    from .reboot_reservations import Reservations
+
+    try:
+        res = Reservations()
+        intent = res.get(transfer_id)
+        if intent is None or not intent.release_state:
+            return ""
+        if intent.release_state == "pending" and attempt:
+            out = res.release(transfer_id)
+            if not out.ok:
+                return (
+                    f"tp reboot reservation release pending ({out.error}); ccc reboot-resume "
+                    "and the update-window tick retry it"
+                )
+            owner = f" (tp keeps transfer {out.owner}'s)" if out.owner else ""
+            return f"tp reboot reservation {out.state}{owner}"
+        if intent.release_state == "pending":
+            return (
+                f"tp reboot reservation release pending (attempt {intent.attempts}: "
+                f"{intent.release_error or 'not tried yet'}); ccc retries it"
+            )
+        return f"tp reboot reservation {intent.release_state}"
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return f"tp reboot reservation cleanup unknown ({type(exc).__name__}: {exc})"[:300]
 
 
 _VERBS = {

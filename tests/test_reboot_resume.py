@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tpfake import FakeTp
 
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
@@ -58,6 +59,11 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     alive_pids: set[int] = dataclasses.field(default_factory=set)
     clock: float = 0.0
     wall: datetime = datetime(2026, 12, 10, 7, 0, tzinfo=UTC)
+    #: tp's reboot reservation (tp#3247 B5i), on the fake's own clock.
+    tp: FakeTp = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.tp = FakeTp(now=lambda: self.wall)
 
     # -- registry ---------------------------------------------------------- #
     def discover(self) -> list[FakeLive]:
@@ -189,6 +195,7 @@ class Machine:  # pylint: disable=too-many-instance-attributes
             sleep=self.sleep,
             monotonic=lambda: self.clock,
             now=lambda: self.wall,
+            reservations=self.tp.reservations(),
         )
 
     def launches(self) -> list[str]:
@@ -678,3 +685,158 @@ def test_cli_parser_wires_the_flags() -> None:
     parser = cli.build_parser()
     args = parser.parse_args(["reboot-resume", "-n", "-f", "-m", "/x.json", "-j"])
     assert args.dry_run and args.force and args.manifest == "/x.json" and args.json
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B5i: tp's reboot reservation
+# --------------------------------------------------------------------------- #
+def _park_reserved(machine: Machine, sid: str, tid: str) -> None:
+    """What the wired park did: the intent and tp's confirmed reservation."""
+    got = machine.tp.reservations().reserve(
+        transfer=tid, source=sid, target=f"target-{tid}", generation=GEN, role="clean"
+    )
+    assert got.ok
+
+
+def _intent(tid: str) -> Any:
+    from command_center.store import Store
+
+    with Store() as store:
+        return store.reboot_reservation(tid)
+
+
+def test_every_terminal_outcome_releases_its_reservations(machine: Machine) -> None:
+    entries = [_clean(machine, SID_A), _clean(machine, SID_B), _clean(machine, SID_C)]
+    path = _manifest(machine.root, entries)
+    for sid in (SID_A, SID_B, SID_C):
+        _park_reserved(machine, sid, f"t-{sid[:4]}")
+    machine.live.add(SID_A)  # live_found
+    machine.behaviour["t-bbbb"] = "refuse:launch: route drift: the account moved"  # blocked
+    machine.behaviour["t-cccc"] = "claim"  # launched, then failed: incident
+    rr.resume(machine.deps())
+    machine.transfers["t-cccc"].update(state="failed", failure="successor died")
+    rr.resume(machine.deps())
+    assert _states(path) == {SID_A: rr.RS_LIVE_FOUND, SID_B: rr.RS_BLOCKED, SID_C: rr.RS_INCIDENT}
+    assert sorted(c[c.index("-R") + 1] for c in machine.tp.releases()) == [
+        "t-aaaa",
+        "t-bbbb",
+        "t-cccc",
+    ]
+    assert machine.tp.slots == {}
+    for tid in ("t-aaaa", "t-bbbb", "t-cccc"):
+        assert _intent(tid).release_state == "released"
+    assert _rec(path, SID_A)["reservation_release"] == {"t-aaaa": "pending"}
+    assert len(machine.tp.reserves()) == 3  # the park's only: confirmed ones are not redone
+
+
+def test_left_running_releases_its_reservation(machine: Machine) -> None:
+    machine.boot = OLD_BOOT  # same boot: no restart happened
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    _park_reserved(machine, SID_A, "t-aaaa")
+    machine.live.add(SID_A)
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_LEFT_RUNNING
+    assert machine.tp.slots == {} and _intent("t-aaaa").release_state == "released"
+
+
+def test_pre_wiring_entry_gets_a_late_reservation_before_authorization(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
+    assert _rec(path, SID_A)["reservation"]["state"] == "late"
+    assert _intent("t-aaaa").late is True and _intent("t-aaaa").state == "reserved"
+    assert machine.tp.slots[SID_A]["to"] == "target-t-aaaa"
+
+
+def test_late_legacy_reserve_before_the_launch(machine: Machine) -> None:
+    entry = _entry(SID_A, rp.ST_EXITED)
+    path = _manifest(machine.root, [entry], version=1)
+    _handoff(machine.root, SID_A)
+    machine.tp.down = True
+    rr.resume(machine.deps())
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_PENDING and rec["reason"].startswith("protection_pending")
+    assert machine.launches() == [] and "t-legacy-aaaa" not in machine.receipts
+    machine.tp.down = False
+    rr.resume(machine.deps())
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_ACCEPTED and rec["reservation"]["state"] == "late"
+    assert _intent("t-legacy-aaaa").late is True
+    assert _intent("t-legacy-aaaa").role == rr.KIND_LEGACY
+
+
+def test_unavailable_protection_meets_the_two_hour_incident(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.tp.down = True
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_PENDING and machine.launches() == []
+    machine.wall += timedelta(hours=2, minutes=1)
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_INCIDENT and machine.launches() == []
+
+
+def test_proven_unclaimed_launch_retry_needs_protection(machine: Machine) -> None:
+    entry = _clean(machine, SID_A)
+    entry["resume"] = {"state": rr.RS_LAUNCH_INTENT, "kind": rr.KIND_CLEAN, "transfer": "t-aaaa"}
+    machine.transfers["t-aaaa"]["state"] = "authorized"
+    path = _manifest(machine.root, [entry])
+    machine.tp.down = True
+    rr.resume(machine.deps())
+    assert machine.launches() == []
+    assert _rec(path, SID_A)["reason"].startswith("protection_pending")
+    machine.tp.down = False
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa"] and _states(path)[SID_A] == rr.RS_ACCEPTED
+    assert _intent("t-aaaa").late is True
+
+
+def test_claimed_successor_is_reconciled_without_a_new_reserve(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "claim"
+    rr.resume(machine.deps())  # late reserve, launched, waiting for accept
+    machine.tp.down = True  # tp gone: a claimed successor needs no new reserve
+    machine.accept("t-aaaa")
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED and len(machine.tp.reserves()) == 1
+
+
+def test_consumed_reservation_returns_none_on_release(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    _park_reserved(machine, SID_A, "t-aaaa")
+    machine.behaviour["t-aaaa"] = "claim"
+    rr.resume(machine.deps())
+    machine.tp.accept(SID_A)  # tp consumed it; ccc's transfer then failed anyway
+    machine.transfers["t-aaaa"].update(state="failed", failure="no first turn")
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_INCIDENT
+    assert len(machine.tp.releases()) == 1 and _intent("t-aaaa").release_state == "none"
+
+
+def test_accepted_with_a_ledger_write_error_keeps_the_reservation(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    _park_reserved(machine, SID_A, "t-aaaa")
+    machine.tp.accept(SID_A, ledger_error=True)  # tp keeps it for its ledger retry
+    rr.resume(machine.deps())
+    rr.resume(machine.deps())  # a later run drains: nothing of an accepted one
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
+    assert machine.tp.releases() == [] and machine.tp.slots[SID_A]["transfer"] == "t-aaaa"
+    assert _intent("t-aaaa").release_state == ""
+
+
+def test_cleanup_is_retried_after_done_and_after_the_hold_release(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    _park_reserved(machine, SID_A, "t-aaaa")
+    machine.live.add(SID_A)
+    machine.tp.fail = 1  # the first release fails
+    first = rr.resume(machine.deps())
+    data = _load(path)
+    assert data["phase"] == "done" and machine.released == ["tok-1"]  # never held up
+    assert first["reservation_cleanup"]["results"]["t-aaaa"].startswith("pending")
+    assert _intent("t-aaaa").release_state == "pending" and SID_A in machine.tp.slots
+    again = rr.resume(machine.deps())  # not due yet: the backoff
+    assert again["reservation_cleanup"]["due"] == 0
+    machine.wall += timedelta(minutes=2)
+    later = rr.resume(machine.deps())  # no open manifest any more
+    assert not later["manifests"]
+    assert later["reservation_cleanup"]["results"] == {"t-aaaa": "released"}
+    assert machine.tp.slots == {} and _intent("t-aaaa").release_state == "released"
