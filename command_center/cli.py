@@ -9173,11 +9173,15 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "reboot-park",
         help="park every live interactive Claude session before a macOS update restart",
         description=(
-            "Snapshot the iTerm layout, write a manifest of every live interactive Claude "
-            "session, then ask each (only into a provably empty input box) to write a "
-            "handoff and end its turn; close the ones that did, after revalidating them. "
-            "Sessions still busy at the deadline are left running and recorded `hard`. "
-            "`ccc reboot-resume` brings them back."
+            "Snapshot the iTerm layout, write a manifest with a park request for every live "
+            "interactive Claude session (unknown accounts recorded `refused`), then ask each "
+            "to fill the continue-session handoff template and end its turn: idle ones "
+            "only into a provably empty input box, busy ones by their Stop hook at the next "
+            "turn boundary, late arrivals too. Each handoff is stored as a deferred "
+            "continue-session transfer; the session is closed only after its process, "
+            "payload and transcript are revalidated, and its exit leaves a clean-exit "
+            "receipt. Anything else at the deadline is left running as `hard` with a "
+            "facts-only salvage transfer. `ccc reboot-resume` brings them back."
         ),
     )
     p_rpark.add_argument(

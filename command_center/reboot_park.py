@@ -1,39 +1,56 @@
 #!/usr/bin/env python3
 """``ccc reboot-park`` — park every live interactive Claude session before a macOS update restart.
 
-tp#3247 B3. One run (a *generation*) does, in this order:
+tp#3247 B3, reworked by B5b: a parked session comes back as a NEW session started from its
+handoff (a deferred ``continue-session`` transfer), never by reopening the old conversation.
+One run (a *generation*) does, in this order:
 
 1. **Manifest first.** ``ccc snapshot`` is taken, then
    ``$CCC_HOME/command-center/reboot-park/<generation>.json`` (dir ``0700``, file ``0600``,
    ``mkstemp`` + ``fsync`` + ``os.replace``) is written with the boot id
    (``kern.boottime``), the generation, the tp hold token (when given), the snapshot name and
-   the full inventory of live interactive Claude sessions (UUID, account ``config_dir``,
-   ``no_codex``, cwd, iTerm tab/pane, pid, tty) — BEFORE anything is typed anywhere.
-   Headless (``sdk-cli``), background and account-conflicted sessions are not inventoried.
-2. **Per session**, through the recorded states ``asked`` → ``handoff_valid`` →
-   ``close_intent`` → ``exited`` → ``pane_closed``, each written durably before the next
-   side effect:
+   a park request (state ``pending``) for EVERY live interactive Claude session (UUID,
+   account ``config_dir`` and its unique configured label, ``no_codex``, cwd, iTerm
+   tab/pane, pid, tty) — BEFORE anything is typed anywhere. A session whose account is
+   unknown, ambiguous or conflicted is recorded ``refused`` with the reason, never dropped.
+   Headless (``sdk-cli``) and background sessions are not interactive and not inventoried.
+   ``active.json`` beside the manifests marks the generation open for the hooks.
+2. **Delivery** of the park request (:func:`park_request`):
 
-   * ``asked``: the park prompt went through ``ccc send``'s path
-     (:func:`bridge_send.run_send`) with the strict input-box guard — only a provably empty
-     box is typed into; a draft, an unreadable box, the user typing, a busy lock … leave the
-     entry pending and the next pass retries it.
-   * ``handoff_valid``: ``<manifest dir>/<generation>/<sid>.md`` exists, is non-empty and
-     names the generation.
-   * ``close_intent``: the session is idle with nobody typing into its tab; the transcript
-     size is recorded. Immediately before the SIGTERM the target is revalidated (same UUID,
-     registry pid, tty, foreground job, idle, transcript not grown since): any mismatch
-     leaves it running as ``hard`` with the reason.
-   * ``exited`` once the pid is gone; ``pane_closed`` once the exact iTerm pane is closed
-     (:func:`terminal.close_iterm_session`, so split siblings survive).
+   * an IDLE session through ``ccc send``'s path (:func:`bridge_send.run_send`) with the
+     strict input-box guard (only a provably empty box) and the user-activity check;
+   * a BUSY session through the Stop hook (:func:`stop_request`): at its next turn boundary
+     the hook claims the generation's request once (an ``O_EXCL`` claim file) and blocks
+     the stop with the request; a turn that never ends stays ``pending`` until the
+     deadline. The parker takes the same claim before it types, so a session is asked
+     once, by exactly one channel.
+   * **late arrivals**: every pass rescans the live registry, and the ``SessionStart`` hook
+     (:func:`session_start_notice`) enrolls a session started while the generation is
+     open, so it is asked before the deadline.
 
-3. **Deadline** (``-d``, default 20 min): every entry still before ``exited`` becomes
-   ``hard`` (left running, resumable from its transcript); an ``exited`` entry whose pane
-   would not close stays ``exited`` with the reason.
+3. Per session, through recorded states, each written durably before the next side effect:
+   ``pending`` → ``asked`` → ``handoff_valid`` (``<manifest dir>/<generation>/<sid>.md``
+   exists, is non-empty and names the generation) → ``transfer_deferred`` (the preparation
+   key ``<generation>:<sid>`` recorded first, then ``ccc continue-session start -X -s <sid>
+   -A <label> -L -K <key> -f <file>`` stored the handoff as a deferred transfer; its id,
+   target UUID and payload digest are recorded) → ``close_intent`` (the acknowledgment
+   binds generation, process incarnation = pid + process start time, payload digest and
+   the transcript stamp, taken with the session idle, nobody typing, an empty composer and
+   nothing in flight) → ``exited`` (immediately before the SIGTERM every one of those is
+   re-checked; the confirmed exit writes the clean-exit receipt B5a's launch authorization
+   requires) → ``pane_closed`` (only after the pane is shown not to belong to another
+   process; else the pane is kept, ``pane_kept`` says why).
+
+   Any mismatch leaves the session running as ``hard`` with the reason, and its clean
+   transfer is revoked (``continue-session abort``), so a stale handoff is never replayed.
+4. **Deadline** (``-d``, default 20 min) — or the end of the run: every entry without a
+   clean-exit receipt is ``hard`` (left running) and gets a bounded facts-only salvage
+   payload stored as a deferred transfer (``continue-session start -L -F``), flagged
+   ``degraded`` in the manifest (state ``salvage_deferred``).
 
 ``-g ID`` naming an existing manifest of THIS boot continues it from its recorded states (no
 new snapshot, no new inventory) — the recovery path after an interrupted run.
-``ccc reboot-resume`` (tp#3247 B4) consumes the manifest.
+``ccc reboot-resume`` consumes the manifest.
 """
 
 from __future__ import annotations
@@ -48,9 +65,11 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
+# pylint: disable=too-many-lines  # one state machine + its hook side, kept together
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -73,35 +92,53 @@ if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
     from .models import LiveSession
 
-#: Manifest schema version.
-VERSION = 1
+#: Manifest schema version (2 = tp#3247 B5b: deferred transfers; 1 = B3, read only).
+VERSION = 2
+#: Versions :func:`load_manifest` reads (``ccc reboot-resume`` handles both).
+READABLE_VERSIONS = frozenset({1, 2})
 #: Default busy-session deadline in minutes (the plan's settled default).
 DEFAULT_DEADLINE_MIN = 20
 #: Seconds between two passes over the pending entries.
 PASS_SEC = 10.0
 #: Seconds one pass waits for a SIGTERMed pid to go away before moving on.
 EXIT_WAIT_SEC = 10.0
+#: Seconds one ``ccc continue-session`` call may take (``start -X`` waits ≤ 120 s for idle).
+CCC_TIMEOUT_SEC = 300.0
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 
-ST_INVENTORIED = "inventoried"
+ST_PENDING = "pending"
+ST_REFUSED = "refused"
 ST_ASKED = "asked"
 ST_HANDOFF_VALID = "handoff_valid"
+ST_TRANSFER_DEFERRED = "transfer_deferred"
 ST_CLOSE_INTENT = "close_intent"
 ST_EXITED = "exited"
 ST_PANE_CLOSED = "pane_closed"
 ST_HARD = "hard"
-#: States no further pass changes.
-FINAL_STATES = frozenset({ST_PANE_CLOSED, ST_HARD})
+ST_SALVAGE_DEFERRED = "salvage_deferred"
+#: States no further pass changes (``hard`` still gets its salvage at the end of the run).
+FINAL_STATES = frozenset({ST_PANE_CLOSED, ST_HARD, ST_REFUSED, ST_SALVAGE_DEFERRED})
 #: States whose session is still running (the deadline turns them ``hard``).
-RUNNING_STATES = frozenset({ST_INVENTORIED, ST_ASKED, ST_HANDOFF_VALID, ST_CLOSE_INTENT})
+RUNNING_STATES = frozenset(
+    {ST_PENDING, ST_ASKED, ST_HANDOFF_VALID, ST_TRANSFER_DEFERRED, ST_CLOSE_INTENT}
+)
+
+#: Who claimed a generation's park request of a session (the claim file's first word).
+OWNER_PARK = "park"
+OWNER_STOP_HOOK = "stop_hook"
+#: The salvage transfer's preparation key is ``<generation>:<sid><SALVAGE_SUFFIX>``.
+SALVAGE_SUFFIX = ".salvage"
 
 #: A send that typed something but could not be correlated still counts as asked.
 _TYPED_CODES = frozenset({"delivery_unknown"})
 #: Refusals that mean the session is gone or not ours any more: ``hard`` at once.
 _GONE_CODES = frozenset({"not_running", "background", "account_conflict"})
+#: Refusals before the SIGTERM that prove nothing changed — retried, never ``hard``.
+_TRANSIENT_CODES = frozenset({"input_unknown", "iterm_unreachable", "ps_unreadable"})
 
 _GEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 
 
 # --------------------------------------------------------------------------- #
@@ -142,6 +179,12 @@ def _default_pid_alive(pid: int) -> bool:
     return True
 
 
+def _default_pid_start(pid: int) -> str:
+    from . import terminal
+
+    return terminal.pid_start(pid)
+
+
 def _default_root() -> Path:
     from . import config
 
@@ -154,6 +197,73 @@ def _default_no_codex(session_id: str) -> bool:
     with Store() as store:
         row = store.get(session_id)
     return bool(row is not None and row.no_codex)
+
+
+def _default_account_label(config_dir: str) -> tuple[str, str]:
+    """``(label, "")`` when *config_dir* maps to exactly one configured label, else
+    ``("", reason)`` — a deferred transfer's route needs one unique label (tp#3247 B5a)."""
+    from . import accounts, config
+
+    labels = sorted(
+        name
+        for name, path in config.claude_config_dirs().items()
+        if accounts.same_config_dir(str(path), config_dir)
+    )
+    if not labels:
+        return "", "unknown_account: no configured label for the session's account"
+    if len(labels) > 1:
+        return "", "ambiguous_account: configured as " + ", ".join(labels)
+    return labels[0], ""
+
+
+def _default_ccc(argv: list[str]) -> tuple[int, str, str]:
+    """Run ``ccc continue-session <argv>``: ``(exit code, stdout, stderr)``.
+
+    The same interpreter and package as this parker; the session-id env is dropped, so
+    the source is only ever the one ``-s`` names.
+    """
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+    }
+    env["AI_NO_AUTOCOMMIT"] = "1"
+    cmd = [sys.executable, "-m", "command_center", "continue-session", *argv]
+    try:
+        proc = subprocess.run(  # noqa: S603  # fixed argv, no shell
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=CCC_TIMEOUT_SEC,
+            check=False,
+            env=env,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", f"{type(exc).__name__}: {exc}"
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _default_inflight(entry: dict[str, Any]) -> list[str]:
+    """What the session still has in flight (``[]`` = nothing): the in-flight inventory
+    ``continue-session`` uses (``inflight.inventory``), read-only."""
+    from .adapters.claude import ClaudeAdapter
+    from .continue_session import Source, peek_inventory
+    from .store import Store
+
+    adapter = ClaudeAdapter()
+    sid, cwd, config_dir = str(entry["session_id"]), str(entry["cwd"]), str(entry["config_dir"])
+    src = Source(
+        session_id=sid,
+        cwd=cwd,
+        config_dir=config_dir,
+        label=str(entry.get("account") or ""),
+        pid=int(entry["pid"]),
+        transcript=adapter.transcript_path(cwd, sid, config_dir or None),
+    )
+    with Store() as store:
+        inv = peek_inventory(adapter, store, src)
+    return [] if inv.clear else [*inv.reasons, *inv.unknown_processes()]
 
 
 def parse_boottime(text: str) -> str:
@@ -194,9 +304,13 @@ class ParkDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     close_pane: Callable[[str], str] = _default_close_pane
     kill: Callable[[int, int], None] = os.kill
     pid_alive: Callable[[int], bool] = _default_pid_alive
+    pid_start: Callable[[int], str] = _default_pid_start
     boot_id: Callable[[], str] = boot_id
     root: Callable[[], Path] = _default_root
     no_codex: Callable[[str], bool] = _default_no_codex
+    account_label: Callable[[str], tuple[str, str]] = _default_account_label
+    ccc: Callable[[list[str]], tuple[int, str, str]] = _default_ccc
+    inflight: Callable[[dict[str, Any]], list[str]] = _default_inflight
     sleep: Callable[[float], None] = time.sleep
     monotonic: Callable[[], float] = time.monotonic
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -217,6 +331,11 @@ def manifest_path(root: Path, generation: str) -> Path:
 
 def handoff_path(root: Path, generation: str, session_id: str) -> Path:
     return root / generation / f"{session_id}.md"
+
+
+def active_path(root: Path) -> Path:
+    """The open-generation marker the hooks read (``{generation, deadline_at}``)."""
+    return root / "active.json"
 
 
 def _ensure_dir(path: Path) -> None:
@@ -248,8 +367,10 @@ def write_manifest(path: Path, data: dict[str, Any]) -> None:
 
 def load_manifest(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("version") != VERSION:
-        raise ValueError(f"{path}: not a reboot-park manifest (version {VERSION})")
+    if not isinstance(data, dict) or data.get("version") not in READABLE_VERSIONS:
+        raise ValueError(
+            f"{path}: not a reboot-park manifest (versions {sorted(READABLE_VERSIONS)})"
+        )
     return data
 
 
@@ -268,19 +389,158 @@ def park_lock(root: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _write_new(path: Path, text: str) -> bool:
+    """Create *path* exclusively (``0600``, fsynced); ``False`` when it already exists."""
+    _ensure_dir(path.parent)
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# Claims and enrollment (shared by the parker and the hooks)
+# --------------------------------------------------------------------------- #
+def claim_path(root: Path, generation: str, session_id: str) -> Path:
+    return root / generation / "claims" / session_id
+
+
+def enroll_dir(root: Path, generation: str) -> Path:
+    return root / generation / "enroll"
+
+
+def take_claim(root: Path, generation: str, session_id: str, owner: str, at: str) -> bool:
+    """Claim the generation's park request of *session_id* for *owner* — exactly once."""
+    return _write_new(claim_path(root, generation, session_id), f"{owner} {at}\n")
+
+
+def claim_owner(root: Path, generation: str, session_id: str) -> str:
+    """Who claimed the request (``""`` = nobody yet)."""
+    try:
+        text = claim_path(root, generation, session_id).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    return (text.split() or [""])[0]
+
+
+def drop_claim(root: Path, generation: str, session_id: str) -> None:
+    """Hand the parker's own claim back (a send that typed nothing)."""
+    claim_path(root, generation, session_id).unlink(missing_ok=True)
+
+
+def enroll(
+    root: Path, generation: str, session_id: str, *, cwd: str, config_dir: str, source: str, at: str
+) -> bool:
+    """Record *session_id* as a late arrival of the generation (``False`` = already enrolled)."""
+    doc = {
+        "session_id": session_id,
+        "cwd": cwd,
+        "config_dir": config_dir,
+        "source": source,
+        "at": at,
+    }
+    return _write_new(enroll_dir(root, generation) / f"{session_id}.json", json.dumps(doc) + "\n")
+
+
+def open_generation(root: Path, now: datetime) -> dict[str, Any] | None:
+    """The generation an active park run holds open (``None`` = none, or past its deadline)."""
+    try:
+        doc = json.loads(active_path(root).read_text(encoding="utf-8"))
+        generation = str(doc["generation"])
+        deadline = datetime.fromisoformat(str(doc["deadline_at"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not _GEN_RE.match(generation) or now >= deadline:
+        return None
+    return doc
+
+
+def _hook_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def stop_request(session_id: str, *, root: Path, now: datetime | None = None) -> str | None:
+    """The Stop hook's side: the park request to block this stop with, claimed once.
+
+    Only for a session the open generation's manifest holds as ``pending``; a session it
+    does not hold yet is enrolled (the parker records it on its next pass, and the next
+    turn boundary claims it). ``None`` = nothing to do.
+    """
+    when = now or _hook_now()
+    doc = open_generation(root, when)
+    if doc is None or not _SID_RE.match(session_id):
+        return None
+    generation = str(doc["generation"])
+    try:
+        data = load_manifest(manifest_path(root, generation))
+    except (OSError, ValueError):
+        return None
+    entry = next((e for e in data.get("entries", []) if e.get("session_id") == session_id), None)
+    stamp = when.isoformat(timespec="seconds")
+    if entry is None:
+        enroll(root, generation, session_id, cwd="", config_dir="", source="stop", at=stamp)
+        return None
+    if entry.get("state") != ST_PENDING:
+        return None
+    if not take_claim(root, generation, session_id, OWNER_STOP_HOOK, stamp):
+        return None
+    return park_request(generation, handoff_path(root, generation, session_id))
+
+
+def session_start_notice(
+    session_id: str,
+    *,
+    root: Path,
+    cwd: str,
+    config_dir: str,
+    source: str,
+    now: datetime | None = None,
+) -> str | None:
+    """The ``SessionStart`` hook's side: enroll a session started while a generation is
+    open; the context note for it (``None`` = no open generation or already known)."""
+    when = now or _hook_now()
+    doc = open_generation(root, when)
+    if doc is None or not _SID_RE.match(session_id):
+        return None
+    generation = str(doc["generation"])
+    try:
+        data = load_manifest(manifest_path(root, generation))
+    except (OSError, ValueError):
+        return None
+    if any(e.get("session_id") == session_id for e in data.get("entries", [])):
+        return None
+    stamp = when.isoformat(timespec="seconds")
+    if not enroll(
+        root, generation, session_id, cwd=cwd, config_dir=config_dir, source=source, at=stamp
+    ):
+        return None
+    return (
+        f"[ccc reboot-park {generation}] A macOS update restart is coming and ccc is parking "
+        "every session. Start no long work: ccc will ask this session for a handoff shortly."
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Inventory
 # --------------------------------------------------------------------------- #
-def parkable(live: LiveSession) -> bool:
+def interactive_claude(live: LiveSession) -> bool:
     """A live interactive Claude session a person runs in a tab (headless/background: no)."""
     return (
         bool(live.alive)
         and live.kind == "interactive"
         and live.entrypoint == "cli"
         and live.agent == "claude"
-        and not live.conflict
-        and bool(live.config_dir)
     )
+
+
+def parkable(live: LiveSession) -> bool:
+    """An interactive Claude session with an unconflicted account (B3's rule)."""
+    return interactive_claude(live) and not live.conflict and bool(live.config_dir)
 
 
 def _tab_parts(iterm_session_id: str) -> tuple[str, str]:
@@ -292,55 +552,73 @@ def _tab_parts(iterm_session_id: str) -> tuple[str, str]:
     return tab, tab_titles.uuid_of(iterm_session_id)
 
 
-def inventory(deps: ParkDeps, bridge: BridgeDeps, only: Sequence[str] = ()) -> list[dict[str, Any]]:
-    """One entry per parkable live session (``only`` restricts by session id)."""
+def _account(deps: ParkDeps, live: LiveSession) -> tuple[str, str]:
+    """``(label, refusal)`` of *live*'s account (a refusal records the entry ``refused``)."""
+    if live.conflict:
+        return "", "account_conflict: the session's account is conflicted"
+    if not live.config_dir:
+        return "", "unknown_account: the session's account directory is unknown"
+    return deps.account_label(live.config_dir)
+
+
+def _entry(deps: ParkDeps, bridge: BridgeDeps, live: LiveSession, table: Any) -> dict[str, Any]:
+    """One manifest entry for *live*: ``pending``, or ``refused`` with the account reason."""
     from . import bridge_target, terminal
 
+    try:
+        tab_id = bridge_target.tab_for(bridge, live)
+    except BridgeError as exc:
+        tab_id, note = "", exc.code
+    else:
+        note = ""
+    tab, pane = _tab_parts(tab_id)
+    label, refusal = _account(deps, live)
+    return {
+        "session_id": live.session_id,
+        "config_dir": live.config_dir,
+        "account": label,
+        "no_codex": deps.no_codex(live.session_id),
+        "cwd": live.cwd,
+        "iterm_session_id": tab_id,
+        "tab": tab,
+        "pane": pane,
+        "pid": live.pid,
+        "tty": terminal.pid_tty(live.pid, table) or "",
+        "raw_status": live.raw_status,
+        "state": ST_REFUSED if refusal else ST_PENDING,
+        "reason": refusal or note,
+        "attempts": 0,
+        "history": [],
+    }
+
+
+def inventory(deps: ParkDeps, bridge: BridgeDeps, only: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """A park request per live interactive Claude session (``only`` restricts by session id)."""
     wanted = set(only)
     table = bridge.ps_table()
-    entries: list[dict[str, Any]] = []
-    for live in sorted(bridge.discover(), key=lambda s: s.session_id):
-        if not parkable(live) or (wanted and live.session_id not in wanted):
-            continue
-        try:
-            tab_id = bridge_target.tab_for(bridge, live)
-        except BridgeError as exc:
-            tab_id, note = "", exc.code
-        else:
-            note = ""
-        tab, pane = _tab_parts(tab_id)
-        entries.append(
-            {
-                "session_id": live.session_id,
-                "config_dir": live.config_dir,
-                "no_codex": deps.no_codex(live.session_id),
-                "cwd": live.cwd,
-                "iterm_session_id": tab_id,
-                "tab": tab,
-                "pane": pane,
-                "pid": live.pid,
-                "tty": terminal.pid_tty(live.pid, table) or "",
-                "raw_status": live.raw_status,
-                "state": ST_INVENTORIED,
-                "reason": note,
-                "attempts": 0,
-                "history": [],
-            }
-        )
-    return entries
+    return [
+        _entry(deps, bridge, live, table)
+        for live in sorted(bridge.discover(), key=lambda s: s.session_id)
+        if interactive_claude(live) and (not wanted or live.session_id in wanted)
+    ]
 
 
-def park_prompt(generation: str, path: Path) -> str:
-    """The text typed into each session (no control characters, well under 4000 chars)."""
+def park_request(generation: str, path: Path) -> str:
+    """The park request (no control characters but newlines, well under 4000 chars)."""
     return (
         f"[ccc reboot-park {generation}] A macOS update restart is coming; ccc is parking "
-        "every session and resumes this one (same session id) after the restart.\n"
+        "every session.\n"
         "1. Start no new work. Stop or wait for your subagents and background tasks.\n"
-        f"2. Write your handoff (park-relay format: ## Status, ## Done, ## Next, "
-        f"## Worktree, ## Questions) to {path} — its first line must name the generation "
-        f"`{generation}`.\n"
-        "3. Then end your turn. ccc closes this tab once the handoff is there."
+        "2. Fill the continue-session handoff template (`ccc continue-session template`) into "
+        f"{path} — keep `<!-- ccc reboot-park {generation} -->` as its first line.\n"
+        "3. You will come back as a NEW session started from that file, not resumed: put "
+        "everything the successor needs into it.\n"
+        "4. Then end your turn. ccc closes this tab once the handoff is stored."
     )
+
+
+#: B3's name of the request text.
+park_prompt = park_request
 
 
 def handoff_ok(path: Path, generation: str) -> bool:
@@ -352,10 +630,34 @@ def handoff_ok(path: Path, generation: str) -> bool:
     return bool(text.strip()) and generation in text
 
 
+def _sha256(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _json_doc(text: str) -> dict[str, Any]:
+    """The last JSON object line of *text* (``{}`` when none)."""
+    for line in reversed((text or "").strip().splitlines()):
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            return doc
+    return {}
+
+
+def _tail(text: str, width: int = 300) -> str:
+    lines = [ln.strip() for ln in (text or "").strip().splitlines() if ln.strip()]
+    return (lines[-1] if lines else "")[:width]
+
+
 # --------------------------------------------------------------------------- #
 # The state machine
 # --------------------------------------------------------------------------- #
-class Parker:
+class Parker:  # pylint: disable=too-many-public-methods  # one method per state step
     """Drives one manifest's entries; every state change is saved before the next action."""
 
     def __init__(self, deps: ParkDeps, bridge: BridgeDeps, path: Path, data: dict[str, Any]):
@@ -364,6 +666,7 @@ class Parker:
         self.path = path
         self.data = data
         self.root = path.parent
+        self.gen = str(data["generation"])
 
     # -- persistence ------------------------------------------------------- #
     def _stamp(self) -> str:
@@ -388,25 +691,34 @@ class Parker:
             entry["reason"] = reason
             self.save()
 
+    def hard(self, entry: dict[str, Any], reason: str) -> None:
+        """Leave the session running as ``hard``; its clean transfer is revoked."""
+        self.set_state(entry, ST_HARD, reason, hard_reason=reason)
+        self._revoke(entry, reason)
+
     # -- helpers ----------------------------------------------------------- #
     def handoff(self, entry: dict[str, Any]) -> Path:
-        return handoff_path(self.root, str(self.data["generation"]), str(entry["session_id"]))
+        return handoff_path(self.root, self.gen, str(entry["session_id"]))
 
-    def _transcript_size(self, entry: dict[str, Any]) -> int | None:
+    def _transcript_stamp(self, entry: dict[str, Any]) -> list[int] | None:
+        """The transcript identity ``[inode, mtime_ns, size]`` (``None`` = unreadable)."""
         path = self.bridge.transcript(
             str(entry["cwd"]), str(entry["session_id"]), str(entry["config_dir"])
         )
         if path is None:
             return None
         try:
-            return path.stat().st_size
+            st = path.stat()
         except OSError:
             return None
+        return [st.st_ino, st.st_mtime_ns, st.st_size]
 
     def _target(self, entry: dict[str, Any]) -> Any:
         """Fresh revalidation of the inventoried identity (raises :class:`BridgeError`)."""
         from . import bridge_target
 
+        if not entry.get("iterm_session_id") or not entry.get("pid"):
+            raise BridgeError("no_tab", "no iTerm tab is known for the session")
         sid = str(entry["session_id"])
         target = bridge_target.revalidate(self.bridge, sid, str(entry["iterm_session_id"]))
         if target.live.pid != entry["pid"]:
@@ -417,134 +729,426 @@ class Parker:
             raise BridgeError("account_changed", "the session's account changed")
         return target
 
+    def _quiet_box(self, entry: dict[str, Any], target: Any) -> None:
+        """Nobody typing into the tab and a provably empty composer (raises BridgeError)."""
+        from . import bridge_target
+
+        tab = str(entry["iterm_session_id"])
+        bridge_target.guard_user_active(self.bridge, tab)
+        bridge_target.guard_input_empty(self.bridge, tab, target.live, False, strict=True)
+
+    def _revoke(self, entry: dict[str, Any], why: str) -> None:
+        """Abort the entry's clean transfer (reservations released); idempotent."""
+        tid = str(entry.get("transfer_id") or "")
+        if not tid or entry.get("transfer_revoked"):
+            return
+        code, out, err = self.deps.ccc(
+            ["abort", tid, "-r", f"reboot-park {self.gen}: {why}"[:200], "-j"]
+        )
+        if code == 0:
+            entry["transfer_revoked"] = True
+            entry.pop("revoke_error", None)
+        else:
+            entry["revoke_error"] = _tail(err) or _json_doc(out).get("message") or f"exit {code}"
+        self.save()
+
+    # -- late arrivals ------------------------------------------------------ #
+    def rescan(self) -> int:
+        """Add a park request for every session the registry or the ``SessionStart`` hook
+        shows that the manifest does not hold yet; fill enrolled entries the registry now
+        lists. Returns how many entries were added."""
+        only = set(self.data.get("only") or ())
+        entries = self.data["entries"]
+        known = {str(e["session_id"]): e for e in entries}
+        try:
+            lives = {s.session_id: s for s in self.bridge.discover() if interactive_claude(s)}
+            table = self.bridge.ps_table() if lives else {}
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            return 0  # an unreadable registry: the next pass tries again
+        added = 0
+        for sid in sorted(lives):
+            if only and sid not in only:
+                continue
+            entry = known.get(sid)
+            if entry is None:
+                fresh = _entry(self.deps, self.bridge, lives[sid], table)
+                fresh["late"] = True
+                entries.append(fresh)
+                known[sid] = fresh
+                added += 1
+            elif entry.get("enrolled") and not entry.get("pid") and entry["state"] == ST_PENDING:
+                fresh = _entry(self.deps, self.bridge, lives[sid], table)
+                for key in ("history", "attempts"):
+                    fresh[key] = entry.get(key, fresh[key])
+                entry.update(fresh)
+                entry["enrolled"] = True
+                self.save()
+        added += self._enrolled(known, only)
+        if added:
+            self.save()
+        return added
+
+    def _enrolled(self, known: dict[str, dict[str, Any]], only: set[str]) -> int:
+        """Entries for enrollment files of sessions the registry does not list yet."""
+        folder = enroll_dir(self.root, self.gen)
+        if not folder.is_dir():
+            return 0
+        added = 0
+        for path in sorted(folder.glob("*.json")):
+            sid = path.stem
+            if sid in known or not _SID_RE.match(sid) or (only and sid not in only):
+                continue
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            config_dir = str(doc.get("config_dir") or "")
+            label, refusal = (
+                self.deps.account_label(config_dir)
+                if config_dir
+                else ("", "unknown_account: the session's account directory is unknown")
+            )
+            entry = {
+                "session_id": sid,
+                "config_dir": config_dir,
+                "account": label,
+                "no_codex": False,
+                "cwd": str(doc.get("cwd") or ""),
+                "iterm_session_id": "",
+                "tab": "",
+                "pane": "",
+                "pid": 0,
+                "tty": "",
+                "raw_status": "",
+                "state": ST_PENDING,
+                "reason": "enrolled_not_listed",
+                "attempts": 0,
+                "history": [],
+                "enrolled": True,
+                "late": True,
+                "account_problem": refusal,
+            }
+            self.data["entries"].append(entry)
+            known[sid] = entry
+            added += 1
+        return added
+
     # -- steps ------------------------------------------------------------- #
     def step(self, entry: dict[str, Any]) -> None:
         """Advance *entry* as far as it can go in this pass."""
-        state = entry["state"]
-        if state == ST_INVENTORIED:
+        if entry["state"] == ST_PENDING:
             self._ask(entry)
         if entry["state"] == ST_ASKED:
             self._check_handoff(entry)
         if entry["state"] == ST_HANDOFF_VALID:
+            self._prepare(entry)
+        if entry["state"] == ST_TRANSFER_DEFERRED:
             self._intend_close(entry)
         if entry["state"] == ST_CLOSE_INTENT:
             self._terminate(entry)
-        if entry["state"] == ST_EXITED:
+        if entry["state"] == ST_EXITED and not entry.get("pane_kept"):
             self._close_pane(entry)
 
     def _ask(self, entry: dict[str, Any]) -> None:
-        if not entry.get("iterm_session_id"):
-            self.note(entry, "no_tab")
+        sid = str(entry["session_id"])
+        owner = claim_owner(self.root, self.gen, sid)
+        if owner == OWNER_STOP_HOOK:
+            self.set_state(entry, ST_ASKED, "", via=OWNER_STOP_HOOK)
             return
-        if handoff_ok(self.handoff(entry), str(self.data["generation"])):
+        if handoff_ok(self.handoff(entry), self.gen):
             # Asked by an interrupted run that did not get to record it.
             self.set_state(entry, ST_ASKED, "handoff_already_written")
             return
-        entry["attempts"] = int(entry.get("attempts") or 0) + 1
-        self.save()
-        text = park_prompt(str(self.data["generation"]), self.handoff(entry))
         try:
-            data = self.deps.send(self.bridge, str(entry["session_id"]), text)
+            target = self._target(entry)
         except BridgeError as exc:
-            if exc.code in _TYPED_CODES:
-                self.set_state(entry, ST_ASKED, exc.code)
-            elif exc.code in _GONE_CODES:
-                self.set_state(entry, ST_HARD, f"{exc.code} before the park prompt")
+            if exc.code in _GONE_CODES:
+                self.hard(entry, f"{exc.code} before the park request")
             else:
                 self.note(entry, exc.code)
             return
-        self.set_state(entry, ST_ASKED, "", delivery_id=data.get("delivery_id"))
+        if target.status != "idle":
+            # A busy session is asked by its Stop hook at the next turn boundary.
+            self.note(entry, f"busy:{target.raw_status}")
+            return
+        if owner != OWNER_PARK and not take_claim(
+            self.root, self.gen, sid, OWNER_PARK, self._stamp()
+        ):
+            if claim_owner(self.root, self.gen, sid) == OWNER_STOP_HOOK:
+                self.set_state(entry, ST_ASKED, "", via=OWNER_STOP_HOOK)
+            return
+        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+        self.save()
+        try:
+            data = self.deps.send(self.bridge, sid, park_request(self.gen, self.handoff(entry)))
+        except BridgeError as exc:
+            if exc.code in _TYPED_CODES:
+                self.set_state(entry, ST_ASKED, exc.code, via=OWNER_PARK)
+            elif exc.code in _GONE_CODES:
+                self.hard(entry, f"{exc.code} before the park request")
+            else:
+                drop_claim(self.root, self.gen, sid)  # nothing typed: the Stop hook may ask
+                self.note(entry, exc.code)
+            return
+        self.set_state(entry, ST_ASKED, "", via=OWNER_PARK, delivery_id=data.get("delivery_id"))
 
     def _check_handoff(self, entry: dict[str, Any]) -> None:
-        if handoff_ok(self.handoff(entry), str(self.data["generation"])):
-            self.set_state(entry, ST_HANDOFF_VALID, "", handoff=str(self.handoff(entry)))
+        path = self.handoff(entry)
+        if handoff_ok(path, self.gen):
+            self.set_state(
+                entry, ST_HANDOFF_VALID, "", handoff=str(path), handoff_sha256=_sha256(path)
+            )
         else:
             self.note(entry, "waiting_for_handoff")
 
-    def _intend_close(self, entry: dict[str, Any]) -> None:
-        from . import bridge_target
+    def _prepare(self, entry: dict[str, Any]) -> None:
+        """Store the handoff as a deferred transfer (idempotent by the preparation key)."""
+        sid = str(entry["session_id"])
+        if not entry.get("account"):
+            self.note(entry, entry.get("account_problem") or "no_account_label")
+            return
+        if not entry.get("prep_key"):
+            entry["prep_key"] = f"{self.gen}:{sid}"
+            self.save()  # durable BEFORE the call: a retry repeats the same key
+        try:
+            target = self._target(entry)
+        except BridgeError as exc:
+            if exc.code in _GONE_CODES:
+                self.hard(entry, f"{exc.code} after the handoff")
+            else:
+                self.note(entry, exc.code)
+            return
+        if target.status != "idle":
+            self.note(entry, f"not_idle:{target.raw_status}")
+            return
+        argv = ["start", "-X", "-s", sid, "-A", str(entry["account"]), "-L"]
+        argv += ["-K", str(entry["prep_key"]), "-f", str(self.handoff(entry)), "-j"]
+        code, out, err = self.deps.ccc(argv)
+        doc = _json_doc(out)
+        if code == 0 and doc.get("transfer") and doc.get("state") == "deferred":
+            self.set_state(
+                entry,
+                ST_TRANSFER_DEFERRED,
+                "",
+                transfer_id=str(doc["transfer"]),
+                target_session=str(doc.get("target_session") or ""),
+                payload_digest=str(doc.get("prompt_sha256") or ""),
+            )
+            return
+        why = _tail(err) or str(doc.get("failure") or doc.get("error") or f"exit {code}")
+        self.note(entry, f"transfer_refused: {why}")
 
+    def _intend_close(self, entry: dict[str, Any]) -> None:
+        """The acknowledgment: generation, incarnation, payload digest, transcript stamp."""
         try:
             target = self._target(entry)
             if target.status != "idle":
                 self.note(entry, f"not_idle:{target.raw_status}")
                 return
-            bridge_target.guard_user_active(self.bridge, str(entry["iterm_session_id"]))
+            self._quiet_box(entry, target)
         except BridgeError as exc:
             if exc.code in _GONE_CODES:
-                self.set_state(entry, ST_HARD, f"{exc.code} after the handoff")
+                self.hard(entry, f"{exc.code} after the transfer")
             else:
                 self.note(entry, exc.code)
             return
-        size = self._transcript_size(entry)
-        if size is None:
+        pid = int(entry["pid"])
+        start = self.deps.pid_start(pid)
+        if not start:
+            self.note(entry, "process_start_unreadable")
+            return
+        stamp = self._transcript_stamp(entry)
+        if stamp is None:
             self.note(entry, "transcript_unreadable")
             return
-        self.set_state(entry, ST_CLOSE_INTENT, "", transcript_size=size)
-
-    def _terminate(self, entry: dict[str, Any]) -> None:
-        pid = int(entry["pid"])
-        if not self.deps.pid_alive(pid):
-            self.set_state(entry, ST_EXITED, "")
+        busy = self.deps.inflight(entry)
+        if busy:
+            self.note(entry, "in_flight: " + "; ".join(busy)[:200])
             return
-        # Immediately before the SIGTERM: the same session, pid, tty, idle, no new turn.
+        ack = {
+            "generation": self.gen,
+            "session_id": str(entry["session_id"]),
+            "pid": pid,
+            "process_start": start,
+            "payload_digest": str(entry.get("payload_digest") or ""),
+            "transcript_stamp": stamp,
+        }
+        self.set_state(entry, ST_CLOSE_INTENT, "", ack=ack)
+
+    def _receipt(self, entry: dict[str, Any]) -> dict[str, Any]:
+        ack = entry["ack"]
+        return {
+            "generation": self.gen,
+            "source_session": str(entry["session_id"]),
+            "pid": int(ack["pid"]),
+            "process_start": str(ack["process_start"]),
+            "payload_digest": str(ack["payload_digest"]),
+        }
+
+    def _close_refusal(self, entry: dict[str, Any]) -> str:
+        """Why the acknowledged session may NOT be signalled now (``""`` = it may).
+
+        A ``transient:`` prefix = nothing proves a change (retried next pass)."""
+        ack = entry["ack"]
         try:
             target = self._target(entry)
+            if target.status != "idle":
+                return f"not idle ({target.raw_status})"
+            self._quiet_box(entry, target)
         except BridgeError as exc:
-            self.set_state(entry, ST_HARD, f"revalidation: {exc.code}")
+            return f"transient:{exc.code}" if exc.code in _TRANSIENT_CODES else exc.code
+        if self.deps.pid_start(int(ack["pid"])) != ack["process_start"]:
+            return "process incarnation changed (pid reused)"
+        if self._transcript_stamp(entry) != ack["transcript_stamp"]:
+            return "transcript changed after the acknowledgment"
+        busy = self.deps.inflight(entry)
+        if busy:
+            return "work in flight: " + "; ".join(busy)[:200]
+        return ""
+
+    def _gone(self, pid: int, start: str) -> bool:
+        """The acknowledged incarnation is gone (pid gone, or now another process)."""
+        if not self.deps.pid_alive(pid):
+            return True
+        now_start = self.deps.pid_start(pid)
+        return bool(now_start) and now_start != start
+
+    def _terminate(self, entry: dict[str, Any]) -> None:
+        ack = entry["ack"]
+        pid, start = int(ack["pid"]), str(ack["process_start"])
+        if not self.deps.pid_alive(pid):
+            # Gone already (an interrupted run signalled it, or it ended by itself): a clean
+            # exit only when its transcript did not move after the acknowledgment.
+            if self._transcript_stamp(entry) != ack["transcript_stamp"]:
+                self.hard(entry, "exited after a transcript change (not a clean park)")
+                return
+            self.set_state(entry, ST_EXITED, "", exit_receipt=self._receipt(entry))
             return
-        if target.status != "idle":
-            self.set_state(entry, ST_HARD, f"revalidation: not idle ({target.raw_status})")
+        refusal = self._close_refusal(entry)
+        if refusal.startswith("transient:"):
+            self.note(entry, refusal)
             return
-        size = self._transcript_size(entry)
-        if size != entry.get("transcript_size"):
-            self.set_state(entry, ST_HARD, "revalidation: transcript grew after the handoff")
+        if refusal:
+            self.hard(entry, f"revalidation: {refusal}")
             return
         try:
             self.deps.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         except PermissionError:
-            self.set_state(entry, ST_HARD, "SIGTERM not permitted")
+            self.hard(entry, "SIGTERM not permitted")
             return
         waited = self.deps.monotonic() + EXIT_WAIT_SEC
-        while self.deps.pid_alive(pid) and self.deps.monotonic() < waited:
+        while not self._gone(pid, start) and self.deps.monotonic() < waited:
             self.deps.sleep(0.5)
-        if self.deps.pid_alive(pid):
+        if not self._gone(pid, start):
             self.note(entry, "sigterm_sent_still_running")
             return
-        self.set_state(entry, ST_EXITED, "")
+        self.set_state(entry, ST_EXITED, "", exit_receipt=self._receipt(entry))
+
+    def _pane_owner_problem(self, entry: dict[str, Any]) -> str:
+        """Positive evidence the pane now belongs to another process (``""`` = none)."""
+        from . import snapshot
+
+        tab = str(entry.get("iterm_session_id") or "")
+        if not tab:
+            return "no tab recorded"
+        info = self.bridge.tab_vars(tab)
+        if info is None:
+            return ""  # unreachable: the pane helper decides (it closes nothing it cannot find)
+        have = snapshot.normalize_tty(info.get("tty"))
+        if entry.get("tty") and have and have != entry["tty"]:
+            return f"pane_owner_changed: the pane is on {have}, the session ran on {entry['tty']}"
+        job = str(info.get("jobPid") or "")
+        if job.isdigit() and int(job) != int(entry["pid"]):
+            row = self.bridge.ps_table().get(int(job))
+            command = str(getattr(row, "command", "") or "")
+            if "claude" in command:
+                return f"pane_owner_changed: another claude (pid {job}) runs in the pane"
+        return ""
 
     def _close_pane(self, entry: dict[str, Any]) -> None:
+        problem = self._pane_owner_problem(entry)
+        if problem:
+            entry["pane_kept"] = problem
+            self.note(entry, problem)
+            return
         closed = self.deps.close_pane(str(entry["iterm_session_id"]))
         if closed:
             self.set_state(entry, ST_PANE_CLOSED, "", closed=closed)
         else:
             self.note(entry, "pane_close_failed")
 
-    # -- the run ----------------------------------------------------------- #
-    def pending(self) -> list[dict[str, Any]]:
-        return [e for e in self.data["entries"] if e["state"] not in FINAL_STATES]
+    # -- the deadline ------------------------------------------------------- #
+    def _salvage(self, entry: dict[str, Any]) -> None:
+        """A bounded facts-only payload as a deferred transfer, flagged ``degraded``."""
+        sid = str(entry["session_id"])
+        if not entry.get("account"):
+            entry["salvage_error"] = entry.get("account_problem") or "no account label"
+            self.save()
+            return
+        if entry.get("transfer_id") and not entry.get("transfer_revoked"):
+            entry["salvage_error"] = "the clean transfer could not be revoked"
+            self.save()
+            return
+        if not entry.get("salvage_key"):
+            entry["salvage_key"] = f"{self.gen}:{sid}{SALVAGE_SUFFIX}"
+            self.save()  # durable BEFORE the call: a retry repeats the same key
+        argv = ["start", "-s", sid, "-A", str(entry["account"]), "-L", "-F"]
+        argv += ["-K", str(entry["salvage_key"]), "-j"]
+        code, out, err = self.deps.ccc(argv)
+        doc = _json_doc(out)
+        if code == 0 and doc.get("transfer") and doc.get("state") == "deferred":
+            entry.pop("salvage_error", None)
+            self.set_state(
+                entry,
+                ST_SALVAGE_DEFERRED,
+                str(entry.get("hard_reason") or entry.get("reason") or ""),
+                degraded=True,
+                salvage_transfer=str(doc["transfer"]),
+                salvage_target=str(doc.get("target_session") or ""),
+                salvage_digest=str(doc.get("prompt_sha256") or ""),
+            )
+            return
+        entry["salvage_error"] = _tail(err) or str(doc.get("failure") or f"exit {code}")
+        self.save()
 
-    def expire(self) -> None:
-        """Past the deadline: every still-running entry is ``hard`` (left running)."""
+    def finish(self) -> None:
+        """Every entry without a clean-exit receipt is ``hard`` and gets its salvage."""
         for entry in self.data["entries"]:
             if entry["state"] in RUNNING_STATES:
                 last = entry.get("reason") or entry["state"]
-                self.set_state(entry, ST_HARD, f"deadline ({entry['state']}: {last})")
+                self.hard(entry, f"deadline ({entry['state']}: {last})")
+        for entry in self.data["entries"]:
+            if entry["state"] != ST_HARD:
+                continue
+            self._revoke(entry, str(entry.get("hard_reason") or "hard"))
+            self._salvage(entry)
+
+    # -- the run ----------------------------------------------------------- #
+    def pending(self) -> list[dict[str, Any]]:
+        return [
+            e
+            for e in self.data["entries"]
+            if e["state"] not in FINAL_STATES and not e.get("pane_kept")
+        ]
+
+    def _running(self) -> bool:
+        return any(e["state"] in RUNNING_STATES for e in self.data["entries"])
 
     def run(self, deadline_mono: float) -> None:
         while True:
+            self.rescan()
             for entry in self.pending():
                 self.step(entry)
-            if not self.pending() or not any(e["state"] in RUNNING_STATES for e in self.pending()):
-                # Only ``exited`` entries whose pane would not close may be left: one more
-                # try each, then they stay ``exited``.
+            if not self._running():
+                if self.rescan():  # a late arrival: another pass for it
+                    continue
                 break
             if self.deps.monotonic() >= deadline_mono:
-                self.expire()
                 break
             self.deps.sleep(PASS_SEC)
+        self.finish()
         for entry in self.pending():
             if entry["state"] == ST_EXITED:
                 self._close_pane(entry)
@@ -559,6 +1163,7 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
     counts: dict[str, int] = {}
     for entry in data.get("entries", []):
         counts[entry["state"]] = counts.get(entry["state"], 0) + 1
+    keys = ("session_id", "state", "reason", "pane", "pid", "tty", "transfer_id")
     return {
         "generation": data.get("generation"),
         "manifest": str(path) if path else None,
@@ -567,7 +1172,10 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
         "snapshot": data.get("snapshot"),
         "counts": counts,
         "entries": [
-            {k: e.get(k) for k in ("session_id", "state", "reason", "pane", "pid", "tty")}
+            {
+                **{k: e.get(k) for k in keys},
+                "salvage_transfer": e.get("salvage_transfer"),
+            }
             for e in data.get("entries", [])
         ],
     }
@@ -588,7 +1196,14 @@ def _print(result: dict[str, Any], as_json: bool, out: Any) -> None:
         print(f"  {e['session_id']}  {e['state']}{why}", file=out)
 
 
-def park(  # pylint: disable=too-many-arguments
+def _mark_open(root: Path, data: dict[str, Any]) -> None:
+    write_manifest(
+        active_path(root),
+        {"generation": data["generation"], "deadline_at": data["deadline_at"]},
+    )
+
+
+def park(  # pylint: disable=too-many-arguments,too-many-locals
     deps: ParkDeps,
     *,
     generation: str | None = None,
@@ -631,6 +1246,11 @@ def park(  # pylint: disable=too-many-arguments
                 raise RuntimeError(
                     f"manifest {gen} belongs to another boot — `ccc reboot-resume` owns it"
                 )
+            if data.get("version") != VERSION:
+                raise RuntimeError(
+                    f"manifest {gen} is a version-{data.get('version')} manifest — "
+                    "`ccc reboot-resume` owns it"
+                )
             deadline_mono = started + max(
                 0.0,
                 (datetime.fromisoformat(str(data["deadline_at"])) - now).total_seconds(),
@@ -654,13 +1274,18 @@ def park(  # pylint: disable=too-many-arguments
                 "snapshot": snap or None,
                 "snapshot_error": snap_error or None,
                 "handoff_dir": str(root / gen),
+                "only": list(only),
                 "phase": "parking",
                 "entries": inventory(deps, bridge, only),
             }
-            write_manifest(path, data)  # the full inventory is durable BEFORE any send
+            write_manifest(path, data)  # every park request is durable BEFORE any send
             deadline_mono = started + deadline_min * 60
         _ensure_dir(root / gen)
-        Parker(deps, bridge, path, data).run(deadline_mono)
+        _mark_open(root, data)
+        try:
+            Parker(deps, bridge, path, data).run(deadline_mono)
+        finally:
+            active_path(root).unlink(missing_ok=True)
     return summary(data, path)
 
 

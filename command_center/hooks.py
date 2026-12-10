@@ -34,6 +34,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from . import closelog, config, switch_intercept
@@ -615,6 +616,7 @@ def handle_session_start(payload: dict[str, Any]) -> int:
         # picker reaches) so a session resumed under the wrong account says so up front.
         if switch_warning:
             context = f"{switch_warning}\n\n{context}"
+        context = "\n\n".join(filter(None, [_reboot_park_enroll(sid, payload), context]))
         _emit_context("SessionStart", context)
     return 0
 
@@ -802,7 +804,45 @@ def handle_stop(payload: dict[str, Any]) -> int:
     _maybe_grade_after_turn(sid, session.last_progress_at)
     # Self-assess whether the AIM is now fulfilled (detached; the red DONE in the bar).
     _maybe_assess_aim_after_turn(session)
+    # tp#3247 B5b: a busy session gets an open park generation's request at its turn
+    # boundary — claimed once, delivered by blocking this stop.
+    request = _reboot_park_stop(sid)
+    if request:
+        json.dump({"decision": "block", "reason": request}, sys.stdout)
+        sys.stdout.write("\n")
     return 0
+
+
+def _reboot_park_root() -> Path | None:
+    """``<app home>/reboot-park`` when a park generation is open (``None`` otherwise): one
+    ``stat``, so a hook outside a park night costs nothing more."""
+    root = config.app_home() / "reboot-park"
+    return root if (root / "active.json").is_file() else None
+
+
+def _reboot_park_stop(sid: str) -> str | None:
+    root = _reboot_park_root()
+    if root is None:
+        return None
+    from . import reboot_park
+
+    return reboot_park.stop_request(sid, root=root)
+
+
+def _reboot_park_enroll(sid: str, payload: dict[str, Any]) -> str | None:
+    """Enroll a session started while a park generation is open (tp#3247 B5b)."""
+    root = _reboot_park_root()
+    if root is None:
+        return None
+    from . import accounts, reboot_park
+
+    return reboot_park.session_start_notice(
+        sid,
+        root=root,
+        cwd=str(payload.get("cwd") or ""),
+        config_dir=accounts.env_config_dir(),
+        source=str(payload.get("source") or ""),
+    )
 
 
 def handle_pre_tool_use(payload: dict[str, Any]) -> int:
