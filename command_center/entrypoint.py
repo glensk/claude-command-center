@@ -54,6 +54,11 @@ connection holds the write lock. A beat never changes the output or the exit sta
 Each output is computed whole (:func:`command_center.bars.aim_line`,
 :func:`command_center.slrender.statusline_text`, shared with ``cli``) before the single
 write, inside the same broken-pipe guard every console script uses.
+
+:mod:`command_center.slapi` serves the same answers in-process (a status-line daemon): it
+passes a :class:`Caller` (account, homes, role-mark dir) and the clock explicitly to
+:func:`aim_output` and :class:`StatuslinePlan`; the command line passes neither and reads
+its own environment, as before.
 """
 
 from __future__ import annotations
@@ -79,6 +84,8 @@ from . import __version__, brokenpipe
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Callable
+    from pathlib import Path
 
 DESCRIPTION = "Command center for parked Claude Code sessions (AIM, progress, next-step)."
 
@@ -144,12 +151,71 @@ def parse_aim_argv(argv: list[str]) -> tuple[str | None, str]:
     return session, fmt
 
 
+class Caller:
+    """The environment of the process a status-line answer is for (``slapi``'s context).
+
+    Each field is that process's variable: ``None`` reads this process's own environment
+    (the ``ccc`` command line), ``""`` is the variable unset, anything else its value. The
+    in-process API (:mod:`command_center.slapi`) passes every field, so one interpreter can
+    serve tabs of different accounts interleaved without ever touching ``os.environ``. A
+    plain slotted class: no ``dataclasses``/``namedtuple`` cost on the ``ccc aim`` path.
+    """
+
+    __slots__ = ("ccc_home", "claude_home", "config_dir", "role_mark_dir")
+
+    def __init__(
+        self,
+        config_dir: str | None = None,
+        claude_home: str | None = None,
+        ccc_home: str | None = None,
+        role_mark_dir: str | None = None,
+    ) -> None:
+        self.config_dir = config_dir  # CLAUDE_CONFIG_DIR ("" = the default account)
+        self.claude_home = claude_home  # CLAUDE_HOME
+        self.ccc_home = ccc_home  # CCC_HOME
+        self.role_mark_dir = role_mark_dir  # CCC_ROLE_MARK_DIR
+
+    def __repr__(self) -> str:
+        fields = ", ".join(f"{name}={getattr(self, name)!r}" for name in self.__slots__)
+        return f"Caller({fields})"
+
+    @staticmethod
+    def _var(value: str | None, name: str) -> str:
+        return os.environ.get(name, "") if value is None else value
+
+    def app_home(self) -> str:
+        """``config.app_home()`` without importing config: ``$CCC_HOME`` > ``$CLAUDE_HOME``."""
+        home = self._var(self.ccc_home, "CCC_HOME") or self._var(self.claude_home, "CLAUDE_HOME")
+        if not home:
+            home = os.path.join(os.path.expanduser("~"), ".claude")
+        return os.path.join(home, "command-center")
+
+    def default_home(self) -> Path | None:
+        """The default account's dir (``usagecache.claude_home``); ``None`` = this process's."""
+        from pathlib import Path  # pylint: disable=redefined-outer-name
+
+        if self.claude_home is None:
+            return None
+        return Path(self.claude_home) if self.claude_home else Path.home() / ".claude"
+
+    def mark_dir(self) -> Path | None:
+        """``rolemark.role_mark_dir`` for this caller; ``None`` = this process's."""
+        from pathlib import Path  # pylint: disable=redefined-outer-name
+
+        if self.role_mark_dir is None:
+            return None
+        if self.role_mark_dir:
+            return Path(self.role_mark_dir)
+        return Path.home() / ".cache" / "ccc-role-mark"
+
+
+#: The ``ccc`` command line: every variable from this process's environment.
+ENV_CALLER = Caller()
+
+
 def _app_home() -> str:
     """``config.app_home()`` without importing config: ``$CCC_HOME`` > ``$CLAUDE_HOME``."""
-    home = os.environ.get("CCC_HOME") or os.environ.get("CLAUDE_HOME")
-    if not home:
-        home = os.path.join(os.path.expanduser("~"), ".claude")
-    return os.path.join(home, "command-center")
+    return ENV_CALLER.app_home()
 
 
 def _sqlite_uri(path: str) -> str:
@@ -195,11 +261,14 @@ def _read_session(db: str, session_id: str) -> tuple[Any, ...] | None:
     return (*row, int(done), int(total))
 
 
-def aim_output(fmt: str, session_id: str) -> str:
-    """The complete stdout of ``ccc aim`` for *session_id*, or :class:`_Unsupported`."""
+def aim_output(fmt: str, session_id: str, app_home: str | None = None) -> str:
+    """The complete stdout of ``ccc aim`` for *session_id*, or :class:`_Unsupported`.
+
+    *app_home* is ccc's state dir (``None``: this process's, :func:`_app_home`).
+    """
     from .bars import aim_line, effective_progress
 
-    app_home = _app_home()
+    app_home = app_home or _app_home()
     db = os.path.join(app_home, "state.db")
     if not os.path.isfile(db):
         raise _Unsupported("no DB yet")
@@ -465,10 +534,14 @@ def _live_status_value(homes: list[Any], session_id: str, view: SessionView) -> 
     return status_value
 
 
-def _statusline_rows(app_home: str, session_id: str, cfg: dict[str, Any], now: int) -> str:
+def _statusline_rows(
+    app_home: str,
+    session_id: str,
+    cfg: dict[str, Any],
+    now: int,
+    default_home: Path | None = None,
+) -> str:
     """The complete ``ccc statusline`` text for *session_id*, or :class:`_Unsupported`."""
-    from pathlib import Path
-
     from . import slrender, staffrole, usagecache
 
     db = os.path.join(app_home, "state.db")
@@ -493,7 +566,9 @@ def _statusline_rows(app_home: str, session_id: str, cfg: dict[str, Any], now: i
             now=now,
         )
     view, checked, total, aim_index, armed = found
-    homes: list[Path] = list(usagecache.parse_claude_accounts(cfg["claude_accounts"]).values())
+    homes: list[Path] = list(
+        usagecache.parse_claude_accounts(cfg["claude_accounts"], default_home).values()
+    )
     return slrender.statusline_text(
         view,
         status_value=_live_status_value(homes, session_id, view),
@@ -623,15 +698,17 @@ def _beat_write(con: sqlite3.Connection, sid: str, now_ms: int, pinned: str) -> 
     return (time.perf_counter() - started) * 1000
 
 
-def _statusline_beat(app_home: str, shared_path: str, sid: str) -> bool:
+def _statusline_beat(app_home: str, shared_path: str, sid: str, now_ms: int | None = None) -> bool:
     """The statusline's throttled ``last_beat`` (tp#2372 Design 7); True if written.
 
     Stdlib only, like the rest of this module (a write run imports neither ``config``
-    nor ``shared_store``). The hook beat's contract (``SharedStore.beat``): the stored
-    beat is read first without a lock and a beat younger than :data:`BEAT_INTERVAL_MS`
-    writes nothing; a due beat is one ``BEGIN IMMEDIATE`` with a 0 s busy timeout (a held
-    write lock skips it), the same guards as ``SharedStore._guard`` (component version,
-    maintenance flag, the epoch ccc pinned; nothing pinned yet = skip) and one timing row.
+    nor ``shared_store``). *now_ms* is the beat's clock (``None``: this instant); the
+    guarded update never moves a stored beat backwards. The hook beat's contract
+    (``SharedStore.beat``): the stored beat is read first without a lock and a beat younger
+    than :data:`BEAT_INTERVAL_MS` writes nothing; a due beat is one ``BEGIN IMMEDIATE`` with
+    a 0 s busy timeout (a held write lock skips it), the same guards as
+    ``SharedStore._guard`` (component version, maintenance flag, the epoch ccc pinned;
+    nothing pinned yet = skip) and one timing row.
     Never raises: a beat is advisory.
     """
     import time
@@ -639,7 +716,7 @@ def _statusline_beat(app_home: str, shared_path: str, sid: str) -> bool:
     try:
         if not os.path.isfile(shared_path):
             return False
-        now = int(time.time() * 1000)
+        now = int(time.time() * 1000) if now_ms is None else now_ms
         con = sqlite3.connect(shared_path, timeout=0, isolation_level=None)
         try:
             con.execute("PRAGMA busy_timeout = 0")
@@ -689,66 +766,171 @@ def _statusline_plan(
     session: str | None, capture: bool, payload: dict | None, now: int
 ) -> tuple[str, Any]:
     """The read/render phase of :func:`statusline_output` (any exception → ``cli``)."""
-    from pathlib import Path
-
-    from . import rolemark, seatfull, slrender, usagecache
-
-    sid = session
-    if payload is not None:
-        if slrender.effort_from_payload(payload) is not None:
-            raise _Unsupported("effort write goes through Store")
-        if not sid:
-            derived = payload.get("session_id") or payload.get("sessionId")
-            if isinstance(derived, str) and derived:
-                sid = derived
-    app_home = _app_home()
-    cfg: dict[str, Any] | None = None
-    usage_write: tuple[dict, str, Path] | None = None
-    seat_capture = capture and payload is not None
-    if capture and payload is not None:
-        cfg = statusline_config(app_home)
-        dirs = usagecache.parse_claude_accounts(cfg["claude_accounts"])
-        account = usagecache.account_from_env(dirs)
-        rate_limits = payload.get("rate_limits")
-        if account is not None and isinstance(rate_limits, dict):
-            usage_write = (rate_limits, account, usagecache.account_config_dir(account, dirs))
-    text = ""
-    beat_path = ""
-    if sid:
-        cfg = cfg or statusline_config(app_home)
-        text = _statusline_rows(app_home, sid, cfg, now)
-        beat_path = _beat_path(cfg)
-    seat_cfg = (
-        (cfg["relay_switch_weekly_pct"], cfg["relay_switch_windows"]) if cfg else (None, None)
-    )
-    seat_dirs = usagecache.parse_claude_accounts(cfg["claude_accounts"]) if cfg else {}
+    plan = StatuslinePlan(session, capture, payload, now)
 
     def writes() -> str:
-        if usage_write is not None:
-            rate_limits, account, account_dir = usage_write
-            try:
-                usagecache.write_usage(
-                    rate_limits, account=account, app_home=Path(app_home), account_dir=account_dir
+        return plan.row(plan.effects())
+
+    return plan.text, writes
+
+
+class StatuslinePlan:  # pylint: disable=too-many-instance-attributes  # one field per write
+    """One ``ccc statusline`` answer: the rendered text now, the side effects on demand.
+
+    Construction reads and renders everything (any exception: the caller declines);
+    :meth:`effects` then does the deferred writes in ``cli``'s order — usage cache, the
+    seat-full file, effort (*effort* given), the role mark, the shared-store beat — and
+    returns the judged seat-full document; :meth:`row` is the seat row after them.
+
+    *caller* is the served process's environment (:class:`Caller`; ``None``: this
+    process's, the command line). With an explicit caller *now* is also the clock of every
+    write (the sample's own time, ``slapi``): the usage merge and the seat-full stamp never
+    move backwards for an out-of-order sample and the beat is stamped *now*. *effort* is the
+    write of a payload's effort level (``slapi``'s ``Store`` call); without one such a
+    payload is :class:`_Unsupported` (``cli`` writes it). *render* ``False`` skips the store
+    read (an effects-only run): :attr:`text` stays ``""``.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments,too-many-locals
+        self,
+        session: str | None,
+        capture: bool,
+        payload: dict | None,
+        now: int,
+        *,
+        caller: Caller | None = None,
+        effort: Callable[[dict], object] | None = None,
+        render: bool = True,
+    ) -> None:
+        from . import slrender, usagecache
+
+        sid = session
+        if payload is not None:
+            if effort is None and slrender.effort_from_payload(payload) is not None:
+                raise _Unsupported("effort write goes through Store")
+            if not sid:
+                derived = payload.get("session_id") or payload.get("sessionId")
+                if isinstance(derived, str) and derived:
+                    sid = derived
+        self.explicit = caller is not None
+        self.caller = caller or ENV_CALLER
+        self.app_home = self.caller.app_home()
+        self.default_home = self.caller.default_home()
+        self.now = now
+        self.sid = sid
+        self.payload = payload
+        self.effort = effort if capture else None
+        cfg: dict[str, Any] | None = None
+        self.usage_write: tuple[dict, str, Path] | None = None
+        self.seat_capture = capture and payload is not None
+        if capture and payload is not None:
+            cfg = statusline_config(self.app_home)
+            dirs = usagecache.parse_claude_accounts(cfg["claude_accounts"], self.default_home)
+            account = usagecache.account_from_env(dirs, self.caller.config_dir)
+            rate_limits = payload.get("rate_limits")
+            if account is not None and isinstance(rate_limits, dict):
+                self.usage_write = (
+                    rate_limits,
+                    account,
+                    usagecache.account_config_dir(account, dirs, self.default_home),
                 )
+        self.text = ""
+        self.beat_path = ""
+        if sid:
+            cfg = cfg or statusline_config(self.app_home)
+            if render:
+                self.text = _statusline_rows(self.app_home, sid, cfg, now, self.default_home)
+            self.beat_path = _beat_path(cfg)
+        self.seat_cfg = (
+            (cfg["relay_switch_weekly_pct"], cfg["relay_switch_windows"]) if cfg else (None, None)
+        )
+        self.seat_dirs = (
+            usagecache.parse_claude_accounts(cfg["claude_accounts"], self.default_home)
+            if cfg
+            else {}
+        )
+
+    def _seat_now(self) -> int:
+        """The seat-full clock: *now*, never older than the stored stamp (explicit caller)."""
+        if not self.explicit:
+            return self.now
+        from pathlib import Path  # pylint: disable=redefined-outer-name
+
+        from . import seatfull, usagecache
+
+        stored = usagecache.loads_dict(_read_text(Path(self.app_home) / seatfull.FILE_NAME))
+        stamped = stored.get("at") if stored else None
+        if isinstance(stamped, int) and not isinstance(stamped, bool) and stamped > self.now:
+            return stamped
+        return self.now
+
+    def effects(self) -> dict[str, Any] | None:
+        """The deferred writes; the seat-full document judged by them (``None``: none)."""
+        from pathlib import Path  # pylint: disable=redefined-outer-name
+
+        from . import rolemark, seatfull, usagecache
+
+        if self.usage_write is not None:
+            rate_limits, account, account_dir = self.usage_write
+            try:
+                if self.explicit:
+                    usagecache.write_usage(
+                        rate_limits,
+                        account=account,
+                        app_home=Path(self.app_home),
+                        account_dir=account_dir,
+                        now=self.now,
+                        monotonic=True,
+                    )
+                else:
+                    usagecache.write_usage(
+                        rate_limits,
+                        account=account,
+                        app_home=Path(self.app_home),
+                        account_dir=account_dir,
+                    )
             except OSError:
                 pass
         seat_doc = (
-            seatfull.refresh(Path(app_home), seat_dirs, seat_cfg[0], seat_cfg[1], now)
-            if seat_capture
+            seatfull.refresh(
+                Path(self.app_home),
+                self.seat_dirs,
+                self.seat_cfg[0],
+                self.seat_cfg[1],
+                self._seat_now(),
+            )
+            if self.seat_capture
             else None
         )
-        row = ""
-        if sid:
-            rolemark.sync_role_mark(sid)  # tp#1288: the shell status line's leading badge
-            if beat_path:
-                _statusline_beat(app_home, beat_path, sid)  # tp#2372 Design 7
-            own = usagecache.account_from_env(seat_dirs)
-            row = seatfull.statusline_row(
-                Path(app_home), seat_dirs, seat_cfg, own, now=now, doc=seat_doc
-            )
-        return row
+        if self.effort is not None and self.payload is not None:
+            self.effort(self.payload)
+        if self.sid:
+            rolemark.sync_role_mark(self.sid, self.caller.mark_dir())  # tp#1288
+            if self.beat_path:  # tp#2372 Design 7
+                now_ms = self.now * 1000 if self.explicit else None
+                _statusline_beat(self.app_home, self.beat_path, self.sid, now_ms)
+        return seat_doc
 
-    return text, writes
+    def row(self, seat_doc: dict[str, Any] | None) -> str:
+        """The seat row for the session's own account (``""`` without a session id)."""
+        from pathlib import Path  # pylint: disable=redefined-outer-name
+
+        from . import seatfull, usagecache
+
+        if not self.sid:
+            return ""
+        own = usagecache.account_from_env(self.seat_dirs, self.caller.config_dir)
+        return seatfull.statusline_row(
+            Path(self.app_home), self.seat_dirs, self.seat_cfg, own, now=self.now, doc=seat_doc
+        )
+
+
+def _read_text(path: Path) -> str:
+    """*path*'s text, ``""`` when it cannot be read."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
 
 
 def _serve_statusline(argv: list[str]) -> int:

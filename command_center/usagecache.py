@@ -70,12 +70,14 @@ def claude_home() -> Path:
     return Path(env) if env else Path.home() / ".claude"
 
 
-def parse_claude_accounts(entries: list[str]) -> dict[str, Path]:
+def parse_claude_accounts(entries: list[str], default_home: Path | None = None) -> dict[str, Path]:
     """Pure ``"label=path"`` parser behind :func:`config.claude_config_dirs`.
 
     Split out so callers holding an already-loaded ``claude_accounts`` list (the TUI's 5 s
     render tick, the lean status line) can resolve the accounts without re-reading the
-    config file. Malformed entries are skipped; nothing valid ⇒ ``{"private": claude_home()}``.
+    config file. Malformed entries are skipped; nothing valid ⇒ ``{"private": claude_home()}``
+    (*default_home* instead of :func:`claude_home` when given: an in-process caller's own
+    ``CLAUDE_HOME``, never this process's environment).
     """
     dirs: dict[str, Path] = {}
     for entry in entries:
@@ -86,10 +88,10 @@ def parse_claude_accounts(entries: list[str]) -> dict[str, Path]:
         if not raw or not _ACCOUNT_LABEL_RE.match(label):
             continue  # blank path or a label that could smuggle a path separator
         dirs[label] = Path(raw).expanduser().resolve()
-    return dirs or {"private": claude_home()}
+    return dirs or {"private": default_home or claude_home()}
 
 
-def account_from_env(dirs: dict[str, Path]) -> str | None:
+def account_from_env(dirs: dict[str, Path], config_dir: str | None = None) -> str | None:
     """The Claude account label for the CURRENT statusline capture, or ``None``.
 
     *dirs* is the configured accounts (``config.claude_config_dirs()``). The statusline
@@ -98,8 +100,11 @@ def account_from_env(dirs: dict[str, Path]) -> str | None:
     runs under the DEFAULT account (``accounts.py`` keeps it UNSET for the default), so an
     unset env IS the first configured label. A set env matching no configured account
     returns ``None`` (the caller skips the write rather than contaminate a card).
+
+    *config_dir* is that variable passed explicitly (``""`` = unset) by an in-process caller
+    serving another process's status line; ``None`` reads this process's environment.
     """
-    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    env = os.environ.get("CLAUDE_CONFIG_DIR") if config_dir is None else config_dir
     if env:
         try:
             target = Path(env).expanduser().resolve()
@@ -115,9 +120,12 @@ def account_from_env(dirs: dict[str, Path]) -> str | None:
     return next(iter(dirs), None)
 
 
-def account_config_dir(account: str, dirs: dict[str, Path]) -> Path:
-    """Resolved config dir for *account* among *dirs* (falls back to :func:`claude_home`)."""
-    return dirs.get(account) or claude_home()
+def account_config_dir(
+    account: str, dirs: dict[str, Path], default_home: Path | None = None
+) -> Path:
+    """Resolved config dir for *account* among *dirs* (else *default_home*, else
+    :func:`claude_home`)."""
+    return dirs.get(account) or default_home or claude_home()
 
 
 def _account_hash(account_dir: Path) -> str:
@@ -344,6 +352,7 @@ def write_usage(
     app_home: Path,
     account_dir: Path,
     now: int | None = None,
+    monotonic: bool = False,
 ) -> bool:
     """Merge a ``rate_limits`` snapshot into *account*'s cache; ``True`` if written.
 
@@ -352,6 +361,11 @@ def write_usage(
     each window under a per-account ``flock`` (:func:`_merge_window`), stamp the
     ``config_dir_hash``, preserve the OAuth-only fields verbatim. Never raises
     ``OSError``; ``False`` when nothing live survives the merge.
+
+    *monotonic* (the in-process status-line API, whose *now* is the sample's own clock): a
+    sample older than the stored ``captured_at`` merges at that stored clock, so an
+    out-of-order sample never moves ``captured_at`` or a ``full_since`` backwards and never
+    revives a window that was already dead at the newer capture.
     """
     if not isinstance(rate_limits, dict):
         return False
@@ -365,6 +379,8 @@ def write_usage(
         path.parent.mkdir(parents=True, exist_ok=True)
         with _flock(path.with_name(path.name + ".lock")):
             prev = _read_validated(app_home, account, account_dir)
+            if monotonic:
+                now = max(now, _int_field(prev, "captured_at"))
             prev_five = _window(prev.get("five_hour")) if prev else None
             prev_seven = _window(prev.get("seven_day")) if prev else None
             prev_oauth = _int_field(prev, "oauth_fetched_at") if prev else 0

@@ -75,14 +75,15 @@ def role_mark_dir() -> Path:
     return Path(env) if env else Path.home() / ".cache" / "ccc-role-mark"
 
 
-def sync_role_mark(session_id: str | None) -> str | None:
+def sync_role_mark(session_id: str | None, mark_dir: Path | None = None) -> str | None:
     """Keep ``role_mark_dir()/<session_id>`` = the adopted agent's terminal-font mark (tp#1288).
 
     The mark is the agent's Nerd Font ``glyph:``, else its ``symbol:`` (never a palette
     badge). The Claude Code status-line script reads this file instead of the tab's badge
     file (``statusline-command.sh``), so it needs no agent.yaml parsing of its own; ``ccc
     statusline`` refreshes it on every render. Not adopted → the file is removed. Writes
-    only on a change (temp file + rename). Returns the mark; never raises.
+    only on a change (temp file + rename). Returns the mark; never raises. *mark_dir*
+    replaces :func:`role_mark_dir` for an in-process caller serving another process.
     """
     from . import staffrole  # lazy
 
@@ -91,7 +92,7 @@ def sync_role_mark(session_id: str | None) -> str | None:
     mark = staffrole.session_glyph(session_id)
     if mark in PALETTE:
         mark = None
-    path = role_mark_dir() / session_id
+    path = (mark_dir or role_mark_dir()) / session_id
     try:
         if not mark:
             path.unlink(missing_ok=True)

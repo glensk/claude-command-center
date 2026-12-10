@@ -158,6 +158,40 @@ def current_account_glyph() -> str:
     return card_glyph(effective_account_label(env_config_dir()))
 
 
+def account_glyph(
+    config_dir: str,
+    dirs: Mapping[str, Path],
+    emails: Mapping[str, str],
+    *,
+    default_dir: Path,
+    home: Path,
+) -> str:
+    """:func:`current_account_glyph` with every input explicit (the in-process status line).
+
+    *config_dir* is the caller's ``CLAUDE_CONFIG_DIR`` (``""`` = unset = the default
+    account), *dirs* / *emails* its configured accounts and hard links, *default_dir* its
+    resolved default account dir (its ``CLAUDE_HOME``) and *home* the directory holding the
+    default account's ``.claude.json``. The same rules: ``""`` in single-account mode, the
+    identity hard link re-read from ``.claude.json`` on every call (the identity-drift
+    detection), the path-based label otherwise. Never raises.
+    """
+    if len(dirs) <= 1:
+        return ""
+    target = _resolve(config_dir) if config_dir else default_dir
+    label = ""
+    if emails:
+        json_path = home / ".claude.json" if target == default_dir else target / ".claude.json"
+        actual = _email_at(json_path)
+        if actual is not None:
+            label = next((name for name, email in emails.items() if email == actual), "")
+    if not label:
+        label = next(
+            (name for name, path in dirs.items() if _resolve(path) == target),
+            target.name or str(target),
+        )
+    return card_glyph(label)
+
+
 def card_glyph(label: str) -> str:
     """Bare glyph (no trailing space) for account *label* — ``🏠`` private / ``💼``
     work / ``""`` for anything else. The one PUBLIC accessor for the private
@@ -359,8 +393,13 @@ def account_email(config_dir: str) -> str | None:
     missing/unreadable/malformed file, or no active OAuth account, returns ``None``.
     Never raises.
     """
+    return _email_at(_claude_json_path(config_dir))
+
+
+def _email_at(path: Path) -> str | None:
+    """``oauthAccount.emailAddress`` of the ``.claude.json`` at *path*, or ``None``."""
     try:
-        data = json.loads(_claude_json_path(config_dir).read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     oauth = data.get("oauthAccount") if isinstance(data, dict) else None
