@@ -9220,14 +9220,19 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
 
     p_rresume = sub.add_parser(
         "reboot-resume",
-        help="reopen the sessions `ccc reboot-park` parked (after the restart, or when none came)",
+        help="bring back the sessions `ccc reboot-park` parked, as NEW sessions from their "
+        "handoffs (after the restart, or when none came)",
         description=(
-            "Walk every open reboot-park manifest. After a restart (boot id changed, or -f): "
-            "wait for iTerm to open tabs, then reopen each parked session (same UUID, its "
-            "pinned account) unless it is live already, and tell it where its handoff is. "
-            "Same boot: only the sessions the park closed are reopened. When every entry is "
-            "resolved the tp dispatcher hold is released, the manifest marked done and one "
-            "notification sent; unresolved entries wait for the next run."
+            "Walk every open reboot-park manifest under the recovery lock. After a restart "
+            "(boot id changed, or -f): wait for iTerm to open tabs, then launch each parked "
+            "session's prepared transfer (`continue-session launch`) as a NEW session — "
+            "clean ones authorized by the park's clean-exit receipt, salvage ones (degraded) "
+            "once the source's exit is confirmed; an old session live again is left running "
+            "and its transfer aborted. Same boot: successors of cleanly exited sources are "
+            "launched, the transfers of sources still alive aborted. Never reopens an old "
+            "conversation, never types a prompt. An entry unresolved 2 h after the first "
+            "attempt becomes an incident. When every entry is resolved the tp dispatcher "
+            "hold is released, the manifest marked done and one notification sent."
         ),
     )
     p_rresume.add_argument(

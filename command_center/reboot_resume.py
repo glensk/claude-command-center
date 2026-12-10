@@ -1,38 +1,59 @@
 #!/usr/bin/env python3
-"""``ccc reboot-resume`` — bring back the sessions ``ccc reboot-park`` parked.
+"""``ccc reboot-resume`` — bring back the sessions ``ccc reboot-park`` parked, as NEW sessions.
 
-tp#3247 B4. One run takes the recovery lock (``<root>/.resume.lock``) and walks every
-manifest under ``$CCC_HOME/command-center/reboot-park/`` that is not ``done`` (``-m PATH``:
+tp#3247 B4, reworked by B5c: a parked session comes back as a NEW session started from its
+handoff — the deferred ``continue-session`` transfer the park prepared — never by reopening
+the old conversation and never by typing a prompt into a session. One run takes the
+recovery lock (``<root>/.resume.lock``; a concurrent run is refused), RELOADS every manifest
+under it before any side effect, and walks every manifest that is not ``done`` (``-m PATH``:
 just that one). Two modes per manifest:
 
 * **post-reboot** — the boot id differs from the manifest's (or ``-f``). First the iTerm
-  launch path is proven with :func:`terminal.probe_launch` (``ccc terminal-probe``'s ladder,
-  one marker tab), retried for at most :data:`PROBE_WAIT_SEC`; not ready → exit
-  :data:`EXIT_NOT_READY`, nothing touched, the next tick retries. Then EVERY entry is
-  brought back.
-* **same boot** — no restart happened (B5 calls it after the window). Only a manifest whose
-  park finished (``phase = parked``) is touched; only entries the park closed
-  (``pane_closed``, and ``exited`` — killed, pane left open) are reopened; ``hard`` entries
-  are left alone (``left_running``). The prompt says the restart did not happen.
+  launch path is proven with :func:`terminal.probe_launch` (retried for at most
+  :data:`PROBE_WAIT_SEC`; not ready → exit :data:`EXIT_NOT_READY`, nothing touched). Every
+  entry's successor is launched, unless its old UUID is live again (``live_found``).
+* **same boot** — no restart happened (B5 calls it after the window; only a manifest whose
+  park finished, ``phase = parked``). Successors of sources with a clean-exit receipt are
+  launched; the requests and deferred transfers of sources still alive are aborted
+  (``left_running``); a salvage source launches only once its exit is confirmed.
 
 Per entry (``entry["resume"]``), each state written durably before the next side effect:
 
-* ``live_found`` — the UUID is live in the registry already (macOS window restoration, the
-  user, an earlier run): never reopened, only prompted if the prompt is still owed.
-* ``open_intent`` → ``tab_opened`` — reopened through ``ccc resume-job``'s path (its live
-  check and account-pinned launcher, :func:`cli._resume_job`) after
-  :func:`core.resume_blockers`, a disabled-seat check and an account-drift check on the
-  manifest's ``config_dir``. ``open_intent`` is saved BEFORE the launch, so a crash at any
-  point after it never opens a second tab: the run waits for the session to appear and
-  only blocks it after :data:`OPEN_GRACE_MIN`.
-* ``prompt_delivered`` — the resume prompt went through ``ccc send``'s path
-  (:func:`bridge_send.run_send`, strict input box: only a provably empty box is typed into).
-* ``blocked:<reason>`` / ``left_running`` — resolved without a prompt.
+* ``pending`` — not launched yet (``reason`` says what it waits for).
+* ``launch_intent`` — recorded BEFORE ``ccc continue-session launch <transfer>`` runs. A
+  retry reconciles the transfer's fixed target and its draft claim: only a PROVEN unclaimed
+  launch (still ``authorized``, or ``prepared`` with no successor row) is launched again; a
+  draft that may have been opened but is not claimed stays put (``reason``
+  ``launch_unconfirmed``) — no second tab, no second prompt.
+* ``launched`` — the target claimed its draft (``target_launched_at``).
+* ``accepted`` — the transfer is accepted AND the target's first prompt was seen
+  (:func:`continue_session.first_turn_seen`); tab creation and ``SessionStart`` prove
+  neither.
+* ``live_found`` — the old UUID is live (Q1, settled): its deferred transfer is aborted
+  first, no successor, no kill; the notification names the incident.
+* ``left_running`` — same boot, the source is still alive: its transfers aborted.
+* ``incident`` — still unresolved :data:`INCIDENT_AFTER` after the generation's first
+  recovery attempt, or a launched transfer that failed: terminal, its transfer aborted,
+  the evidence kept, never replayed — so the generation always finishes.
+* ``blocked`` — cannot be launched (refused account, no transfer, route drift, …).
 
-When every entry is resolved: the tp dispatcher hold is released with the manifest's token
-(``tp dispatch hold -x -t``; a refusal — e.g. the hold already expired — is recorded, not
-retried), ONE push notification carries the resumed / hard / blocked counts and the manifest
-is marked ``done``. Unresolved entries stay for the next tick.
+Which transfer an entry launches:
+
+* **clean** — a manifest v2 entry with the park's clean-exit receipt: the transfer is
+  authorized (:meth:`TransferStoreMixin.authorize_transfer`) with that receipt only.
+* **degraded** — a ``salvage_deferred`` entry: launched only after the source's exit is
+  confirmed (a changed boot, or the old pid gone on the same boot) and the route is
+  revalidated by ``launch``; the stored prompt opens with the degraded-recovery note.
+* **legacy** — a rev-5 (version 1, B3) manifest has no transfer: only with positive
+  source-exit evidence (the old pid gone after a boot change, or B3's ``exited`` /
+  ``pane_closed`` whose pid B3 revalidated) and a valid handoff is one prepared
+  (``continue-session start -L -G -K <generation>:<sid> -f <handoff>``) and launched;
+  anything else ``blocked``.
+
+When every entry is resolved: the tp hold is released with the manifest's token (a
+transient failure is retried by the next run; a hold already expired or released is a
+terminal result), ONE notification with clean / degraded / hard / headless / incident /
+blocked counts, and the manifest is marked ``done``.
 """
 
 from __future__ import annotations
@@ -47,6 +68,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
+# pylint: disable=too-many-lines  # one state machine, its seams and its entry point
 
 import argparse
 import fcntl
@@ -64,7 +86,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import reboot_park as rp
-from .bridge_json import BridgeError
 
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
@@ -77,32 +98,47 @@ PROBE_RETRY_SEC = 30.0
 #: How long one run keeps passing over unresolved entries before leaving them to the next tick.
 RUN_SEC = 300.0
 PASS_SEC = 10.0
-#: A reopened session that has not shown up live after this long is blocked.
-OPEN_GRACE_MIN = 15
-#: Launch attempts that opened nothing before an entry is blocked.
-MAX_OPEN_ATTEMPTS = 3
+#: Seconds one ``continue-session launch`` waits for its successor's accept.
+LAUNCH_WAIT_SEC = 60
+#: Launch calls of one entry refused before the CAS (still ``authorized``) before it blocks.
+MAX_LAUNCH_ATTEMPTS = 3
+#: An entry unresolved this long after the generation's first recovery attempt: incident.
+INCIDENT_AFTER = timedelta(hours=2)
+#: Hold releases tried in one run before a transient failure is left to the next run.
+RELEASE_TRIES = 3
+RELEASE_RETRY_SEC = 5.0
 
 RS_PENDING = "pending"
+RS_LAUNCH_INTENT = "launch_intent"
+RS_LAUNCHED = "launched"
+RS_ACCEPTED = "accepted"
 RS_LIVE_FOUND = "live_found"
-RS_OPEN_INTENT = "open_intent"
-RS_TAB_OPENED = "tab_opened"
-RS_PROMPT_DELIVERED = "prompt_delivered"
 RS_LEFT_RUNNING = "left_running"
+RS_INCIDENT = "incident"
+RS_HEADLESS = "headless"
 RS_BLOCKED = "blocked"
 #: Resume states no further pass changes.
-RESOLVED = frozenset({RS_PROMPT_DELIVERED, RS_LEFT_RUNNING, RS_BLOCKED})
+RESOLVED = frozenset(
+    {RS_ACCEPTED, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_INCIDENT, RS_HEADLESS, RS_BLOCKED}
+)
+
+KIND_CLEAN = "clean"
+KIND_DEGRADED = "degraded"
+KIND_LEGACY = "legacy"
 
 MODE_POST_REBOOT = "post_reboot"
 MODE_SAME_BOOT = "same_boot"
-#: Park states a same-boot run reopens (the park closed them).
-SAME_BOOT_REOPEN = frozenset({rp.ST_PANE_CLOSED, rp.ST_EXITED})
 
-#: The iTerm landings that prove a resume tab can open (tmux / nothing do not).
+#: B3 (version 1) park states whose pid B3 revalidated right before its SIGTERM.
+LEGACY_EXITED = frozenset({rp.ST_EXITED, rp.ST_PANE_CLOSED})
+#: Transfer states (``transfer_store``) of a launch under way or done.
+_UNDER_WAY = frozenset({"prepared", "opened", "accepted", "finalized"})
+#: ``continue-session launch`` refusals that waiting does not fix (``launch_refusal``).
+_FATAL_LAUNCH = ("route drift", "launch: folder", "collision", "the stored first prompt")
+#: The iTerm landings that prove a successor tab can open (tmux / nothing do not).
 _ITERM_LAUNCHERS = frozenset({"iterm_applescript", "iterm_api"})  # terminal.LAUNCHER_ITERM_*
-#: A send that typed something but could not be correlated still counts as delivered.
-_TYPED_CODES = frozenset({"delivery_unknown"})
-#: Send refusals that will not go away by waiting.
-_FATAL_SEND_CODES = frozenset({"background", "account_conflict"})
+#: tp's terminal hold-release refusals (``tp_dispatch_hold._released``): the hold is gone.
+_RELEASE_TERMINAL = ("no dispatcher hold", "wrong token", "stale token")
 
 
 # --------------------------------------------------------------------------- #
@@ -115,37 +151,44 @@ def _default_probe() -> str:
     return terminal.probe_launch()[1]
 
 
-def _default_blockers(session_id: str, cwd: str, config_dir: str) -> list[str]:
-    from . import core
+def _default_transfer(transfer_id: str) -> dict[str, Any] | None:
+    """What resume needs of *transfer_id* (``None``: no such transfer), read-only.
 
-    return core.resume_blockers(session_id, cwd, config_dir)
-
-
-def _default_account_error(config_dir: str) -> str:
-    """Why *config_dir*'s seat may not be billed now (``""``: fine)."""
-    from . import accounts, config
-
-    label = accounts.account_label(config_dir)
-    if label and label in config.claude_disabled_accounts():
-        return accounts.disabled_account_error(label)
-    return ""
-
-
-def _default_row_config_dir(session_id: str) -> str | None:
-    """The stored row's ``config_dir`` (``None``: no such row)."""
+    ``target_row`` is ``none`` / ``draft`` / ``claimed``; ``first_turn_seen`` is
+    :func:`continue_session.first_turn_seen` (only once the draft was claimed)."""
+    from .adapters.claude import ClaudeAdapter
+    from .continue_session import first_turn_seen
     from .store import Store
 
     with Store() as store:
-        row = store.get(session_id)
-    return None if row is None else str(row.config_dir or "")
+        transfer = store.get_transfer(transfer_id)
+        if transfer is None:
+            return None
+        row = store.get(transfer.target_session)
+        target_row = "none" if row is None else ("draft" if row.draft else "claimed")
+        seen = target_row == "claimed" and first_turn_seen(store, ClaudeAdapter(), transfer)
+    return {
+        "transfer": transfer.transfer_id,
+        "state": transfer.state,
+        "failure": transfer.failure,
+        "source_session": transfer.source_session,
+        "target_session": transfer.target_session,
+        "prompt_sha256": transfer.prompt_sha256,
+        "launch_at": transfer.launch_at,
+        "target_launched_at": transfer.target_launched_at,
+        "accepted_at": transfer.accepted_at,
+        "target_row": target_row,
+        "first_turn_seen": bool(seen),
+    }
 
 
-def _default_launch(session_id: str) -> str:
-    """``ccc resume-job``'s checks + account-pinned launcher; its ``result`` (raises)."""
-    from . import cli  # pylint: disable=cyclic-import  # resume-job's own checks + launcher
+def _default_authorize(transfer_id: str, generation: str, receipt: dict[str, Any]) -> str:
+    """The deferred → authorized CAS (tp#3247 B5a); ``""`` or the refusal."""
+    from .models import now_ms
+    from .store import Store
 
-    args = argparse.Namespace(session_id=session_id, account=None, json=False)
-    return str(cli._resume_job(args, None)["result"])  # pylint: disable=protected-access
+    with Store() as store:
+        return store.authorize_transfer(transfer_id, generation, receipt, now_ms())
 
 
 def _default_release(token: str) -> str:
@@ -169,6 +212,14 @@ def _default_release(token: str) -> str:
     return f"refused: {last[-1][:200]}" if last else f"refused: exit {proc.returncode}"
 
 
+def release_terminal(result: str) -> bool:
+    """Is *result* of :func:`_default_release` final? Released, or tp says the hold is gone
+    (none set, another token, already expired or released); anything else is transient."""
+    return result == "released" or (
+        result.startswith("refused:") and any(m in result for m in _RELEASE_TERMINAL)
+    )
+
+
 def _default_notify(message: str) -> None:
     """ONE push through the push hook, else the configured desktop channels."""
     from . import codex_login, config
@@ -184,12 +235,13 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
     """Every side effect of ``ccc reboot-resume`` (replaced wholesale in tests)."""
 
     bridge: Callable[[], BridgeDeps] = rp._default_bridge  # pylint: disable=protected-access
-    send: Callable[[BridgeDeps, str, str], dict[str, Any]] = rp._default_send  # pylint: disable=protected-access
     probe: Callable[[], str] = _default_probe
-    blockers: Callable[[str, str, str], list[str]] = _default_blockers
-    account_error: Callable[[str], str] = _default_account_error
-    row_config_dir: Callable[[str], str | None] = _default_row_config_dir
-    launch: Callable[[str], str] = _default_launch
+    ccc: Callable[[list[str]], tuple[int, str, str]] = rp._default_ccc  # pylint: disable=protected-access
+    transfer: Callable[[str], dict[str, Any] | None] = _default_transfer
+    authorize: Callable[[str, str, dict[str, Any]], str] = _default_authorize
+    account_label: Callable[[str], tuple[str, str]] = rp._default_account_label  # pylint: disable=protected-access
+    pid_alive: Callable[[int], bool] = rp._default_pid_alive  # pylint: disable=protected-access
+    pid_start: Callable[[int], str] = rp._default_pid_start  # pylint: disable=protected-access
     release: Callable[[str], str] = _default_release
     notify: Callable[[str], None] = _default_notify
     boot_id: Callable[[], str] = rp.boot_id
@@ -246,33 +298,18 @@ def mode_for(data: dict[str, Any], boot: str, force: bool) -> str | None:
     return None  # the park of this boot is still running (or was interrupted): B3's -g
 
 
-def resume_prompt(mode: str, generation: str, handoff: Path | None) -> str:
-    """The text typed into each resumed session (no control characters)."""
-    if mode == MODE_SAME_BOOT:
-        head = (
-            f"[ccc reboot-resume {generation}] The macOS update restart did NOT happen; "
-            "ccc parked you for it and reopened you (same session id)."
-        )
-    else:
-        head = (
-            f"[ccc reboot-resume {generation}] Resumed after the macOS update restart "
-            "(same session id)."
-        )
-    where = (
-        f"Read your handoff {handoff} and continue from it."
-        if handoff is not None
-        else "There is no handoff: you were stopped mid-turn; reread your last turns and continue."
-    )
-    return (
-        f"{head}\n{where}\nBackground tasks and subagents from before are gone — "
-        "relaunch what is still needed."
-    )
+def _json_doc(text: str) -> dict[str, Any]:
+    return rp._json_doc(text)  # pylint: disable=protected-access
+
+
+def _tail(text: str) -> str:
+    return rp._tail(text)  # pylint: disable=protected-access
 
 
 # --------------------------------------------------------------------------- #
 # The state machine
 # --------------------------------------------------------------------------- #
-class Resumer:
+class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attributes  # one method per state step
     """Drives one manifest's entries; every state change is saved before the next action."""
 
     def __init__(  # pylint: disable=too-many-arguments
@@ -289,7 +326,9 @@ class Resumer:
         self.data = data
         self.mode = mode
         self.root = path.parent
-        self._live: dict[str, Any] = {}
+        self.gen = str(data["generation"])
+        self.legacy = int(data.get("version") or rp.VERSION) < 2
+        self._live: set[str] = set()
 
     # -- persistence ------------------------------------------------------- #
     def _stamp(self) -> str:
@@ -314,6 +353,7 @@ class Resumer:
         self.save()
 
     def block(self, entry: dict[str, Any], reason: str) -> None:
+        self._abort_unlaunched(entry, f"blocked: {reason}")
         self.set_state(entry, RS_BLOCKED, reason)
 
     def note(self, entry: dict[str, Any], reason: str) -> None:
@@ -322,115 +362,338 @@ class Resumer:
             rec["reason"] = reason
             self.save()
 
-    # -- helpers ----------------------------------------------------------- #
+    # -- facts ------------------------------------------------------------- #
     def refresh_live(self) -> None:
-        self._live = {}
-        for live in self.bridge.discover():
-            if live.alive and live.session_id:
-                self._live[live.session_id] = live
+        self._live = {
+            live.session_id for live in self.bridge.discover() if live.alive and live.session_id
+        }
 
-    def handoff(self, entry: dict[str, Any]) -> Path | None:
-        path = rp.handoff_path(self.root, str(self.data["generation"]), str(entry["session_id"]))
-        return path if rp.handoff_ok(path, str(self.data["generation"])) else None
+    def source_live(self, entry: dict[str, Any]) -> bool:
+        return str(entry["session_id"]) in self._live
 
-    def _since(self, entry: dict[str, Any]) -> datetime | None:
-        raw = self.rec(entry).get("since")
+    def _pid(self, entry: dict[str, Any]) -> int:
         try:
-            return datetime.fromisoformat(str(raw)) if raw else None
-        except ValueError:
-            return None
+            return int(entry.get("pid") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _ack_start(self, entry: dict[str, Any]) -> str:
+        ack = entry.get("ack") or {}
+        return str(ack.get("process_start") or "") if isinstance(ack, dict) else ""
+
+    def exit_evidence(self, entry: dict[str, Any]) -> str:
+        """Positive evidence the source process is gone (``""``: none). Never when its
+        UUID is live in the registry."""
+        if self.source_live(entry):
+            return ""
+        if self.mode == MODE_POST_REBOOT:
+            return f"boot changed (manifest boot {self.data.get('boot_id')})"
+        pid = self._pid(entry)
+        if pid <= 0:
+            return ""
+        if not self.deps.pid_alive(pid):
+            return f"pid {pid} gone"
+        start, now_start = self._ack_start(entry), self.deps.pid_start(pid)
+        if start and now_start and now_start != start:
+            return f"pid {pid} is another process now"
+        return ""
+
+    def transfers(self, entry: dict[str, Any]) -> list[str]:
+        """Every transfer of *entry* the park or this resume prepared."""
+        rec = self.rec(entry)
+        found = [
+            str(entry.get("transfer_id") or "") if not entry.get("transfer_revoked") else "",
+            str(entry.get("salvage_transfer") or ""),
+            str(rec.get("transfer") or ""),
+        ]
+        return list(dict.fromkeys(t for t in found if t))
+
+    # -- aborts ------------------------------------------------------------ #
+    def _abort(self, entry: dict[str, Any], tid: str, why: str) -> bool:
+        """``continue-session abort`` *tid*: True once it is failed (or never existed)."""
+        aborted = self.rec(entry).setdefault("aborted", {})
+        if aborted.get(tid) is True:
+            return True
+        code, out, err = self.deps.ccc(
+            ["abort", tid, "-r", f"reboot-resume {self.gen}: {why}"[:200], "-j"]
+        )
+        info = self.deps.transfer(tid)
+        done = info is None or info.get("state") == "failed"
+        aborted[tid] = (
+            True if done else (_tail(err) or _json_doc(out).get("message") or f"exit {code}")
+        )
+        self.save()
+        return done
+
+    def _abort_unlaunched(self, entry: dict[str, Any], why: str) -> bool:
+        """Abort every transfer of *entry* not launched yet; True when all are failed."""
+        ok = True
+        for tid in self.transfers(entry):
+            info = self.deps.transfer(tid)
+            if info is None or info.get("state") in ("failed", "accepted", "finalized"):
+                continue
+            ok = self._abort(entry, tid, why) and ok
+        return ok
 
     # -- steps ------------------------------------------------------------- #
     def step(self, entry: dict[str, Any]) -> None:
         """Advance *entry* as far as it can go in this pass."""
-        state = self.rec(entry)["state"]
-        if state == RS_PENDING:
+        if self._overdue(entry):
+            return
+        if self.rec(entry)["state"] == RS_PENDING:
             self._start(entry)
-        state = self.rec(entry)["state"]
-        if state in (RS_OPEN_INTENT, RS_TAB_OPENED):
-            self._await_live(entry)
-        if self.rec(entry)["state"] == RS_LIVE_FOUND:
-            self._prompt(entry)
+        if self.rec(entry)["state"] in (RS_LAUNCH_INTENT, RS_LAUNCHED):
+            self._reconcile(entry, launched_now=False)
+
+    def _overdue(self, entry: dict[str, Any]) -> bool:
+        """The bounded incident: unresolved :data:`INCIDENT_AFTER` after the first attempt."""
+        first = (self.data.get("resume") or {}).get("first_attempt_at")
+        try:
+            since = datetime.fromisoformat(str(first)) if first else None
+        except ValueError:
+            since = None
+        if since is None or self.deps.now() - since < INCIDENT_AFTER:
+            return False
+        rec = self.rec(entry)
+        last = f"{rec['state']}: {rec.get('reason') or '-'}"
+        self.incident(entry, f"unresolved 2 h after the first recovery attempt ({last})")
+        return True
+
+    def incident(self, entry: dict[str, Any], reason: str) -> None:
+        """Terminal: every transfer of *entry* aborted (best effort, the result kept as
+        evidence), never replayed."""
+        for tid in self.transfers(entry):
+            info = self.deps.transfer(tid)
+            if info is not None and info.get("state") not in ("failed", "finalized"):
+                self._abort(entry, tid, f"incident: {reason}")
+        self.set_state(entry, RS_INCIDENT, reason)
 
     def _start(self, entry: dict[str, Any]) -> None:
-        sid = str(entry["session_id"])
-        park_state = entry.get("state")
-        live = self._live.get(sid)
-        if self.mode == MODE_SAME_BOOT and park_state not in SAME_BOOT_REOPEN:
-            why = "still running" if live is not None else "not running"
-            self.set_state(entry, RS_LEFT_RUNNING, f"same boot, park state {park_state}: {why}")
+        if entry.get("headless"):
+            self.set_state(entry, RS_HEADLESS, "settled by its executor checkpoint")
             return
-        if live is not None:
-            if getattr(live, "conflict", False):
-                self.block(entry, "account_conflict: live under two accounts")
-                return
-            self.set_state(entry, RS_LIVE_FOUND, "already live")
+        if self.source_live(entry):
+            self._source_running(entry)
             return
-        self._reopen(entry)
-
-    def _reopen(self, entry: dict[str, Any]) -> None:
-        sid = str(entry["session_id"])
-        config_dir = str(entry.get("config_dir") or "")
-        blockers = self.deps.blockers(sid, str(entry.get("cwd") or ""), config_dir)
-        if blockers:
-            self.block(entry, f"resume_blockers: {blockers[0]}")
+        if self.legacy:
+            plan = self._legacy_plan(entry)
+        else:
+            plan = self._plan(entry)
+        if plan is None:
             return
-        account = self.deps.account_error(config_dir)
-        if account:
-            self.block(entry, f"account: {account}")
-            return
-        row_dir = self.deps.row_config_dir(sid)
-        if row_dir is None:
-            self.block(entry, "no_session: no ccc row for this session")
-            return
-        if row_dir and config_dir and os.path.realpath(row_dir) != os.path.realpath(config_dir):
-            self.block(entry, "account_changed: the session row bills another account now")
-            return
+        kind, tid, receipt = plan
         rec = self.rec(entry)
-        rec["attempts"] = int(rec.get("attempts") or 0) + 1
-        self.set_state(entry, RS_OPEN_INTENT, "")  # durable BEFORE the tab opens
-        try:
-            result = self.deps.launch(sid)
-        except BridgeError as exc:
-            if exc.code == "no_tab" and rec["attempts"] < MAX_OPEN_ATTEMPTS:
-                # Nothing opened (the launcher said so): back to pending, retried.
-                self.set_state(entry, RS_PENDING, f"no_tab: {exc.message}")
-            else:
-                self.block(entry, f"{exc.code}: {exc.message}")
+        rec.update(kind=kind, transfer=tid)
+        self.save()
+        problem = self._authorize(entry, tid, receipt)
+        if problem is None:
             return
-        if result == "focused":  # live after all (resume-job's own live check)
-            self.set_state(entry, RS_LIVE_FOUND, "live at launch time")
+        if problem:
+            self.block(entry, problem)
             return
-        self.set_state(entry, RS_TAB_OPENED, "")
+        self._launch(entry, tid)
 
-    def _await_live(self, entry: dict[str, Any]) -> None:
-        """A tab was (or may have been) opened: wait for the session, never open another."""
-        sid = str(entry["session_id"])
-        if sid in self._live:
-            self.set_state(entry, RS_LIVE_FOUND, "came up after the reopen")
+    def _source_running(self, entry: dict[str, Any]) -> None:
+        """The old UUID is live: post-reboot ``live_found`` (Q1), same boot
+        ``left_running`` — its transfers aborted FIRST, no successor, no kill."""
+        state = RS_LIVE_FOUND if self.mode == MODE_POST_REBOOT else RS_LEFT_RUNNING
+        why = (
+            "old session live after the restart"
+            if state == RS_LIVE_FOUND
+            else "still running (no restart)"
+        )
+        if not self._abort_unlaunched(entry, why):
+            self.note(entry, f"abort_pending: {why}")
             return
-        since = self._since(entry)
-        if since is not None and self.deps.now() - since > timedelta(minutes=OPEN_GRACE_MIN):
-            state = self.rec(entry)["state"]
-            self.block(entry, f"not_live: no live session {OPEN_GRACE_MIN} min after {state}")
-            return
-        self.note(entry, "waiting_for_session")
+        self.set_state(entry, state, why)
 
-    def _prompt(self, entry: dict[str, Any]) -> None:
-        text = resume_prompt(self.mode, str(self.data["generation"]), self.handoff(entry))
-        try:
-            data = self.deps.send(self.bridge, str(entry["session_id"]), text)
-        except BridgeError as exc:
-            if exc.code in _TYPED_CODES:
-                self.set_state(entry, RS_PROMPT_DELIVERED, exc.code)
-            elif exc.code in _FATAL_SEND_CODES:
-                self.block(entry, f"{exc.code}: the resume prompt cannot be sent")
-            else:
-                self.note(entry, exc.code)
-            return
+    def _plan(self, entry: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+        """A v2 entry → ``(kind, transfer, receipt)``; ``None`` after blocking/settling it."""
+        state = str(entry.get("state") or "")
+        if state == rp.ST_REFUSED:
+            self.block(entry, f"refused by the park: {entry.get('reason') or '-'}")
+            return None
+        receipt = entry.get("exit_receipt")
+        tid = str(entry.get("transfer_id") or "")
+        if isinstance(receipt, dict) and tid and not entry.get("transfer_revoked"):
+            return KIND_CLEAN, tid, receipt
+        salvage = str(entry.get("salvage_transfer") or "")
+        if state == rp.ST_SALVAGE_DEFERRED and salvage:
+            evidence = self.exit_evidence(entry)
+            if not evidence:
+                if self.mode == MODE_SAME_BOOT:
+                    self._source_running(entry)  # alive, never confirmed gone
+                else:
+                    self.note(entry, "waiting: source exit not confirmed")
+                return None
+            return (
+                KIND_DEGRADED,
+                salvage,
+                self._evidence_receipt(entry, entry.get("salvage_digest"), evidence),
+            )
+        if self.mode == MODE_SAME_BOOT and not self.exit_evidence(entry):
+            self._source_running(entry)
+            return None
+        why = entry.get("salvage_error") or entry.get("hard_reason") or entry.get("reason") or "-"
+        self.block(entry, f"no launchable transfer (park state {state or '?'}: {why})")
+        return None
+
+    def _legacy_plan(self, entry: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+        """A rev-5 (B3) entry: a handoff transfer prepared only with source-exit evidence."""
         rec = self.rec(entry)
-        rec["delivery_id"] = data.get("delivery_id")
-        self.set_state(entry, RS_PROMPT_DELIVERED, "")
+        state = str(entry.get("state") or "")
+        if state in LEGACY_EXITED:
+            evidence = f"B3 {state}: pid {self._pid(entry)} revalidated before its SIGTERM"
+        elif self.mode == MODE_POST_REBOOT and not self.source_live(entry):
+            evidence = f"pid {self._pid(entry)} gone: boot changed"
+        elif self.mode == MODE_SAME_BOOT:
+            if self.exit_evidence(entry):
+                self.block(entry, f"legacy entry {state}: gone without a revalidated exit")
+            else:
+                self._source_running(entry)
+            return None
+        else:
+            self.block(entry, f"legacy entry {state}: no source-exit evidence")
+            return None
+        if self._pid(entry) <= 0:
+            self.block(entry, "legacy entry without a pid: no exit evidence")
+            return None
+        handoff = rp.handoff_path(self.root, self.gen, str(entry["session_id"]))
+        if not rp.handoff_ok(handoff, self.gen):
+            self.block(entry, "legacy entry without a valid handoff")
+            return None
+        if not rec.get("transfer") and not self._legacy_prepare(entry, handoff):
+            return None
+        tid, digest = str(rec["transfer"]), str(rec.get("payload_digest") or "")
+        return KIND_LEGACY, tid, self._evidence_receipt(entry, digest, evidence)
+
+    def _legacy_prepare(self, entry: dict[str, Any], handoff: Path) -> bool:
+        """``continue-session start -L -G``: the B3 handoff as a deferred transfer."""
+        sid = str(entry["session_id"])
+        rec = self.rec(entry)
+        label, problem = self.deps.account_label(str(entry.get("config_dir") or ""))
+        if not label:
+            self.block(entry, f"account: {problem}")
+            return False
+        if not rec.get("prep_key"):
+            rec["prep_key"] = f"{self.gen}:{sid}"
+            self.save()  # durable BEFORE the call: a retry repeats the same key
+        argv = ["start", "-s", sid, "-A", label, "-L", "-G", "-K", str(rec["prep_key"])]
+        argv += ["-f", str(handoff), "-j"]
+        code, out, err = self.deps.ccc(argv)
+        doc = _json_doc(out)
+        if code == 0 and doc.get("transfer") and doc.get("state") == "deferred":
+            rec.update(
+                transfer=str(doc["transfer"]),
+                target=str(doc.get("target_session") or ""),
+                payload_digest=str(doc.get("prompt_sha256") or ""),
+            )
+            self.save()
+            return True
+        why = _tail(err) or str(doc.get("failure") or doc.get("error") or f"exit {code}")
+        self.block(entry, f"prepare: {why}")
+        return False
+
+    def _evidence_receipt(
+        self, entry: dict[str, Any], digest: Any, evidence: str
+    ) -> dict[str, Any]:
+        """The exit receipt of a degraded or legacy source: positive exit evidence, not a
+        clean park (the receipt keys :data:`transfer_store.RECEIPT_KEYS` plus why)."""
+        return {
+            "generation": self.gen,
+            "source_session": str(entry["session_id"]),
+            "pid": self._pid(entry),
+            "process_start": self._ack_start(entry) or f"boot:{self.data.get('boot_id') or '?'}",
+            "payload_digest": str(digest or ""),
+            "evidence": evidence,
+        }
+
+    def _authorize(self, entry: dict[str, Any], tid: str, receipt: dict[str, Any]) -> str | None:
+        """``""`` = launchable now, else why it is blocked; ``None`` = already under way
+        (reconciled instead) or waiting."""
+        info = self.deps.transfer(tid)
+        if info is None:
+            return f"no such transfer {tid}"
+        state = str(info.get("state") or "")
+        if state == "failed":
+            return f"transfer {tid} failed: {info.get('failure') or '-'}"
+        if state in _UNDER_WAY:  # launched by an earlier run that lost its record
+            self.set_state(entry, RS_LAUNCH_INTENT, "found under way")
+            return None
+        if state == "deferred":
+            problem = self.deps.authorize(tid, self.gen, receipt)
+            if problem:
+                return f"authorize: {problem}"
+            self.rec(entry)["authorized_at"] = self._stamp()
+            self.save()
+        return ""
+
+    def _launch(self, entry: dict[str, Any], tid: str) -> None:
+        """``launch_intent`` durably, THEN ``continue-session launch``, then reconcile."""
+        rec = self.rec(entry)
+        rec["launch_calls"] = int(rec.get("launch_calls") or 0) + 1
+        self.set_state(entry, RS_LAUNCH_INTENT, "")
+        code, out, err = self.deps.ccc(["launch", tid, "-w", str(LAUNCH_WAIT_SEC), "-j"])
+        rec["last_launch"] = {
+            "code": code,
+            "message": _tail(err) or _tail(out),
+            "at": self._stamp(),
+        }
+        self.save()
+        self._reconcile(entry, launched_now=True)
+
+    def _reconcile(  # pylint: disable=too-many-return-statements,too-many-branches  # one per transfer state
+        self, entry: dict[str, Any], *, launched_now: bool
+    ) -> None:
+        """Advance a launch from the transfer store alone: never a second tab or prompt."""
+        rec = self.rec(entry)
+        tid = str(rec.get("transfer") or "")
+        info = self.deps.transfer(tid) if tid else None
+        if info is None:
+            self.incident(entry, f"transfer {tid or '?'} vanished after the launch intent")
+            return
+        state = str(info.get("state") or "")
+        rec["target"] = str(info.get("target_session") or rec.get("target") or "")
+        if state == "failed":
+            self.incident(entry, f"transfer {tid} failed: {info.get('failure') or '-'}")
+            return
+        if state in ("accepted", "finalized"):
+            if rec["state"] != RS_LAUNCHED:  # an accept proves the draft was claimed
+                self.set_state(entry, RS_LAUNCHED, "")
+            if state == "accepted" and not launched_now:
+                self.deps.ccc(["launch", tid, "-w", "0", "-j"])  # finalizes, opens nothing
+            if info.get("first_turn_seen"):
+                self.set_state(entry, RS_ACCEPTED, "")
+            else:
+                self.note(entry, "accepted, first prompt not seen yet")
+            return
+        if int(info.get("target_launched_at") or 0) > 0 or info.get("target_row") == "claimed":
+            if rec["state"] != RS_LAUNCHED:
+                self.set_state(entry, RS_LAUNCHED, "")
+            self.note(entry, "waiting for accept")
+            return
+        if rec["state"] == RS_LAUNCHED:
+            self.note(entry, "waiting for accept")
+            return
+        unclaimed = state == "authorized" or (
+            state == "prepared" and info.get("target_row") == "none"
+        )
+        if not unclaimed:
+            self.note(entry, f"launch_unconfirmed: transfer {state}, target draft not claimed")
+            return
+        message = str((rec.get("last_launch") or {}).get("message") or "")
+        if launched_now:
+            if any(m in message for m in _FATAL_LAUNCH):
+                self.block(entry, f"launch refused: {message}")
+            elif int(rec.get("launch_calls") or 0) >= MAX_LAUNCH_ATTEMPTS:
+                self.block(entry, f"launch refused {MAX_LAUNCH_ATTEMPTS} times: {message or '-'}")
+            else:
+                self.note(entry, f"launch not under way: {message or '-'}")
+            return
+        if state == "authorized" and self.source_live(entry):
+            self._source_running(entry)
+            return
+        self._launch(entry, tid)  # proven unclaimed: nothing can have opened
 
     # -- the run ----------------------------------------------------------- #
     def pending(self) -> list[dict[str, Any]]:
@@ -440,7 +703,8 @@ class Resumer:
         meta = self.data.setdefault("resume", {})
         if meta.get("mode") != self.mode:
             meta.update({"mode": self.mode, "started_at": self._stamp()})
-            self.save()
+        meta.setdefault("first_attempt_at", self._stamp())
+        self.save()
         while True:
             self.refresh_live()
             for entry in self.pending():
@@ -451,19 +715,46 @@ class Resumer:
         if not self.pending():
             self.finish()
 
+    def _release(self, meta: dict[str, Any], token: str) -> bool:
+        """The hold release, retried on a transient failure; True once it is final."""
+        if meta.get("hold_release"):
+            return True
+        for attempt in range(RELEASE_TRIES):
+            result = self.deps.release(token)
+            meta.setdefault("hold_attempts", []).append({"at": self._stamp(), "result": result})
+            if release_terminal(result):
+                meta["hold_release"] = result
+                self.save()
+                return True
+            self.save()
+            if attempt + 1 < RELEASE_TRIES:
+                self.deps.sleep(RELEASE_RETRY_SEC)
+        first = meta.get("first_attempt_at")
+        try:
+            overdue = (
+                bool(first)
+                and self.deps.now() - datetime.fromisoformat(str(first)) >= INCIDENT_AFTER
+            )
+        except ValueError:
+            overdue = True
+        if overdue:  # bounded: the generation finishes, the failure stays on record
+            meta["hold_release"] = f"gave up: {meta['hold_attempts'][-1]['result']}"
+            self.save()
+            return True
+        return False
+
     def finish(self) -> None:
         """Every entry resolved: release the hold, ONE notification, mark done.
 
         Each step is recorded before the next, and ``done`` comes last: a run interrupted
         in between finds the manifest still open with nothing pending and finishes only the
         missing steps (the hold is never released twice, the notification not resent once
-        recorded).
+        recorded). A transient release failure leaves the manifest open for the next run.
         """
         meta = self.data.setdefault("resume", {})
         token = self.data.get("hold_token")
-        if token and not meta.get("hold_release"):
-            meta["hold_release"] = self.deps.release(str(token))
-            self.save()
+        if token and not self._release(meta, str(token)):
+            return
         counts = outcome_counts(self.data)
         meta["counts"] = counts
         if not meta.get("notified_at"):
@@ -475,28 +766,42 @@ class Resumer:
         self.save()
 
 
+COUNT_KEYS = ("clean", "degraded", "hard", "headless", "incident", "blocked")
+
+
 def outcome_counts(data: dict[str, Any]) -> dict[str, int]:
-    """resumed (prompted, with a handoff) / hard (prompted without one, or left running) /
-    blocked."""
-    counts = {"resumed": 0, "hard": 0, "blocked": 0}
+    """clean / degraded (accepted successors) / hard (old session left running or live
+    again) / headless / incident / blocked."""
+    counts = dict.fromkeys(COUNT_KEYS, 0)
     for entry in data.get("entries", []):
         rec = entry.get("resume") or {}
         state = rec.get("state")
-        if state == RS_BLOCKED:
-            counts["blocked"] += 1
-        elif state == RS_LEFT_RUNNING:
+        if state == RS_ACCEPTED:
+            counts["degraded" if rec.get("kind") == KIND_DEGRADED else "clean"] += 1
+        elif state in (RS_LEFT_RUNNING, RS_LIVE_FOUND):
             counts["hard"] += 1
-        elif state == RS_PROMPT_DELIVERED:
-            counts["resumed" if rec.get("had_handoff") else "hard"] += 1
+        elif state == RS_HEADLESS:
+            counts["headless"] += 1
+        elif state == RS_INCIDENT:
+            counts["incident"] += 1
+        elif state == RS_BLOCKED:
+            counts["blocked"] += 1
     return counts
 
 
 def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str:
     what = "after the macOS update restart" if mode == MODE_POST_REBOOT else "(no restart happened)"
-    return (
-        f"ccc reboot-resume {data.get('generation')} {what}: {counts['resumed']} resumed, "
-        f"{counts['hard']} hard, {counts['blocked']} blocked"
+    text = f"ccc reboot-resume {data.get('generation')} {what}: " + ", ".join(
+        f"{counts[key]} {key}" for key in COUNT_KEYS
     )
+    live = [
+        str(e.get("session_id"))[:8]
+        for e in data.get("entries", [])
+        if (e.get("resume") or {}).get("state") == RS_LIVE_FOUND
+    ]
+    if live:
+        text += f"; old session(s) live again, left running, no successor: {', '.join(live)}"
+    return text
 
 
 # --------------------------------------------------------------------------- #
@@ -530,6 +835,8 @@ def _summary(path: Path, data: dict[str, Any], mode: str | None) -> dict[str, An
                 "session_id": e.get("session_id"),
                 "park_state": e.get("state"),
                 "resume_state": (e.get("resume") or {}).get("state", RS_PENDING),
+                "kind": (e.get("resume") or {}).get("kind", ""),
+                "transfer": (e.get("resume") or {}).get("transfer", ""),
                 "reason": (e.get("resume") or {}).get("reason", ""),
             }
             for e in data.get("entries", [])
@@ -537,12 +844,11 @@ def _summary(path: Path, data: dict[str, Any], mode: str | None) -> dict[str, An
     }
 
 
-def _mark_handoffs(resumer: Resumer) -> None:
-    """Record per entry whether a handoff existed (the notification's resumed/hard split)."""
-    for entry in resumer.data["entries"]:
-        rec = resumer.rec(entry)
-        if "had_handoff" not in rec:
-            rec["had_handoff"] = resumer.handoff(entry) is not None
+def _picked(root: Path, manifest: Path | None) -> list[tuple[Path, dict[str, Any]]]:
+    if manifest is None:
+        return open_manifests(root)
+    data = rp.load_manifest(manifest)
+    return [] if data.get("phase") == "done" else [(manifest, data)]
 
 
 def resume(
@@ -557,27 +863,23 @@ def resume(
     boot = deps.boot_id()
     if not boot and not force:
         raise RuntimeError("cannot read the boot id (kern.boottime) — nothing resumed")
-    if manifest is not None:
-        data = rp.load_manifest(manifest)
-        picked = [] if data.get("phase") == "done" else [(manifest, data)]
-    else:
-        picked = open_manifests(root)
-    work = [(p, d, mode_for(d, boot, force)) for p, d in picked]
     result: dict[str, Any] = {"boot_id": boot, "dry_run": dry_run, "manifests": []}
     if dry_run:
-        result["manifests"] = [_summary(p, d, m) for p, d, m in work]
+        result["manifests"] = [
+            _summary(p, d, mode_for(d, boot, force)) for p, d in _picked(root, manifest)
+        ]
         return result
     lock_root = manifest.parent if manifest is not None else root
     with resume_lock(lock_root):
+        # Reloaded UNDER the lock: a run that waited out another sees its writes.
+        work = [(p, d, mode_for(d, boot, force)) for p, d in _picked(root, manifest)]
         if any(m == MODE_POST_REBOOT for _, _, m in work):
             result["launcher"] = _wait_for_iterm(deps)
         bridge = deps.bridge() if any(m for _, _, m in work) else None
         until = deps.monotonic() + RUN_SEC
         for path, data, mode in work:
             if mode is not None and bridge is not None:
-                resumer = Resumer(deps, bridge, path, data, mode)
-                _mark_handoffs(resumer)
-                resumer.run(until)
+                Resumer(deps, bridge, path, data, mode).run(until)
             result["manifests"].append(_summary(path, data, mode))
     return result
 
@@ -598,7 +900,11 @@ def _print(result: dict[str, Any], as_json: bool, out: Any) -> None:
             print(f"  tp hold: {m['hold_release']}", file=out)
         for e in m["entries"]:
             why = f" ({e['reason']})" if e.get("reason") else ""
-            print(f"  {e['session_id']}  {e['park_state']} → {e['resume_state']}{why}", file=out)
+            via = f" [{e['kind']} {e['transfer']}]" if e.get("transfer") else ""
+            print(
+                f"  {e['session_id']}  {e['park_state']} → {e['resume_state']}{via}{why}",
+                file=out,
+            )
 
 
 def run(args: argparse.Namespace, deps: ResumeDeps | None = None) -> int:

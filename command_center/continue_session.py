@@ -2133,7 +2133,10 @@ def _preflight_drained(  # pylint: disable=too-many-arguments
                 dry_run=args.dry_run,
                 outside=outside,
                 ps_unknown_ok=_ps_unknown_ok,
-                salvage=bool(getattr(args, "later", False) and args.facts_only),
+                salvage=bool(
+                    getattr(args, "later", False)
+                    and (args.facts_only or getattr(args, "source_gone", False))
+                ),
             )
         except InFlightRefused:
             left = _left()
@@ -2290,6 +2293,13 @@ def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
             existing = store.transfer_by_key(args.key)
             if existing is not None:
                 return _deferred_again(existing, src.session_id, args)
+        if getattr(args, "source_gone", False) and src.pid > 0:  # tp#3247 B5c
+            return _fail(
+                args,
+                src.session_id,
+                f"{src.session_id} is live in Claude's registry — -G/--source-gone stores a "
+                "handoff only for a source that is gone",
+            )
         if outside and src.pid <= 0:  # refuse at once: a closed source never turns idle
             return _fail(
                 args, src.session_id, f"{src.session_id} is not a live session in Claude's registry"
@@ -2383,6 +2393,13 @@ def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
 # receipt) moves it to ``authorized``; ``continue-session launch`` opens the fixed target.
 
 PROMPT_SUFFIX = ".prompt.md"  # the deferred transfer's stored first prompt (preamble + text)
+#: tp#3247 B5c: the first instruction of a salvage (``start -L -F``) successor's prompt.
+DEGRADED_NOTE = (
+    "DEGRADED RECOVERY: your predecessor was stopped without a handoff of its own; the "
+    "handoff below was built from facts only. Before anything else reconcile the worktree "
+    "(git status: uncommitted, half-applied or unpushed edits) and every pending action "
+    "(launches, pushes, messages, background work) the facts name — then continue.\n\n"
+)
 
 
 @dataclass(frozen=True)
@@ -2399,15 +2416,23 @@ def key_generation(key: str) -> str:
     return head if sep and head else key
 
 
-def _later_usage(args: argparse.Namespace) -> str:
+def _later_usage(args: argparse.Namespace) -> str:  # pylint: disable=too-many-return-statements  # one per usage error
     """Why ``start``'s ``-L``/``-K`` flags do not combine (``""`` = they do; exit 2)."""
     later, key = bool(getattr(args, "later", False)), str(getattr(args, "key", "") or "")
     if key and not later:
         return "-K/--key needs -L/--later"
+    if getattr(args, "source_gone", False) and not later:
+        return "-G/--source-gone needs -L/--later"
     if not later:
         return ""
     if not key.strip():
         return "-L/--later needs -K/--key KEY (the preparation key a retry repeats)"
+    if getattr(args, "source_gone", False) and (
+        getattr(args, "outside", False)
+        or getattr(args, "facts_only", False)
+        or not getattr(args, "file", None)
+    ):
+        return "-G/--source-gone takes -f FILE and no -X and no -F"
     if getattr(args, "capped", False) or getattr(args, "pick", False):
         return "-L/--later takes no --capped and no -P/--pick"
     return ""
@@ -2454,9 +2479,12 @@ def prompt_path(transfer: Any) -> Path:
     return sidecar_path(transfer, PROMPT_SUFFIX)
 
 
-def _write_deferred_files(transfer: Any, src: Source, composed: _Composed) -> None:
+def _write_deferred_files(
+    transfer: Any, src: Source, composed: _Composed, *, degraded: bool = False
+) -> None:
     """Handoff, sidecars and the full first prompt (0600), written BEFORE the row exists:
-    a crash after the store commit never leaves a transfer without its files."""
+    a crash after the store commit never leaves a transfer without its files. *degraded*
+    (a salvage, ``-L -F``): the prompt opens with :data:`DEGRADED_NOTE` (tp#3247 B5c)."""
     _write_handoff(Path(transfer.handoff_path), composed.text)
     _write_sidecars(transfer, composed.sidecars)
     named = {
@@ -2467,7 +2495,7 @@ def _write_deferred_files(transfer: Any, src: Source, composed: _Composed) -> No
         )
     }
     text = preamble(transfer, src.label, str(src.transcript or ""), **named) + composed.text
-    _write_handoff(prompt_path(transfer), text)
+    _write_handoff(prompt_path(transfer), (DEGRADED_NOTE if degraded else "") + text)
 
 
 def _store_deferred(
@@ -2482,7 +2510,9 @@ def _store_deferred(
     candidate.prep_key = args.key
     candidate.park_generation = key_generation(args.key)
     try:
-        _write_deferred_files(candidate, src, composed)
+        _write_deferred_files(
+            candidate, src, composed, degraded=bool(getattr(args, "facts_only", False))
+        )
     except OSError as exc:
         return _fail(args, src.session_id, f"could not store the handoff: {exc}")
     try:
@@ -4135,6 +4165,14 @@ def add_parser(sub: Any) -> None:
         help="store the validated handoff as a DEFERRED transfer and launch nothing; needs "
         "-K; with -F (facts only) the source may be busy or gone (salvage); launch it with "
         "`continue-session launch` once authorized",
+    )
+    p_start.add_argument(
+        "-G",
+        "--source-gone",
+        action="store_true",
+        help="with -L and -f: the source session is gone (ccc reboot-resume's legacy "
+        "manifests, tp#3247 B5c): no inside, liveness or in-flight check; refused while "
+        "the source is live",
     )
     p_start.add_argument(
         "-K",

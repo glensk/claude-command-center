@@ -1,7 +1,8 @@
-"""``ccc reboot-resume`` (tp#3247 B4): post-reboot recovery and same-boot resume of the
-manifests ``ccc reboot-park`` wrote — live reconciliation, no duplicate tab after a crash
-between ``tab_opened`` and ``prompt_delivered``, blocked accounts, the iTerm probe gate,
-hold release with the token, ONE notification. Every side effect is a fake."""
+"""``ccc reboot-resume`` (tp#3247 B4, reworked by B5c): every parked session comes back as
+a NEW session by launching its prepared continue-session transfer — never a reopened old
+conversation, never a typed prompt. Durable ``launch_intent`` → ``launched`` → ``accepted``,
+no second tab after a crash, Q1's live old UUID, salvage, legacy manifests, same-boot mode,
+the bounded incident, hold release and ONE notification. Every side effect is a fake."""
 
 from __future__ import annotations
 
@@ -16,7 +17,6 @@ import pytest
 
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
-from command_center.bridge_json import BridgeError
 
 GEN = "gen-test-1"
 OLD_BOOT = "1765000000.1"
@@ -35,57 +35,130 @@ class _Crash(Exception):
 class FakeLive:
     session_id: str
     alive: bool = True
-    conflict: bool = False
 
 
 @dataclasses.dataclass
 class Machine:  # pylint: disable=too-many-instance-attributes
-    """The fake machine: live registry, tab launcher, send, tp, notifier, clock."""
+    """The fake machine: registry, transfer store, ``ccc continue-session``, tp, clock."""
 
     root: Path
     boot: str = NEW_BOOT
     live: set[str] = dataclasses.field(default_factory=set)
-    #: A launched session shows up live at once.
-    comes_up: bool = True
-    launches: list[str] = dataclasses.field(default_factory=list)
-    sends: list[tuple[str, str]] = dataclasses.field(default_factory=list)
-    send_error: dict[str, str] = dataclasses.field(default_factory=dict)
+    transfers: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    #: per transfer: accept | claim | crash_after_tab | crash_before_cas | refuse:<msg>
+    behaviour: dict[str, str] = dataclasses.field(default_factory=dict)
+    calls: list[list[str]] = dataclasses.field(default_factory=list)
+    receipts: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     released: list[str] = dataclasses.field(default_factory=list)
+    release_results: list[str] = dataclasses.field(default_factory=list)
     notes: list[str] = dataclasses.field(default_factory=list)
     probes: list[str] = dataclasses.field(default_factory=list)
     probe_result: str = "iterm_applescript"
-    blocked: dict[str, list[str]] = dataclasses.field(default_factory=dict)
-    disabled: set[str] = dataclasses.field(default_factory=set)
-    rows: dict[str, str] = dataclasses.field(default_factory=dict)
-    crash_on_send: bool = False
+    unknown_accounts: set[str] = dataclasses.field(default_factory=set)
+    alive_pids: set[int] = dataclasses.field(default_factory=set)
     clock: float = 0.0
     wall: datetime = datetime(2026, 12, 10, 7, 0, tzinfo=UTC)
 
-    # -- bridge ------------------------------------------------------------ #
+    # -- registry ---------------------------------------------------------- #
     def discover(self) -> list[FakeLive]:
         return [FakeLive(s) for s in sorted(self.live)]
 
     def bridge(self) -> Any:
         return self
 
-    def send(self, _bridge: Any, sid: str, text: str) -> dict[str, Any]:
-        if self.crash_on_send:
-            raise _Crash("killed before the prompt went out")
-        code = self.send_error.get(sid)
-        if code:
-            raise BridgeError(code, f"fake {code}")
-        self.sends.append((sid, text))
-        return {"delivery_id": f"d-{sid[:4]}"}
+    # -- transfer store ---------------------------------------------------- #
+    def add_transfer(self, tid: str, source: str, *, state: str = "deferred") -> None:
+        self.transfers[tid] = {
+            "transfer": tid,
+            "state": state,
+            "failure": "",
+            "source_session": source,
+            "target_session": f"target-{tid}",
+            "prompt_sha256": f"sha-{tid}",
+            "launch_at": 0,
+            "target_launched_at": 0,
+            "accepted_at": 0,
+            "target_row": "none",
+            "first_turn_seen": False,
+        }
 
-    def launch(self, sid: str) -> str:
-        self.launches.append(sid)
-        if self.comes_up:
-            self.live.add(sid)
-        return "resumed"
+    def transfer(self, tid: str) -> dict[str, Any] | None:
+        got = self.transfers.get(tid)
+        return dict(got) if got is not None else None
 
+    def authorize(self, tid: str, gen: str, receipt: dict[str, Any]) -> str:
+        t = self.transfers[tid]
+        if t["state"] != "deferred":
+            return f"transfer {tid} is {t['state']}, not deferred"
+        if gen != GEN or receipt.get("generation") != GEN:
+            return "another park generation"
+        if receipt.get("payload_digest") != t["prompt_sha256"]:
+            return "the clean-exit receipt acknowledged another handoff payload"
+        if not receipt.get("pid") or not receipt.get("process_start"):
+            return "the clean-exit receipt has no process id"
+        t["state"] = "authorized"
+        self.receipts[tid] = receipt
+        return ""
+
+    def claim(self, tid: str) -> None:
+        """The successor's tab claims its draft (start-job ran)."""
+        self.transfers[tid].update(target_row="claimed", target_launched_at=5, state="opened")
+
+    def accept(self, tid: str) -> None:
+        self.transfers[tid].update(
+            state="finalized", accepted_at=9, first_turn_seen=True, target_row="claimed"
+        )
+
+    # -- ccc continue-session ---------------------------------------------- #
+    def ccc(self, argv: list[str]) -> tuple[int, str, str]:
+        self.calls.append(list(argv))
+        verb = argv[0]
+        if verb == "abort":
+            t = self.transfers.get(argv[1])
+            if t is not None and t["state"] not in ("accepted", "finalized"):
+                t.update(state="failed", failure=f"aborted: {argv[3]}")
+            return 0, json.dumps({"code": 0}), ""
+        if verb == "start":
+            sid = argv[argv.index("-s") + 1]
+            tid = f"t-legacy-{sid[:4]}"
+            if tid not in self.transfers:
+                self.add_transfer(tid, sid)
+            doc = {
+                "transfer": tid,
+                "state": "deferred",
+                "target_session": f"target-{tid}",
+                "prompt_sha256": f"sha-{tid}",
+            }
+            return 0, json.dumps(doc), ""
+        assert verb == "launch", argv
+        return self._launch(argv[1])
+
+    def _launch(self, tid: str) -> tuple[int, str, str]:
+        t = self.transfers[tid]
+        how = self.behaviour.get(tid, "accept")
+        if t["state"] in ("accepted",):
+            t["state"] = "finalized"
+            return 0, "", ""
+        if t["state"] != "authorized" and not t["launch_at"]:
+            return 1, "", f"error: transfer {tid} is {t['state']}, not authorized"
+        if how.startswith("refuse:"):
+            return 1, json.dumps({"code": 1, "message": how[7:]}), ""
+        if how == "crash_before_cas":
+            self.behaviour[tid] = "accept"
+            raise _Crash("killed before the authorized → prepared CAS")
+        t.update(state="prepared", launch_at=1, target_row="draft")
+        if how == "crash_after_tab":
+            raise _Crash("the tab opened, killed before `opened`")
+        self.claim(tid)
+        if how == "claim":
+            return 3, "", "waiting: still opened"
+        self.accept(tid)
+        return 0, "", ""
+
+    # -- tp, notify, clock ------------------------------------------------- #
     def release(self, token: str) -> str:
         self.released.append(token)
-        return "released"
+        return self.release_results.pop(0) if self.release_results else "released"
 
     def probe(self) -> str:
         self.probes.append(self.probe_result)
@@ -98,12 +171,17 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     def deps(self) -> rr.ResumeDeps:
         return rr.ResumeDeps(
             bridge=self.bridge,
-            send=self.send,
             probe=self.probe,
-            blockers=lambda sid, _cwd, _cfg: self.blocked.get(sid, []),
-            account_error=lambda cfg: f"account {cfg} is disabled" if cfg in self.disabled else "",
-            row_config_dir=lambda sid: self.rows.get(sid, ACCOUNT),
-            launch=self.launch,
+            ccc=self.ccc,
+            transfer=self.transfer,
+            authorize=self.authorize,
+            account_label=lambda cfg: (
+                ("", "unknown_account: no configured label")
+                if cfg in self.unknown_accounts
+                else ("main", "")
+            ),
+            pid_alive=lambda pid: pid in self.alive_pids,
+            pid_start=lambda pid: "start-1" if pid in self.alive_pids else "",
             release=self.release,
             notify=self.notes.append,
             boot_id=lambda: self.boot,
@@ -113,34 +191,78 @@ class Machine:  # pylint: disable=too-many-instance-attributes
             now=lambda: self.wall,
         )
 
+    def launches(self) -> list[str]:
+        return [c[1] for c in self.calls if c[0] == "launch"]
 
-def _entry(sid: str, state: str, config_dir: str = ACCOUNT) -> dict[str, Any]:
+
+def _entry(sid: str, state: str, *, pid: int = 100) -> dict[str, Any]:
     return {
         "session_id": sid,
-        "config_dir": config_dir,
+        "config_dir": ACCOUNT,
+        "account": "main",
         "no_codex": False,
         "cwd": "/work",
         "iterm_session_id": f"w0t0p0:{sid}",
-        "tab": "w0t0",
-        "pane": sid,
-        "pid": 100,
+        "pid": pid,
         "tty": "/dev/ttys001",
-        "raw_status": "idle",
         "state": state,
         "reason": "",
-        "attempts": 1,
         "history": [],
     }
 
 
+def _clean(machine: Machine, sid: str, *, state: str = rp.ST_PANE_CLOSED) -> dict[str, Any]:
+    """A v2 entry the park closed cleanly: deferred transfer + clean-exit receipt."""
+    tid = f"t-{sid[:4]}"
+    machine.add_transfer(tid, sid)
+    entry = _entry(sid, state)
+    entry.update(
+        transfer_id=tid,
+        target_session=f"target-{tid}",
+        payload_digest=f"sha-{tid}",
+        ack={"process_start": "start-1", "pid": 100},
+        exit_receipt={
+            "generation": GEN,
+            "source_session": sid,
+            "pid": 100,
+            "process_start": "start-1",
+            "payload_digest": f"sha-{tid}",
+        },
+    )
+    return entry
+
+
+def _salvaged(machine: Machine, sid: str) -> dict[str, Any]:
+    """A v2 entry left ``hard`` at the deadline: clean transfer revoked, salvage deferred."""
+    tid = f"t-{sid[:4]}"
+    machine.add_transfer(tid, sid, state="failed")
+    sal = f"s-{sid[:4]}"
+    machine.add_transfer(sal, sid)
+    entry = _entry(sid, rp.ST_SALVAGE_DEFERRED)
+    entry.update(
+        transfer_id=tid,
+        transfer_revoked=True,
+        degraded=True,
+        salvage_transfer=sal,
+        salvage_digest=f"sha-{sal}",
+        hard_reason="deadline (asked: waiting_for_handoff)",
+    )
+    return entry
+
+
 def _manifest(
-    root: Path, entries: list[dict[str, Any]], *, phase: str = "parked", token: str = "tok-1"
+    root: Path,
+    entries: list[dict[str, Any]],
+    *,
+    phase: str = "parked",
+    token: str = "tok-1",
+    version: int = rp.VERSION,
 ) -> Path:
     path = rp.manifest_path(root, GEN)
     rp.write_manifest(
         path,
         {
-            "version": rp.VERSION,
+            "version": version,
             "generation": GEN,
             "boot_id": OLD_BOOT,
             "hold_token": token,
@@ -159,9 +281,19 @@ def _handoff(root: Path, sid: str) -> Path:
     return path
 
 
+def _load(path: Path) -> dict[str, Any]:
+    return dict(json.loads(path.read_text(encoding="utf-8")))
+
+
 def _states(path: Path) -> dict[str, str]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return {e["session_id"]: e.get("resume", {}).get("state", "pending") for e in data["entries"]}
+    return {
+        e["session_id"]: e.get("resume", {}).get("state", "pending") for e in _load(path)["entries"]
+    }
+
+
+def _rec(path: Path, sid: str) -> dict[str, Any]:
+    (entry,) = [e for e in _load(path)["entries"] if e["session_id"] == sid]
+    return dict(entry.get("resume") or {})
 
 
 @pytest.fixture(name="machine")
@@ -170,234 +302,374 @@ def _machine(tmp_path: Path) -> Machine:
 
 
 # --------------------------------------------------------------------------- #
-# Post-reboot
+# Post-reboot: clean successors
 # --------------------------------------------------------------------------- #
-def test_post_reboot_reopens_prompts_releases_and_notifies_once(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED), _entry(SID_B, rp.ST_HARD)])
-    handoff = _handoff(machine.root, SID_A)
+def test_one_successor_per_entry_releases_and_notifies_once(machine: Machine) -> None:
+    path = _manifest(
+        machine.root, [_clean(machine, SID_A), _clean(machine, SID_B, state=rp.ST_EXITED)]
+    )
     result = rr.resume(machine.deps())
-    assert machine.probes == ["iterm_applescript"]
-    assert machine.launches == [SID_A, SID_B]
-    sent = dict(machine.sends)
-    assert str(handoff) in sent[SID_A]
-    assert "after the macOS update restart" in sent[SID_A]
-    assert "no handoff" in sent[SID_B] and "mid-turn" in sent[SID_B]
-    assert "relaunch what is still needed" in sent[SID_B]
-    assert machine.released == ["tok-1"]
-    assert machine.notes == [
-        f"ccc reboot-resume {GEN} after the macOS update restart: 1 resumed, 1 hard, 0 blocked"
-    ]
-    data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["phase"] == "done"
-    assert data["resume"]["hold_release"] == "released"
-    assert result["manifests"][0]["counts"] == {"resumed": 1, "hard": 1, "blocked": 0}
-    hist = [h["state"] for h in data["entries"][0]["resume"]["history"]]
-    assert hist == ["open_intent", "tab_opened", "live_found", "prompt_delivered"]
-    assert path.stat().st_mode & 0o777 == 0o600
-    # A second run finds nothing open: no second notification, no second release.
+    assert _states(path) == {SID_A: rr.RS_ACCEPTED, SID_B: rr.RS_ACCEPTED}
+    assert sorted(machine.launches()) == ["t-aaaa", "t-bbbb"]  # one launch each
+    assert machine.receipts["t-aaaa"]["payload_digest"] == "sha-t-aaaa"  # the park's receipt
+    assert machine.released == ["tok-1"] and len(machine.notes) == 1
+    assert "2 clean, 0 degraded, 0 hard, 0 headless, 0 incident, 0 blocked" in machine.notes[0]
+    data = _load(path)
+    assert data["phase"] == "done" and data["resume"]["hold_release"] == "released"
+    assert result["manifests"][0]["counts"]["clean"] == 2
+    history = [h["state"] for h in _rec(path, SID_A)["history"]]
+    assert history == [rr.RS_LAUNCH_INTENT, rr.RS_LAUNCHED, rr.RS_ACCEPTED]
+
+
+def test_no_resume_argv_and_no_typed_prompt_anywhere(machine: Machine) -> None:
+    _manifest(machine.root, [_clean(machine, SID_A), _salvaged(machine, SID_B)])
     rr.resume(machine.deps())
+    for argv in machine.calls:
+        assert not {"--resume", "--continue", "--fork-session", "-r"} & set(argv[:1] + argv[2:3])
+        assert "--resume" not in argv and "--continue" not in argv
+    assert not hasattr(rr.ResumeDeps(), "send")  # resume has no prompt-typing seam at all
+
+
+def test_second_tick_launches_nothing_and_prompts_nothing(machine: Machine) -> None:
+    _manifest(machine.root, [_clean(machine, SID_A)])
+    rr.resume(machine.deps())
+    before = list(machine.calls)
+    second = rr.resume(machine.deps())
+    assert machine.calls == before and not second["manifests"]
     assert len(machine.notes) == 1 and machine.released == ["tok-1"]
 
 
-def test_live_restored_session_is_prompted_not_reopened(machine: Machine) -> None:
-    _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
-    machine.live.add(SID_A)  # macOS window restoration brought it back
+def test_accept_without_first_prompt_is_not_accepted(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "claim"
     rr.resume(machine.deps())
-    assert machine.launches == []
-    assert [s for s, _ in machine.sends] == [SID_A]
+    machine.transfers["t-aaaa"].update(state="accepted", accepted_at=9)  # no first prompt seen
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_LAUNCHED
+    machine.transfers["t-aaaa"]["first_turn_seen"] = True
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
+    assert machine.launches().count("t-aaaa") == 2  # the launch + one finalize, no new tab
 
 
-def test_crash_after_tab_opened_never_opens_a_second_tab(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
-    machine.crash_on_send = True
+# --------------------------------------------------------------------------- #
+# Crashes and retries
+# --------------------------------------------------------------------------- #
+def test_crash_after_tab_open_before_opened_never_opens_a_second_tab(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "crash_after_tab"
     with pytest.raises(_Crash):
         rr.resume(machine.deps())
-    assert _states(path) == {SID_A: rr.RS_LIVE_FOUND}
-    assert machine.launches == [SID_A]
-    machine.crash_on_send = False
+    assert _states(path)[SID_A] == rr.RS_LAUNCH_INTENT  # durable before the launch
+    rr.resume(machine.deps())  # the draft may have been opened: ambiguous, never relaunched
+    assert machine.launches() == ["t-aaaa"]
+    assert _states(path)[SID_A] == rr.RS_LAUNCH_INTENT
+    assert _rec(path, SID_A)["reason"].startswith("launch_unconfirmed")
+    machine.claim("t-aaaa")  # the slow tab claims its draft after all
+    machine.accept("t-aaaa")
     rr.resume(machine.deps())
-    assert machine.launches == [SID_A]  # no duplicate tab
-    assert [s for s, _ in machine.sends] == [SID_A]
-    assert _states(path) == {SID_A: rr.RS_PROMPT_DELIVERED}
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED and machine.launches() == ["t-aaaa"]
 
 
-def test_crash_after_open_intent_waits_and_never_relaunches(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
-    machine.comes_up = False
-    orig = machine.launch
-
-    def crash_launch(sid: str) -> str:
-        orig(sid)
-        raise _Crash("killed right after the tab opened")
-
-    deps = machine.deps()
-    deps.launch = crash_launch
+def test_crash_before_the_cas_is_a_proven_unclaimed_launch_and_retried(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "crash_before_cas"
     with pytest.raises(_Crash):
-        rr.resume(deps)
-    assert _states(path) == {SID_A: rr.RS_OPEN_INTENT}
-    # The next tick: the session is not live yet; it waits (RUN_SEC), never relaunches.
-    rr.resume(machine.deps())
-    assert machine.launches == [SID_A]
-    assert _states(path) == {SID_A: rr.RS_OPEN_INTENT}
-    # It comes up later: prompted, still one launch.
-    machine.live.add(SID_A)
-    rr.resume(machine.deps())
-    assert machine.launches == [SID_A]
-    assert _states(path) == {SID_A: rr.RS_PROMPT_DELIVERED}
+        rr.resume(machine.deps())
+    rr.resume(machine.deps())  # still authorized: nothing could have opened
+    assert machine.launches() == ["t-aaaa", "t-aaaa"]
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
 
 
-def test_tab_that_never_comes_up_is_blocked_after_the_grace(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
-    machine.comes_up = False
-    rr.resume(machine.deps())
-    assert _states(path) == {SID_A: rr.RS_TAB_OPENED}
-    assert machine.notes == []  # unresolved: left for the next tick
-    machine.wall += timedelta(minutes=rr.OPEN_GRACE_MIN + 1)
-    rr.resume(machine.deps())
-    assert _states(path) == {SID_A: rr.RS_BLOCKED}
-    assert machine.launches == [SID_A]
-    assert machine.notes and "1 blocked" in machine.notes[0]
+def test_concurrent_recovery_call_is_refused(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    with rr.resume_lock(machine.root), pytest.raises(RuntimeError, match="another"):
+        rr.resume(machine.deps())
+    assert machine.calls == [] and _states(path)[SID_A] == rr.RS_PENDING
 
 
-def test_blocked_account(machine: Machine) -> None:
+def test_manifest_is_reloaded_under_the_lock(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that read the manifest before another finished sees the other's writes."""
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    real = rr.resume_lock
+
+    def finished_meanwhile(root: Path) -> Any:
+        data = _load(path)
+        data["phase"] = "done"
+        rp.write_manifest(path, data)
+        return real(root)
+
+    monkeypatch.setattr(rr, "resume_lock", finished_meanwhile)
+    result = rr.resume(machine.deps())
+    assert not result["manifests"] and not machine.calls
+
+
+def test_target_that_claims_but_never_accepts_becomes_an_incident(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "claim"
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_LAUNCHED and _load(path)["phase"] == "parked"
+    rr.resume(machine.deps())  # a later tick: waits, never a second launch
+    assert machine.launches() == ["t-aaaa"]
+    machine.wall += timedelta(hours=2, minutes=1)
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_INCIDENT
+    assert machine.transfers["t-aaaa"]["state"] == "failed"  # aborted, never replayed
+    assert _load(path)["phase"] == "done" and "1 incident" in machine.notes[0]
+    assert not rr.open_manifests(machine.root)  # the next window may park again
+
+
+def test_launched_transfer_that_fails_is_an_incident(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "claim"
+    rr.resume(machine.deps())
+    machine.transfers["t-aaaa"].update(state="failed", failure="successor died (no-accept)")
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_INCIDENT
+    assert "no-accept" in _rec(path, SID_A)["reason"]
+
+
+# --------------------------------------------------------------------------- #
+# Q1, salvage, refusals
+# --------------------------------------------------------------------------- #
+def test_restored_live_old_uuid_aborts_its_transfer_and_gets_no_successor(
+    machine: Machine,
+) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A), _clean(machine, SID_B)])
+    machine.live.add(SID_A)  # macOS window restoration brought the old conversation back
+    rr.resume(machine.deps())
+    assert _states(path) == {SID_A: rr.RS_LIVE_FOUND, SID_B: rr.RS_ACCEPTED}
+    assert machine.transfers["t-aaaa"]["state"] == "failed"
+    assert machine.launches() == ["t-bbbb"]
+    abort = [c for c in machine.calls if c[0] == "abort"]
+    assert [c[1] for c in abort] == ["t-aaaa"]
+    assert "1 hard" in machine.notes[0] and SID_A[:8] in machine.notes[0]
+
+
+def test_salvage_launch_is_degraded_and_authorized_with_exit_evidence(machine: Machine) -> None:
+    path = _manifest(machine.root, [_salvaged(machine, SID_A)])
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
+    assert machine.launches() == ["s-aaaa"]
+    receipt = machine.receipts["s-aaaa"]
+    assert receipt["payload_digest"] == "sha-s-aaaa" and "boot changed" in receipt["evidence"]
+    assert "0 clean, 1 degraded" in machine.notes[0]
+
+
+def test_refused_entry_and_hard_without_salvage_are_blocked(machine: Machine) -> None:
+    refused = _entry(SID_A, rp.ST_REFUSED)
+    refused["reason"] = "unknown_account: no configured label"
+    hard = _entry(SID_B, rp.ST_HARD)
+    hard["salvage_error"] = "no account label"
+    path = _manifest(machine.root, [refused, hard])
+    rr.resume(machine.deps())
+    assert _states(path) == {SID_A: rr.RS_BLOCKED, SID_B: rr.RS_BLOCKED}
+    assert "unknown_account" in _rec(path, SID_A)["reason"]
+    assert machine.launches() == [] and "2 blocked" in machine.notes[0]
+
+
+def test_blocked_account_route_drift(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "refuse:route drift: the 'main' account is disabled"
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_BLOCKED
+    assert "route drift" in _rec(path, SID_A)["reason"]
+    assert machine.transfers["t-aaaa"]["state"] == "failed"  # reservations released
+
+
+def test_transient_launch_refusal_is_retried_then_blocked(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "refuse:database is locked"
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa"] * rr.MAX_LAUNCH_ATTEMPTS
+    assert _states(path)[SID_A] == rr.RS_BLOCKED
+
+
+def test_interrupted_park_entry_post_reboot_is_blocked_and_its_transfer_aborted(
+    machine: Machine,
+) -> None:
+    entry = _entry(SID_A, rp.ST_TRANSFER_DEFERRED)
+    machine.add_transfer("t-aaaa", SID_A)
+    entry["transfer_id"] = "t-aaaa"
+    path = _manifest(machine.root, [entry], phase="parking")
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_BLOCKED
+    assert machine.transfers["t-aaaa"]["state"] == "failed" and machine.launches() == []
+
+
+# --------------------------------------------------------------------------- #
+# Legacy (rev 5) manifests
+# --------------------------------------------------------------------------- #
+def test_legacy_manifest_with_exit_evidence_prepares_and_launches(machine: Machine) -> None:
+    _handoff(machine.root, SID_A)
+    _handoff(machine.root, SID_B)
     path = _manifest(
         machine.root,
-        [
-            _entry(SID_A, rp.ST_PANE_CLOSED, config_dir=""),
-            _entry(SID_B, rp.ST_PANE_CLOSED, config_dir="/acct/off"),
-            _entry(SID_C, rp.ST_PANE_CLOSED),
-        ],
+        [_entry(SID_A, rp.ST_PANE_CLOSED), _entry(SID_B, rp.ST_HARD)],
+        version=1,
     )
-    machine.blocked[SID_A] = ["SID has no recorded Claude account (config_dir)"]
-    machine.disabled.add("/acct/off")
-    machine.rows[SID_C] = "/acct/other"  # the row bills another seat now
+    rr.resume(machine.deps())  # post-reboot: B3's closed one and the hard one's pid is gone
+    assert _states(path) == {SID_A: rr.RS_ACCEPTED, SID_B: rr.RS_ACCEPTED}
+    starts = [c for c in machine.calls if c[0] == "start"]
+    assert len(starts) == 2
+    for argv in starts:
+        assert {"-L", "-G"} <= set(argv) and "-X" not in argv and "-F" not in argv
+        assert argv[argv.index("-K") + 1] == f"{GEN}:{argv[argv.index('-s') + 1]}"
+    assert _rec(path, SID_A)["kind"] == rr.KIND_LEGACY
+
+
+def test_legacy_manifest_without_exit_evidence_or_handoff_is_blocked(machine: Machine) -> None:
+    _handoff(machine.root, SID_A)
+    machine.boot = OLD_BOOT  # same boot: a hard entry gone by itself proves no clean exit
+    path = _manifest(
+        machine.root,
+        [_entry(SID_A, rp.ST_HARD, pid=101), _entry(SID_B, rp.ST_PANE_CLOSED)],
+        version=1,
+    )
     rr.resume(machine.deps())
-    assert machine.launches == []
-    data = json.loads(rp.manifest_path(machine.root, GEN).read_text(encoding="utf-8"))
-    reasons = {e["session_id"]: e["resume"]["reason"] for e in data["entries"]}
-    assert reasons[SID_A].startswith("resume_blockers:")
-    assert reasons[SID_B].startswith("account:")
-    assert reasons[SID_C].startswith("account_changed")
-    assert _states(path) == dict.fromkeys((SID_A, SID_B, SID_C), rr.RS_BLOCKED)
-    assert machine.notes == [
-        f"ccc reboot-resume {GEN} after the macOS update restart: 0 resumed, 0 hard, 3 blocked"
-    ]
-    assert machine.released == ["tok-1"]
+    assert _states(path) == {SID_A: rr.RS_BLOCKED, SID_B: rr.RS_BLOCKED}
+    assert (
+        "no source-exit" in _rec(path, SID_A)["reason"]
+        or "gone without" in _rec(path, SID_A)["reason"]
+    )
+    assert "handoff" in _rec(path, SID_B)["reason"]
+    assert not [c for c in machine.calls if c[0] in ("start", "launch")]
 
 
-def test_launch_refusal_from_resume_job_blocks(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
-    deps = machine.deps()
-
-    def refuse(_sid: str) -> str:
-        raise BridgeError("no_account", "no recorded account")
-
-    deps.launch = refuse
-    rr.resume(deps)
-    assert _states(path) == {SID_A: rr.RS_BLOCKED}
+def test_legacy_blocked_account(machine: Machine) -> None:
+    _handoff(machine.root, SID_A)
+    machine.unknown_accounts.add(ACCOUNT)
+    path = _manifest(machine.root, [_entry(SID_A, rp.ST_EXITED)], version=1)
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_BLOCKED
+    assert _rec(path, SID_A)["reason"].startswith("account: unknown_account")
 
 
-def test_busy_live_session_stays_unresolved(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
+def test_legacy_same_boot_alive_source_is_left_running(machine: Machine) -> None:
+    _handoff(machine.root, SID_A)
+    machine.boot = OLD_BOOT
     machine.live.add(SID_A)
-    machine.send_error[SID_A] = "input_unknown"  # a draft / unreadable box: never typed
+    path = _manifest(machine.root, [_entry(SID_A, rp.ST_HARD)], version=1)
     rr.resume(machine.deps())
-    assert machine.sends == [] and machine.notes == [] and machine.released == []
-    data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["phase"] == "parked"
-    assert data["entries"][0]["resume"]["reason"] == "input_unknown"
-    del machine.send_error[SID_A]
-    rr.resume(machine.deps())
-    assert _states(path) == {SID_A: rr.RS_PROMPT_DELIVERED}
-    assert len(machine.notes) == 1
-
-
-def test_iterm_not_ready_exits_without_touching_anything(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
-    before = path.read_text(encoding="utf-8")
-    machine.probe_result = "tmux"
-    with pytest.raises(rr.NotReady):
-        rr.resume(machine.deps())
-    assert machine.clock >= rr.PROBE_WAIT_SEC
-    assert len(machine.probes) > 1
-    assert path.read_text(encoding="utf-8") == before
-    assert machine.launches == []
+    assert _states(path)[SID_A] == rr.RS_LEFT_RUNNING and machine.calls == []
 
 
 # --------------------------------------------------------------------------- #
 # Same boot
 # --------------------------------------------------------------------------- #
-def test_same_boot_reopens_only_closed_and_leaves_hard_alone(machine: Machine) -> None:
+def test_same_boot_launches_clean_and_cancels_the_still_alive(machine: Machine) -> None:
     machine.boot = OLD_BOOT
+    machine.live.add(SID_B)
+    machine.alive_pids.add(100)
     path = _manifest(
         machine.root,
-        [_entry(SID_A, rp.ST_PANE_CLOSED), _entry(SID_B, rp.ST_HARD), _entry(SID_C, rp.ST_EXITED)],
+        [_clean(machine, SID_A), _salvaged(machine, SID_B), _clean(machine, SID_C)],
     )
-    machine.live.add(SID_B)  # the hard session is still running
-    _handoff(machine.root, SID_A)
+    machine.live.add(SID_C)  # a clean one whose old UUID is live again: cancelled too
     rr.resume(machine.deps())
-    assert machine.probes == []  # no iTerm probe in the same boot
-    assert machine.launches == [SID_A, SID_C]
-    sent = dict(machine.sends)
-    assert SID_B not in sent
-    assert "did NOT happen" in sent[SID_A]
-    assert _states(path)[SID_B] == rr.RS_LEFT_RUNNING
-    assert machine.notes == [
-        f"ccc reboot-resume {GEN} (no restart happened): 1 resumed, 2 hard, 0 blocked"
-    ]
+    assert _states(path) == {
+        SID_A: rr.RS_ACCEPTED,
+        SID_B: rr.RS_LEFT_RUNNING,
+        SID_C: rr.RS_LEFT_RUNNING,
+    }
+    assert machine.launches() == ["t-aaaa"] and machine.probes == []  # no iTerm probe
+    assert machine.transfers["s-bbbb"]["state"] == "failed"
+    assert machine.transfers["t-cccc"]["state"] == "failed"
+    assert "(no restart happened)" in machine.notes[0] and "2 hard" in machine.notes[0]
+
+
+def test_same_boot_salvage_launches_once_the_source_is_gone(machine: Machine) -> None:
+    machine.boot = OLD_BOOT
+    path = _manifest(machine.root, [_salvaged(machine, SID_A)])  # pid 100 not alive
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
+    assert "pid 100 gone" in machine.receipts["s-aaaa"]["evidence"]
 
 
 def test_same_boot_skips_an_unfinished_park(machine: Machine) -> None:
     machine.boot = OLD_BOOT
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_ASKED)], phase="parking")
+    path = _manifest(machine.root, [_clean(machine, SID_A)], phase="parking")
     result = rr.resume(machine.deps())
-    assert result["manifests"][0]["mode"] is None
-    assert machine.launches == [] and machine.sends == []
-    assert _states(path) == {SID_A: "pending"}
+    assert result["manifests"][0]["mode"] is None and machine.calls == []
+    assert _load(path)["phase"] == "parking"
 
 
 def test_force_treats_same_boot_as_post_reboot(machine: Machine) -> None:
     machine.boot = OLD_BOOT
-    _manifest(machine.root, [_entry(SID_A, rp.ST_HARD)], phase="parking")
+    path = _manifest(machine.root, [_clean(machine, SID_A)], phase="parking")
     rr.resume(machine.deps(), force=True)
-    assert machine.probes and machine.launches == [SID_A]
-    assert "after the macOS update restart" in machine.sends[0][1]
+    assert machine.probes and _states(path)[SID_A] == rr.RS_ACCEPTED
 
 
 # --------------------------------------------------------------------------- #
-# CLI surface
+# Hold release, probe, CLI
 # --------------------------------------------------------------------------- #
+def test_already_expired_hold_is_a_terminal_release(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.release_results = ["refused: stale token: the hold is already expired (07:00)"]
+    rr.resume(machine.deps())
+    data = _load(path)
+    assert data["phase"] == "done" and "expired" in data["resume"]["hold_release"]
+    assert machine.released == ["tok-1"]
+
+
+def test_transient_release_failure_is_retried_by_the_next_run(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.release_results = ["tp failed: TimeoutExpired"] * rr.RELEASE_TRIES
+    rr.resume(machine.deps())
+    assert _load(path)["phase"] == "parked" and machine.notes == []
+    assert len(machine.released) == rr.RELEASE_TRIES
+    rr.resume(machine.deps())
+    data = _load(path)
+    assert data["phase"] == "done" and data["resume"]["hold_release"] == "released"
+    assert machine.launches() == ["t-aaaa"] and len(machine.notes) == 1
+
+
+@pytest.mark.parametrize(
+    ("result", "final"),
+    [
+        ("released", True),
+        ("refused: no dispatcher hold is set", True),
+        ("refused: wrong token: it does not release the current hold", True),
+        ("refused: stale token: the hold is already released (x)", True),
+        ("refused: database is locked", False),
+        ("tp not found", False),
+    ],
+)
+def test_release_terminal(result: str, final: bool) -> None:
+    assert rr.release_terminal(result) is final
+
+
+def test_iterm_not_ready_exits_without_touching_anything(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.probe_result = ""
+    with pytest.raises(rr.NotReady):
+        rr.resume(machine.deps())
+    assert machine.calls == [] and _states(path)[SID_A] == rr.RS_PENDING
+    args = argparse.Namespace(manifest=None, force=False, dry_run=False, json=False)
+    assert rr.run(args, machine.deps()) == rr.EXIT_NOT_READY
+
+
 def test_dry_run_changes_nothing(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
     before = path.read_text(encoding="utf-8")
     result = rr.resume(machine.deps(), dry_run=True)
     assert result["manifests"][0]["mode"] == rr.MODE_POST_REBOOT
-    assert path.read_text(encoding="utf-8") == before
-    assert machine.probes == [] and machine.launches == []
+    assert path.read_text(encoding="utf-8") == before and machine.calls == []
 
 
 def test_manifest_option_and_json_output(
     machine: Machine, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)], token="")
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
     args = argparse.Namespace(manifest=str(path), force=False, dry_run=False, json=True)
     assert rr.run(args, machine.deps()) == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["manifests"][0]["phase"] == "done"
-    assert machine.released == []  # no token recorded: nothing to release
-    assert "tok" not in json.dumps(out)
-
-
-def test_not_ready_exit_code(machine: Machine) -> None:
-    _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
-    machine.probe_result = ""
-    args = argparse.Namespace(manifest=None, force=False, dry_run=False, json=False)
-    assert rr.run(args, machine.deps()) == rr.EXIT_NOT_READY
-
-
-def test_lock_refuses_a_second_runner(machine: Machine) -> None:
-    with rr.resume_lock(machine.root), pytest.raises(RuntimeError), rr.resume_lock(machine.root):
-        pass
+    doc = json.loads(capsys.readouterr().out)
+    (m,) = doc["manifests"]
+    assert m["phase"] == "done" and m["entries"][0]["kind"] == rr.KIND_CLEAN
+    assert m["entries"][0]["transfer"] == "t-aaaa"
 
 
 def test_cli_parser_wires_the_flags() -> None:
@@ -405,23 +677,4 @@ def test_cli_parser_wires_the_flags() -> None:
 
     parser = cli.build_parser()
     args = parser.parse_args(["reboot-resume", "-n", "-f", "-m", "/x.json", "-j"])
-    assert (args.dry_run, args.force, args.manifest, args.json) == (True, True, "/x.json", True)
-    assert args.func is cli.cmd_reboot_resume
-
-
-def test_crash_after_release_finishes_without_a_second_release(machine: Machine) -> None:
-    path = _manifest(machine.root, [_entry(SID_A, rp.ST_PANE_CLOSED)])
-    deps = machine.deps()
-
-    def crash_notify(_message: str) -> None:
-        raise _Crash("killed before the notification")
-
-    deps.notify = crash_notify
-    with pytest.raises(_Crash):
-        rr.resume(deps)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["phase"] == "parked" and data["resume"]["hold_release"] == "released"
-    rr.resume(machine.deps())
-    assert machine.released == ["tok-1"]
-    assert len(machine.notes) == 1
-    assert json.loads(path.read_text(encoding="utf-8"))["phase"] == "done"
+    assert args.dry_run and args.force and args.manifest == "/x.json" and args.json

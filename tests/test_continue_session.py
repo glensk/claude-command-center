@@ -5265,3 +5265,46 @@ def test_deferred_salvage_needs_no_live_or_idle_source(
     assert cli.main(argv) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["state"] == "deferred" and harness.launches == []
+    prompt = Path(doc["prompt_path"]).read_text(encoding="utf-8")
+    assert prompt.startswith(continue_session.DEGRADED_NOTE)  # tp#3247 B5c: first instruction
+
+
+def test_deferred_source_gone_stores_a_handoff_for_an_exited_source(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tp#3247 B5c: ``-L -G -f`` (reboot-resume's legacy path) — the handoff of a source
+    that is gone, stored deferred; its prompt is no degraded salvage."""
+    monkeypatch.setattr(harness.adapter, "discover", list)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "the-resume")
+    with Store() as store:
+        store.update_fields(SID, config_dir=str(harness.work))
+    capsys.readouterr()
+    assert harness.start("-L", "-G", "-K", KEY, "-s", SID, "-j") == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["state"] == "deferred" and harness.launches == []
+    prompt = Path(doc["prompt_path"]).read_text(encoding="utf-8")
+    assert not prompt.startswith(continue_session.DEGRADED_NOTE)
+    assert prompt.endswith(Path(doc["handoff_path"]).read_text(encoding="utf-8"))
+
+
+def test_deferred_source_gone_refuses_a_live_source(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    capsys.readouterr()
+    assert harness.start("-L", "-G", "-K", KEY, "-s", SID, "-j") == 1
+    with Store() as store:
+        assert store.transfers_of(SID) == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [("-G",), ("-L", "-K", KEY, "-G", "-X", "-s", SID), ("-L", "-K", KEY, "-G", "-F")],
+)
+def test_source_gone_usage(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], extra: tuple[str, ...]
+) -> None:
+    argv = ["continue-session", "start", "-A", "private", *extra]
+    if "-F" not in extra:
+        argv += ["-f", str(harness.file)]
+    assert cli.main(argv) == 2
+    assert "-G/--source-gone" in capsys.readouterr().err
