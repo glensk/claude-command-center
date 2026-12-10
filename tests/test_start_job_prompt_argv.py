@@ -11,6 +11,7 @@ import pytest
 
 from command_center import launch_argv
 from command_center.store import Store
+from command_center.transfer_store import Transfer
 
 SECRET = "HANDOVER: lease token abc, predecessor state …"
 
@@ -175,3 +176,59 @@ def test_prompt_argv_park_now_launches_with_the_prompt_on_stdin(
     assert isinstance(argv, list) and "--" not in argv
     assert not any("HANDOVER" in part for part in argv)
     assert str(seen["stdin"]).endswith(SECRET)
+
+
+def _as_transfer_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``job-x`` becomes the fixed target of a launched deferred transfer (tp#3247 B5a)."""
+    real = Store.create_draft
+
+    def _draft(self: Store, *a: object, **kw: object) -> object:
+        made = real(self, *a, **kw)  # type: ignore[arg-type]
+        self.create_transfer(
+            Transfer(transfer_id="t-x", source_session="src-1", target_session="job-x"), 1
+        )
+        return made
+
+    monkeypatch.setattr(Store, "create_draft", _draft)
+
+
+def test_transfer_launch_argv_is_fresh_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tp#3247 B5a: a transfer's target starts with ``--session-id``, never ``--resume``,
+    ``--continue`` or ``--fork-session``."""
+    _as_transfer_target(monkeypatch)
+    seen = _start(tmp_path, monkeypatch)
+    argv = seen["argv"]
+    assert isinstance(argv, list) and "--session-id" in argv and "job-x" in argv
+    for flag in ("--resume", "-r", "--continue", "-c", "--fork-session"):
+        assert flag not in argv
+
+
+def test_transfer_target_with_a_transcript_is_a_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An existing target transcript is refused before the claim, never resumed."""
+    from command_center.cli import cmd_start_job
+
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    monkeypatch.setenv("CCC_INTERNAL", "1")
+    cwd = tmp_path / "repo"
+    cwd.mkdir()
+    with Store(tmp_path / "command-center" / "state.db") as store:
+        store.create_draft("job-x", str(cwd), "Do the thing", prompt=SECRET)
+        store.create_transfer(
+            Transfer(transfer_id="t-x", source_session="src-1", target_session="job-x"), 1
+        )
+    proj = tmp_path / "projects" / str(cwd).replace("/", "-")
+    proj.mkdir(parents=True)
+    (proj / "job-x.jsonl").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr("command_center.cli._start_job_trust_refusal", lambda *_a, **_k: "")
+    execs: list[list[str]] = []
+    monkeypatch.setattr("command_center.cli.os.execvp", lambda _f, argv: execs.append(argv))
+    assert cmd_start_job(argparse.Namespace(session_id="job-x")) == 1
+    assert not execs
+    assert "collision" in capsys.readouterr().err
+    with Store(tmp_path / "command-center" / "state.db") as store:
+        row = store.get("job-x")
+        assert row is not None and row.draft and not row.archived  # the draft is kept

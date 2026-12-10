@@ -4995,3 +4995,273 @@ def test_wake_wait_other_sessions_waiter_still_refuses_start(
     assert harness.launches == []
     with Store() as store:
         assert store.transfers_of(SID) == []
+
+
+# ------------------------------------------------- deferred transfer (tp#3247 B5a)
+
+KEY = f"gen-1:{SID}"
+
+
+def _defer(harness: _Harness, capsys: pytest.CaptureFixture[str], *extra: str) -> dict[str, Any]:
+    """``start -L -K KEY -j`` from inside the live source: the stored transfer's JSON."""
+    capsys.readouterr()
+    assert harness.start("-L", "-K", KEY, "-j", *extra) == 0
+    return dict(json.loads(capsys.readouterr().out))
+
+
+def _authorize(transfer_id: str) -> None:
+    with Store() as store:
+        transfer = store.get_transfer(transfer_id)
+        assert transfer is not None
+        receipt = {
+            "generation": "gen-1",
+            "source_session": SID,
+            "pid": 4242,
+            "process_start": "Thu Dec 10 01:00:00 2026",
+            "payload_digest": transfer.prompt_sha256,
+        }
+        assert store.authorize_transfer(transfer_id, "gen-1", receipt, 5) == ""
+
+
+def _source_gone(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The source exited (the registry is empty) and no target transcript exists yet."""
+    monkeypatch.setattr(harness.adapter, "discover", list)
+    harness.adapter.transcript = harness.tmp / "no-such-transcript.jsonl"
+
+
+def _launch_cmd(transfer_id: str, *extra: str) -> int:
+    return cli.main(["continue-session", "launch", transfer_id, *extra])
+
+
+def test_deferred_start_stores_without_launching(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    doc = _defer(harness, capsys)
+    assert harness.launches == [] and doc["state"] == "deferred" and not doc["reused"]
+    assert doc["prep_key"] == KEY and doc["park_generation"] == "gen-1"
+    with Store() as store:
+        (transfer,) = store.transfers_of(SID)
+        assert transfer.transfer_id == doc["transfer"] and transfer.state == "deferred"
+        assert store.get(transfer.target_session) is None  # no draft: nothing can launch it
+        assert store.active_transfer(SID) is None
+    stored = Path(doc["handoff_path"]).read_text(encoding="utf-8")
+    prompt = Path(doc["prompt_path"]).read_text(encoding="utf-8")
+    assert prompt.startswith(continue_session.HANDOFF_PROMPT_HEAD) and prompt.endswith(stored)
+    assert f"transfer {doc['transfer']}" in prompt
+    for path in (doc["handoff_path"], doc["prompt_path"]):
+        assert oct(Path(path).stat().st_mode & 0o777) == "0o600"
+
+
+def test_deferred_start_is_idempotent_by_key(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = _defer(harness, capsys)
+    again = _defer(harness, capsys)
+    assert again["reused"] and again["transfer"] == first["transfer"]
+    assert again["target_session"] == first["target_session"]
+    with Store() as store:
+        assert len(store.transfers_of(SID)) == 1
+
+
+def test_deferred_crash_after_the_store_commit_returns_the_same_transfer(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller dies between the store commit and recording the result: its retry with
+    the same key gets the same transfer id and target, even once the source is gone."""
+
+    def _crash(*_a: Any, **_k: Any) -> int:
+        raise KeyboardInterrupt
+
+    real = continue_session._say_deferred  # pylint: disable=protected-access
+    monkeypatch.setattr(continue_session, "_say_deferred", _crash)
+    with pytest.raises(KeyboardInterrupt):
+        harness.start("-L", "-K", KEY)
+    with Store() as store:
+        (stored,) = store.transfers_of(SID)
+    monkeypatch.setattr(continue_session, "_say_deferred", real)
+    _source_gone(harness, monkeypatch)
+    doc = _defer(harness, capsys)
+    assert doc["reused"] and doc["transfer"] == stored.transfer_id
+    assert doc["target_session"] == stored.target_session
+
+
+def test_deferred_key_of_another_source_is_refused(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with Store() as store:
+        store.ensure("other", cwd="/repo")
+    _defer(harness, capsys)
+    assert (
+        cli.main(
+            ["continue-session", "start", "-A", "private", "-f", str(harness.file)]
+            + ["-L", "-K", KEY, "-s", "other", "-F"]
+        )
+        == 1
+    )
+    assert "belongs to transfer" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flags", [["-K", "k"], ["-L"], ["-L", "-K", " "], ["-L", "-K", "k", "-P"]])
+def test_deferred_flags_that_do_not_combine(
+    harness: _Harness, flags: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert harness.start(*flags) == 2
+    assert "-L/--later" in capsys.readouterr().err
+    with Store() as store:
+        assert store.transfers_of(SID) == []
+
+
+def test_ordinary_start_refuses_a_deferred_transfer(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    doc = _defer(harness, capsys)
+    assert harness.start() == 1
+    err = capsys.readouterr().err
+    assert f"transfer {doc['transfer']}" in err and "deferred" in err
+    assert harness.launches == []
+    assert harness.start("-L", "-K", "gen-2:" + SID) == 1  # another key: exclusive too
+    with Store() as store:
+        assert len(store.transfers_of(SID)) == 1
+
+
+def test_deferred_abort_cancels_and_frees_the_source(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    doc = _defer(harness, capsys)
+    assert cli.main(["continue-session", "abort", doc["transfer"], "-j"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["state"] == "failed" and out["was"] == "deferred" and out["changed"]
+    assert _launch_cmd(doc["transfer"]) == 1  # an aborted transfer never launches
+    assert harness.launches == []
+    capsys.readouterr()
+    assert harness.start("-L", "-K", KEY, "-j") == 1  # the same key reports the failed one…
+    assert json.loads(capsys.readouterr().out)["state"] == "failed"
+    assert harness.start("-L", "-K", "gen-2:" + SID) == 0  # …and the source is free again
+
+
+def test_launch_before_authorization_is_refused(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _defer(harness, capsys)
+    _source_gone(harness, monkeypatch)
+    assert _launch_cmd(doc["transfer"], "-j") == 1
+    out = json.loads(capsys.readouterr().out)
+    assert "not authorized" in out["message"] and out["state"] == "deferred"
+    assert harness.launches == []
+
+
+def test_launch_with_a_dead_source_opens_the_fixed_target_and_finalizes(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _defer(harness, capsys)
+    _authorize(doc["transfer"])
+    _source_gone(harness, monkeypatch)
+    assert _launch_cmd(doc["transfer"], "-n") == 0  # a dry run launches nothing
+    assert harness.launches == []
+    assert _launch_cmd(doc["transfer"]) == 0
+    assert "deferred launch" in capsys.readouterr().out
+    assert harness.launches == [doc["target_session"]]
+    prompt = Path(doc["prompt_path"]).read_text(encoding="utf-8")
+    with Store() as store:
+        transfer = store.get_transfer(doc["transfer"])
+        assert transfer is not None and transfer.state == "finalized"
+        assert transfer.launch_at > 0 and transfer.target_session == doc["target_session"]
+        job = store.get(doc["target_session"])
+        assert job is not None and job.handed_off_from == SID
+        assert (job.prompt or "").strip() == prompt.strip()
+        source = store.get(SID)
+        assert source is not None and source.handed_off_to == doc["target_session"]
+        assert not source.close_requested_at  # no close armed on an exited source
+    assert _launch_cmd(doc["transfer"]) == 0  # a retry of a finalized launch is a no-op
+    assert harness.launches == [doc["target_session"]]
+
+
+def test_launch_refuses_route_drift(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from command_center import config  # pylint: disable=import-outside-toplevel
+
+    doc = _defer(harness, capsys)
+    _authorize(doc["transfer"])
+    _source_gone(harness, monkeypatch)
+    moved = {"private": harness.tmp / "elsewhere", "work": harness.work}
+    monkeypatch.setattr(config, "claude_config_dirs", lambda: moved)
+    assert _launch_cmd(doc["transfer"]) == 1
+    assert "route drift" in capsys.readouterr().err
+    shared = {"private": harness.private, "work": harness.work, "alias": harness.private}
+    monkeypatch.setattr(config, "claude_config_dirs", lambda: shared)
+    assert _launch_cmd(doc["transfer"]) == 1
+    assert "unique label" in capsys.readouterr().err
+    assert harness.launches == []
+    with Store() as store:
+        transfer = store.get_transfer(doc["transfer"])
+        assert transfer is not None and transfer.state == "authorized"
+
+
+def test_launch_refuses_a_live_source_and_a_target_collision(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _defer(harness, capsys)
+    _authorize(doc["transfer"])
+    assert _launch_cmd(doc["transfer"]) == 1  # the source is still in the registry
+    assert "is live" in capsys.readouterr().err
+    monkeypatch.setattr(harness.adapter, "discover", list)  # gone, but a transcript exists
+    assert _launch_cmd(doc["transfer"]) == 1
+    assert "collision" in capsys.readouterr().err
+    assert harness.launches == []
+
+
+def test_launch_never_relaunches_a_dead_successor(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _defer(harness, capsys)
+    _authorize(doc["transfer"])
+    _source_gone(harness, monkeypatch)
+    harness.accept_on_sleep = False
+    monkeypatch.setattr(
+        continue_session,
+        "successor_state",
+        lambda *_a, **_k: continue_session.DEAD_PREFIX + "process-gone",
+    )
+    assert _launch_cmd(doc["transfer"]) == 1
+    assert "never relaunched" in capsys.readouterr().err
+    assert harness.launches == [doc["target_session"]]
+    with Store() as store:
+        assert len(store.transfers_of(SID)) == 1  # no second transfer, no new target
+
+
+def test_successor_grace_starts_at_the_launch_not_at_creation(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A deferred transfer created hours before a delayed login is ``starting`` right
+    after its launch, never ``dead:never-started`` timed from ``created_at``."""
+    doc = _defer(harness, capsys)
+    _authorize(doc["transfer"])
+    with Store() as store:
+        store.conn.execute(
+            "UPDATE transfers SET created_at = 1 WHERE transfer_id = ?", (doc["transfer"],)
+        )
+        store.conn.commit()
+        now = 50_000_000
+        assert store.transition_transfer(doc["transfer"], "prepared", now)
+        transfer = store.get_transfer(doc["transfer"])
+        verdict = continue_session.successor_state(store, harness.adapter, transfer, now + 1000)
+        assert verdict == continue_session.STARTING
+        late = now + continue_session.LAUNCH_GRACE_S * 1000
+        assert continue_session.successor_state(store, harness.adapter, transfer, late).startswith(
+            continue_session.DEAD_PREFIX
+        )
+
+
+def test_deferred_salvage_needs_no_live_or_idle_source(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``-L -F`` from another shell: a facts-only payload for a source that is gone."""
+    monkeypatch.setattr(harness.adapter, "discover", list)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "the-park")
+    with Store() as store:  # the store row still names the source's account
+        store.update_fields(SID, config_dir=str(harness.work))
+    argv = ["continue-session", "start", "-A", "private", "-F", "-L", "-K", KEY, "-s", SID, "-j"]
+    assert cli.main(argv) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["state"] == "deferred" and harness.launches == []

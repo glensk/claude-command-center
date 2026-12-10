@@ -625,8 +625,13 @@ def _preflight(  # pylint: disable=too-many-arguments
     dry_run: bool = False,
     outside: bool = False,
     ps_unknown_ok: Callable[[], bool] | None = None,
+    salvage: bool = False,
 ) -> str:
     """Fail-closed checks before anything is written; returns the target config dir.
+
+    *salvage* (``start -L -F``, tp#3247 B5a/B5b): a facts-only payload stored as a deferred
+    transfer for a source that may be busy or gone — no inside, liveness or in-flight
+    check (nothing launches now; the launch is authorized only by a clean-exit receipt).
 
     *outside* (``start -X``) skips only the inside-the-source check: the provable-idle
     wait (``_await_idle``) stands in for it, every other check still applies.
@@ -637,12 +642,12 @@ def _preflight(  # pylint: disable=too-many-arguments
     """
     from . import accounts
 
-    if not src.inside and not outside:
+    if not src.inside and not outside and not salvage:
         raise StartRefused(
             f"continue-session start must run inside the source session {src.session_id} "
             "(its own Bash tool), not from another shell"
         )
-    if src.pid <= 0:
+    if src.pid <= 0 and not salvage:
         raise StartRefused(f"{src.session_id} is not a live session in Claude's registry")
     if not src.config_dir:
         raise StartRefused("could not tell which account this session bills")
@@ -654,6 +659,8 @@ def _preflight(  # pylint: disable=too-many-arguments
         accounts.ensure_trusted(target, src.cwd)  # the successor must not park on the dialog
     if not dry_run and not accounts.is_trusted(target, src.cwd):
         raise StartRefused(f"could not confirm {src.cwd} is trusted for the {label!r} account")
+    if salvage:
+        return target
     if src.inside and src.pid not in src.ignore:  # tp#2172 C8: a failed ps hid the chain
         src.ignore = _own_ancestry()
     inv = inventory(adapter, store, src)
@@ -789,10 +796,14 @@ def _reconcile_successor_aim(store: Store, transfer: Any) -> bool:
     return store.set_aim(transfer.target_session, text, set_by=set_by)
 
 
-def _create_successor(store: Store, transfer: Any, src: Source, text: str) -> None:
+def _create_successor(
+    store: Store, transfer: Any, src: Source, text: str, *, prompt: str | None = None
+) -> None:
     """The successor's draft job (idempotent): AIM, cwd, account, models, no_codex, prompt.
 
-    The preamble names each sidecar of *transfer* that exists on disk (tp#2172 D1/D2)."""
+    The preamble names each sidecar of *transfer* that exists on disk (tp#2172 D1/D2).
+    *prompt* (a deferred transfer's launch, tp#3247 B5a) is the first prompt stored at
+    prepare time, used as is: the source need not be live any more."""
     if store.get(transfer.target_session) is not None:
         return
     named = {
@@ -804,12 +815,14 @@ def _create_successor(store: Store, transfer: Any, src: Source, text: str) -> No
     }
     unchecked = [g.text for g in store.list_subgoals(src.session_id) if not g.checked]
     aim, aim_set_by = _successor_aim(store, transfer)
+    if prompt is None:
+        prompt = preamble(transfer, src.label, str(src.transcript or ""), **named) + text
     store.create_draft(
         transfer.target_session,
         transfer.cwd,
         aim,
         aim_set_by=aim_set_by,
-        prompt=preamble(transfer, src.label, str(src.transcript or ""), **named) + text,
+        prompt=prompt,
         no_codex=transfer.no_codex,
         llm_overseer=transfer.llm_overseer,
         llm_exec=transfer.llm_exec,
@@ -1159,6 +1172,12 @@ def first_turn_seen(store: Store, adapter: ClaudeAdapter, transfer: Any) -> bool
         return True
 
 
+def _clock_start(transfer: Any) -> int:
+    """Where *transfer*'s launch grace starts: :attr:`Transfer.clock_start` (creation,
+    authorization or launch, the latest; tp#3247 B5a), ``created_at`` for a bare row."""
+    return int(getattr(transfer, "clock_start", 0) or transfer.created_at)
+
+
 def successor_state(
     store: Store,
     adapter: ClaudeAdapter,
@@ -1190,9 +1209,9 @@ def successor_state(
     target = transfer.target_session
     row = store.get(target)
     if row is None or row.draft:
-        since = max(transfer.opened_at or transfer.created_at, watch.launched_ms)
+        since = max(transfer.opened_at or _clock_start(transfer), watch.launched_ms)
         return DEAD_PREFIX + NEVER_STARTED if now - since >= LAUNCH_GRACE_S * 1000 else STARTING
-    launched = transfer.target_launched_at or transfer.opened_at or transfer.created_at
+    launched = transfer.target_launched_at or transfer.opened_at or _clock_start(transfer)
     try:
         alive = any(e.session_id == target and e.alive for e in adapter.discover())
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
@@ -1413,9 +1432,13 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     deadline: float,
     rewrite: bool = True,
     sidecars: Sidecars = NO_SIDECARS,
+    prompt: str | None = None,
 ) -> int | None:
     """Write the handoff, create and (re)launch a still-draft successor: ``None`` = go on
     waiting, else the exit code of a refused or failed launch (already reported).
+
+    *prompt* (``continue-session launch``, tp#3247 B5a): the deferred transfer's stored
+    first prompt (:func:`_create_successor`).
 
     ``rewrite=False`` (D6: a differing re-run meets a live or starting successor) leaves
     the stored handoff file untouched: the successor already read it. A rewrite also writes
@@ -1436,7 +1459,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         _checked_profile(transfer.launch_profile)
     except StartRefused as exc:
         return _profile_refused(store, transfer, exc)
-    _create_successor(store, transfer, src, text)
+    _create_successor(store, transfer, src, text, prompt=prompt)
     target_row = store.get(transfer.target_session)
     if target_row is None or not target_row.draft:
         return None
@@ -1641,7 +1664,7 @@ def _no_first_turn_message(target: str) -> str:
     )
 
 
-def _drive(  # pylint: disable=too-many-locals,too-many-arguments
+def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-return-statements,too-many-branches
     store: Store,
     transfer: Any,
     src: Source,
@@ -1650,8 +1673,13 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments
     *,
     rewrite: bool = True,
     sidecars: Sidecars = NO_SIDECARS,
+    deferred: DeferredLaunch | None = None,
 ) -> int:
     """Launch (or re-launch) the successor, wait for ``accepted``, finalize.
+
+    *deferred* (``continue-session launch``, tp#3247 B5a): the fixed target opens with the
+    stored first prompt, is never relaunched (a death raises :class:`SuccessorDied`), and
+    the finalize arms no close (the source already exited; this caller is not the source).
 
     A dead successor (``successor_state``) aborts its transfer and gets ONE automatic
     relaunch (tp#2172 D5): a fresh transfer with the same snapshot and text, launched and
@@ -1667,7 +1695,15 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments
     deadline = _monotonic() + max(0.0, float(args.wait))
     adapter = _adapter()
     code = _open_target(
-        store, transfer, src, text, watch, deadline=deadline, rewrite=rewrite, sidecars=sidecars
+        store,
+        transfer,
+        src,
+        text,
+        watch,
+        deadline=deadline,
+        rewrite=rewrite,
+        sidecars=sidecars,
+        prompt=deferred.prompt if deferred is not None else None,
     )
     if code is not None:
         return code
@@ -1690,6 +1726,11 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments
             raise SuccessorDied(f"successor died twice: {'; '.join(deaths)}; nothing moved")
         if why == NO_FIRST_TURN:  # tp#2326 D4: deterministic so far, a relaunch would not help
             raise SuccessorDied(_no_first_turn_message(first))
+        if deferred is not None:  # tp#3247 B5a: the fixed target is never replaced
+            raise SuccessorDied(
+                f"successor {first} died ({why}); a deferred transfer is never relaunched; "
+                "nothing moved"
+            )
         try:
             chosen = _reuse_or_create(store, adapter, _relaunch_candidate(current), _now_ms())
         except StartRefused as exc:
@@ -1716,16 +1757,29 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments
         print(f"error: transfer {transfer.transfer_id} failed: {current and current.failure}")
         return 1
     if current.state not in (ACCEPTED, FINALIZED):
+        rerun = (
+            f"`ccc continue-session launch {transfer.transfer_id}`"
+            if deferred is not None
+            else "the same start command"
+        )
         print(
             f"waiting: transfer {transfer.transfer_id} is still {current.state} after "
-            f"{args.wait}s — both sessions stay open. Re-run the same start command to keep "
+            f"{args.wait}s — both sessions stay open. Re-run {rerun} to keep "
             "waiting; `ccc continue-session status` shows the recovery step.",
             file=sys.stderr,
         )
         return EXIT_WAITING
-    if not finalize(store, current, arm_close=not current.capped):
+    arm_close = not current.capped and deferred is None
+    if not finalize(store, current, arm_close=arm_close):
         print(f"error: could not finalize transfer {transfer.transfer_id}", file=sys.stderr)
         return 1
+    if deferred is not None:
+        print(
+            f"finalized: session {current.target_session} accepted transfer "
+            f"{transfer.transfer_id} (deferred launch); the source "
+            f"{current.source_session} is handed off"
+        )
+        return 0
     print(
         f"finalized: session {current.target_session} accepted transfer "
         f"{transfer.transfer_id}; this session is handed off and closes after this turn. "
@@ -2079,6 +2133,7 @@ def _preflight_drained(  # pylint: disable=too-many-arguments
                 dry_run=args.dry_run,
                 outside=outside,
                 ps_unknown_ok=_ps_unknown_ok,
+                salvage=bool(getattr(args, "later", False) and args.facts_only),
             )
         except InFlightRefused:
             left = _left()
@@ -2208,7 +2263,7 @@ def _apply_pick(args: argparse.Namespace, active: Any, sid: str) -> str:
     return ""
 
 
-def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-statements,too-many-branches
+def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
     """``continue-session start``: hand this session's work to a NEW session."""
     from .models import now_ms
     from .transfer_store import ACCEPTED
@@ -2221,11 +2276,20 @@ def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
             file=sys.stderr,
         )
         return 2
+    usage = _later_usage(args)
+    if usage:
+        print(f"error: {usage}", file=sys.stderr)
+        return 2
+    later = bool(getattr(args, "later", False))
     adapter, store, src = _open_source(args)
     with store:
         if src is None:
             print("error: could not resolve a session (pass -s/--session <id>)", file=sys.stderr)
             return 1
+        if later and not args.dry_run:  # tp#3247 B5a: a retry by key returns the same transfer
+            existing = store.transfer_by_key(args.key)
+            if existing is not None:
+                return _deferred_again(existing, src.session_id, args)
         if outside and src.pid <= 0:  # refuse at once: a closed source never turns idle
             return _fail(
                 args, src.session_id, f"{src.session_id} is not a live session in Claude's registry"
@@ -2238,6 +2302,9 @@ def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
             return 1
         _clamp_wait(args)
         active = store.active_transfer(src.session_id)
+        pending = _deferred_conflict(store, src.session_id, active, later)
+        if pending:
+            return _fail(args, src.session_id, pending)
         if active is not None and active.state == ACCEPTED:  # a re-run after acceptance
             return _drive(store, active, src, "", args)
         session = store.get(src.session_id)
@@ -2278,11 +2345,15 @@ def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
             candidate = _candidate(
                 store, src, target_dir, args.account, args, composed.digest, composed.snapshot
             )
+            if later:
+                _unique_route(target_dir, args.account)
             print(_account_change_note(src, candidate), file=sys.stderr)
             if args.dry_run:
                 candidate.transfer_id = "<transfer>"
                 candidate.handoff_path = str(handoff_path("<transfer>"))
                 return _dry_run(candidate, src, composed.text, args.json, composed.sidecars)
+            if later:
+                return _store_deferred(store, candidate, src, composed, args)
             chosen = _reuse_or_create(store, adapter, candidate, now_ms())
         except StartRefused as exc:
             return _fail(args, src.session_id, str(exc))
@@ -2302,6 +2373,308 @@ def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
         if code not in (0, EXIT_WAITING):
             return _fail(args, src.session_id, f"transfer {transfer.transfer_id} did not open")
         return code
+
+
+# ------------------------------------------------------------------ deferred transfer
+#
+# tp#3247 B5a: ``start -L -K <key>`` validates, scrubs and stores the handoff and its
+# preamble as a ``deferred`` transfer WITHOUT launching (no draft row exists yet, so no
+# launcher can start it); ``authorize_transfer`` (the park, with the source's clean-exit
+# receipt) moves it to ``authorized``; ``continue-session launch`` opens the fixed target.
+
+PROMPT_SUFFIX = ".prompt.md"  # the deferred transfer's stored first prompt (preamble + text)
+
+
+@dataclass(frozen=True)
+class DeferredLaunch:
+    """What :func:`_drive` needs for a deferred transfer's launch: its stored prompt."""
+
+    prompt: str
+
+
+def key_generation(key: str) -> str:
+    """The park generation of the preparation *key*: the part before its LAST ``:`` (the
+    park's key is ``<generation>:<source uuid>``), else the whole key."""
+    head, sep, _tail = key.rpartition(":")
+    return head if sep and head else key
+
+
+def _later_usage(args: argparse.Namespace) -> str:
+    """Why ``start``'s ``-L``/``-K`` flags do not combine (``""`` = they do; exit 2)."""
+    later, key = bool(getattr(args, "later", False)), str(getattr(args, "key", "") or "")
+    if key and not later:
+        return "-K/--key needs -L/--later"
+    if not later:
+        return ""
+    if not key.strip():
+        return "-L/--later needs -K/--key KEY (the preparation key a retry repeats)"
+    if getattr(args, "capped", False) or getattr(args, "pick", False):
+        return "-L/--later takes no --capped and no -P/--pick"
+    return ""
+
+
+def _deferred_conflict(store: Store, sid: str, active: Any, later: bool) -> str:
+    """Why this ``start`` meets another transfer of *sid* it may not touch (``""`` = none):
+    an ordinary start refuses a deferred one; ``-L`` refuses any active or deferred one
+    (its own key was looked up before)."""
+    deferred = store.deferred_transfer(sid)
+    if deferred is not None:
+        return (
+            f"transfer {deferred.transfer_id} of {sid} is {deferred.state} (stored for a later "
+            f"launch): `ccc continue-session launch {deferred.transfer_id}` once authorized, "
+            f"or `ccc continue-session abort {deferred.transfer_id}` first"
+        )
+    if later and active is not None:
+        return (
+            f"transfer {active.transfer_id} of {sid} is {active.state}; a deferred transfer "
+            "is stored only for a session with no active handoff"
+        )
+    return ""
+
+
+def _unique_route(target_dir: str, label: str) -> None:
+    """The account directory must map back to *label* alone (tp#3247 B5a): a later launch
+    revalidates the route by label, so an ambiguous one refuses now."""
+    from . import accounts, config
+
+    labels = sorted(
+        name
+        for name, path in config.claude_config_dirs().items()
+        if accounts.same_config_dir(str(path), target_dir)
+    )
+    if labels != [label]:
+        raise StartRefused(
+            f"the {label!r} account directory is configured under {', '.join(labels) or 'no'} "
+            "label(s) — a deferred transfer needs one unique label for its route"
+        )
+
+
+def prompt_path(transfer: Any) -> Path:
+    """The deferred transfer's stored first prompt, next to its handoff."""
+    return sidecar_path(transfer, PROMPT_SUFFIX)
+
+
+def _write_deferred_files(transfer: Any, src: Source, composed: _Composed) -> None:
+    """Handoff, sidecars and the full first prompt (0600), written BEFORE the row exists:
+    a crash after the store commit never leaves a transfer without its files."""
+    _write_handoff(Path(transfer.handoff_path), composed.text)
+    _write_sidecars(transfer, composed.sidecars)
+    named = {
+        key: str(path) if path.is_file() else ""
+        for key, path in (
+            ("model_full", sidecar_path(transfer, MODEL_FULL_SUFFIX)),
+            ("facts_rest", sidecar_path(transfer, FACTS_REST_SUFFIX)),
+        )
+    }
+    text = preamble(transfer, src.label, str(src.transcript or ""), **named) + composed.text
+    _write_handoff(prompt_path(transfer), text)
+
+
+def _store_deferred(
+    store: Store, candidate: Any, src: Source, composed: _Composed, args: argparse.Namespace
+) -> int:
+    """``start -L``: store *candidate* as a ``deferred`` transfer under ``-K``; no launch."""
+    from .transfer_store import DEFERRED, TransferConflict, new_transfer_id
+
+    candidate.transfer_id = new_transfer_id()
+    candidate.target_session = str(uuid.uuid4())
+    candidate.handoff_path = str(handoff_path(candidate.transfer_id))
+    candidate.prep_key = args.key
+    candidate.park_generation = key_generation(args.key)
+    try:
+        _write_deferred_files(candidate, src, composed)
+    except OSError as exc:
+        return _fail(args, src.session_id, f"could not store the handoff: {exc}")
+    try:
+        transfer = store.create_transfer(candidate, _now_ms(), state=DEFERRED)
+    except TransferConflict:
+        existing = store.transfer_by_key(args.key)
+        if existing is not None:  # a concurrent prepare with the same key won
+            return _deferred_again(existing, src.session_id, args)
+        return _fail(
+            args,
+            src.session_id,
+            "another transfer of this session became active or deferred concurrently",
+        )
+    return _say_deferred(transfer, args, reused=False)
+
+
+def _deferred_again(existing: Any, sid: str, args: argparse.Namespace) -> int:
+    """A ``start -L -K`` retry: the transfer stored under the key (same id, same target)."""
+    from .transfer_store import FAILED
+
+    if existing.source_session != sid:
+        return _fail(
+            args,
+            sid,
+            f"key {args.key!r} belongs to transfer {existing.transfer_id} of another source "
+            f"session ({existing.source_session})",
+        )
+    return _say_deferred(existing, args, reused=True, code=1 if existing.state == FAILED else 0)
+
+
+def _say_deferred(transfer: Any, args: argparse.Namespace, *, reused: bool, code: int = 0) -> int:
+    doc = {
+        "transfer": transfer.transfer_id,
+        "target_session": transfer.target_session,
+        "target_label": transfer.target_label,
+        "state": transfer.state,
+        "failure": transfer.failure,
+        "prep_key": transfer.prep_key,
+        "park_generation": transfer.park_generation,
+        "prompt_sha256": transfer.prompt_sha256,
+        "handoff_path": transfer.handoff_path,
+        "prompt_path": str(prompt_path(transfer)),
+        "reused": reused,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(doc))
+        return code
+    again = " (stored before under this key)" if reused else ""
+    note = f": {transfer.failure}" if transfer.failure else ""
+    print(
+        f"{transfer.state}: transfer {transfer.transfer_id}{again}{note} — successor "
+        f"{transfer.target_session} on {transfer.target_label}, nothing launched; once "
+        f"authorized: ccc continue-session launch {transfer.transfer_id}",
+        file=sys.stdout if code == 0 else sys.stderr,
+    )
+    return code
+
+
+def route_drift(transfer: Any) -> str:
+    """Why *transfer*'s stored route no longer holds (``""`` = it does; tp#3247 B5a): its
+    label must still name the same account directory and only it, be enabled and logged in
+    as configured, and its launch profile must still resolve."""
+    from . import accounts, config
+
+    dirs = config.claude_config_dirs()
+    path = dirs.get(transfer.target_label)
+    if path is None or not accounts.same_config_dir(str(path), transfer.target_config_dir):
+        return (
+            f"route drift: account {transfer.target_label!r} no longer names "
+            f"{transfer.target_config_dir}"
+        )
+    try:
+        _unique_route(transfer.target_config_dir, transfer.target_label)
+        _target_dir(transfer.target_label)
+        _checked_profile(transfer.launch_profile)
+    except StartRefused as exc:
+        return f"route drift: {exc}"
+    return ""
+
+
+def _target_collision(adapter: ClaudeAdapter, transfer: Any) -> bool:
+    """Does the fixed target already have a transcript? Then it is never resumed."""
+    path = adapter.transcript_path(
+        transfer.cwd, transfer.target_session, transfer.target_config_dir or None
+    )
+    return bool(path is not None and Path(path).exists())
+
+
+def launch_refusal(store: Store, adapter: ClaudeAdapter, transfer: Any) -> str:
+    """Why ``continue-session launch`` must not open *transfer* now (``""`` = it may)."""
+    drift = route_drift(transfer)
+    if drift:
+        return drift
+    untrusted = _untrusted_folder(transfer)
+    if untrusted:
+        return untrusted
+    if _source_alive(adapter, transfer.source_session):
+        return (
+            f"the source {transfer.source_session} is live in Claude's registry — a deferred "
+            "transfer launches only after its source exited"
+        )
+    target = store.get(transfer.target_session)
+    if (target is None or target.draft) and _target_collision(adapter, transfer):
+        return (
+            f"collision: the target {transfer.target_session} already has a transcript — a "
+            "transfer launch never resumes"
+        )
+    if not prompt_path(transfer).is_file():
+        return f"the stored first prompt {prompt_path(transfer)} is missing"
+    return ""
+
+
+def _launch_out(args: argparse.Namespace, transfer: Any, code: int, message: str) -> int:
+    if getattr(args, "json", False):
+        doc: dict[str, Any] = {"transfer": getattr(transfer, "transfer_id", transfer), "code": code}
+        if not isinstance(transfer, str):
+            doc.update(state=transfer.state, target_session=transfer.target_session)
+        doc["message"] = message
+        print(json.dumps(doc))
+        return code
+    print(
+        message if code == 0 else f"error: {message}", file=sys.stdout if code == 0 else sys.stderr
+    )
+    return code
+
+
+def cmd_launch(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-statements
+    """``continue-session launch``: open an ``authorized`` transfer's fixed target.
+
+    Refuses anything not ``authorized`` — except a retry of a launch already under way
+    (``launch_at`` set, still ``prepared``/``opened``/``accepted``/``finalized``), which
+    goes on through the same draft claim and accept wait (a claimed draft is never
+    relaunched). Revalidates the route, the folder trust, the target transcript (a
+    collision, never a resume) and that the source is gone, then moves it to ``prepared``
+    and drives it like ``start`` with the stored first prompt."""
+    from .store import Store
+    from .transfer_store import ACCEPTED, AUTHORIZED, FINALIZED, OPENED, PREPARED
+
+    adapter = _adapter()
+    with Store() as store:
+        transfer = store.get_transfer(args.transfer)
+        if transfer is None:
+            return _launch_out(args, args.transfer, 1, f"no such transfer {args.transfer}")
+        retry = transfer.launch_at > 0 and transfer.state in (PREPARED, OPENED, ACCEPTED, FINALIZED)
+        if transfer.state != AUTHORIZED and not retry:
+            return _launch_out(
+                args,
+                transfer,
+                1,
+                f"transfer {transfer.transfer_id} is {transfer.state}, not authorized — "
+                "nothing launched",
+            )
+        if transfer.state in (AUTHORIZED, PREPARED, OPENED):
+            problem = launch_refusal(store, adapter, transfer)
+            if problem:
+                return _launch_out(args, transfer, 1, problem)
+        if args.dry_run:
+            return _launch_out(
+                args,
+                transfer,
+                0,
+                f"[dry-run] would open successor {transfer.target_session} on "
+                f"{transfer.target_label} for transfer {transfer.transfer_id} "
+                f"({transfer.state}) from {prompt_path(transfer)}",
+            )
+        if transfer.state == AUTHORIZED and not store.transition_transfer(
+            transfer.transfer_id, PREPARED, _now_ms()
+        ):
+            current = store.get_transfer(transfer.transfer_id)
+            if current is None or current.launch_at <= 0:
+                moved = current.state if current is not None else "missing"
+                return _launch_out(
+                    args, transfer, 1, f"transfer {transfer.transfer_id} moved to {moved}"
+                )
+        current = store.get_transfer(transfer.transfer_id)
+        assert current is not None
+        try:
+            prompt = prompt_path(current).read_text(encoding="utf-8")
+            text = Path(current.handoff_path).read_text(encoding="utf-8")
+        except OSError as exc:
+            return _launch_out(args, current, 1, f"cannot read the stored handoff: {exc}")
+        src = Source(
+            session_id=current.source_session,
+            cwd=current.cwd,
+            config_dir=current.source_config_dir,
+        )
+        try:
+            return _drive(
+                store, current, src, text, args, rewrite=False, deferred=DeferredLaunch(prompt)
+            )
+        except SuccessorDied as exc:
+            return _launch_out(args, current, 1, str(exc))
 
 
 # ------------------------------------------------------------------ accept / status
@@ -2876,6 +3249,12 @@ def recovery_step(transfer: Any, target_is_draft: bool, first_turn: bool | None 
             "re-running the hooks)"
         ),
         "finalized": "nothing — the handoff is complete",
+        "deferred": (
+            "nothing yet — stored for a later launch; it is authorized with its park "
+            f"generation and the source's clean-exit receipt, then `ccc continue-session "
+            f"launch {tid}`" + abort
+        ),
+        "authorized": f"`ccc continue-session launch {tid}`" + abort,
         "failed": f"fix the cause ({transfer.failure or '?'}) and start a new transfer",
     }.get(transfer.state, "?")
 
@@ -2971,7 +3350,7 @@ def _abort(  # pylint: disable=too-many-return-statements  # one per refusal
     treats a row that is no longer a draft as claimed since the verdict; without it a
     started successor is aborted as before (its accept then refuses).
     """
-    from .transfer_store import ACCEPTED, FAILED, OPENED, PREPARED
+    from .transfer_store import ACCEPTED, DEFERRED_STATES, FAILED, OPENED, PREPARED
 
     failure = (ABORT_PREFIX + (" ".join(reason.split()) or ABORT_DEFAULT_REASON))[:200]
     for _attempt in range(2):
@@ -2990,6 +3369,8 @@ def _abort(  # pylint: disable=too-many-return-statements  # one per refusal
                 was=ACCEPTED,
                 next_step=f"in the successor {target} run `ccc continue-session accept {tid}`",
             )
+        if transfer.state in DEFERRED_STATES:  # tp#3247 B5a: nothing launched, no draft
+            return _abort_deferred(store, transfer, failure, now)
         if transfer.state not in (PREPARED, OPENED):
             note = f" ({transfer.failure})" if transfer.state == FAILED and transfer.failure else ""
             return _Abort(
@@ -3051,6 +3432,32 @@ def _abort(  # pylint: disable=too-many-return-statements  # one per refusal
     return _Abort(1, f"transfer {transfer_id} kept changing state; try again", transfer_id)
 
 
+def _abort_deferred(store: Store, transfer: Any, failure: str, now: int) -> _Abort:
+    """Abort a ``deferred``/``authorized`` transfer (tp#3247 B5a): CAS to ``failed``, its
+    await reservations released in the same transaction; no successor exists yet."""
+    from .transfer_store import FAILED
+
+    tid = transfer.transfer_id
+    reserved = [group.id for group in store.reserved_awaits(tid)]
+    if not store.transition_transfer(tid, FAILED, now, failure=failure):
+        again = store.get_transfer(tid)
+        moved = again.state if again is not None else "missing"
+        return _Abort(1, f"transfer {tid} moved to {moved} meanwhile; try again", tid, state=moved)
+    what = [f"transfer {tid} {transfer.state} → failed ({failure})"]
+    if reserved:
+        what.append(f"released {len(reserved)} await group(s) to the source")
+    return _Abort(
+        0,
+        "aborted: " + "; ".join(what) + "; its successor was never launched",
+        tid,
+        state=FAILED,
+        was=transfer.state,
+        changed=True,
+        released=reserved,
+        next_step=f"nothing moved; the source {transfer.source_session} stays authoritative",
+    )
+
+
 def _started_refusal(transfer: Any) -> _Abort:
     """The abort of *transfer* lost the withdraw race: its successor claimed its draft."""
     tid, target = transfer.transfer_id, transfer.target_session
@@ -3107,6 +3514,7 @@ _VERBS = {
     "accept": cmd_accept,
     "status": cmd_status,
     "abort": cmd_abort,
+    "launch": cmd_launch,
 }
 
 
@@ -3721,9 +4129,25 @@ def add_parser(sub: Any) -> None:
         "still busy → exit 1 with the inventory, no transfer (default: no wait)",
     )
     p_start.add_argument(
+        "-L",
+        "--later",
+        action="store_true",
+        help="store the validated handoff as a DEFERRED transfer and launch nothing; needs "
+        "-K; with -F (facts only) the source may be busy or gone (salvage); launch it with "
+        "`continue-session launch` once authorized",
+    )
+    p_start.add_argument(
+        "-K",
+        "--key",
+        default="",
+        help="preparation key of -L (e.g. <generation>:<source uuid>): a retry with the same "
+        "key returns the same transfer and target; the part before the last ':' is the park "
+        "generation its authorization must name",
+    )
+    p_start.add_argument(
         "-n", "--dry-run", action="store_true", help="print prompt and argv; launch nothing"
     )
-    p_start.add_argument("-j", "--json", action="store_true", help="JSON output (dry run)")
+    p_start.add_argument("-j", "--json", action="store_true", help="JSON output (dry run, -L)")
 
     p_accept = verbs.add_parser(
         "accept", help="(in the successor) take the handed-off work over; runs handoff_hooks"
@@ -3749,6 +4173,33 @@ def add_parser(sub: Any) -> None:
         epilog="example:\n  ccc continue-session abort t0123456789ab -r 'successor hung'",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p_launch = verbs.add_parser(
+        "launch",
+        help="open the NEW session of an authorized deferred transfer (start -L)",
+        description=(
+            "Launch an authorized deferred transfer: revalidate its route (account label, "
+            "directory, login, launch profile), the folder trust and the fixed target (an "
+            "existing target transcript is a collision, never a resume), refuse while the "
+            "source is live, then open the target with the stored handoff as its first "
+            "prompt and wait for its accept. Anything not authorized is refused; a retry "
+            "of a launch already under way goes on waiting."
+        ),
+        epilog="example:\n  ccc continue-session launch t0123456789ab -j",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_launch.add_argument("transfer", help="the transfer id (see `continue-session status`)")
+    p_launch.add_argument(
+        "-w",
+        "--wait",
+        type=int,
+        default=ACCEPT_WAIT_DEFAULT_SEC,
+        help=f"seconds to wait for the successor's accept (default {ACCEPT_WAIT_DEFAULT_SEC})",
+    )
+    p_launch.add_argument(
+        "-n", "--dry-run", action="store_true", help="check and report; launch nothing"
+    )
+    p_launch.add_argument("-j", "--json", action="store_true", help="JSON output")
+
     p_abort.add_argument("transfer", help="the transfer id (see `continue-session status`)")
     p_abort.add_argument(
         "-r",

@@ -838,6 +838,12 @@ class Store(  # pylint: disable=too-many-public-methods
         "accept_refused_at": "INTEGER NOT NULL DEFAULT 0",
         # tp#2877 B8: ``continue-session start -P``'s stored account pick (JSON).
         "account_pick": "TEXT",
+        # tp#3247 B5a: the deferred transfer (``start -L -K``) and its authorization.
+        "prep_key": "TEXT",
+        "park_generation": "TEXT",
+        "authorized_at": "INTEGER NOT NULL DEFAULT 0",
+        "launch_at": "INTEGER NOT NULL DEFAULT 0",
+        "exit_receipt": "TEXT",
     }
 
     def _add_column(self, table: str, column: str, decl: str) -> None:
@@ -931,6 +937,12 @@ class Store(  # pylint: disable=too-many-public-methods
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_transfers_accept_refused "
             "ON transfers(accept_refused_at) WHERE accept_refused_at > 0"
+        )
+        # …and the deferred transfer's preparation key, unique (tp#3247 B5a: a retry of
+        # `start -L -K` returns the same transfer). Created HERE: an old DB gains the column.
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_prep_key "
+            "ON transfers(prep_key) WHERE prep_key IS NOT NULL"
         )
         self.conn.commit()
 

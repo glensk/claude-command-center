@@ -4396,9 +4396,21 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
         resume = _cwd_transcript_exists(cwd, args.session_id, config_dir)
         # The input ledger's origin (tp#2170 D2): a handoff successor's first prompt is
         # automation — its row links the source, or a transfer names it as the target.
-        handoff_successor = bool(session.handed_off_from) or any(
+        transfer_target = any(
             t.target_session == args.session_id for t in store.transfers_of(args.session_id)
         )
+        handoff_successor = bool(session.handed_off_from) or transfer_target
+        # tp#3247 B5a, the fresh-only guard: a transfer's target is a NEW session; a
+        # transcript already there is a collision (refused BEFORE claim_draft, the draft
+        # kept), never a --resume of whatever wrote it.
+        if resume and transfer_target:
+            print(
+                f"error: job {args.session_id} is a handoff transfer's target and its "
+                "transcript already exists — collision: a transfer launch never resumes; "
+                "not starting it",
+                file=sys.stderr,
+            )
+            return 1
         # (b) promote ATOMICALLY: with several possible launchers (the park waiter, a
         # daemon dispatch tab, a manual start-job) exactly one may pass this line.
         # os.getpid(): _exec_in replaces THIS process with claude, so this pid is the

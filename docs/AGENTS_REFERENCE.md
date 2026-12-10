@@ -379,6 +379,13 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   keep-warm fact, and a `$VAR`, short or other-session id still vetoes.
 - **The successor is NEW**: a draft with a fresh UUID launched through `start-job`
   (`--session-id`), never `--resume`; `-n` writes nothing (not even the trust flag).
+- **A deferred transfer launches nothing until authorized** (tp#3247 B5a): `start -L -K`
+  stores `deferred` with no draft row; only `authorize_transfer` (park generation + the
+  source's clean-exit receipt) moves it to `authorized`, only `continue-session launch` moves
+  that to `prepared` (`launch_at`). Both states count in `idx_transfers_live_source` and the
+  await reservation, never in the dead-transfer scan; every launch clock is
+  `Transfer.clock_start`, never `created_at` alone. `start-job` refuses a transfer target
+  whose transcript exists (collision), so a successor never resumes.
 - **Launch truth is claim vs withdraw, never the launcher's return value.** The successor
   started iff its `start-job` CASed `claim_draft` (needs `archived = 0`); it did not iff the
   relay won `withdraw_draft` first. Every abort path withdraws BEFORE the failed CAS; a lost

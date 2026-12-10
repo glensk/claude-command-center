@@ -300,12 +300,13 @@ def immediate(conn: sqlite3.Connection) -> Iterator[None]:
     conn.commit()
 
 
-# A group is RESERVED while the transfer it names is still prepared / opened. A
+# A group is RESERVED while the transfer it names is still prepared / opened (or a
+# deferred / authorized transfer waiting for its later launch, tp#3247 B5a). A
 # reservation whose transfer ended any other way (a build without the release, a manual
 # edit) no longer holds the group back, so a wake is never deferred forever.
 _RESERVED_SQL = (
     "EXISTS (SELECT 1 FROM transfers t WHERE t.transfer_id = await_groups.transfer_id "
-    "AND t.state IN ('prepared', 'opened'))"
+    "AND t.state IN ('prepared', 'opened', 'deferred', 'authorized'))"
 )
 
 
@@ -318,8 +319,9 @@ def handoff_join(conn: sqlite3.Connection, session_id: str) -> str:
     """The pending transfer a group armed now on *session_id* must join (``""`` = none).
 
     Runs inside the arm transaction. A session that is the SOURCE of a ``prepared``/
-    ``opened`` transfer arms straight into that transfer's reservation, so a group armed
-    after ``continue-session start`` moves to the successor like one armed before it.
+    ``opened`` (or ``deferred``/``authorized``, tp#3247 B5a) transfer arms straight
+    into that transfer's reservation, so a group armed after ``continue-session start``
+    moves to the successor like one armed before it.
     :class:`AwaitRefused` for a retired source (its transfer is ``accepted`` or
     ``finalized``: the successor owns the work, a wake bound here would resume a session
     being closed — accept finalizes at once, so ``finalized`` is the usual retired state)
@@ -328,7 +330,8 @@ def handoff_join(conn: sqlite3.Connection, session_id: str) -> str:
     """
     rows = conn.execute(
         "SELECT transfer_id, source_session, state FROM transfers "
-        "WHERE (source_session = ? AND state IN ('prepared', 'opened', 'accepted', 'finalized')) "
+        "WHERE (source_session = ? AND state IN "
+        "('prepared', 'opened', 'accepted', 'finalized', 'deferred', 'authorized')) "
         "OR (target_session = ? AND state IN ('prepared', 'opened')) ORDER BY created_at",
         (session_id, session_id),
     ).fetchall()

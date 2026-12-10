@@ -10,6 +10,20 @@ from) plus the state machine::
         │           │
         └──► failed ◄┘
 
+tp#3247 B5a, the deferred transfer (``start -L``): a handoff stored WITHOUT a launch::
+
+    deferred ──► authorized ──► prepared ──► … (as above)
+        │             │
+        └──► failed ◄─┘
+
+``deferred`` = validated and stored, idempotent by its preparation key (``prep_key``);
+``authorized`` = :meth:`TransferStoreMixin.authorize_transfer` CASed it with its park
+generation and the source's clean-exit receipt; ``continue-session launch`` then moves it to
+``prepared`` (stamping ``launch_at``) and opens the fixed target. Both count in source
+exclusivity (``idx_transfers_live_source``) and hold the await reservation; neither is
+judged by the launch timeout or the daemon's dead-transfer scan, whose clock starts at the
+authorization / launch (:attr:`Transfer.clock_start`), never at ``created_at``.
+
 ``prepared`` = validated and snapshot written; ``opened`` = a launcher accepted the
 successor's ``start-job``; ``accepted`` = the successor ran ``continue-session accept`` and
 every ``handoff_hooks`` entry succeeded; ``finalized`` = the source side observed the
@@ -44,6 +58,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 import dataclasses
 import functools
+import json
 import sqlite3
 import time
 import uuid
@@ -72,8 +87,12 @@ OPENED = "opened"
 ACCEPTED = "accepted"
 FINALIZED = "finalized"
 FAILED = "failed"
-TRANSFER_STATES = (PREPARED, OPENED, ACCEPTED, FINALIZED, FAILED)
+DEFERRED = "deferred"  # tp#3247 B5a: stored by ``start -L``, not launched
+AUTHORIZED = "authorized"  # tp#3247 B5a: a deferred transfer cleared for ``launch``
+TRANSFER_STATES = (PREPARED, OPENED, ACCEPTED, FINALIZED, FAILED, DEFERRED, AUTHORIZED)
 ACTIVE_STATES = (PREPARED, OPENED, ACCEPTED)
+#: States waiting for a later launch: exclusive per source, never timed out (tp#3247 B5a).
+DEFERRED_STATES = (DEFERRED, AUTHORIZED)
 
 # The legal edges of the state machine (from → allowed targets).
 TRANSITIONS: dict[str, tuple[str, ...]] = {
@@ -82,10 +101,17 @@ TRANSITIONS: dict[str, tuple[str, ...]] = {
     ACCEPTED: (FINALIZED,),
     FINALIZED: (),
     FAILED: (),
+    DEFERRED: (AUTHORIZED, FAILED),
+    AUTHORIZED: (PREPARED, FAILED),
 }
 
 # The timestamp column each target state stamps.
-_STAMP = {OPENED: "opened_at", ACCEPTED: "accepted_at", FINALIZED: "finalized_at"}
+_STAMP = {
+    OPENED: "opened_at",
+    ACCEPTED: "accepted_at",
+    FINALIZED: "finalized_at",
+    PREPARED: "launch_at",  # only reachable from AUTHORIZED: the launch of a deferred one
+}
 
 # Snapshot fields a retry must match exactly to reuse the transfer (the rest are generated
 # per transfer or are state).
@@ -135,10 +161,17 @@ CREATE TABLE IF NOT EXISTS transfers (
     start_pid         INTEGER NOT NULL DEFAULT 0,
     start_heartbeat_at INTEGER NOT NULL DEFAULT 0,
     accept_refused_at INTEGER NOT NULL DEFAULT 0,
-    account_pick      TEXT
+    account_pick      TEXT,
+    prep_key          TEXT,
+    park_generation   TEXT,
+    authorized_at     INTEGER NOT NULL DEFAULT 0,
+    launch_at         INTEGER NOT NULL DEFAULT 0,
+    exit_receipt      TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_active_source ON transfers(source_session)
     WHERE state IN ('prepared', 'opened', 'accepted');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_live_source ON transfers(source_session)
+    WHERE state IN ('prepared', 'opened', 'accepted', 'deferred', 'authorized');
 CREATE INDEX IF NOT EXISTS idx_transfers_target ON transfers(target_session);
 """
 
@@ -193,6 +226,23 @@ class Transfer:  # pylint: disable=too-many-instance-attributes
     # tp#2877 B8: ``start -P``'s account pick as compact JSON (base, account, decision,
     # reason, decided_at); "" = an explicit ``-A``. A retry of this transfer reuses it.
     account_pick: str = ""
+    # tp#3247 B5a: the deferred transfer. ``prep_key`` = the caller's preparation key (the
+    # park uses ``<generation>:<source uuid>``; "" = an ordinary start), ``park_generation``
+    # = the key's generation part, ``authorized_at`` / ``exit_receipt`` = the authorization
+    # CAS and the source's clean-exit receipt (compact JSON), ``launch_at`` = when
+    # ``continue-session launch`` moved it to ``prepared``.
+    prep_key: str = ""
+    park_generation: str = ""
+    authorized_at: int = 0
+    launch_at: int = 0
+    exit_receipt: str = ""
+
+    @property
+    def clock_start(self) -> int:
+        """Where the launch grace and the daemon's timeout scan start (epoch ms): the
+        latest of creation, authorization and launch — never ``created_at`` alone for a
+        deferred transfer launched hours later (tp#3247 B5a)."""
+        return max(self.created_at, self.authorized_at, self.launch_at)
 
     def snapshot(self) -> dict[str, Any]:
         """The fields a retry must match (:data:`SNAPSHOT_FIELDS`)."""
@@ -304,6 +354,40 @@ def new_transfer_id() -> str:
     return "t" + uuid.uuid4().hex[:12]
 
 
+#: The keys a clean-exit receipt must carry (tp#3247 B5a; written by the park, B5b/B5c).
+RECEIPT_KEYS = ("generation", "source_session", "pid", "process_start", "payload_digest")
+
+
+def receipt_problem(  # pylint: disable=too-many-return-statements  # one per refusal
+    transfer: Transfer, generation: str, receipt: Any
+) -> str:
+    """Why *receipt* does not authorize *transfer* under *generation* (``""`` = it does)."""
+    if transfer.state not in DEFERRED_STATES:
+        return f"transfer {transfer.transfer_id} is {transfer.state}, not deferred"
+    if not generation or generation != transfer.park_generation:
+        return (
+            f"transfer {transfer.transfer_id} belongs to park generation "
+            f"{transfer.park_generation or '(none)'!r}, not {generation!r}"
+        )
+    if not isinstance(receipt, dict):
+        return "the clean-exit receipt is not an object"
+    missing = [key for key in RECEIPT_KEYS if key not in receipt]
+    if missing:
+        return "the clean-exit receipt lacks " + ", ".join(missing)
+    if receipt["generation"] != generation:
+        return "the clean-exit receipt names another park generation"
+    if receipt["source_session"] != transfer.source_session:
+        return "the clean-exit receipt names another source session"
+    pid = receipt["pid"]
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return "the clean-exit receipt has no process id"
+    if not str(receipt["process_start"] or ""):
+        return "the clean-exit receipt has no process start time"
+    if receipt["payload_digest"] != transfer.prompt_sha256:
+        return "the clean-exit receipt acknowledged another handoff payload"
+    return ""
+
+
 def _row_to_transfer(row: sqlite3.Row) -> Transfer:
     data = {k: row[k] for k in row.keys() if k in _FIELDS}
     data["no_codex"] = bool(data.get("no_codex"))
@@ -311,28 +395,36 @@ def _row_to_transfer(row: sqlite3.Row) -> Transfer:
     data["launch_profile"] = str(data.get("launch_profile") or "")  # NULL (old row) = none
     data["facts_snapshot"] = str(data.get("facts_snapshot") or "")
     data["account_pick"] = str(data.get("account_pick") or "")
+    for name in ("prep_key", "park_generation", "exit_receipt"):  # NULL = none (tp#3247)
+        data[name] = str(data.get(name) or "")
     return Transfer(**data)
 
 
-class TransferStoreMixin:
+class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one table, its verbs
     """The transfer transitions; each one is a single compare-and-set statement."""
 
     conn: sqlite3.Connection
 
     @_locked_retried(writes=True)
-    def create_transfer(self, transfer: Transfer, now: int) -> Transfer:
-        """Insert *transfer* as ``prepared``; :class:`TransferConflict` if one is active.
+    def create_transfer(self, transfer: Transfer, now: int, *, state: str = PREPARED) -> Transfer:
+        """Insert *transfer* as ``prepared`` (or ``deferred``, tp#3247 B5a);
+        :class:`TransferConflict` if one is active or deferred, or its ``prep_key`` exists.
 
         The source's active ``ccc await`` group is reserved under the new transfer in the
         SAME transaction: either both land or neither does.
         """
+        if state not in (PREPARED, DEFERRED):
+            raise ValueError(f"a transfer is created prepared or deferred, not {state!r}")
         data = dataclasses.asdict(transfer)
-        data.update(state=PREPARED, created_at=now, updated_at=now)
+        data.update(state=state, created_at=now, updated_at=now, authorized_at=0, launch_at=0)
         data["no_codex"] = int(bool(data["no_codex"]))
         data["capped"] = int(bool(data["capped"]))
         data["launch_profile"] = data["launch_profile"] or None
         data["facts_snapshot"] = data["facts_snapshot"] or None
         data["account_pick"] = data["account_pick"] or None
+        data["prep_key"] = data["prep_key"] or None
+        data["park_generation"] = data["park_generation"] or None
+        data["exit_receipt"] = None
         cols = ", ".join(data)
         marks = ", ".join("?" for _ in data)
         try:
@@ -355,6 +447,62 @@ class TransferStoreMixin:
             "SELECT * FROM transfers WHERE transfer_id = ?", (transfer_id,)
         ).fetchone()
         return _row_to_transfer(row) if row is not None else None
+
+    @_locked_retried(writes=False)
+    def transfer_by_key(self, prep_key: str) -> Transfer | None:
+        """The transfer stored under the preparation key *prep_key* (tp#3247 B5a), or
+        ``None``; any state (a retry of ``start -L -K`` returns the same transfer)."""
+        if not prep_key:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM transfers WHERE prep_key = ?", (prep_key,)
+        ).fetchone()
+        return _row_to_transfer(row) if row is not None else None
+
+    def deferred_transfer(self, source_session: str) -> Transfer | None:
+        """The one ``deferred`` / ``authorized`` transfer of *source_session*, if any."""
+        row = self.conn.execute(
+            "SELECT * FROM transfers WHERE source_session = ? "
+            "AND state IN ('deferred', 'authorized')",
+            (source_session,),
+        ).fetchone()
+        return _row_to_transfer(row) if row is not None else None
+
+    @_locked_retried(writes=True)
+    def authorize_transfer(
+        self, transfer_id: str, generation: str, receipt: dict[str, Any], now: int
+    ) -> str:
+        """CAS ``deferred → authorized`` (tp#3247 B5a): ``""`` on success, else the refusal.
+
+        Only with the transfer's own park *generation* and a clean-exit *receipt* of its
+        source: ``generation`` equal to it, ``source_session`` equal to the transfer's
+        source, a positive ``pid``, a non-empty ``process_start`` and ``payload_digest``
+        equal to the stored ``prompt_sha256`` (the handoff the source acknowledged). The
+        receipt is stored as compact JSON and ``authorized_at`` starts the launch clock. An
+        ``authorized`` transfer of the same generation and receipt is ``""`` again
+        (idempotent); anything else changes nothing.
+        """
+        current = self.get_transfer(transfer_id)
+        if current is None:
+            return f"no such transfer {transfer_id}"
+        problem = receipt_problem(current, generation, receipt)
+        if problem:
+            return problem
+        doc = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+        cur = self.conn.execute(
+            "UPDATE transfers SET state = 'authorized', authorized_at = ?, exit_receipt = ?, "
+            "updated_at = ? WHERE transfer_id = ? AND state = 'deferred' "
+            "AND park_generation = ? AND prompt_sha256 = ?",
+            (now, doc, now, transfer_id, generation, current.prompt_sha256),
+        )
+        self.conn.commit()
+        if cur.rowcount == 1:
+            return ""
+        again = self.get_transfer(transfer_id)
+        if again is not None and again.state == AUTHORIZED and again.exit_receipt == doc:
+            return ""
+        state = again.state if again is not None else "missing"
+        return f"transfer {transfer_id} is {state}, not deferred — not authorized"
 
     def active_transfer(self, source_session: str) -> Transfer | None:
         """The one prepared / opened / accepted transfer of *source_session*, if any."""
@@ -586,12 +734,16 @@ class TransferStoreMixin:
         return cur.rowcount == 1
 
     def dead_transfer_candidates(self, created_before: int) -> list[Transfer]:
-        """``prepared``/``opened`` transfers created at or before *created_before* (epoch
-        ms) — the daemon sweep judges their successor and their ``start`` (tp#2172 D5).
-        Through the partial active-source index."""
+        """``prepared``/``opened`` transfers whose clock started at or before
+        *created_before* (epoch ms) — the daemon sweep judges their successor and their
+        ``start`` (tp#2172 D5). The clock is :attr:`Transfer.clock_start`: a deferred
+        transfer launched after a delayed login is timed from its authorization / launch,
+        never from ``created_at`` (tp#3247 B5a); ``deferred``/``authorized`` ones are never
+        candidates. Through the partial active-source index."""
         rows = self.conn.execute(
             "SELECT * FROM transfers WHERE state IN ('prepared', 'opened', 'accepted') "
-            "AND state IN ('prepared', 'opened') AND created_at <= ?",
+            "AND state IN ('prepared', 'opened') "
+            "AND MAX(created_at, authorized_at, launch_at) <= ?",
             (created_before,),
         ).fetchall()
         return sorted((_row_to_transfer(row) for row in rows), key=lambda t: t.transfer_id)

@@ -2528,6 +2528,31 @@ launch profile, so a `failed` transfer never has a started successor. It refuses
 `accepted` transfer (ownership already moved: run `accept` in the successor) and reports a
 `finalized` or `failed` one unchanged (exit 0).
 
+**Deferred transfers (tp#3247 B5a).** `ccc continue-session start -L -K KEY …` validates and
+scrubs the handoff like any `start`, writes the handoff, its sidecars and the full first
+prompt (`<transfer>.prompt.md`, 0600) and stores the transfer as `deferred` WITHOUT a
+launch: no successor draft exists yet, so nothing can start it. `-K` is the caller's
+preparation key (the reboot park uses `<generation>:<source uuid>`; the part before the
+last `:` is the transfer's park generation): a retry with the same key returns the same
+transfer id and target UUID, also after a crash between the store commit and the caller's
+record. `-X -s <sid>` takes a live idle source as usual; `-L -F` (facts only) also stores a
+salvage payload for a source that is busy or gone. A deferred (or `authorized`) transfer
+counts in source exclusivity (an ordinary `start` refuses while it exists) and holds the
+source's `ccc await` reservation; it is never judged by the launch grace or the daemon's
+dead-transfer scan. `abort` cancels it and releases the reservation. A store
+compare-and-set (`authorize_transfer`) moves it to `authorized` only with its park
+generation and the source's clean-exit receipt (`generation`, `source_session`, `pid`,
+`process_start`, `payload_digest` = the transfer's `prompt_sha256`); the launch grace and the
+daemon's timeout start at the authorization / launch, never at `created_at`. `ccc
+continue-session launch <transfer> [-w S] [-n] [-j]` refuses anything not `authorized` (a
+retry of a launch already under way goes on waiting), revalidates the route (the label
+still names the same account directory and only it, enabled and logged in, the launch
+profile resolves) and the folder trust, refuses while the source is live and when the fixed
+target already has a transcript (a collision, never a resume), then opens the target
+through the usual draft claim, input ledger and accept path with the stored prompt; a dead
+successor is never relaunched. `start-job` refuses any transfer target whose transcript
+already exists, so a transfer launch never takes the `--resume` branch.
+
 **Launch truth and late launches (tp#2449).** Whether the successor started is decided by the
 store, not by the launcher: `claim_draft` (its tab's `start-job` took the draft; it now requires
 `archived = 0`) versus `withdraw_draft` (the relay archived it first). Exactly one wins, and

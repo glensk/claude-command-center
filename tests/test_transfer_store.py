@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from command_center.await_store import SourceSpec
 from command_center.core import Row
 from command_center.models import (
     HANDOFF_MARKER_WIDTH,
@@ -20,6 +21,8 @@ from command_center.models import (
 from command_center.store import Store
 from command_center.transfer_store import (
     ACCEPTED,
+    AUTHORIZED,
+    DEFERRED,
     FAILED,
     FINALIZED,
     OPENED,
@@ -269,3 +272,138 @@ def test_record_orphaned_stamps_only_a_failed_row_with_a_target_once(tmp_path: P
             assert row is not None and row.accept_refused_at == 0
         assert store.record_orphaned("no-such-transfer", NOW) is False
         assert [t.transfer_id for t in store.orphan_close_candidates()] == [failed]
+
+
+# ------------------------------------------------- the deferred transfer (tp#3247 B5a)
+
+GEN = "gen-1"
+
+
+def _receipt(transfer: Transfer, **kw: object) -> dict[str, object]:
+    doc: dict[str, object] = {
+        "generation": GEN,
+        "source_session": transfer.source_session,
+        "pid": 4242,
+        "process_start": "Thu Dec 10 01:00:00 2026",
+        "payload_digest": transfer.prompt_sha256,
+    }
+    doc.update(kw)
+    return doc
+
+
+def _deferred(store: Store, source: str = "src-1", key: str = f"{GEN}:src-1") -> Transfer:
+    return store.create_transfer(
+        _transfer(source, prep_key=key, park_generation=GEN), NOW, state=DEFERRED
+    )
+
+
+def test_deferred_create_by_key_and_exclusivity(tmp_path: Path) -> None:
+    """A deferred transfer is found by its key, counts in source exclusivity both ways and
+    is no ``active_transfer`` (nothing launches it)."""
+    with Store(tmp_path / "db") as store:
+        got = _deferred(store)
+        assert got.state == DEFERRED and got.prep_key == f"{GEN}:src-1"
+        assert store.transfer_by_key(f"{GEN}:src-1") == got
+        assert store.transfer_by_key("nope") is None and store.transfer_by_key("") is None
+        assert store.deferred_transfer("src-1") == got
+        assert store.active_transfer("src-1") is None
+        with pytest.raises(TransferConflict):  # an ordinary prepared one is refused
+            store.create_transfer(_transfer(), NOW)
+        with pytest.raises(TransferConflict):  # the same key twice, even for another source
+            _deferred(store, "src-2", f"{GEN}:src-1")
+        with pytest.raises(ValueError):
+            store.create_transfer(_transfer("src-3"), NOW, state=OPENED)
+        assert store.transition_transfer(got.transfer_id, FAILED, NOW, failure="aborted: x")
+        assert store.create_transfer(_transfer(), NOW).state == PREPARED  # released
+
+
+def test_deferred_is_never_a_dead_transfer_candidate(tmp_path: Path) -> None:
+    """The daemon's timeout scan never sees a deferred/authorized transfer, and a launched
+    one is timed from its authorization/launch, never from ``created_at``."""
+    with Store(tmp_path / "db") as store:
+        old = store.create_transfer(_transfer("src-old"), NOW - 36_000_000)
+        deferred = _deferred(store)
+        store.conn.execute(  # created ten hours ago, like a park before a delayed login
+            "UPDATE transfers SET created_at = ? WHERE transfer_id = ?",
+            (NOW - 36_000_000, deferred.transfer_id),
+        )
+        store.conn.commit()
+        assert [t.transfer_id for t in store.dead_transfer_candidates(NOW)] == [old.transfer_id]
+        assert store.authorize_transfer(deferred.transfer_id, GEN, _receipt(deferred), NOW) == ""
+        assert [t.transfer_id for t in store.dead_transfer_candidates(NOW)] == [old.transfer_id]
+        assert store.transition_transfer(deferred.transfer_id, PREPARED, NOW + 5)
+        launched = store.get_transfer(deferred.transfer_id)
+        assert launched is not None and launched.launch_at == NOW + 5
+        assert launched.clock_start == NOW + 5
+        before = NOW + 5 - 120_000  # the sweep's cutoff: now - LAUNCH_GRACE_S
+        assert [t.transfer_id for t in store.dead_transfer_candidates(before)] == [old.transfer_id]
+        assert [t.transfer_id for t in store.dead_transfer_candidates(NOW + 5)] == sorted(
+            [old.transfer_id, launched.transfer_id]
+        )
+
+
+@pytest.mark.parametrize(
+    ("generation", "change", "why"),
+    [
+        ("gen-2", {}, "park generation"),
+        (GEN, {"generation": "gen-2"}, "another park generation"),
+        (GEN, {"source_session": "src-9"}, "another source session"),
+        (GEN, {"pid": 0}, "no process id"),
+        (GEN, {"process_start": ""}, "no process start"),
+        (GEN, {"payload_digest": "cd" * 32}, "another handoff payload"),
+        (GEN, {"pid": None}, "no process id"),
+    ],
+)
+def test_authorize_refuses_a_wrong_generation_or_receipt(
+    tmp_path: Path, generation: str, change: dict[str, object], why: str
+) -> None:
+    with Store(tmp_path / "db") as store:
+        deferred = _deferred(store)
+        problem = store.authorize_transfer(
+            deferred.transfer_id, generation, _receipt(deferred, **change), NOW
+        )
+        assert why in problem
+        got = store.get_transfer(deferred.transfer_id)
+        assert got is not None and got.state == DEFERRED and got.authorized_at == 0
+
+
+def test_authorize_needs_every_receipt_key_and_is_idempotent(tmp_path: Path) -> None:
+    with Store(tmp_path / "db") as store:
+        deferred = _deferred(store)
+        receipt = _receipt(deferred)
+        del receipt["pid"]
+        assert "lacks pid" in store.authorize_transfer(deferred.transfer_id, GEN, receipt, NOW)
+        good = _receipt(deferred)
+        assert store.authorize_transfer(deferred.transfer_id, GEN, good, NOW) == ""
+        assert store.authorize_transfer(deferred.transfer_id, GEN, good, NOW + 9) == ""
+        got = store.get_transfer(deferred.transfer_id)
+        assert got is not None and got.state == AUTHORIZED and got.authorized_at == NOW
+        assert got.exit_receipt and '"pid":4242' in got.exit_receipt
+        other = _receipt(deferred, pid=99)
+        assert "not deferred" in store.authorize_transfer(deferred.transfer_id, GEN, other, NOW)
+        assert "no such" in store.authorize_transfer("t-missing", GEN, good, NOW)
+        ordinary = store.create_transfer(_transfer("src-2"), NOW)
+        assert "not deferred" in store.authorize_transfer(
+            ordinary.transfer_id, GEN, _receipt(ordinary), NOW
+        )
+
+
+def test_deferred_abort_releases_the_await_reservation(tmp_path: Path) -> None:
+    """The source's await group is reserved by the deferred transfer (held back from the
+    source) and goes back to it when the transfer fails."""
+    with Store(tmp_path / "db") as store:
+        store.ensure("src-1", cwd="/repo")
+        gid = store.arm_await(
+            "src-1",
+            config_dir="/acct",
+            cwd="/repo",
+            no_codex=False,
+            prompt_template="got {event}",
+            until_epoch=NOW // 1000 + 3600,
+            sources=[SourceSpec(kind="zoho-reply", spec={"schema_version": 1}, watermark="w")],
+            now=NOW // 1000,
+        )
+        deferred = _deferred(store)
+        assert [g.id for g in store.reserved_awaits(deferred.transfer_id)] == [gid]
+        assert store.transition_transfer(deferred.transfer_id, FAILED, NOW, failure="aborted: x")
+        assert store.reserved_awaits(deferred.transfer_id) == []
