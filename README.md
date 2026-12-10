@@ -171,6 +171,13 @@ A few features that don't fit in a one-liner but are the reason people keep it r
   `argv` of the other panes. After the update, `ccc restore-snapshot` rebuilds the layout:
   each session resumed on its own seat, each allowlisted program re-run at its cwd, the
   rest a shell with a note of what used to be there. macOS + iTerm2.
+- **Survive the automatic macOS update restart.** With the opt-in tick agent
+  (`ccc install-update-window`; `-u` removes it), `ccc update-window` notices a pending
+  restart-required update in the night window, holds tp's dispatcher, and asks every
+  interactive session to write a handoff and end its turn; each is closed only after it is
+  re-verified, and after the restart comes back as a NEW session started from that handoff
+  (`ccc reboot-park` / `ccc reboot-resume`). Sessions that could not park cleanly keep
+  running and get a facts-only salvage successor; headless work checkpoints itself.
 
 ## Commands
 
