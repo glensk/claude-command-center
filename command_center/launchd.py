@@ -466,8 +466,12 @@ def uninstall() -> int:
 # --------------------------------------------------------------------------- #
 # macOS update-window tick (tp#3247 B5) — opt-in, its own agent, never part of install()
 # --------------------------------------------------------------------------- #
-def update_window_plist_content(ccc_path: str, agent_label: str, log_path: str) -> str:
-    """The update-window tick agent: ``ccc update-window`` every 30 min and at login.
+def update_window_plist_content(
+    ccc_path: str, agent_label: str, log_path: str, opening: tuple[int, int] | None = None
+) -> str:
+    """The update-window tick agent: ``ccc update-window`` every 30 min, at login and at the
+    window's opening (*opening* = ``(hour, minute)``, a ``StartCalendarInterval``; tp#3247
+    B5d — the 30-min interval alone may first fire up to 30 min into the window).
 
     ``RunAtLoad`` is what brings parked sessions back after the restart (the agent loads at
     the first login); ``LimitLoadToSessionType Aqua`` — the park and the resume talk to
@@ -481,6 +485,11 @@ def update_window_plist_content(ccc_path: str, agent_label: str, log_path: str) 
             "ProgramArguments": [ccc_path, "update-window"],
             "EnvironmentVariables": _agent_env({"AI_NO_AUTOCOMMIT": "1"}),
             "StartInterval": UPDATE_WINDOW_INTERVAL_SEC,
+            **(
+                {"StartCalendarInterval": {"Hour": opening[0], "Minute": opening[1]}}
+                if opening is not None
+                else {}
+            ),
             "RunAtLoad": True,
             "LimitLoadToSessionType": "Aqua",
             "StandardOutPath": log_path,
@@ -491,9 +500,19 @@ def update_window_plist_content(ccc_path: str, agent_label: str, log_path: str) 
 
 def update_window_plist(cfg: config.Config | None = None) -> str:
     """Generate the update-window agent plist from config (label, log, binary)."""
+    from . import update_window
+
     cfg = cfg or config.load_config()
+    try:
+        start = update_window.parse_window(str(cfg.update_window or "01:00-06:00")).start
+        opening: tuple[int, int] | None = (start.hour, start.minute)
+    except ValueError:
+        opening = None  # an invalid window: the tick itself logs the error
     return update_window_plist_content(
-        _ccc_path(), update_window_label(cfg), str(config.app_home() / "update-window.out")
+        _ccc_path(),
+        update_window_label(cfg),
+        str(config.app_home() / "update-window.out"),
+        opening,
     )
 
 

@@ -1211,8 +1211,16 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     only: Sequence[str] = (),
     hold_token: str | None = None,
     dry_run: bool = False,
+    fields: dict[str, Any] | None = None,
+    on_open: Callable[[Path, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Run (or continue) one park generation; the summary (raises ``RuntimeError``)."""
+    """Run (or continue) one park generation; the summary (raises ``RuntimeError``).
+
+    *fields* are recorded in a NEW manifest only (``ccc update-window``'s window, window
+    end and hold end: a continued run never changes them); core keys win. *on_open* runs
+    once the manifest is durable and marked open, before the first pass (the tick's
+    headless checkpoints); it saves what it adds to the manifest itself.
+    """
     if generation is not None and not _GEN_RE.match(generation):
         raise RuntimeError(f"invalid generation id {generation!r}")
     if deadline_min <= 0:
@@ -1262,6 +1270,7 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
             except (RuntimeError, OSError) as exc:
                 snap, snap_error = "", str(exc)
             data = {
+                **(fields or {}),
                 "version": VERSION,
                 "generation": gen,
                 "boot_id": boot,
@@ -1283,6 +1292,8 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
         _ensure_dir(root / gen)
         _mark_open(root, data)
         try:
+            if on_open is not None:
+                on_open(path, data)
             Parker(deps, bridge, path, data).run(deadline_mono)
         finally:
             active_path(root).unlink(missing_ok=True)

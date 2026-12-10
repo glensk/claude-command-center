@@ -691,3 +691,23 @@ def test_cli_help_lists_every_flag(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     for flag in ("-n, --dry-run", "-d, --deadline", "-o, --only", "-g, --generation", "-j, --json"):
         assert flag in out
+
+
+def test_fields_are_recorded_once_and_on_open_runs_before_the_first_pass(
+    machine: Machine,
+) -> None:
+    seen: list[tuple[str, int]] = []
+
+    def on_open(path: Path, data: dict[str, Any]) -> None:
+        assert rp.load_manifest(path)["entries"]  # durable before the hook
+        seen.append((str(data["generation"]), len(machine.world.texts)))
+
+    fields = {"window_end": "2026-12-10T06:00:00+01:00", "version": 99}
+    machine.park(fields=fields, on_open=on_open)
+    assert seen == [(GEN, 0)]  # nothing typed yet when the hook ran
+    data = machine.manifest()
+    assert data["window_end"] == "2026-12-10T06:00:00+01:00"
+    assert data["version"] == rp.VERSION  # core keys win
+    machine.park(fields={"window_end": "2026-12-10T09:00:00+01:00"}, on_open=on_open)
+    assert machine.manifest()["window_end"] == "2026-12-10T06:00:00+01:00"  # never extended
+    assert len(seen) == 2

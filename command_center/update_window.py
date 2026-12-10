@@ -10,7 +10,10 @@ open ``ccc reboot-park`` manifests:
   - boot id changed → ``ccc reboot-resume`` for it (post-reboot mode);
   - same boot, park finished (``phase = parked``) and the manifest's window is over →
     ``ccc reboot-resume`` for it (same-boot mode: the restart did not happen);
-    still inside its window → waits;
+    still inside its window → rescans the registry (B5d): a session started after the
+    first inventory and before the manifest's deadline is parked by continuing the same
+    generation (same deadline, same token); one found after the deadline is a coverage
+    failure; then waits;
   - same boot, park not finished (an interrupted run) → the park is continued
     (``ccc reboot-park -g``; past its deadline that only records the leftovers ``hard``),
     then resumed as above once the window is over.
@@ -20,11 +23,19 @@ open ``ccc reboot-park`` manifests:
   ``/Library/Preferences/com.apple.SoftwareUpdate`` and a restart-required update pending
   (``softwareupdate --list --no-scan``, an ``Action: restart`` entry, timeout 120 s) — or
   ``-F``. Open: ``tp dispatch hold -U <window end + 1 h> -r "macOS update window"``, then
-  ``ccc reboot-park`` with the hold token. A park that fails before writing its manifest
-  releases the hold again. No ``tp`` (or a refused hold): the park still runs, without a
-  token.
+  ``ccc reboot-park`` with the hold token. A park (``-F`` included) REQUIRES the hold: no
+  ``tp`` or a refused hold = no park, action ``hold_refused`` (exit 1). The window, its end
+  and the hold end are recorded in the new manifest (beside its deadline and token), so a
+  retry never extends them. Once the manifest is durable, the headless executors are asked
+  to checkpoint their running work (:mod:`reboot_headless`; each request recorded in the
+  manifest). A park that fails before writing its manifest releases the hold again.
 
 * **No open manifest, outside the window** — nothing (a late wake never parks).
+
+**Coverage failures** (``coverage_failures`` in the log line): a gate probe or headless
+census that failed, a failed headless checkpoint request, a late wake (no tick for more
+than :data:`LATE_GAP` across the window opening) and a session discovered after the
+deadline.
 
 Every run (not ``-n``) appends one JSON line to ``$CCC_HOME/command-center/update-window.log``
 (``0600``; rotated to ``.1`` past 1 MiB).
@@ -51,14 +62,17 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
+from . import reboot_headless as rh
 from . import reboot_park as rp
 from . import reboot_resume as rr
 
+#: Two missed 30-min ticks plus slack: a longer gap across the window opening = late wake.
+LATE_GAP = timedelta(minutes=65)
 #: The hold outlasts the window by this much (a late park still finds it set).
 HOLD_GRACE = timedelta(hours=1)
 #: ``tp dispatch hold`` refuses an end more than 12 h ahead.
@@ -99,6 +113,14 @@ class Window:
             candidate = datetime.combine(local.date() + timedelta(days=1), self.end, tzinfo=tz)
         return candidate
 
+    def start_after(self, local: datetime) -> datetime:
+        """The first window opening strictly after *local* (same tz as *local*)."""
+        tz = local.tzinfo
+        candidate = datetime.combine(local.date(), self.start, tzinfo=tz)
+        if candidate <= local:
+            candidate = datetime.combine(local.date() + timedelta(days=1), self.start, tzinfo=tz)
+        return candidate
+
 
 def parse_window(text: str) -> Window:
     """``"01:00-06:00"`` → :class:`Window` (raises ``ValueError``)."""
@@ -128,8 +150,8 @@ def _default_window() -> str:
     return str(getattr(config.load_config(), "update_window", "") or "01:00-06:00")
 
 
-def _default_auto_install() -> tuple[bool, str]:
-    """``AutomaticallyInstallMacOSUpdates`` → ``(on, detail)``."""
+def _default_auto_install() -> tuple[bool | None, str]:
+    """``AutomaticallyInstallMacOSUpdates`` → ``(on, detail)``; ``None`` = probe failed."""
     try:
         proc = subprocess.run(
             ["/usr/bin/defaults", "read", SOFTWAREUPDATE_PREFS, "AutomaticallyInstallMacOSUpdates"],
@@ -139,20 +161,21 @@ def _default_auto_install() -> tuple[bool, str]:
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return False, f"defaults failed: {type(exc).__name__}"
+        return None, f"defaults failed: {type(exc).__name__}"
     value = (proc.stdout or "").strip()
     if proc.returncode != 0:
         return False, "AutomaticallyInstallMacOSUpdates unset"
     return value == "1", f"AutomaticallyInstallMacOSUpdates = {value}"
 
 
-def _default_pending() -> tuple[bool, str]:
-    """``softwareupdate --list --no-scan`` → ``(restart-required update pending, detail)``."""
+def _default_pending() -> tuple[bool | None, str]:
+    """``softwareupdate --list --no-scan`` → ``(restart-required update pending, detail)``;
+    ``None`` = the probe failed."""
     exe = "/usr/sbin/softwareupdate"
     if not os.path.exists(exe):
         exe = shutil.which("softwareupdate") or ""
     if not exe:
-        return False, "softwareupdate not found"
+        return None, "softwareupdate not found"
     try:
         proc = subprocess.run(
             [exe, "--list", "--no-scan"],
@@ -162,9 +185,9 @@ def _default_pending() -> tuple[bool, str]:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return False, f"softwareupdate timed out after {SOFTWAREUPDATE_TIMEOUT_SEC} s"
+        return None, f"softwareupdate timed out after {SOFTWAREUPDATE_TIMEOUT_SEC} s"
     except (OSError, subprocess.SubprocessError) as exc:
-        return False, f"softwareupdate failed: {type(exc).__name__}"
+        return None, f"softwareupdate failed: {type(exc).__name__}"
     listing = f"{proc.stdout or ''}\n{proc.stderr or ''}"
     if restart_pending(listing):
         return True, "restart-required update pending"
@@ -207,8 +230,22 @@ def _default_hold(until: datetime, reason: str) -> tuple[str | None, str]:
     return str(token), "held"
 
 
-def _default_park(token: str | None, generation: str) -> dict[str, Any]:
-    return rp.park(rp.ParkDeps(), generation=generation, hold_token=token)
+#: ``on_open`` of :func:`reboot_park.park`: runs once the manifest is durable.
+OnOpen = Callable[[Path, dict[str, Any]], None]
+
+
+def _default_park(
+    token: str | None, generation: str, fields: dict[str, Any] | None, on_open: OnOpen | None
+) -> dict[str, Any]:
+    return rp.park(
+        rp.ParkDeps(), generation=generation, hold_token=token, fields=fields, on_open=on_open
+    )
+
+
+def _default_live_sessions() -> list[str]:
+    """The UUIDs of every live interactive Claude session (the park's own filter)."""
+    bridge = rp.ParkDeps().bridge()
+    return sorted(s.session_id for s in bridge.discover() if rp.interactive_claude(s))
 
 
 def _default_resume(manifest: Path) -> tuple[int, dict[str, Any] | str]:
@@ -232,11 +269,15 @@ class TickDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     """Every side effect of ``ccc update-window`` (replaced wholesale in tests)."""
 
     window: Callable[[], str] = _default_window
-    auto_install: Callable[[], tuple[bool, str]] = _default_auto_install
-    pending: Callable[[], tuple[bool, str]] = _default_pending
+    auto_install: Callable[[], tuple[bool | None, str]] = _default_auto_install
+    pending: Callable[[], tuple[bool | None, str]] = _default_pending
     hold: Callable[[datetime, str], tuple[str | None, str]] = _default_hold
     release: Callable[[str], str] = rr._default_release  # pylint: disable=protected-access
-    park: Callable[[str | None, str], dict[str, Any]] = _default_park
+    park: Callable[[str | None, str, dict[str, Any] | None, OnOpen | None], dict[str, Any]] = (
+        _default_park
+    )
+    live_sessions: Callable[[], list[str]] = _default_live_sessions
+    headless: rh.HeadlessDeps = field(default_factory=rh.HeadlessDeps)
     resume: Callable[[Path], tuple[int, dict[str, Any] | str]] = _default_resume
     boot_id: Callable[[], str] = rp.boot_id
     root: Callable[[], Path] = rp._default_root  # pylint: disable=protected-access
@@ -252,15 +293,28 @@ def _local(deps: TickDeps, when: datetime) -> datetime:
     return when.astimezone(deps.tz) if deps.tz is not None else when.astimezone()
 
 
-def _manifest_window_end(deps: TickDeps, window: Window, data: dict[str, Any]) -> datetime | None:
-    created = data.get("created_at")
+def _parse_instant(value: Any) -> datetime | None:
     try:
-        when = datetime.fromisoformat(str(created))
+        when = datetime.fromisoformat(str(value))
     except ValueError:
         return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)
-    return window.end_after(_local(deps, when))
+    return when if when.tzinfo is not None else when.replace(tzinfo=UTC)
+
+
+def _manifest_window_end(deps: TickDeps, window: Window, data: dict[str, Any]) -> datetime | None:
+    """The recorded window end (B5d); a manifest without one: the config window after its
+    creation."""
+    recorded = _parse_instant(data.get("window_end")) if data.get("window_end") else None
+    if recorded is not None:
+        return _local(deps, recorded)
+    created = _parse_instant(data.get("created_at"))
+    if created is None:
+        return None
+    return window.end_after(_local(deps, created))
+
+
+def _coverage(record: dict[str, Any], kind: str, detail: str) -> None:
+    record.setdefault("coverage_failures", []).append({"kind": kind, "detail": detail})
 
 
 def _resume(deps: TickDeps, path: Path, step: dict[str, Any], dry_run: bool) -> int:
@@ -288,20 +342,88 @@ class _Ctx:
     now_local: datetime
     boot: str
     dry_run: bool
+    record: dict[str, Any]
+
+
+def _headless_hook(ctx: _Ctx) -> OnOpen:
+    """The park's ``on_open``: ask the headless executors to checkpoint, record each."""
+
+    def on_open(path: Path, data: dict[str, Any]) -> None:
+        try:
+            failures = rh.checkpoint(ctx.deps.headless, data, str(data["generation"]))
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            failures = [f"headless checkpoint crashed: {type(exc).__name__}: {exc}"]
+        for detail in failures:
+            _coverage(ctx.record, "headless", detail)
+        ctx.record["headless"] = data.get("headless")
+        rp.write_manifest(path, data)
+
+    return on_open
+
+
+def _run_park(ctx: _Ctx, step: dict[str, Any], token: str | None, gen: str) -> int:
+    """Continue the park of generation *gen* (its recorded deadline, token and window)."""
+    try:
+        summary = ctx.deps.park(token, gen, None, _headless_hook(ctx))
+    except (RuntimeError, ValueError, OSError) as exc:
+        step["result"] = f"error: {exc}"
+        return 1
+    step["park"] = {"phase": summary.get("phase"), "counts": summary.get("counts")}
+    return 0
+
+
+def _record_late(ctx: _Ctx, path: Path, data: dict[str, Any], late: list[str]) -> None:
+    """Sessions found after the deadline: a coverage failure each, once per generation."""
+    seen = set(data.get("late_after_deadline") or ())
+    fresh = [sid for sid in late if sid not in seen]
+    for sid in fresh:
+        _coverage(
+            ctx.record,
+            "late_session",
+            f"{sid} discovered after the deadline {data.get('deadline_at')} — not parked",
+        )
+    if not fresh or ctx.dry_run:
+        return
+    try:
+        with rp.park_lock(path.parent):
+            current = rp.load_manifest(path)
+            merged = set(current.get("late_after_deadline") or ()) | set(fresh)
+            current["late_after_deadline"] = sorted(merged)
+            rp.write_manifest(path, current)
+    except (RuntimeError, ValueError, OSError):
+        pass  # a parker holds it: the next tick records them
+
+
+def _rescan(ctx: _Ctx, path: Path, data: dict[str, Any], step: dict[str, Any]) -> int:
+    """A parked generation inside its window: park sessions started since its inventory."""
+    try:
+        live = ctx.deps.live_sessions()
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        _coverage(ctx.record, "probe", f"session registry unreadable: {type(exc).__name__}")
+        return 0
+    only = set(data.get("only") or ())
+    known = {str(e.get("session_id")) for e in data.get("entries", [])}
+    late = [sid for sid in live if sid not in known and (not only or sid in only)]
+    if not late:
+        return 0
+    step["late_sessions"] = late
+    deadline = _parse_instant(data.get("deadline_at"))
+    if deadline is None or ctx.deps.now() >= deadline:
+        _record_late(ctx, path, data, late)
+        return 0
+    step["action"] = "rescan_park"
+    if ctx.dry_run:
+        step["result"] = "would park the late sessions"
+        return 0
+    return _run_park(ctx, step, data.get("hold_token"), str(data.get("generation") or path.stem))
 
 
 def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """One open manifest: resume, continue its park, or wait for its window to end."""
-    deps, window, now_local, boot, dry_run = (
-        ctx.deps,
-        ctx.window,
-        ctx.now_local,
-        ctx.boot,
-        ctx.dry_run,
-    )
+    """One open manifest: resume, continue its park, rescan, or wait for its window to end."""
+    deps, now_local, dry_run = ctx.deps, ctx.now_local, ctx.dry_run
     gen = str(data.get("generation") or path.stem)
     step: dict[str, Any] = {"generation": gen, "phase": data.get("phase")}
-    if boot and data.get("boot_id") and data.get("boot_id") != boot:
+    if ctx.boot and data.get("boot_id") and data.get("boot_id") != ctx.boot:
         step["action"] = "resume_post_reboot"
         return step, _resume(deps, path, step, dry_run)
     rc = 0
@@ -310,55 +432,101 @@ def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str,
         if dry_run:
             step["result"] = "would continue the park"
             return step, 0
-        try:
-            summary = deps.park(data.get("hold_token"), gen)
-            step["park"] = {"phase": summary.get("phase"), "counts": summary.get("counts")}
-            data = rp.load_manifest(path)
-        except (RuntimeError, ValueError, OSError) as exc:
-            step["result"] = f"error: {exc}"
-            return step, 1
-    end = _manifest_window_end(deps, window, data)
+        rc = _run_park(ctx, step, data.get("hold_token"), gen)
+        if rc:
+            return step, rc
+        data = rp.load_manifest(path)
+    end = _manifest_window_end(deps, ctx.window, data)
     step["window_end"] = end.isoformat(timespec="minutes") if end else None
     if end is not None and now_local < end:
+        if "action" not in step:
+            rc = _rescan(ctx, path, data, step)
         step.setdefault("action", "wait")
-        step["result"] = "window not over"
+        step.setdefault("result", "window not over")
         return step, rc
     step["action"] = "resume_same_boot"
     return step, _resume(deps, path, step, dry_run)
 
 
-def _gate(deps: TickDeps, force: bool) -> tuple[bool, str]:
+def _gate(deps: TickDeps, force: bool, record: dict[str, Any]) -> tuple[bool, str]:
     if force:
         return True, "forced (-F)"
     on, detail = deps.auto_install()
+    if on is None:
+        _coverage(record, "probe", detail)
     if not on:
         return False, detail
-    return deps.pending()
+    pending, detail = deps.pending()
+    if pending is None:
+        _coverage(record, "probe", detail)
+    return bool(pending), detail
 
 
-def _park_night(
-    deps: TickDeps, window: Window, now_local: datetime, record: dict[str, Any], dry_run: bool
-) -> int:
-    """The gate is open, nothing is parked yet: hold tp, then park everything."""
-    until = min(window.end_after(now_local) + HOLD_GRACE, now_local + HOLD_MAX)
+def _park_night(ctx: _Ctx) -> int:
+    """The gate is open, nothing is parked yet: hold tp (required), then park everything."""
+    deps, window, now_local, record = ctx.deps, ctx.window, ctx.now_local, ctx.record
+    window_end = window.end_after(now_local)
+    until = min(window_end + HOLD_GRACE, now_local + HOLD_MAX)
     record["hold_until"] = until.isoformat(timespec="seconds")
-    if dry_run:
+    if ctx.dry_run:
         record["action"] = "would_park"
         return 0
-    record["action"] = "park"
     token, detail = deps.hold(until, HOLD_REASON)
     record["hold"] = detail
+    if not token:
+        record.update(action="hold_refused", result="no park without the tp dispatch hold")
+        return 1
+    record["action"] = "park"
     generation = rp.new_generation(deps.now())
     record["generation"] = generation
+    fields = {
+        "window": str(window),
+        "window_end": window_end.isoformat(timespec="seconds"),
+        "hold_until": record["hold_until"],
+    }
     try:
-        summary = deps.park(token, generation)
+        summary = deps.park(token, generation, fields, _headless_hook(ctx))
     except (RuntimeError, ValueError, OSError) as exc:
         record["result"] = f"error: {exc}"
-        if token and not rp.manifest_path(deps.root(), generation).exists():
+        if not rp.manifest_path(deps.root(), generation).exists():
             record["hold_release"] = deps.release(token)  # no manifest will ever release it
         return 1
     record["result"] = {"phase": summary.get("phase"), "counts": summary.get("counts")}
     return 0
+
+
+def _last_tick(path: Path) -> datetime | None:
+    """The ``at`` of the log's last line (``None``: no log, or unreadable)."""
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 8192))
+            lines = stream.read().decode("utf-8", "replace").strip().splitlines()
+        return _parse_instant(json.loads(lines[-1]).get("at")) if lines else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _check_late_wake(ctx: _Ctx) -> None:
+    """No tick for more than :data:`LATE_GAP` across the window opening = a late wake."""
+    try:
+        prev = _last_tick(ctx.deps.log_path())
+    except OSError:
+        return
+    if prev is None:
+        return
+    prev_local = _local(ctx.deps, prev)
+    if ctx.now_local - prev_local <= LATE_GAP:
+        return
+    opening = ctx.window.start_after(prev_local)
+    if opening <= ctx.now_local:
+        _coverage(
+            ctx.record,
+            "late_wake",
+            f"no tick from {prev_local.isoformat(timespec='minutes')} to "
+            f"{ctx.now_local.isoformat(timespec='minutes')} across the window opening "
+            f"{opening.isoformat(timespec='minutes')}",
+        )
 
 
 def tick(
@@ -379,15 +547,17 @@ def tick(
         return 1, record
     boot = deps.boot_id()
     record.update(window=str(window), in_window=window.contains(now_local), boot_id=boot)
-    ctx = _Ctx(deps, window, now_local, boot, dry_run)
+    ctx = _Ctx(deps, window, now_local, boot, dry_run, record)
+    _check_late_wake(ctx)
     opened = rr.open_manifests(deps.root())
     if opened:
-        return _reconcile(ctx, opened, record), record
-    return _no_manifest(ctx, force, record), record
+        return _reconcile(ctx, opened), record
+    return _no_manifest(ctx, force), record
 
 
-def _reconcile(ctx: _Ctx, opened: list[tuple[Path, dict[str, Any]]], record: dict[str, Any]) -> int:
-    """Open manifests exist: handle each, never park."""
+def _reconcile(ctx: _Ctx, opened: list[tuple[Path, dict[str, Any]]]) -> int:
+    """Open manifests exist: handle each, never park a new generation."""
+    record = ctx.record
     record["action"] = "reconcile"
     steps, codes = [], []
     for path, data in opened:
@@ -400,20 +570,21 @@ def _reconcile(ctx: _Ctx, opened: list[tuple[Path, dict[str, Any]]], record: dic
     return 1 if any(codes) else 0
 
 
-def _no_manifest(ctx: _Ctx, force: bool, record: dict[str, Any]) -> int:
+def _no_manifest(ctx: _Ctx, force: bool) -> int:
     """Nothing parked: park only inside the window with the gate open."""
+    record = ctx.record
     if not record["in_window"]:
         record.update(action="idle", result="outside the window")
         return 0
     if not ctx.boot:
         record.update(action="error", result="cannot read the boot id — nothing parked")
         return 1
-    gate, detail = _gate(ctx.deps, force)
+    gate, detail = _gate(ctx.deps, force, record)
     record["gate"] = detail
     if not gate:
         record.update(action="idle", result="gate closed")
         return 0
-    return _park_night(ctx.deps, ctx.window, ctx.now_local, record, ctx.dry_run)
+    return _park_night(ctx)
 
 
 # --------------------------------------------------------------------------- #
@@ -447,6 +618,10 @@ def _human(record: dict[str, Any]) -> str:
         lines.append(f"  park {record.get('generation')}: {record['result']}")
     for m in record.get("manifests", []):
         lines.append(f"  {m['generation']} [{m.get('phase')}] {m.get('action')}: {m.get('result')}")
+    for req in (record.get("headless") or {}).get("requests", []):
+        lines.append(f"  headless {req['kind']} {req['id']}: {req['result']}")
+    for failure in record.get("coverage_failures", []):
+        lines.append(f"  coverage failure ({failure['kind']}): {failure['detail']}")
     return "\n".join(lines)
 
 

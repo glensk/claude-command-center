@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from command_center import config, launchd
+from command_center import reboot_headless as rh
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
 from command_center import update_window as uw
@@ -38,11 +39,17 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         self.log = tmp / "update-window.log"
         self.now = now
         self.boot = BOOT
-        self.auto = (True, "AutomaticallyInstallMacOSUpdates = 1")
-        self.pend = (True, "restart-required update pending")
+        self.auto: tuple[bool | None, str] = (True, "AutomaticallyInstallMacOSUpdates = 1")
+        self.pend: tuple[bool | None, str] = (True, "restart-required update pending")
         self.token: str | None = "tok-1"
         self.holds: list[tuple[datetime, str]] = []
         self.parks: list[tuple[str | None, str]] = []
+        self.fields: list[dict[str, Any] | None] = []
+        self.live: list[str] = []
+        self.live_error: Exception | None = None
+        self.calls: list[list[str]] = []
+        self.answers: dict[str, tuple[int, str, str]] = {}
+        self.installed = {"tp", "cc-worker.py"}
         self.resumes: list[Path] = []
         self.releases: list[str] = []
         self.park_error: Exception | None = None
@@ -63,9 +70,31 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
             log_path=lambda: self.log,
             now=lambda: self.now,
             tz=ZRH,
+            live_sessions=self._live,
+            headless=rh.HeadlessDeps(
+                which=lambda name: f"/bin/{name}" if name in self.installed else None,
+                run=self._run,
+                now=lambda: self.now,
+            ),
         )
 
-    def _pending(self) -> tuple[bool, str]:
+    def _live(self) -> list[str]:
+        if self.live_error is not None:
+            raise self.live_error
+        return list(self.live)
+
+    def _run(self, argv: list[str]) -> tuple[int, str, str]:
+        self.calls.append(argv)
+        key = " ".join(argv[1:3])
+        if key in self.answers:
+            return self.answers[key]
+        if argv[1:] == ["dispatch", "hold", "-s", "-j"]:
+            return 0, json.dumps({"hold": {}, "launches": []}), ""
+        if argv[1:] == ["list", "-n", "-j"]:
+            return 0, "[]", ""
+        return 0, "{}", ""
+
+    def _pending(self) -> tuple[bool | None, str]:
         self.pending_calls += 1
         return self.pend
 
@@ -77,10 +106,42 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         self.releases.append(token)
         return "released"
 
-    def _park(self, token: str | None, generation: str) -> dict[str, Any]:
+    def _park(
+        self,
+        token: str | None,
+        generation: str,
+        fields: dict[str, Any] | None,
+        on_open: uw.OnOpen | None,
+    ) -> dict[str, Any]:
+        """A park that writes (or reloads) the manifest, runs *on_open*, adds live sessions."""
         self.parks.append((token, generation))
+        self.fields.append(fields)
         if self.park_error is not None:
             raise self.park_error
+        path = rp.manifest_path(self.root, generation)
+        if path.exists():
+            data = rp.load_manifest(path)
+        else:
+            data = {
+                **(fields or {}),
+                "version": rp.VERSION,
+                "generation": generation,
+                "boot_id": self.boot,
+                "created_at": self.now.isoformat(timespec="seconds"),
+                "deadline_at": (self.now + timedelta(minutes=20)).isoformat(timespec="seconds"),
+                "hold_token": token,
+                "phase": "parking",
+                "entries": [],
+            }
+            rp.write_manifest(path, data)
+        if on_open is not None:
+            on_open(path, data)
+        known = {e["session_id"] for e in data["entries"]}
+        data["entries"] += [
+            {"session_id": s, "state": rp.ST_PANE_CLOSED} for s in self.live if s not in known
+        ]
+        data["phase"] = "parked"
+        rp.write_manifest(path, data)
         return {"phase": "parked", "counts": {"pane_closed": 2}}
 
     def _resume(self, manifest: Path) -> tuple[int, dict[str, Any] | str]:
@@ -89,8 +150,15 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
             return rr.EXIT_NOT_READY, "not ready: no iTerm"
         return 0, {"manifests": [{"generation": manifest.stem, "mode": "x", "phase": "done"}]}
 
-    def manifest(
-        self, gen: str, *, boot: str = BOOT, phase: str = "parked", created: datetime
+    def manifest(  # pylint: disable=too-many-arguments
+        self,
+        gen: str,
+        *,
+        boot: str = BOOT,
+        phase: str = "parked",
+        created: datetime,
+        sessions: tuple[str, ...] = (),
+        **extra: Any,
     ) -> Path:
         path = rp.manifest_path(self.root, gen)
         rp.write_manifest(
@@ -100,9 +168,11 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
                 "generation": gen,
                 "boot_id": boot,
                 "created_at": created.isoformat(timespec="seconds"),
+                "deadline_at": (created + timedelta(minutes=20)).isoformat(timespec="seconds"),
                 "hold_token": "tok-old",
                 "phase": phase,
-                "entries": [],
+                "entries": [{"session_id": s, "state": rp.ST_PANE_CLOSED} for s in sessions],
+                **extra,
             },
         )
         return path
@@ -200,11 +270,42 @@ def test_dry_run_decides_but_changes_nothing(fake: Fake) -> None:
     assert not fake.holds and not fake.parks
 
 
-def test_no_tp_still_parks_without_a_token(fake: Fake) -> None:
+def test_a_refused_hold_parks_nothing(fake: Fake) -> None:
     fake.token = None
     rc, rec = uw.tick(fake.deps())
-    assert rc == 0 and rec["hold"] == "tp not found"
-    assert fake.parks[0][0] is None
+    assert rc == 1 and rec["action"] == "hold_refused" and rec["hold"] == "tp not found"
+    assert not fake.parks and not fake.calls
+    assert not rp.manifest_path(fake.root, "x").parent.exists()
+
+
+def test_force_without_a_hold_is_refused_too(fake: Fake) -> None:
+    fake.token = None
+    rc, rec = uw.tick(fake.deps(), force=True)
+    assert rc == 1 and rec["action"] == "hold_refused" and rec["gate"] == "forced (-F)"
+    assert not fake.parks
+
+
+def test_the_window_and_hold_end_are_recorded_in_the_new_manifest(fake: Fake) -> None:
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0
+    assert fake.fields == [
+        {
+            "window": "01:00-06:00",
+            "window_end": "2026-12-10T06:00:00+01:00",
+            "hold_until": "2026-12-10T07:00:00+01:00",
+        }
+    ]
+    data = rp.load_manifest(rp.manifest_path(fake.root, rec["generation"]))
+    assert data["window_end"] == "2026-12-10T06:00:00+01:00" and data["hold_token"] == "tok-1"
+
+
+def test_the_recorded_window_end_wins_over_a_changed_config(fake: Fake) -> None:
+    fake.manifest("g1", created=_at(1, 0), window_end="2026-12-10T06:00:00+01:00")
+    fake.now = _at(6, 30)
+    deps = fake.deps()
+    deps.window = lambda: "01:00-09:00"  # widened after the park: never extends it
+    rc, rec = uw.tick(deps)
+    assert rc == 0 and rec["manifests"][0]["action"] == "resume_same_boot"
 
 
 def test_park_failing_before_its_manifest_releases_the_hold(fake: Fake) -> None:
@@ -275,8 +376,133 @@ def test_interrupted_park_is_continued(fake: Fake) -> None:
     rc, rec = uw.tick(fake.deps())
     assert rc == 0
     assert fake.parks == [("tok-old", "g1")]
+    assert fake.fields == [None]  # a retry never re-records window, deadline or token
     assert rec["manifests"][0]["action"] == "continue_park"
     assert not fake.resumes and not fake.holds
+
+
+# --------------------------------------------------------------------------- #
+# Late sessions, headless checkpoints, coverage failures (B5d)
+# --------------------------------------------------------------------------- #
+def test_a_late_session_before_the_deadline_is_parked_in_the_same_generation(
+    fake: Fake,
+) -> None:
+    path = fake.manifest("g1", created=_at(1, 0), sessions=("s-1",))
+    fake.live = ["s-1", "s-2"]
+    fake.now = _at(1, 10)  # deadline 01:20
+    rc, rec = uw.tick(fake.deps())
+    step = rec["manifests"][0]
+    assert rc == 0 and step["action"] == "rescan_park" and step["late_sessions"] == ["s-2"]
+    assert fake.parks == [("tok-old", "g1")] and fake.fields == [None]
+    assert {e["session_id"] for e in rp.load_manifest(path)["entries"]} == {"s-1", "s-2"}
+    assert not fake.holds and not fake.resumes
+    fake.now = _at(1, 15)
+    _, rec = uw.tick(fake.deps())
+    assert rec["manifests"][0]["action"] == "wait" and len(fake.parks) == 1
+
+
+def test_a_session_after_the_deadline_is_a_coverage_failure_once(fake: Fake) -> None:
+    path = fake.manifest("g1", created=_at(1, 0), sessions=("s-1",))
+    fake.live = ["s-1", "s-9"]
+    fake.now = _at(2, 0)
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0 and rec["manifests"][0]["action"] == "wait" and not fake.parks
+    assert rec["coverage_failures"][0]["kind"] == "late_session"
+    assert "s-9" in rec["coverage_failures"][0]["detail"]
+    assert rp.load_manifest(path)["late_after_deadline"] == ["s-9"]
+    _, rec = uw.tick(fake.deps())
+    assert "coverage_failures" not in rec
+
+
+def test_an_unreadable_registry_is_a_probe_failure(fake: Fake) -> None:
+    fake.manifest("g1", created=_at(1, 0))
+    fake.live_error = RuntimeError("no iTerm")
+    fake.now = _at(2, 0)
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0 and rec["coverage_failures"][0]["kind"] == "probe"
+
+
+def test_headless_checkpoint_requests_are_recorded(fake: Fake) -> None:
+    fake.answers["dispatch hold"] = (
+        0,
+        json.dumps({"launches": [{"id": 41, "state": "running"}, {"id": 7, "state": "done"}]}),
+        "",
+    )
+    fake.answers["list -n"] = (
+        0,
+        json.dumps(
+            [
+                {"name": "w-a", "runtime_state": "working", "protocol_state": "running"},
+                {"name": "w-b", "runtime_state": "stopped", "protocol_state": "reported"},
+            ]
+        ),
+        "",
+    )
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0
+    gen = rec["generation"]
+    assert ["/bin/tp", "dispatch", "reboot-checkpoint", "-l", "41", "-g", gen, "-j"] in fake.calls
+    assert ["/bin/cc-worker.py", "reboot-checkpoint", "-w", "w-a", "-g", gen, "-j"] in fake.calls
+    assert not [c for c in fake.calls if "7" in c or "w-b" in c]
+    book = rp.load_manifest(rp.manifest_path(fake.root, gen))["headless"]
+    assert [(r["kind"], r["id"], r["ok"]) for r in book["requests"]] == [
+        ("launch", "41", True),
+        ("worker", "w-a", True),
+    ]
+    assert book["census"] == {"launch": "1 running", "worker": "1 running"}
+    assert "coverage_failures" not in rec
+    # a continued pass of the same generation never asks again
+    fake.calls.clear()
+    rp.write_manifest(
+        rp.manifest_path(fake.root, gen),
+        {**rp.load_manifest(rp.manifest_path(fake.root, gen)), "phase": "parking"},
+    )
+    uw.tick(fake.deps())
+    assert not [c for c in fake.calls if "reboot-checkpoint" in c]
+
+
+def test_headless_census_and_request_failures_are_coverage_failures(fake: Fake) -> None:
+    fake.answers["dispatch hold"] = (0, json.dumps({"hold": {}}), "")  # no launches list
+    fake.answers["list -n"] = (
+        0,
+        json.dumps([{"name": "w-a", "runtime_state": "working", "protocol_state": "running"}]),
+        "",
+    )
+    fake.answers["reboot-checkpoint -w"] = (2, "", "invalid choice: 'reboot-checkpoint'")
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0  # the interactive park still ran
+    kinds = [(f["kind"], f["detail"]) for f in rec["coverage_failures"]]
+    assert ("headless", "launch census failed: census lists no running work") in kinds
+    assert any("w-a checkpoint request failed" in d for _, d in kinds)
+    book = rp.load_manifest(rp.manifest_path(fake.root, rec["generation"]))["headless"]
+    assert book["requests"][0]["ok"] is False
+
+
+def test_an_absent_executor_is_skipped(fake: Fake) -> None:
+    fake.installed = set()
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0 and "coverage_failures" not in rec and not fake.calls
+    assert rec["headless"]["census"] == {"launch": "absent", "worker": "absent"}
+
+
+def test_a_failed_gate_probe_is_a_coverage_failure(fake: Fake) -> None:
+    fake.pend = (None, "softwareupdate timed out after 120 s")
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0 and rec["action"] == "idle"
+    assert rec["coverage_failures"] == [
+        {"kind": "probe", "detail": "softwareupdate timed out after 120 s"}
+    ]
+
+
+def test_a_late_wake_across_the_window_opening_is_a_coverage_failure(fake: Fake) -> None:
+    uw.append_log(fake.log, {"at": _at(23, 30, day=9).astimezone(ZRH).isoformat()})
+    fake.now = _at(2, 40)
+    _, rec = uw.tick(fake.deps())
+    assert rec["coverage_failures"][0]["kind"] == "late_wake"
+    uw.append_log(fake.log, {"at": _at(2, 40).astimezone(ZRH).isoformat()})
+    fake.now = _at(3, 10)
+    _, rec = uw.tick(fake.deps())
+    assert "coverage_failures" not in rec
 
 
 def test_done_manifest_is_not_open(fake: Fake) -> None:
@@ -321,10 +547,23 @@ def test_plist_content(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert plist["Label"] == "com.test.ccc-update-window"
     assert plist["ProgramArguments"][1:] == ["update-window"]
     assert plist["StartInterval"] == 1800
+    assert plist["StartCalendarInterval"] == {"Hour": 1, "Minute": 0}
     assert plist["RunAtLoad"] is True
     assert plist["LimitLoadToSessionType"] == "Aqua"
     assert "CCC_INTERNAL" not in plist["EnvironmentVariables"]
     assert plist["EnvironmentVariables"]["AI_NO_AUTOCOMMIT"] == "1"
+
+
+def test_plist_calendar_follows_the_window_and_drops_an_invalid_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "home"))
+    cfg = config.Config(launchd_label="com.test.claude-command-center", update_window="23:30-04:00")
+    plist = plistlib.loads(launchd.update_window_plist(cfg).encode("utf-8"))
+    assert plist["StartCalendarInterval"] == {"Hour": 23, "Minute": 30}
+    cfg = config.Config(launchd_label="com.test.claude-command-center", update_window="nope")
+    plist = plistlib.loads(launchd.update_window_plist(cfg).encode("utf-8"))
+    assert "StartCalendarInterval" not in plist and plist["StartInterval"] == 1800
 
 
 def test_install_writes_and_uninstall_removes(
