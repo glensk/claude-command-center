@@ -546,6 +546,9 @@ DEFAULTS: dict[str, object] = {
     "launchd_label": "com.claude-command-center",
     # Persistent tmux session hosting launcher="tmux" windows (resume/start-job).
     "tmux_session": "ccc",
+    # Local night window ("HH:MM-HH:MM", may wrap midnight) in which `ccc update-window`
+    # parks every session when a restart-required macOS update is pending (tp#3247).
+    "update_window": "01:00-06:00",
     # The session list groups strictly by this category order (see repo_root); within a
     # category, AIM-defined sessions sort first, then by progress.
     "folder_order": ["home", "infra", "llms", "sdsc"],
@@ -1528,6 +1531,7 @@ class Config:
     create_repo_command: str = ""
     launchd_label: str = "com.claude-command-center"
     tmux_session: str = "ccc"
+    update_window: str = "01:00-06:00"
     folder_order: list[str] = field(default_factory=lambda: ["home", "infra", "llms", "sdsc"])
     # Programs `ccc restore-snapshot` may re-run from a captured pane's exact argv.
     snapshot_restore_commands: list[str] = field(

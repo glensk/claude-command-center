@@ -6937,6 +6937,20 @@ def cmd_reboot_resume(args: argparse.Namespace) -> int:
     return reboot_resume.run(args)
 
 
+def cmd_update_window(args: argparse.Namespace) -> int:
+    """``ccc update-window`` — see :mod:`command_center.update_window`."""
+    from . import update_window
+
+    return update_window.run(args)
+
+
+def cmd_install_update_window(args: argparse.Namespace) -> int:
+    """``ccc install-update-window`` — write (``-n`` print, ``-u`` remove) the tick agent."""
+    from . import launchd
+
+    return launchd.update_window_install(dry_run=args.dry_run, remove=args.uninstall)
+
+
 def cmd_restore_snapshot(args: argparse.Namespace) -> int:
     """Rebuild a saved iTerm layout: resume the Claude sessions, re-run the rest."""
     from . import snapshot
@@ -9214,6 +9228,49 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     )
     p_rresume.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
     p_rresume.set_defaults(func=cmd_reboot_resume)
+
+    p_uwin = sub.add_parser(
+        "update-window",
+        help="the macOS update-night tick: park before a pending restart, resume after",
+        description=(
+            "One time-aware tick (run every 30 min and at login by the agent "
+            "`ccc install-update-window` writes). Inside the night window (`update_window` in "
+            "ccc config, default 01:00-06:00 local) with no open reboot-park manifest: when "
+            "macOS installs updates automatically and a restart-required update is pending "
+            "(or -F), take the tp dispatcher hold until the window end + 1 h and run "
+            "`ccc reboot-park` with its token. With an open manifest: after a restart run "
+            "`ccc reboot-resume`; on the same boot once the window is over, its same-boot mode. "
+            "Each run appends one JSON line to update-window.log."
+        ),
+    )
+    p_uwin.add_argument(
+        "-n", "--dry-run", action="store_true", help="decide and print, change and log nothing"
+    )
+    p_uwin.add_argument(
+        "-F",
+        "--force",
+        action="store_true",
+        help="take the gate (auto-install on, restart pending) as true; the window applies",
+    )
+    p_uwin.add_argument("-j", "--json", action="store_true", help="print the decision as JSON")
+    p_uwin.set_defaults(func=cmd_update_window)
+
+    p_iuwin = sub.add_parser(
+        "install-update-window",
+        help="write the launchd agent that runs `ccc update-window` (-u removes it)",
+        description=(
+            "Write ~/Library/LaunchAgents/<prefix>.ccc-update-window.plist (StartInterval "
+            "1800 s + RunAtLoad); load it with `launchctl bootstrap gui/<uid> <plist>`. "
+            "-u boots the agent out and removes the plist."
+        ),
+    )
+    p_iuwin.add_argument(
+        "-n", "--dry-run", action="store_true", help="print the plist (or what -u would do)"
+    )
+    p_iuwin.add_argument(
+        "-u", "--uninstall", action="store_true", help="boot the agent out and remove its plist"
+    )
+    p_iuwin.set_defaults(func=cmd_install_update_window)
 
     p_demo = sub.add_parser(
         "demo",

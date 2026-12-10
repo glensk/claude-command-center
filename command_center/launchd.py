@@ -99,6 +99,21 @@ def tab_watch_plist_path(cfg: config.Config | None = None) -> Path:
     return _plist_path(tab_watch_label(cfg))
 
 
+#: How often the macOS update-window tick runs ``ccc update-window`` (tp#3247 B5).
+UPDATE_WINDOW_INTERVAL_SEC = 1800
+
+
+def update_window_label(cfg: config.Config | None = None) -> str:
+    """Label for the update-window tick agent (``<prefix>.ccc-update-window``)."""
+    base = label(cfg)
+    return f"{base.rpartition('.')[0] or base}.ccc-update-window"
+
+
+def update_window_plist_path(cfg: config.Config | None = None) -> Path:
+    """Where the update-window agent's plist lives; its presence is the opt-in."""
+    return _plist_path(update_window_label(cfg))
+
+
 def state_badge(running: bool) -> str:
     """The shared ``✅ (running)`` / ``❌ (not running)`` badge for a process state."""
     return RUNNING_BADGE if running else NOT_RUNNING_BADGE
@@ -445,6 +460,82 @@ def uninstall() -> int:
             removed = True
     if not removed:
         print("launchd agent not installed")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# macOS update-window tick (tp#3247 B5) — opt-in, its own agent, never part of install()
+# --------------------------------------------------------------------------- #
+def update_window_plist_content(ccc_path: str, agent_label: str, log_path: str) -> str:
+    """The update-window tick agent: ``ccc update-window`` every 30 min and at login.
+
+    ``RunAtLoad`` is what brings parked sessions back after the restart (the agent loads at
+    the first login); ``LimitLoadToSessionType Aqua`` — the park and the resume talk to
+    iTerm. Only ``AI_NO_AUTOCOMMIT`` is set: ``CCC_INTERNAL`` would mark the tick as a
+    headless ``claude -p`` run, and it is not one. Its JSON decisions go to
+    ``update-window.log`` (written by the verb); stdout/stderr to *log_path*.
+    """
+    return _dump(
+        {
+            "Label": agent_label,
+            "ProgramArguments": [ccc_path, "update-window"],
+            "EnvironmentVariables": _agent_env({"AI_NO_AUTOCOMMIT": "1"}),
+            "StartInterval": UPDATE_WINDOW_INTERVAL_SEC,
+            "RunAtLoad": True,
+            "LimitLoadToSessionType": "Aqua",
+            "StandardOutPath": log_path,
+            "StandardErrorPath": log_path,
+        }
+    )
+
+
+def update_window_plist(cfg: config.Config | None = None) -> str:
+    """Generate the update-window agent plist from config (label, log, binary)."""
+    cfg = cfg or config.load_config()
+    return update_window_plist_content(
+        _ccc_path(), update_window_label(cfg), str(config.app_home() / "update-window.out")
+    )
+
+
+def update_window_install(
+    cfg: config.Config | None = None, *, dry_run: bool = False, remove: bool = False
+) -> int:
+    """``ccc install-update-window``: write the plist (``-n`` prints it; ``-u`` removes it).
+
+    Installing only writes the file — loading it is ``launchctl bootstrap`` (the user's
+    step). ``-u`` boots the agent out (when loaded) and removes the plist.
+    """
+    cfg = cfg or config.load_config()
+    path = update_window_plist_path(cfg)
+    agent = update_window_label(cfg)
+    if remove:
+        if dry_run:
+            print(f"would boot out {_gui_domain()}/{agent} and remove {path}")
+            return 0
+        if shutil.which("launchctl") is not None:
+            result = _launchctl("print", f"{_gui_domain()}/{agent}")
+            if result.returncode == 0:
+                out = _launchctl("bootout", f"{_gui_domain()}/{agent}")
+                if out.returncode != 0:
+                    print(f"launchctl bootout failed:\n{out.stderr.strip()}", file=sys.stderr)
+                    return 1
+                print(f"booted out {agent}")
+        if path.exists():
+            path.unlink()
+            print(f"removed {path}")
+        else:
+            print("update-window agent not installed")
+        return 0
+    content = update_window_plist(cfg)
+    if dry_run:
+        sys.stdout.write(content)
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+    print(f"wrote {path}")
+    print(f"load it: launchctl bootstrap {_gui_domain()} {path}")
     return 0
 
 
