@@ -495,24 +495,41 @@ def test_help(homes: dict[str, Path], flag: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("args", "err"),
+    ("args", "usage", "prefix", "tokens", "absent"),
     [
         (
             ("--format", "nope"),
-            _USAGE + b"ccc aim: error: argument --format: invalid choice: 'nope' "
-            b"(choose from statusline, plain, bar)\n",
+            _USAGE,
+            b"ccc aim: error: ",
+            (b"--format", b"nope", b"statusline", b"plain", b"bar"),
+            (),
         ),
-        (("--format",), _USAGE + b"ccc aim: error: argument --format: expected one argument\n"),
-        (
-            ("--session",),
-            _USAGE + b"ccc aim: error: argument --session: expected one argument\n",
-        ),
-        (("--bogus",), _ROOT_USAGE + b"ccc: error: unrecognized arguments: --bogus\n"),
-        (("extra",), _ROOT_USAGE + b"ccc: error: unrecognized arguments: extra\n"),
+        (("--format",), _USAGE, b"ccc aim: error: ", (b"--format",), (b"nope", b"statusline")),
+        (("--session",), _USAGE, b"ccc aim: error: ", (b"--session",), (b"--format",)),
+        (("--bogus",), _ROOT_USAGE, b"ccc: error: ", (b"--bogus",), ()),
+        (("extra",), _ROOT_USAGE, b"ccc: error: ", (b"extra",), ()),
     ],
 )
-def test_malformed_options(homes: dict[str, Path], args: tuple[str, ...], err: bytes) -> None:
-    assert _run(homes["default"], *args) == (2, b"", err)
+def test_malformed_options(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    homes: dict[str, Path],
+    args: tuple[str, ...],
+    usage: bytes,
+    prefix: bytes,
+    tokens: tuple[bytes, ...],
+    absent: tuple[bytes, ...],
+) -> None:
+    """Usage error on stderr, exit 2, no stdout; the argparse sentence itself is
+    not pinned (3.15 quotes the choice list, earlier versions do not)."""
+    code, out, err = _run(homes["default"], *args)
+    assert (code, out) == (2, b"")
+    assert err.startswith(usage), err
+    message = err[len(usage) :]
+    assert message.startswith(prefix) and message.endswith(b"\n"), err
+    assert message.count(b"\n") == 1, err
+    for token in tokens:
+        assert token in message, (token, err)
+    for token in absent:
+        assert token not in message, (token, err)
 
 
 # --------------------------------------------------------------------------- #
