@@ -9280,10 +9280,31 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "install-update-window",
         help="write the launchd agent that runs `ccc update-window` (-u removes it)",
         description=(
-            "Write ~/Library/LaunchAgents/<prefix>.ccc-update-window.plist (StartInterval "
-            "1800 s + RunAtLoad); load it with `launchctl bootstrap gui/<uid> <plist>`. "
-            "-u boots the agent out and removes the plist."
+            "Write ~/Library/LaunchAgents/<prefix>.ccc-update-window.plist, the opt-in agent\n"
+            "that runs `ccc update-window` (park before a pending macOS update restart inside\n"
+            "the night window, resume after it). Writing does not load it: run\n"
+            "`launchctl bootstrap gui/<uid> <plist>`. -u is the undo: it boots the agent out\n"
+            "and removes the plist.\n"
+            "\n"
+            "plist keys:\n"
+            "  ProgramArguments        <ccc> update-window\n"
+            "  StartInterval           1800 s\n"
+            "  StartCalendarInterval   the opening of `update_window` (default 01:00;\n"
+            "                          omitted when the window is invalid)\n"
+            "  RunAtLoad               true (the tick at login brings parked sessions back)\n"
+            "  LimitLoadToSessionType  Aqua\n"
+            "  EnvironmentVariables    HOME, PATH, AI_NO_AUTOCOMMIT=1, any CCC_HOME /\n"
+            "                          CLAUDE_HOME override\n"
+            "  StandardOutPath/ErrorPath  update-window.out in the ccc home"
         ),
+        epilog=(
+            "examples:\n"
+            "  ccc install-update-window       write the plist (then launchctl bootstrap)\n"
+            "  ccc install-update-window -n    print the plist, write nothing\n"
+            "  ccc install-update-window -u    boot the agent out and remove the plist\n"
+            "  ccc install-update-window -u -n print what -u would do\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_iuwin.add_argument(
         "-n", "--dry-run", action="store_true", help="print the plist (or what -u would do)"
