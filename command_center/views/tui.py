@@ -4904,20 +4904,22 @@ class CommandCenterApp(App[None]):
     def action_toggle_idle(self) -> None:
         """Mute or unmute Claude Code's idle 'waiting for input' popups — the `ti` chord.
 
-        Flips ``agentPushNotifEnabled`` in Claude Code's settings.json (see
-        :mod:`command_center.idlenotify`); global, and a running session may need a
-        restart to apply it.
+        Flips ``agentPushNotifEnabled`` in Claude Code's settings.json, or in the overlay
+        file when ``idle_overlay_path`` is set (see :mod:`command_center.idlenotify`);
+        global, and a running session may need a restart to apply it.
         """
         try:
             now_on = idlenotify.toggle()  # JSONDecodeError subclasses ValueError
         except (OSError, ValueError) as exc:
             self.notify(f"Could not toggle idle popups: {exc}", severity="error")
             return
-        self.notify(
+        message = (
             "Idle popups ON — you'll be pinged when a session goes idle."
             if now_on
             else "Idle popups OFF — no more 'waiting' popups (restart a live session to apply)."
         )
+        note = idlenotify.reach_note()
+        self.notify(f"{message}\nApplies to {note}." if note else message)
 
         def undo_idle() -> str | None:
             try:

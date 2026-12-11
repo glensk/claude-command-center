@@ -43,6 +43,7 @@ _EXPECTED_INERT_KEYS = {  # alphabetical, unlike config's grouped tuple
     "grade_on_turn",
     "handoff_facts",
     "handoff_hooks",
+    "idle_overlay_path",
     "launch_secret_check",
     "peer_name_from_aim",
     "reap",

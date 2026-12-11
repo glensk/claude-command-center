@@ -178,6 +178,97 @@ def test_missing_helper_launches_plain(
     assert _plain(startup_sysprompt=True) == ["claude", "--resume", "sid"]
 
 
+# --- the idle toggle's overlay on a direct (execvp) launch ------------------------------- #
+@pytest.fixture(name="overlay")
+def overlay_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``idle_overlay_path`` set to a clean overlay; the default seat declares ``true``."""
+    from command_center import config, idlenotify
+
+    path = tmp_path / "state" / "runtime-settings.json"
+    path.parent.mkdir()
+    path.write_text('{"agentPushNotifEnabled": false}\n', encoding="utf-8")
+    cfg = config.Config(idle_overlay_path=str(path))
+    monkeypatch.setattr(idlenotify.config, "load_config", lambda: cfg)
+    seat = tmp_path / "seat"
+    seat.mkdir()
+    (seat / "settings.json").write_text('{"agentPushNotifEnabled": true}', encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(seat))
+    return path
+
+
+@pytest.mark.usefixtures("helper")
+def test_overlay_passed_when_the_switch_is_off(overlay: Path) -> None:
+    argv = _plain(extra=EXTRA, prompt="go", startup_sysprompt=True)
+    assert argv == ["claude", "--resume", "sid", "--settings", str(overlay), *EXTRA, "--", "go"]
+
+
+def test_overlay_not_added_when_the_helper_answers(helper: Helper, overlay: Path) -> None:
+    """Prompt on: the helper's generated settings file carries the overlay's key."""
+    helper.switch()
+    assert _plain(startup_sysprompt=True) == ["claude", "--resume", "sid", *FLAGS]
+    assert str(overlay) not in _plain(startup_sysprompt=True)
+
+
+@pytest.mark.parametrize("mode", ["fail", "empty"])
+def test_overlay_passed_when_the_helper_fails(helper: Helper, overlay: Path, mode: str) -> None:
+    helper.switch()
+    helper.mode(mode)
+    assert _plain(startup_sysprompt=True) == [
+        "claude",
+        "--resume",
+        "sid",
+        "--settings",
+        str(overlay),
+    ]
+
+
+def test_overlay_passed_when_the_helper_is_skipped_for_own_agents(
+    helper: Helper, overlay: Path
+) -> None:
+    helper.switch()
+    own = ("--agents", "{}")
+    argv = _plain(extra=own, startup_sysprompt=True)
+    assert argv == ["claude", "--resume", "sid", "--settings", str(overlay), *own]
+    assert helper.calls() == []
+
+
+@pytest.mark.parametrize("own", [("--settings", "/own.json"), ("--settings=/own.json",)])
+def test_own_settings_get_no_overlay_and_one_line(
+    helper: Helper, overlay: Path, own: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    del overlay
+    helper.switch()
+    assert _plain(extra=own, startup_sysprompt=True) == ["claude", "--resume", "sid", *own]
+    err = capsys.readouterr().err
+    assert err == "idle toggle not applied: own --settings; declared value true\n"
+
+
+@pytest.mark.usefixtures("helper")
+def test_foreign_keyed_or_absent_overlay_is_not_passed(overlay: Path) -> None:
+    overlay.write_text('{"agentPushNotifEnabled": false, "hooks": {}}', encoding="utf-8")
+    assert _plain(startup_sysprompt=True) == ["claude", "--resume", "sid"]
+    overlay.unlink()
+    assert _plain(startup_sysprompt=True) == ["claude", "--resume", "sid"]
+
+
+@pytest.mark.usefixtures("helper", "overlay")
+def test_typed_commands_never_get_the_overlay() -> None:
+    """A typed command goes through the user's shell wrapper, which passes it itself."""
+    assert _plain(extra=EXTRA) == ["claude", "--resume", "sid", *EXTRA]
+
+
+def test_overlay_off_adds_nothing_and_prints_nothing(
+    helper: Helper, capsys: pytest.CaptureFixture[str]
+) -> None:
+    del helper
+    assert _plain(extra=("--settings", "/own.json"), startup_sysprompt=True)[-2:] == [
+        "--settings",
+        "/own.json",
+    ]
+    assert _plain(startup_sysprompt=True) == ["claude", "--resume", "sid"]
+    assert capsys.readouterr().err == ""
+
+
 def test_session_continue_opts_in(helper: Helper) -> None:
     args = session_continue.parse_args(["sid"])
     assert session_continue.build_command(args, "sid") == [

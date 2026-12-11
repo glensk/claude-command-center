@@ -15,6 +15,16 @@ an atomic temp+``os.replace`` so the symlink itself is never clobbered by a plai
 file. The common flip is a surgical single-token edit (regex), preserving the
 file byte-for-byte except the one boolean, to keep the dotfiles diff minimal; only
 an absent/oddly-shaped key falls back to a full JSON round-trip.
+
+**Overlay mode** (``idle_overlay_path`` set; default ``""`` = off, the behaviour above):
+when the accounts' ``settings.json`` is declared read-only (a config manager builds it,
+e.g. a Nix store file), the toggle writes ONE small writable JSON file instead — the
+overlay, holding only the allowlisted keys (:data:`OVERLAY_KEYS`), mode 0600, temp file +
+rename in its directory — and never an account's ``settings.json``. A launcher passes the
+overlay to new sessions (``claude --settings <overlay>``, or merged into a generated
+settings file); ccc's own direct launches do so in :mod:`command_center.launch_argv`.
+:func:`is_enabled` reads the overlay first, then the default account's ``settings.json``
+(the declared value). A session started any other way keeps the declared value.
 """
 
 from __future__ import annotations
@@ -29,15 +39,21 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from . import config
 
 # The Claude Code setting that enables the idle/permission push notifications.
 KEY = "agentPushNotifEnabled"
+
+#: The only keys (and their types) an overlay may hold; anything else is ignored on read
+#: and dropped on write, so the overlay can never carry hooks, permissions or a model.
+OVERLAY_KEYS: dict[str, type] = {KEY: bool}
 
 # Matches the single top-level `"agentPushNotifEnabled": true|false` token so a
 # flip rewrites only its value and leaves the rest of settings.json untouched.
@@ -75,14 +91,46 @@ def settings_paths() -> list[Path]:
     return out
 
 
-def is_enabled() -> bool:
-    """Whether the idle/waiting macOS popups are currently on.
+def overlay_path() -> Path | None:
+    """The configured overlay file (``idle_overlay_path``), or ``None`` when off."""
+    raw = str(config.load_config().idle_overlay_path or "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def read_overlay(path: Path) -> dict[str, object]:
+    """The allowlisted keys of the overlay at *path* (``{}`` when absent or unusable)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: data[key] for key, kind in OVERLAY_KEYS.items() if isinstance(data.get(key), kind)}
+
+
+def overlay_is_clean(path: Path) -> bool:
+    """True when *path* is a JSON object holding nothing but allowlisted keys of their type.
+
+    The gate for passing the file itself as ``--settings``: a hand-edited overlay with any
+    other key is never handed to Claude Code.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and all(
+        key in OVERLAY_KEYS and isinstance(value, OVERLAY_KEYS[key]) for key, value in data.items()
+    )
+
+
+def declared_enabled(settings: Path | None = None) -> bool:
+    """The value declared in an account's ``settings.json`` (default: the default account).
 
     Defaults to ``True`` (the popups are on by default, and a first ``ti`` press
     should mute) when the file is missing, unreadable, or the key is absent.
     """
     try:
-        text = settings_path().read_text(encoding="utf-8")
+        text = (settings or settings_path()).read_text(encoding="utf-8")
     except OSError:
         return True
     match = _VALUE_RE.search(text)
@@ -95,14 +143,49 @@ def is_enabled() -> bool:
     return bool(data.get(KEY, True)) if isinstance(data, dict) else True
 
 
+def is_enabled() -> bool:
+    """Whether the idle/waiting macOS popups are currently on (for new sessions).
+
+    Overlay mode: the overlay's value when it holds one, else the declared value. Off:
+    the default account's ``settings.json`` (:func:`declared_enabled`).
+    """
+    overlay = overlay_path()
+    if overlay is not None:
+        value = read_overlay(overlay).get(KEY)
+        if isinstance(value, bool):
+            return value
+    return declared_enabled()
+
+
+def target_path() -> Path:
+    """The file a toggle writes: the overlay when configured, else the default settings."""
+    return overlay_path() or settings_path()
+
+
+def reach_note() -> str | None:
+    """What a toggle reaches in overlay mode (``None`` when the overlay is off)."""
+    if overlay_path() is None:
+        return None
+    declared = "true" if declared_enabled() else "false"
+    return (
+        f"new sessions started through the claude wrapper; others use the declared value {declared}"
+    )
+
+
 def set_enabled(enabled: bool) -> None:
     """Set ``agentPushNotifEnabled`` to *enabled* across every configured account.
 
-    Writes each account's ``settings.json`` (realpath-DEDUPED via :func:`settings_paths`
-    so a shared stow file is written ONCE), preserving every other key. An account whose
-    settings.json does not exist yet is skipped — the ``ti`` toggle must never crash on a
-    single-account or partially-provisioned machine.
+    Overlay mode: writes only the overlay (:func:`write_overlay`), never a
+    ``settings.json``. Otherwise writes each account's ``settings.json``
+    (realpath-DEDUPED via :func:`settings_paths` so a shared stow file is written ONCE),
+    preserving every other key. An account whose settings.json does not exist yet is
+    skipped — the ``ti`` toggle must never crash on a single-account or
+    partially-provisioned machine.
     """
+    overlay = overlay_path()
+    if overlay is not None:
+        write_overlay(overlay, {KEY: bool(enabled)})
+        return
     for path in settings_paths():
         if not path.exists():
             continue  # a configured account with no settings.json yet — nothing to flip
@@ -133,6 +216,30 @@ def toggle() -> bool:
     new_state = not is_enabled()
     set_enabled(new_state)
     return new_state
+
+
+def write_overlay(path: Path, values: dict[str, object]) -> None:
+    """Merge *values* into the overlay at *path*: allowlisted keys only, mode 0600.
+
+    Keeps the overlay's other allowlisted keys, drops everything else. Written with a
+    temp file + ``os.replace`` inside the overlay's directory (created 0700 if missing).
+    """
+    data = read_overlay(path)
+    for key, value in values.items():
+        kind = OVERLAY_KEYS.get(key)
+        if kind is None or not isinstance(value, kind):
+            raise ValueError(f"{key!r} is not an allowlisted overlay key/value")
+        data[key] = value
+    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")  # mode 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _write_through(path: Path, text: str) -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -314,3 +315,75 @@ def test_statusline_chain_rerun_does_not_wrap_itself(_claude_home: Path) -> None
     assert script.count("ccc-original-statusline:") == 1
     original = install._read_recorded_original(install.chain_script_path())
     assert original == {"type": "command", "command": "bash /my/sl.sh"}
+
+
+# ------------------------- write guard: read-only settings.json ------------------------- #
+@pytest.fixture(name="readonly_settings")
+def fixture_readonly_settings(_claude_home: Path, tmp_path: Path) -> Iterator[Path]:
+    """``$CLAUDE_HOME/settings.json`` links into a read-only dir (a declared, built file)."""
+    store = tmp_path / "declared"
+    store.mkdir()
+    real = store / "settings.json"
+    text = json.dumps({"statusLine": {"type": "command", "command": "bash /my/sl.sh"}})
+    real.write_text(text, encoding="utf-8")
+    real.chmod(0o444)
+    store.chmod(0o555)
+    (_claude_home / "settings.json").symlink_to(real)
+    yield real
+    store.chmod(0o755)
+    real.chmod(0o644)
+
+
+def _home_files(home: Path) -> set[str]:
+    return {str(p.relative_to(home)) for p in home.rglob("*")}
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        lambda: install.install_statusline(chain=True),
+        install.install_hooks,
+        lambda: install.install_hooks(force=True),
+    ],
+    ids=["statusline-chain", "hooks", "hooks-force"],
+)
+def test_readonly_settings_refused_before_any_write(
+    _claude_home: Path,
+    readonly_settings: Path,
+    run: Callable[[], int],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No backup, no chain script, no settings write; exit nonzero, pointed at the declaration."""
+    before_text = readonly_settings.read_text(encoding="utf-8")
+    before_files = _home_files(_claude_home)
+    assert run() == 1
+    err = capsys.readouterr().err
+    assert "refused" in err and "--dry-run" in err and "declaration" in err
+    assert readonly_settings.read_text(encoding="utf-8") == before_text
+    assert _home_files(_claude_home) == before_files  # no backup, no chain script
+    assert not install.chain_script_path().exists()
+    assert (_claude_home / "settings.json").is_symlink()
+
+
+@pytest.mark.usefixtures("readonly_settings")
+def test_readonly_settings_dry_run_still_previews(capsys: pytest.CaptureFixture[str]) -> None:
+    assert install.install_statusline(chain=True, dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run]" in out and "statusline-chain.sh" in out
+    assert not install.chain_script_path().exists()
+
+
+def test_nix_store_target_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A settings.json resolving into the Nix store is refused even if access() says yes."""
+    link = tmp_path / "settings.json"
+    monkeypatch.setattr(
+        Path, "resolve", lambda self, strict=False: Path("/nix/store/x-settings.json")
+    )
+    reason = install.settings_write_refusal(link)
+    assert reason is not None and "Nix store" in reason
+
+
+def test_writable_settings_is_not_refused(_claude_home: Path) -> None:
+    (_claude_home / "settings.json").write_text("{}", encoding="utf-8")
+    assert install.settings_write_refusal(_claude_home / "settings.json") is None
+    assert install.settings_write_refusal(_claude_home / "absent" / "settings.json") is not None

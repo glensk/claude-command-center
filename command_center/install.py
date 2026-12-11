@@ -17,7 +17,10 @@ Two installers share this module:
 Both write **symlink-safely** (``settings.json`` is often a stow-managed symlink): the
 real target behind the symlink is rewritten atomically (temp + ``os.replace``), never
 the link itself. Every write is preceded by a timestamped backup, and ``--dry-run``
-prints a unified diff without touching anything.
+prints a unified diff without touching anything. A ``settings.json`` that is declared
+read-only (it resolves into the Nix store, or the file or its directory is not writable)
+is refused before ANY write — no backup, no chain script, no settings write — with exit 1;
+``--dry-run`` still previews the change for porting into the declaration.
 """
 
 from __future__ import annotations
@@ -67,6 +70,40 @@ STATUSLINE_CHAIN_NAME = "statusline-chain.sh"
 def settings_path() -> Path:
     """Path to Claude Code's ``settings.json`` (honours ``CLAUDE_HOME``)."""
     return config.claude_home() / "settings.json"
+
+
+#: A ``settings.json`` resolving under this prefix is a Nix store file: immutable.
+NIX_STORE = "/nix/store/"
+
+
+def settings_write_refusal(path: Path) -> str | None:
+    """Why ``settings.json`` at *path* must not be written, or ``None`` when it may be.
+
+    Refused when the path resolves into the Nix store, when the real file exists and is
+    not writable, or when its directory is not writable (the write is a temp file +
+    rename there). Checked BEFORE any write — the settings backup, the statusline chain
+    script and the settings write itself — so a declared read-only file is never touched.
+    """
+    try:
+        target = path.resolve()
+    except OSError as exc:
+        return f"cannot resolve {path}: {exc}"
+    if str(target).startswith(NIX_STORE):
+        return f"{path} resolves into the Nix store ({target})"
+    if target.exists() and not os.access(target, os.W_OK):
+        return f"{path} is not writable ({target})"
+    if not os.access(target.parent, os.W_OK):
+        return f"the directory of {path} is not writable ({target.parent})"
+    return None
+
+
+def _print_write_refusal(label: str, reason: str) -> None:
+    print(
+        f"ccc {label}: refused — {reason}; nothing written. settings.json is declared "
+        "read-only: preview the change with --dry-run, then make it in the file's "
+        "declaration (the source your config manager builds it from).",
+        file=sys.stderr,
+    )
 
 
 def load_settings(path: Path | None = None) -> dict:
@@ -363,6 +400,10 @@ def _apply(path: Path, old: dict, new: dict, *, dry_run: bool, label: str) -> in
     if dry_run:
         print(f"\n[dry-run] no changes written ({label})")
         return 0
+    refusal = settings_write_refusal(path)
+    if refusal:
+        _print_write_refusal(label, refusal)
+        return 1
     backup = backup_settings(path)
     _write_through(path, new_text)
     if backup:
@@ -559,6 +600,10 @@ def _apply_statusline(
     if dry_run:
         print("\n[dry-run] no changes written (statusline)")
         return 0
+    refusal = settings_write_refusal(path)
+    if refusal:
+        _print_write_refusal("statusline", refusal)
+        return 1
     backup = backup_settings(path) if settings_changed else None
     # Write the script BEFORE repointing settings (settings never point at a missing
     # script); for delete, drop the settings pointer first, then remove the script.

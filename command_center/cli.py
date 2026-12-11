@@ -2724,8 +2724,9 @@ def cmd_keep(args: argparse.Namespace) -> int:
 def cmd_toggle_idle(args: argparse.Namespace) -> int:
     """Mute/unmute Claude Code's idle 'waiting for input' popups (the TUI `ti` chord).
 
-    Flips ``agentPushNotifEnabled`` in Claude Code's settings.json. With --on/--off
-    it forces the state; with neither it toggles. Prints the resulting state.
+    Flips ``agentPushNotifEnabled`` in Claude Code's settings.json, or in the overlay
+    file when ``idle_overlay_path`` is set. With --on/--off it forces the state; with
+    neither it toggles. Prints the resulting state and, in overlay mode, what it reaches.
     """
     from . import idlenotify
 
@@ -2739,13 +2740,16 @@ def cmd_toggle_idle(args: argparse.Namespace) -> int:
         else:
             state = idlenotify.toggle()
     except (OSError, ValueError) as exc:  # JSONDecodeError subclasses ValueError
-        print(f"could not update {idlenotify.settings_path()}: {exc}", file=sys.stderr)
+        print(f"could not update {idlenotify.target_path()}: {exc}", file=sys.stderr)
         return 1
     print(
         "idle popups ON — you'll be pinged when a session goes idle"
         if state
         else "idle popups OFF — 'waiting for input' notifications muted"
     )
+    note = idlenotify.reach_note()
+    if note:
+        print(note)
     print("(restart an already-running session to pick up the change)", file=sys.stderr)
     return 0
 

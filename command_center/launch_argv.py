@@ -66,6 +66,76 @@ def has_own_sysprompt_flags(args: Sequence[str]) -> bool:
     return False
 
 
+def has_own_settings_flag(args: Sequence[str]) -> bool:
+    """True when *args* (before a ``--``) already carry ``--settings``."""
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg == "--settings" or arg.startswith("--settings="):
+            return True
+    return False
+
+
+def idle_overlay_flags() -> list[str]:
+    """``--settings <overlay>`` for the idle toggle's overlay, or ``[]``.
+
+    Only when ``idle_overlay_path`` is set and the file is a JSON object holding nothing
+    but allowlisted keys (:func:`command_center.idlenotify.overlay_is_clean`); absent,
+    malformed or foreign-keyed: ``[]``, the seat's ``settings.json`` decides.
+    """
+    from . import idlenotify
+
+    try:
+        overlay = idlenotify.overlay_path()
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return []  # a launch never fails on the overlay
+    if overlay is None or not idlenotify.overlay_is_clean(overlay):
+        return []
+    return ["--settings", str(overlay)]
+
+
+def idle_overlay_skip_note(config_dir: str = "") -> str | None:
+    """The one line for a direct launch that brings its own ``--settings`` (overlay on).
+
+    ``None`` when the overlay is off. The declared value is the seat's ``settings.json``
+    (*config_dir*, else ``$CLAUDE_CONFIG_DIR``, else ccc's default account).
+    """
+    import os
+    from pathlib import Path
+
+    from . import config, idlenotify
+
+    try:
+        if idlenotify.overlay_path() is None:
+            return None
+        seat = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or str(config.claude_home())
+        declared = idlenotify.declared_enabled(Path(seat).expanduser() / "settings.json")
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return None
+    return f"idle toggle not applied: own --settings; declared value {str(declared).lower()}"
+
+
+def direct_launch_flags(extra: Sequence[str], config_dir: str = "") -> list[str]:
+    """The settings flags of a launch that starts the binary directly (an ``execvp`` site).
+
+    The startup-prompt flags (:func:`startup_sysprompt_flags`; the helper merges the idle
+    overlay into its generated settings file) unless *extra* brings its own settings,
+    agents or system prompt; when they are empty (switch off, helper missing or failing,
+    or skipped for the caller's flags), the idle overlay itself (:func:`idle_overlay_flags`).
+    A caller ``--settings`` wins: nothing is added, and :func:`idle_overlay_skip_note` is
+    printed on stderr.
+    """
+    if has_own_settings_flag(extra):
+        note = idle_overlay_skip_note(config_dir)
+        if note:
+            import sys
+
+            print(note, file=sys.stderr)
+        return []
+    flags = [] if has_own_sysprompt_flags(extra) else startup_sysprompt_flags(config_dir)
+    return flags or idle_overlay_flags()
+
+
 def _parse_sysprompt_argv(raw: bytes) -> list[str]:
     """The helper's NUL-separated flags, or ``[]`` unless they have exactly the known shape.
 
@@ -240,7 +310,8 @@ def claude_argv(  # pylint: disable=too-many-arguments
     wrapper) inserts :func:`startup_sysprompt_flags` for *config_dir* right before *extra*
     — nothing when the switch is off, the helper fails, or *extra* already carries its own
     settings / agents / system prompt (:func:`has_own_sysprompt_flags`). Never for a TYPED
-    command: the shell wrapper adds the same flags itself.
+    command: the shell wrapper adds the same flags itself. Without those flags such a site
+    passes the idle toggle's overlay instead (:func:`direct_launch_flags`).
     """
     if name is None:
         name = lookup_name(resume or session_id)
@@ -259,8 +330,8 @@ def claude_argv(  # pylint: disable=too-many-arguments
         argv += ["--session-id", session_id]
     if effort:
         argv += ["--effort", effort]
-    if startup_sysprompt and not has_own_sysprompt_flags(extra):
-        argv += startup_sysprompt_flags(config_dir)
+    if startup_sysprompt:
+        argv += direct_launch_flags(extra, config_dir)
     argv += list(extra)
     if prompt is not None:
         argv += ["--", prompt]

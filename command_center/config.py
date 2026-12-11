@@ -480,6 +480,11 @@ DEFAULTS: dict[str, object] = {
     # shared file is opened or written, ccc's own ``state.db`` thread column stays the
     # source. ccc never creates the file (its owner migrates it).
     "shared_store_path": "",
+    # The idle-toggle overlay (`ti` / `ccc toggle-idle`, see idlenotify.py): a writable JSON
+    # file that a launcher passes to new sessions as `--settings`. "" = off: the toggle
+    # writes the accounts' settings.json as before. Set it when settings.json is declared
+    # read-only (a config manager builds it); ccc then never writes settings.json.
+    "idle_overlay_path": "",
     "resume_stagger_sec": 120,  # min seconds between resumes across different repos (anti-herd)
     "resume_poll_sec": 30,  # resume-halted watcher poll interval
     "resume_max_attempts": 3,  # give up auto-resuming a session after this many failed tries
@@ -648,6 +653,7 @@ INERT_UNASKED_KEYS: tuple[str, ...] = (
     "handoff_facts",  # no fact provider runs on a continue-session collect/start ([] = falsy)
     "peer_name_from_aim",  # no running Claude session is renamed (hook sessionTitle)
     "shared_store_path",  # no shared thread store is opened or written ("" = falsy)
+    "idle_overlay_path",  # the idle toggle writes settings.json as before ("" = falsy)
     "auto_close_parked",  # no parked/handed-off session is marked done/archived by pattern
     "codex_debate_incremental",  # no plan is debated in parts (whole-plan debates only)
 )
@@ -1497,6 +1503,7 @@ class Config:
     handoff_auto_accept: bool = True  # the first handoff prompt runs accept (UserPromptSubmit)
     handoff_facts: list[dict[str, object]] = field(default_factory=list)  # fact providers
     shared_store_path: str = ""  # tp#2372 F3b: the shared thread store ("" = off)
+    idle_overlay_path: str = ""  # the idle toggle's overlay file ("" = off: settings.json)
     resume_stagger_sec: int = 120
     resume_poll_sec: int = 30
     resume_max_attempts: int = 3

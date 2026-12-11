@@ -152,7 +152,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 
 **Install & housekeeping**
 
-- `ccc install-hooks` · `ccc install-statusline` · `ccc install-commands` · `ccc install-shell` — the individual installers `ccc init` runs.
+- `ccc install-hooks` · `ccc install-statusline` · `ccc install-commands` · `ccc install-shell` — the individual installers `ccc init` runs. `install-hooks` and `install-statusline` refuse (exit 1) before any write — no settings backup, no `statusline-chain.sh`, no settings write — when `settings.json` resolves into the Nix store or is not writable; preview with `--dry-run` and make the change in the file's declaration.
 - `ccc daemon [--install|--uninstall|--status|--dry-run]` — the background housekeeper (launchd on macOS, systemd `--user` on Linux).
 - `ccc resume-halted [--watch|--dry-run]` — auto-resume rate-limit-halted sessions once the limit resets.
 - `ccc switch-on-limit` (`-s/--session`, `-c/--cwd`, `-t/--transcript`, `-D/--dry-run`) — the rate-limit FAILOVER for one halted session: move it to an account that still has quota instead of waiting for the reset. Spawned by the `StopFailure` hook the instant a turn dies on a limit, and called by the daemon as a backstop. `-D` prints the decision and changes nothing. Exit 0 = a switch was dispatched, 1 = nothing to do (the reason is printed and appended to `events.log`).
@@ -420,7 +420,16 @@ Press **`?`** (or `h`) for the full key reference. The footer shows **`toggle`**
 leader); the **`td`** chord (type `t` then `d`) shows/hides DONE sessions, **`tf`** (`t`
 then `f`) shows/hides FUTURE jobs, and **`ti`** (`t` then `i`) mutes/unmutes Claude Code's
 idle "waiting for input" macOS popups (it flips the native `agentPushNotifEnabled` in
-`settings.json` — global, ON by default; also `ccc toggle-idle`). Two more `t…` chords act on
+`settings.json` — global, ON by default; also `ccc toggle-idle`). When `settings.json` is
+declared read-only (a config manager builds it), set `idle_overlay_path` to a writable JSON
+file: the toggle then writes only that overlay (the one allowlisted key, mode 0600, a temp
+file and a rename), never `settings.json`, and reads it back first, then the default
+account's declared value. A launcher must pass the overlay to new sessions
+(`claude --settings <overlay>`, or merged into its own generated settings file); ccc's direct launches
+(`resume`, `fire-attached`, `fire-await`, `start-job`, `claude-session-continue`) pass it
+themselves when no startup-prompt flags are added, and print one line instead when the
+command brings its own `--settings`. A session started any other way keeps the declared
+value; `ti` and `ccc toggle-idle` say so. Two more `t…` chords act on
 the highlighted row: **`tp`** / **`tw`** set its Claude account to private / work (see
 *Home-icon marker* under Multi-account). Pressing `t` alone briefly lists the available chords. **`u`** undoes the last action (close, done, toggles, account switch, sub-goal tick), walking back up to 20 steps. The bottom footer hint line — prefixed **`keys:`** — lists **the commands that opt
 in (any with a `footer_pos`), each with its key gilded gold** — single letters in place
