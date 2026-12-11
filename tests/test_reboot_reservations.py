@@ -12,6 +12,7 @@ import pytest
 from tpfake import FakeTp
 
 from command_center import reboot_reservations as rr
+from command_center.store import Store
 
 NOW = datetime(2026, 12, 10, 1, 0, tzinfo=UTC)
 SRC = "11111111-0000-4000-8000-00000000000a"
@@ -101,3 +102,28 @@ def test_confirmed_reserve_is_never_downgraded_by_a_later_error() -> None:
     tp.down = True
     res.reserve(transfer="t1", source=SRC, target=TGT, generation="g1", role="clean")
     assert res.confirmed("t1") is not None
+
+
+def test_reserve_rechecks_the_release_under_the_source_lock() -> None:
+    """tp#3247 B6c: a reserve paused after its intent read, overtaken by the terminal
+    release (answered ``none``), never publishes a reservation afterwards."""
+    tp = FakeTp(now=lambda: NOW)
+    opened: list[int] = []
+
+    class PausedStore(Store):
+        def __exit__(self, *exc: object) -> None:
+            super().__exit__(*exc)
+            opened.append(1)
+            if len(opened) == 1:  # the reserve's first intent read is done, no lock yet
+                other = tp.reservations()
+                assert other.enqueue_terminal("t1", "") == "pending"
+                assert other.release("t1").state == "none"
+
+    res = rr.Reservations(runner=tp.run, now=lambda: NOW, store=PausedStore)
+    got = res.reserve(transfer="t1", source=SRC, target=TGT, generation="g1", role="clean")
+    assert got.state == "skipped" and not got.ok and got.error == "release none"
+    assert [argv for argv in tp.calls if "-x" not in argv] == []
+    assert not tp.slots
+    intent = res.get("t1")
+    assert intent is not None and intent.release_state == "none"
+    assert intent.state != "reserved" and res.confirmed("t1") is None

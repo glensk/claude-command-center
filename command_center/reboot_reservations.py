@@ -202,6 +202,10 @@ def confirm_problem(  # pylint: disable=too-many-arguments,too-many-return-state
     return ""
 
 
+class _ReleaseDue(Exception):
+    """The reserve's re-check under the source lock found a release pending or done."""
+
+
 @dataclass
 class Outcome:
     """One reserve or release attempt."""
@@ -274,13 +278,22 @@ class Reservations:
         }
 
     # -- tp ----------------------------------------------------------------- #
-    def _call(self, source: str, argv: list[str], budget: float) -> tuple[int, str, str] | str:
-        """``(code, out, err)`` or the error text (never raises)."""
+    def _call(
+        self,
+        source: str,
+        argv: list[str],
+        budget: float,
+        recheck: Callable[[], None] | None = None,
+    ) -> tuple[int, str, str] | str:
+        """``(code, out, err)`` or the error text (never raises, except what *recheck*
+        raises: it runs under the source lock right before tp)."""
         timeout = min(TP_TIMEOUT_SEC, budget)
         if timeout < MIN_BUDGET_SEC:
             return "no time left in the budget"
         try:
             with source_lock(source, timeout) as fd:
+                if recheck is not None:
+                    recheck()
                 return (self.runner or spawn_tp)(argv, timeout, fd)
         except subprocess.TimeoutExpired:
             return f"tp timed out after {timeout:.0f}s"
@@ -288,7 +301,7 @@ class Reservations:
             return f"{type(exc).__name__}: {exc}"[:200]
 
     # -- reserve ------------------------------------------------------------ #
-    def reserve(  # pylint: disable=too-many-arguments
+    def reserve(  # pylint: disable=too-many-arguments,too-many-return-statements
         self,
         *,
         transfer: str,
@@ -309,7 +322,18 @@ class Reservations:
         if not target:
             return self._unconfirmed(transfer, "the transfer has no fixed target")
         argv = ["handoff", "-S", source, "-t", target, "-R", transfer, "-g", generation, "-j"]
-        got = self._call(source, argv, budget)
+
+        def recheck() -> None:
+            # tp#3247 B6c: a release enqueued or answered since the read above (it ran
+            # under this same source lock) wins: publishing now would outlive it.
+            again = self.get(transfer)
+            if again is not None and again.release_state:
+                raise _ReleaseDue(again.release_state)
+
+        try:
+            got = self._call(source, argv, budget, recheck)
+        except _ReleaseDue as due:
+            return Outcome(False, "skipped", error=f"release {due}")
         if isinstance(got, str):
             return self._unconfirmed(transfer, got)
         code, out, err = got
