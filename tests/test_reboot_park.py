@@ -6,6 +6,8 @@ the clean-exit receipt, revocation on any mismatch and the facts-only salvage at
 deadline. The bridge, process, terminal and ``continue-session`` seams are fakes
 (:mod:`bridgestub`'s ``World`` plays the live session and its tab)."""
 
+# pylint: disable=too-many-lines  # one park machine fixture serves every scenario here
+
 from __future__ import annotations
 
 import dataclasses
@@ -994,3 +996,107 @@ def test_failed_salvage_reserve_is_retried_once_tp_recovers(machine: Machine) ->
     assert entry["salvage_reservation"]["state"] == "reserved"
     assert machine.tp.slots[SID]["transfer"] == entry["salvage_transfer"]
     assert _intent(entry["salvage_transfer"]).role == "salvage"
+
+
+# --------------------------------------------------------------------------- #
+# tp#3281: a scoped park (-o) speaks only to the sessions it parks
+# --------------------------------------------------------------------------- #
+OUT_SID = "00000000-0000-4000-8000-00000000c004"
+
+
+def _scoped_manifest(machine: Machine, entries: list[dict[str, Any]]) -> None:
+    rp.write_manifest(
+        rp.manifest_path(machine.root, GEN),
+        {"version": rp.VERSION, "generation": GEN, "only": [LATE_SID], "entries": entries},
+    )
+    rp.write_manifest(
+        rp.active_path(machine.root),
+        {"generation": GEN, "deadline_at": "2999-01-01T00:00:00+00:00"},
+    )
+
+
+def _enrolled_file(machine: Machine, sid: str) -> Path:
+    return rp.enroll_dir(machine.root, GEN) / f"{sid}.json"
+
+
+@pytest.mark.parametrize(
+    ("only", "sid", "expected"),
+    [
+        (rp, SID, True),  # missing
+        (None, SID, True),
+        ([], SID, True),
+        ([SID], SID, True),
+        ([LATE_SID], SID, False),
+        (SID, SID, False),  # wrong type: fails closed
+        ({SID: 1}, SID, False),
+        ((SID,), SID, False),
+    ],
+)
+def test_in_scope(only: Any, sid: str, expected: bool) -> None:
+    data: dict[str, Any] = {} if only is rp else {"only": only}
+    assert rp.in_scope(data, sid) is expected
+
+
+def test_scoped_park_session_start_speaks_only_to_the_selected(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from command_center import config, hooks
+
+    monkeypatch.setattr(config, "app_home", lambda: machine.root.parent)
+    monkeypatch.setattr(rp, "_hook_now", lambda: NOW)
+    monkeypatch.delenv("CLAUDE_SESSION_AIM", raising=False)
+    seen: dict[str, str] = {}
+
+    def start(sid: str) -> str:
+        hooks.handle_session_start({"session_id": sid, "cwd": "/repo", "source": "startup"})
+        return capsys.readouterr().out
+
+    def on_open(_path: Path, data: dict[str, Any]) -> None:
+        assert data["only"] == [LATE_SID]
+        assert not any(e["session_id"] == LATE_SID for e in data["entries"])
+        seen["out"] = start(OUT_SID)
+        seen["late"] = start(LATE_SID)
+        seen["again"] = start(LATE_SID)
+        seen["enrolled_out"] = str(_enrolled_file(machine, OUT_SID).exists())
+        seen["enrolled_late"] = str(_enrolled_file(machine, LATE_SID).is_file())
+
+    machine.park(only=(LATE_SID,), on_open=on_open, deadline_min=1)
+    assert "additionalContext" in seen["out"] and "reboot-park" not in seen["out"]
+    assert seen["enrolled_out"] == "False"
+    assert f"[ccc reboot-park {GEN}]" in seen["late"]
+    assert "ccc is parking this session" in seen["late"]
+    assert "every session" not in seen["late"]
+    assert seen["enrolled_late"] == "True"
+    assert "additionalContext" in seen["again"] and "reboot-park" not in seen["again"]
+
+
+def test_scoped_stop_hook_ignores_an_unknown_excluded_session(machine: Machine) -> None:
+    _scoped_manifest(machine, [])
+    assert rp.stop_request(OUT_SID, root=machine.root, now=NOW) is None
+    assert not _enrolled_file(machine, OUT_SID).exists()
+    assert not rp.claim_path(machine.root, GEN, OUT_SID).exists()
+
+
+def test_scoped_stop_hook_never_claims_an_excluded_pending_entry(machine: Machine) -> None:
+    _scoped_manifest(machine, [{"session_id": OUT_SID, "state": rp.ST_PENDING}])
+    assert rp.stop_request(OUT_SID, root=machine.root, now=NOW) is None
+    assert not rp.claim_path(machine.root, GEN, OUT_SID).exists()
+    assert not _enrolled_file(machine, OUT_SID).exists()
+
+
+def test_scoped_stop_hook_enrolls_then_claims_the_selected_once(machine: Machine) -> None:
+    _scoped_manifest(machine, [])
+    assert rp.stop_request(LATE_SID, root=machine.root, now=NOW) is None
+    assert _enrolled_file(machine, LATE_SID).is_file()
+    _scoped_manifest(machine, [{"session_id": LATE_SID, "state": rp.ST_PENDING}])
+    request = rp.stop_request(LATE_SID, root=machine.root, now=NOW)
+    assert request is not None and GEN in request
+    assert "ccc is parking this session" in request and "every session" not in request
+    assert rp.claim_owner(machine.root, GEN, LATE_SID) == rp.OWNER_STOP_HOOK
+    assert rp.stop_request(LATE_SID, root=machine.root, now=NOW) is None
+
+
+def test_unscoped_park_texts_keep_every_session(machine: Machine) -> None:
+    assert "ccc is parking every session" in rp.park_request(GEN, machine.root / "h.md")
+    scoped = rp.park_request(GEN, machine.root / "h.md", scoped=True)
+    assert "ccc is parking this session" in scoped

@@ -26,7 +26,8 @@ One run (a *generation*) does, in this order:
      once, by exactly one channel.
    * **late arrivals**: every pass rescans the live registry, and the ``SessionStart`` hook
      (:func:`session_start_notice`) enrolls a session started while the generation is
-     open, so it is asked before the deadline.
+     open — for a scoped park (``-o``) only a session in its ``only`` list
+     (:func:`in_scope`; tp#3281) — so it is asked before the deadline.
 
 3. Per session, through recorded states, each written durably before the next side effect:
    ``pending`` → ``asked`` → ``handoff_valid`` (``<manifest dir>/<generation>/<sid>.md``
@@ -487,14 +488,28 @@ def _hook_now() -> datetime:
     return datetime.now(UTC)
 
 
-def stop_request(session_id: str, *, root: Path, now: datetime | None = None) -> str | None:
-    """The Stop hook's side: the park request to block this stop with, claimed once.
+def in_scope(data: dict[str, Any], session_id: str) -> bool:
+    """Whether the generation's manifest parks *session_id* (tp#3281).
 
-    Only for a session the open generation's manifest holds as ``pending``; a session it
-    does not hold yet is enrolled (the parker records it on its next pass, and the next
-    turn boundary claims it). ``None`` = nothing to do.
+    ``only`` missing, ``null`` or ``[]`` = every session; a list = exact membership; any
+    other type fails closed (no park action).
     """
-    when = now or _hook_now()
+    only = data.get("only")
+    if only is None or only == []:
+        return True
+    return isinstance(only, list) and session_id in only
+
+
+def _scoped(data: dict[str, Any]) -> bool:
+    """A scoped park (``-o``): its texts say ``this session``, not ``every session``."""
+    return bool(data.get("only"))
+
+
+def _hook_manifest(
+    root: Path, session_id: str, when: datetime
+) -> tuple[str, dict[str, Any]] | None:
+    """The open generation and its manifest for a hook, ``None`` = nothing to do (no open
+    generation, a malformed sid, an unreadable manifest or a session outside the scope)."""
     doc = open_generation(root, when)
     if doc is None or not _SID_RE.match(session_id):
         return None
@@ -503,6 +518,23 @@ def stop_request(session_id: str, *, root: Path, now: datetime | None = None) ->
         data = load_manifest(manifest_path(root, generation))
     except (OSError, ValueError):
         return None
+    if not in_scope(data, session_id):
+        return None
+    return generation, data
+
+
+def stop_request(session_id: str, *, root: Path, now: datetime | None = None) -> str | None:
+    """The Stop hook's side: the park request to block this stop with, claimed once.
+
+    Only for an in-scope session the open generation's manifest holds as ``pending``; an
+    in-scope session it does not hold yet is enrolled (the parker records it on its next
+    pass, and the next turn boundary claims it). ``None`` = nothing to do.
+    """
+    when = now or _hook_now()
+    found = _hook_manifest(root, session_id, when)
+    if found is None:
+        return None
+    generation, data = found
     entry = next((e for e in data.get("entries", []) if e.get("session_id") == session_id), None)
     stamp = when.isoformat(timespec="seconds")
     if entry is None:
@@ -512,7 +544,9 @@ def stop_request(session_id: str, *, root: Path, now: datetime | None = None) ->
         return None
     if not take_claim(root, generation, session_id, OWNER_STOP_HOOK, stamp):
         return None
-    return park_request(generation, handoff_path(root, generation, session_id))
+    return park_request(
+        generation, handoff_path(root, generation, session_id), scoped=_scoped(data)
+    )
 
 
 def session_start_notice(
@@ -525,16 +559,13 @@ def session_start_notice(
     now: datetime | None = None,
 ) -> str | None:
     """The ``SessionStart`` hook's side: enroll a session started while a generation is
-    open; the context note for it (``None`` = no open generation or already known)."""
+    open; the context note for it (``None`` = no open generation, out of the park's scope
+    or already known)."""
     when = now or _hook_now()
-    doc = open_generation(root, when)
-    if doc is None or not _SID_RE.match(session_id):
+    found = _hook_manifest(root, session_id, when)
+    if found is None:
         return None
-    generation = str(doc["generation"])
-    try:
-        data = load_manifest(manifest_path(root, generation))
-    except (OSError, ValueError):
-        return None
+    generation, data = found
     if any(e.get("session_id") == session_id for e in data.get("entries", [])):
         return None
     stamp = when.isoformat(timespec="seconds")
@@ -542,9 +573,10 @@ def session_start_notice(
         root, generation, session_id, cwd=cwd, config_dir=config_dir, source=source, at=stamp
     ):
         return None
+    which = "this session" if _scoped(data) else "every session"
     return (
         f"[ccc reboot-park {generation}] A macOS update restart is coming and ccc is parking "
-        "every session. Start no long work: ccc will ask this session for a handoff shortly."
+        f"{which}. Start no long work: ccc will ask this session for a handoff shortly."
     )
 
 
@@ -626,11 +658,13 @@ def inventory(deps: ParkDeps, bridge: BridgeDeps, only: Sequence[str] = ()) -> l
     ]
 
 
-def park_request(generation: str, path: Path) -> str:
-    """The park request (no control characters but newlines, well under 4000 chars)."""
+def park_request(generation: str, path: Path, *, scoped: bool = False) -> str:
+    """The park request (no control characters but newlines, well under 4000 chars);
+    *scoped* (a ``-o`` park) says ``this session`` in place of ``every session``."""
+    which = "this session" if scoped else "every session"
     return (
         f"[ccc reboot-park {generation}] A macOS update restart is coming; ccc is parking "
-        "every session.\n"
+        f"{which}.\n"
         "1. Start no new work. Stop or wait for your subagents and background tasks.\n"
         "2. Fill the continue-session handoff template (`ccc continue-session template`) into "
         f"{path} — keep `<!-- ccc reboot-park {generation} -->` as its first line.\n"
@@ -912,7 +946,6 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         """Add a park request for every session the registry or the ``SessionStart`` hook
         shows that the manifest does not hold yet; fill enrolled entries the registry now
         lists. Returns how many entries were added."""
-        only = set(self.data.get("only") or ())
         entries = self.data["entries"]
         known = {str(e["session_id"]): e for e in entries}
         try:
@@ -922,7 +955,7 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
             return 0  # an unreadable registry: the next pass tries again
         added = 0
         for sid in sorted(lives):
-            if only and sid not in only:
+            if not in_scope(self.data, sid):
                 continue
             entry = known.get(sid)
             if entry is None:
@@ -938,12 +971,12 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
                 entry.update(fresh)
                 entry["enrolled"] = True
                 self.save()
-        added += self._enrolled(known, only)
+        added += self._enrolled(known)
         if added:
             self.save()
         return added
 
-    def _enrolled(self, known: dict[str, dict[str, Any]], only: set[str]) -> int:
+    def _enrolled(self, known: dict[str, dict[str, Any]]) -> int:
         """Entries for enrollment files of sessions the registry does not list yet."""
         folder = enroll_dir(self.root, self.gen)
         if not folder.is_dir():
@@ -951,7 +984,7 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         added = 0
         for path in sorted(folder.glob("*.json")):
             sid = path.stem
-            if sid in known or not _SID_RE.match(sid) or (only and sid not in only):
+            if sid in known or not _SID_RE.match(sid) or not in_scope(self.data, sid):
                 continue
             try:
                 doc = json.loads(path.read_text(encoding="utf-8"))
@@ -1037,7 +1070,11 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         entry["attempts"] = int(entry.get("attempts") or 0) + 1
         self.save()
         try:
-            data = self.deps.send(self.bridge, sid, park_request(self.gen, self.handoff(entry)))
+            data = self.deps.send(
+                self.bridge,
+                sid,
+                park_request(self.gen, self.handoff(entry), scoped=_scoped(self.data)),
+            )
         except BridgeError as exc:
             if exc.code in _TYPED_CODES:
                 self.set_state(entry, ST_ASKED, exc.code, via=OWNER_PARK)
