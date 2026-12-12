@@ -1231,3 +1231,83 @@ def test_default_activity_reads_mid_turn_and_fails_closed() -> None:
     assert rp._default_activity(entry) == "mid-turn (busy)"
     broken = {"session_id": SID, "cwd": "/repo", "raw_status": "idle"}  # no pid
     assert rp._default_activity(broken).startswith("activity unknown")
+
+
+# --------------------------------------------------------------------------- #
+# A permission prompt holds an open turn: RUNNING — parked and relaunched
+# --------------------------------------------------------------------------- #
+def _no_transcript() -> bool | None:
+    raise AssertionError("only a shell status reads the transcript")
+
+
+def test_mid_turn_counts_a_permission_prompt_as_running() -> None:
+    assert rp.mid_turn("waiting", _no_transcript).startswith("mid-turn (waiting: a permission")
+    assert rp.mid_turn(" Waiting ", _no_transcript).startswith("mid-turn (waiting")
+    assert rp.mid_turn("busy", _no_transcript) == "mid-turn (busy)"
+    assert rp.mid_turn("shell", lambda: True) == "mid-turn (shell)"
+    assert rp.mid_turn("shell", lambda: None) == "mid-turn (shell)"  # unknown turn: running
+    assert rp.mid_turn("shell", lambda: False) == ""  # a background shell after the turn
+    # The turn ended and the session waits for the next message: idle, unchanged.
+    assert rp.mid_turn("idle", _no_transcript) == ""
+    assert rp.mid_turn("", _no_transcript) == ""
+
+
+def test_default_activity_reads_a_permission_prompt_as_mid_turn() -> None:
+    # pylint: disable=protected-access  # the real seam, read-only
+    entry = {"session_id": SID, "cwd": "/repo", "config_dir": "", "raw_status": "waiting"}
+    assert rp._default_activity(entry).startswith("mid-turn (waiting")
+
+
+def _registry_activity(entry: dict[str, Any]) -> str:
+    """The inventory's mid-turn rule on the recorded registry status, nothing in flight."""
+    return rp.mid_turn(str(entry["raw_status"]), lambda: False)
+
+
+def test_a_session_on_a_permission_prompt_is_not_skipped(machine: Machine) -> None:
+    machine.world.status = "waiting"
+    deps = machine.deps()
+    deps.activity = _registry_activity
+    result = rp.park(deps, generation=GEN, idle=False, dry_run=True)
+    assert result["counts"] == {rp.ST_PENDING: 1}
+    assert result["entries"][0]["activity"].startswith("mid-turn (waiting")
+
+
+def test_a_session_on_a_permission_prompt_is_parked_at_its_turn_end(machine: Machine) -> None:
+    machine.world.status = "waiting"
+    deps = machine.deps()
+    deps.activity = _registry_activity
+    replies: list[str | None] = []
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        if not replies:  # the prompt is answered, the turn runs on and ends
+            replies.append(rp.stop_request(SID, root=machine.root, now=NOW))
+            machine.write_handoff()
+            machine.world.write(*turn_end("handoff written"))
+            machine.world.status = "idle"
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False)
+    assert replies[0] is not None and GEN in replies[0]
+    assert machine.world.texts == []  # never typed into a session holding a dialog
+    entry = machine.entry()
+    assert entry["activity"].startswith("mid-turn (waiting")
+    assert entry["via"] == rp.OWNER_STOP_HOOK and entry["state"] == rp.ST_PANE_CLOSED
+    assert rp.ST_IDLE_SKIPPED not in _states(machine)
+
+
+def test_a_skipped_session_seen_on_a_permission_prompt_is_promoted(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        machine.world.status = "waiting"
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    history = machine.entry()["history"]
+    assert history[0]["state"] == rp.ST_IDLE_SKIPPED
+    assert history[1]["state"] == rp.ST_PENDING
+    assert history[1]["reason"].startswith("woke: mid-turn (waiting")

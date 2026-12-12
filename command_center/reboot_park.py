@@ -66,11 +66,12 @@ One run (a *generation*) does, in this order:
 ``ccc reboot-park`` without ``-a``/``-o``): at the inventory every ``pending`` session that
 is not RUNNING is recorded ``idle_skipped`` (:func:`skip_idle`) — never asked, never closed,
 no transfer, not relaunched: a cold session stays cold. RUNNING = mid-turn (registry
-``busy``, or ``shell`` with an open turn) or anything in flight (``inflight.inventory``: a
-background task or ``tp wake-wait`` doorbell, a subagent, anything unknown; keep-warm
-timers do not count). A skipped session that starts working while the generation is open
-(its Stop hook fires, or a pass sees it mid-turn) is promoted back to ``pending``; sessions
-found after the inventory are parked as before.
+``busy``, ``shell`` with an open turn, or ``waiting`` on a permission prompt or question:
+:func:`mid_turn`) or anything in flight (``inflight.inventory``: a background task or
+``tp wake-wait`` doorbell, a subagent, anything unknown; keep-warm timers do not count). A
+skipped session that starts working while the generation is open (its Stop hook fires, or a
+pass sees it mid-turn, a permission prompt included) is promoted back to ``pending``;
+sessions found after the inventory are parked as before.
 
 ``-g ID`` naming an existing manifest of THIS boot continues it from its recorded states (no
 new snapshot, no new inventory) — the recovery path after an interrupted run.
@@ -305,12 +306,35 @@ def _default_inflight(entry: dict[str, Any]) -> list[str]:
     return [] if inv.clear else [*inv.reasons, *inv.unknown_processes()]
 
 
-def _default_activity(entry: dict[str, Any]) -> str:
-    """Why the session counts as RUNNING (``""`` = not running: idle or waiting on a person,
-    nothing in flight). Read-only; anything unreadable fails closed (running).
+def mid_turn(raw_status: str, turn_open: Callable[[], bool | None]) -> str:
+    """Why a registry *raw_status* means the session's turn is still open (``""`` = it is
+    not): the ONE mid-turn rule of the inventory (:func:`_default_activity`) and of the
+    open-generation re-check (``_Run._woken``).
 
-    * mid-turn: the registry says ``busy``, or ``shell`` with an open turn
-      (:func:`livestatus.effective_status`; an unknown turn keeps ``shell`` busy);
+    * ``busy``, or ``shell`` with an open turn (:func:`livestatus.effective_status`;
+      *turn_open* is asked only for ``shell``, and an unknown turn keeps it busy);
+    * ``waiting`` (any ``wait…`` status): a dialog holds the turn — a permission prompt, or
+      a question the model asked. The turn has not ended, so the session is RUNNING: parked
+      and relaunched. A session whose turn ended reads ``idle`` and is never matched here.
+    """
+    from .livestatus import BUSY_RAW_STATUSES, effective_status
+
+    raw = (raw_status or "").strip().lower()
+    if raw.startswith("wait"):
+        return f"mid-turn ({raw}: a permission prompt or question holds the turn)"
+    turn = turn_open() if raw == "shell" else None
+    if effective_status(raw, turn) in BUSY_RAW_STATUSES:
+        return f"mid-turn ({raw})"
+    return ""
+
+
+def _default_activity(entry: dict[str, Any]) -> str:
+    """Why the session counts as RUNNING (``""`` = not running: its turn ended and it waits
+    for the next message, nothing in flight). Read-only; anything unreadable fails closed
+    (running).
+
+    * mid-turn (:func:`mid_turn`): the registry says ``busy``, ``shell`` with an open turn,
+      or ``waiting`` (a permission prompt or a question holds the turn);
     * in flight: ``inflight.inventory`` has a veto reason — a background Bash task (its own
       ``tp wake-wait`` doorbell included: the session waits for work to come back), a
       subagent, a child ``claude``, or something unknown. Keep-warm timers never count.
@@ -318,16 +342,17 @@ def _default_activity(entry: dict[str, Any]) -> str:
     try:
         from . import inflight
         from .adapters.claude import ClaudeAdapter, transcript_turn_in_flight
-        from .livestatus import BUSY_RAW_STATUSES, effective_status
         from .store import Store
 
         adapter = ClaudeAdapter()
         sid, cwd = str(entry["session_id"]), str(entry["cwd"])
         transcript = adapter.transcript_path(cwd, sid, str(entry.get("config_dir") or "") or None)
-        raw = str(entry.get("raw_status") or "").strip().lower()
-        turn = transcript_turn_in_flight(transcript) if raw == "shell" and transcript else None
-        if effective_status(raw, turn) in BUSY_RAW_STATUSES:
-            return f"mid-turn ({raw})"
+        why = mid_turn(
+            str(entry.get("raw_status") or ""),
+            lambda: transcript_turn_in_flight(transcript) if transcript else None,
+        )
+        if why:
+            return why
         with Store() as store:
             inv = inflight.inventory(
                 adapter,
@@ -724,9 +749,10 @@ def skip_idle(deps: ParkDeps, entries: list[dict[str, Any]], at: str) -> None:
     as it is — ``idle_skipped``: never asked (a park request would re-warm a cold cache with
     its whole context), never closed, no transfer, not relaunched after the restart.
 
-    RUNNING (:func:`_default_activity`) = mid-turn, or anything in flight (background task,
-    ``tp wake-wait`` doorbell, subagent, unknown). Only ``pending`` entries with a live pid
-    are judged; ``refused`` ones keep their refusal. The reason is kept as ``activity``.
+    RUNNING (:func:`_default_activity`) = mid-turn (:func:`mid_turn`: a permission prompt
+    included), or anything in flight (background task, ``tp wake-wait`` doorbell, subagent,
+    unknown). Only ``pending`` entries with a live pid are judged; ``refused`` ones keep their
+    refusal. The reason is kept as ``activity``.
     """
     for entry in entries:
         if entry["state"] != ST_PENDING or not entry.get("pid"):
@@ -1063,19 +1089,19 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
     def _woken(self, known: dict[str, dict[str, Any]], lives: dict[str, LiveSession]) -> int:
         """Promote every ``idle_skipped`` session that started working since the inventory
         (its Stop hook claimed the request at a turn boundary, or the registry shows it
-        mid-turn) back to ``pending``: it is parked like any running session. Returns how
-        many were promoted."""
-        from .livestatus import BUSY_RAW_STATUSES
-
+        mid-turn by :func:`mid_turn`: ``busy``, ``shell``, or ``waiting`` on a permission
+        prompt or question) back to ``pending``: it is parked like any running session.
+        Returns how many were promoted."""
         woken = 0
         for sid, entry in known.items():
             if entry["state"] != ST_IDLE_SKIPPED:
                 continue
-            raw = str(getattr(lives.get(sid), "raw_status", "") or "").strip().lower()
+            raw = str(getattr(lives.get(sid), "raw_status", "") or "")
+            busy = mid_turn(raw, lambda: None)  # a pass reads ``shell`` as busy, unchecked
             if claim_owner(self.root, self.gen, sid) == OWNER_STOP_HOOK:
                 why = "woke: its turn ended during the park"
-            elif raw in BUSY_RAW_STATUSES:
-                why = f"woke: mid-turn ({raw})"
+            elif busy:
+                why = f"woke: {busy}"
             else:
                 continue
             self.set_state(entry, ST_PENDING, why, activity=why)

@@ -651,17 +651,18 @@ token, `-n` prints the inventory and changes nothing.
 
 **Running sessions only — a cold session stays cold.** The tick and `ccc reboot-park`
 (without `-a` or `-o`) park only the sessions that are RUNNING at the inventory: mid-turn
-(registry `busy`, or `shell` with an open turn) or with anything in flight by the in-flight
+(registry `busy`, `shell` with an open turn, or `waiting`: a permission prompt or a question
+the model asked holds a turn that has not ended) or with anything in flight by the in-flight
 inventory `continue-session` uses (a background Bash or Monitor task — its own `tp
 wake-wait` doorbell included —, a subagent, a child `claude`, or anything unreadable: fail
-closed). Keep-warm timers do not count. Every other session — idle at its prompt or waiting
-for an answer, nothing in flight, however warm its cache — is recorded `idle_skipped`: it is
-never asked (a park request would re-write a cold cache with the whole context), never
-closed, gets no transfer and is NOT relaunched after the restart; you bring it back yourself
-if you want it. A skipped session that starts working while the generation is open (its
-Stop hook fires at a turn boundary, or a pass sees it mid-turn) is promoted back to
-`pending` and parked like any other; a session started after the inventory is parked
-regardless. The manifest records the choice as `skip_idle`.
+closed). Keep-warm timers do not count. Every other session — its turn ended and it waits at
+its prompt for your next message, nothing in flight, however warm its cache — is recorded
+`idle_skipped`: it is never asked (a park request would re-write a cold cache with the whole
+context), never closed, gets no transfer and is NOT relaunched after the restart; you bring it
+back yourself if you want it. A skipped session that starts working while the generation is
+open (its Stop hook fires at a turn boundary, or a pass sees it mid-turn, a permission prompt
+included) is promoted back to `pending` and parked like any other; a session started after
+the inventory is parked regardless. The manifest records the choice as `skip_idle`.
 
 **Park request and delivery.** The request says: macOS update restart; start no new work,
 stop or wait for your subagents and background tasks; fill the continue-session handoff
