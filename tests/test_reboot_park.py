@@ -1229,7 +1229,7 @@ def test_default_activity_reads_mid_turn_and_fails_closed() -> None:
     # pylint: disable=protected-access  # the real seam, read-only
     entry = {"session_id": SID, "cwd": "/repo", "config_dir": "", "raw_status": "busy"}
     assert rp._default_activity(entry) == "mid-turn (busy)"
-    broken = {"session_id": SID, "cwd": "/repo", "raw_status": "idle"}  # no pid
+    broken = {"session_id": SID, "cwd": "/repo", "config_dir": "/none", "raw_status": "idle"}
     assert rp._default_activity(broken).startswith("activity unknown")
 
 
@@ -1249,7 +1249,7 @@ def test_mid_turn_counts_a_permission_prompt_as_running() -> None:
     assert rp.mid_turn("shell", lambda: False) == ""  # a background shell after the turn
     # The turn ended and the session waits for the next message: idle, unchanged.
     assert rp.mid_turn("idle", _no_transcript) == ""
-    assert rp.mid_turn("", _no_transcript) == ""
+    assert rp.mid_turn(" Idle ", _no_transcript) == ""
 
 
 def test_default_activity_reads_a_permission_prompt_as_mid_turn() -> None:
@@ -1311,3 +1311,96 @@ def test_a_skipped_session_seen_on_a_permission_prompt_is_promoted(machine: Mach
     assert history[0]["state"] == rp.ST_IDLE_SKIPPED
     assert history[1]["state"] == rp.ST_PENDING
     assert history[1]["reason"].startswith("woke: mid-turn (waiting")
+
+
+# --------------------------------------------------------------------------- #
+# Fail safe: only a session proven idle is skipped; blocked / unknown / missing run
+# --------------------------------------------------------------------------- #
+def test_mid_turn_counts_blocked_unknown_and_missing_as_running() -> None:
+    assert rp.mid_turn("blocked", _no_transcript).startswith("blocked (needs a person")
+    assert rp.mid_turn(" Blocked ", _no_transcript).startswith("blocked")
+    assert rp.mid_turn("compacting", _no_transcript) == (
+        "status unknown (compacting): not proven idle"
+    )
+    assert rp.mid_turn("", _no_transcript) == "status missing: not proven idle"
+    assert rp.mid_turn("   ", _no_transcript) == "status missing: not proven idle"
+
+
+def _registry(tmp_path: Path, doc: dict[str, Any] | str) -> dict[str, Any]:
+    """An inventory entry whose account registry holds *doc* as its ``<pid>.json``."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(exist_ok=True)
+    text = doc if isinstance(doc, str) else json.dumps(doc)
+    (sessions / f"{PID}.json").write_text(text, encoding="utf-8")
+    return {"session_id": SID, "config_dir": str(tmp_path), "pid": PID, "raw_status": "idle"}
+
+
+def test_registry_recheck_proves_idle_only_from_a_readable_idle_entry(tmp_path: Path) -> None:
+    entry = _registry(tmp_path, {"sessionId": SID, "pid": PID, "status": "idle"})
+    assert rp.registry_recheck(entry, _no_transcript) == ""
+    entry = _registry(tmp_path, {"sessionId": SID, "pid": PID, "status": "shell"})
+    assert rp.registry_recheck(entry, lambda: False) == ""
+    assert rp.registry_recheck(entry, lambda: None) == "mid-turn (shell)"
+    entry = _registry(tmp_path, {"sessionId": SID, "pid": PID, "status": "blocked"})
+    assert rp.registry_recheck(entry, _no_transcript).startswith("blocked")
+
+
+def test_registry_recheck_fails_safe(tmp_path: Path) -> None:
+    no_status = _registry(tmp_path, {"sessionId": SID, "pid": PID})
+    assert rp.registry_recheck(no_status, _no_transcript) == "status missing: not proven idle"
+    other = _registry(tmp_path, {"sessionId": LATE_SID, "pid": PID, "status": "idle"})
+    assert "not this session's" in rp.registry_recheck(other, _no_transcript)
+    torn = _registry(tmp_path, '{"sessionId": "')
+    assert rp.registry_recheck(torn, _no_transcript).startswith("registry entry unreadable (")
+    gone = {"session_id": SID, "config_dir": str(tmp_path / "none"), "pid": PID}
+    assert "FileNotFoundError" in rp.registry_recheck(gone, _no_transcript)
+    no_account = {"session_id": SID, "config_dir": "", "pid": PID}
+    assert "no account directory" in rp.registry_recheck(no_account, _no_transcript)
+
+
+def test_default_activity_counts_an_unconfirmed_idle_as_running() -> None:
+    # pylint: disable=protected-access  # the real seam, read-only
+    entry = {"session_id": SID, "cwd": "/repo", "config_dir": "", "pid": PID, "raw_status": ""}
+    assert rp._default_activity(entry) == "status missing: not proven idle"
+    entry["raw_status"] = "idle"  # idle at the inventory, but no registry entry reads back
+    assert "registry entry unreadable" in rp._default_activity(entry)
+
+
+def test_a_blocked_session_is_not_skipped(machine: Machine) -> None:
+    machine.world.status = "blocked"
+    deps = machine.deps()
+    deps.activity = _registry_activity
+    result = rp.park(deps, generation=GEN, idle=False, dry_run=True)
+    assert result["counts"] == {rp.ST_PENDING: 1}
+    assert result["entries"][0]["activity"].startswith("blocked")
+
+
+def test_a_skipped_session_seen_in_an_unknown_status_is_promoted(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        machine.world.status = "compacting"
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    history = machine.entry()["history"]
+    assert history[0]["state"] == rp.ST_IDLE_SKIPPED
+    assert history[1]["state"] == rp.ST_PENDING
+    assert history[1]["reason"] == "woke: status unknown (compacting): not proven idle"
+
+
+def test_a_skipped_session_gone_from_the_registry_stays_skipped(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    bridge = deps.bridge()
+    busy = [live for live in bridge.discover() if live.session_id == LATE_SID]
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        bridge.discover = lambda: busy  # SID exited: the registry no longer lists it
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    assert _states(machine) == [rp.ST_IDLE_SKIPPED]

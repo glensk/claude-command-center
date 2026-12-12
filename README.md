@@ -175,7 +175,8 @@ A few features that don't fit in a one-liner but are the reason people keep it r
   (`ccc install-update-window`; `-u` removes it), `ccc update-window` notices a pending
   restart-required update in the night window, holds tp's dispatcher, and asks every
   running interactive session (mid-turn — a pending permission prompt included — or with work
-  in flight; an idle one is left alone and stays cold) to write a handoff and end its turn; each is closed only after it is
+  in flight; anything not proven idle counts as running; an idle one is left alone and stays
+  cold) to write a handoff and end its turn; each is closed only after it is
   re-verified, and after the restart comes back as a NEW session started from that handoff
   (`ccc reboot-park` / `ccc reboot-resume`). Sessions that could not park cleanly keep
   running and get a facts-only salvage successor; headless work checkpoints itself.

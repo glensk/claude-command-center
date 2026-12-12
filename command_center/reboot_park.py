@@ -65,12 +65,14 @@ One run (a *generation*) does, in this order:
 **Running sessions only** (tp#3247 A3, 2026-12-12; ``ccc update-window`` and
 ``ccc reboot-park`` without ``-a``/``-o``): at the inventory every ``pending`` session that
 is not RUNNING is recorded ``idle_skipped`` (:func:`skip_idle`) — never asked, never closed,
-no transfer, not relaunched: a cold session stays cold. RUNNING = mid-turn (registry
-``busy``, ``shell`` with an open turn, or ``waiting`` on a permission prompt or question:
-:func:`mid_turn`) or anything in flight (``inflight.inventory``: a background task or
-``tp wake-wait`` doorbell, a subagent, anything unknown; keep-warm timers do not count). A
-skipped session that starts working while the generation is open (its Stop hook fires, or a
-pass sees it mid-turn, a permission prompt included) is promoted back to ``pending``;
+no transfer, not relaunched: a cold session stays cold. Fail safe: only a session proven
+idle is skipped. RUNNING = not proven idle (registry ``busy``, ``shell`` with an open turn,
+``waiting`` on a permission prompt or question, ``blocked``, a missing or unknown status, an
+unreadable registry entry: :func:`mid_turn`, :func:`registry_recheck`) or anything in
+flight (``inflight.inventory``: a background task or ``tp wake-wait`` doorbell, a subagent,
+anything unknown; keep-warm timers do not count). A skipped session that starts working
+while the generation is open (its Stop hook fires, or a pass no longer sees it idle, a
+permission prompt included) is promoted back to ``pending``;
 sessions found after the inventory are parked as before.
 
 ``-g ID`` naming an existing manifest of THIS boot continues it from its recorded states (no
@@ -307,15 +309,22 @@ def _default_inflight(entry: dict[str, Any]) -> list[str]:
 
 
 def mid_turn(raw_status: str, turn_open: Callable[[], bool | None]) -> str:
-    """Why a registry *raw_status* means the session's turn is still open (``""`` = it is
-    not): the ONE mid-turn rule of the inventory (:func:`_default_activity`) and of the
-    open-generation re-check (``_Run._woken``).
+    """Why a registry *raw_status* does not prove the session idle (``""`` = it does: its
+    turn ended): the ONE rule of the inventory (:func:`_default_activity`) and of the
+    open-generation re-check (``_Run._woken``). Fail safe: only a positively idle status
+    is ``""`` — ``idle``, or ``shell`` whose transcript shows no open turn (a background
+    shell after the turn, :func:`livestatus.effective_status`). Everything else is RUNNING
+    (parked and relaunched):
 
-    * ``busy``, or ``shell`` with an open turn (:func:`livestatus.effective_status`;
-      *turn_open* is asked only for ``shell``, and an unknown turn keeps it busy);
+    * ``busy``, or ``shell`` with an open or unknown turn (*turn_open* is asked only for
+      ``shell``);
     * ``waiting`` (any ``wait…`` status): a dialog holds the turn — a permission prompt, or
-      a question the model asked. The turn has not ended, so the session is RUNNING: parked
-      and relaunched. A session whose turn ended reads ``idle`` and is never matched here.
+      a question the model asked;
+    * ``blocked``: ccc's status word for a session that needs a person before it continues
+      (input or an approval, a login, billing or a rate limit; a background job's
+      ``blocked``/``failed`` state). The registry does not write it, and it proves no
+      ended turn;
+    * a missing (empty) or unknown status.
     """
     from .livestatus import BUSY_RAW_STATUSES, effective_status
 
@@ -323,9 +332,37 @@ def mid_turn(raw_status: str, turn_open: Callable[[], bool | None]) -> str:
     if raw.startswith("wait"):
         return f"mid-turn ({raw}: a permission prompt or question holds the turn)"
     turn = turn_open() if raw == "shell" else None
-    if effective_status(raw, turn) in BUSY_RAW_STATUSES:
+    status = effective_status(raw, turn)
+    if status == "idle":
+        return ""
+    if status in BUSY_RAW_STATUSES:
         return f"mid-turn ({raw})"
-    return ""
+    if raw == "blocked":
+        return "blocked (needs a person before it continues): not proven idle"
+    if not raw:
+        return "status missing: not proven idle"
+    return f"status unknown ({raw}): not proven idle"[:300]
+
+
+def registry_recheck(entry: dict[str, Any], turn_open: Callable[[], bool | None]) -> str:
+    """Why the session's registry entry, re-read now, does not prove it idle (``""`` = it
+    does). The inventory's parse reads a missing ``status`` as ``idle``, so the idle verdict
+    asks the file itself: an unreadable entry, one of another session, or one without a
+    ``status`` counts as RUNNING (fail safe); otherwise the fresh status goes through
+    :func:`mid_turn`."""
+    config_dir = str(entry.get("config_dir") or "")
+    if not config_dir:
+        return "registry entry unreadable (no account directory): not proven idle"
+    path = Path(config_dir) / "sessions" / f"{int(entry['pid'])}.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"registry entry unreadable ({type(exc).__name__}): not proven idle"
+    if not isinstance(doc, dict) or str(doc.get("sessionId") or "") != str(entry["session_id"]):
+        return "registry entry unreadable (not this session's): not proven idle"
+    if "status" not in doc:
+        return "status missing: not proven idle"
+    return mid_turn(str(doc.get("status") or ""), turn_open)
 
 
 def _default_activity(entry: dict[str, Any]) -> str:
@@ -333,8 +370,10 @@ def _default_activity(entry: dict[str, Any]) -> str:
     for the next message, nothing in flight). Read-only; anything unreadable fails closed
     (running).
 
-    * mid-turn (:func:`mid_turn`): the registry says ``busy``, ``shell`` with an open turn,
-      or ``waiting`` (a permission prompt or a question holds the turn);
+    * not proven idle (:func:`mid_turn` on the inventory's status, then
+      :func:`registry_recheck` on the registry file): ``busy``, ``shell`` with an open turn,
+      ``waiting`` (a permission prompt or a question holds the turn), ``blocked``, a missing
+      or unknown status, or an unreadable registry entry;
     * in flight: ``inflight.inventory`` has a veto reason — a background Bash task (its own
       ``tp wake-wait`` doorbell included: the session waits for work to come back), a
       subagent, a child ``claude``, or something unknown. Keep-warm timers never count.
@@ -347,9 +386,12 @@ def _default_activity(entry: dict[str, Any]) -> str:
         adapter = ClaudeAdapter()
         sid, cwd = str(entry["session_id"]), str(entry["cwd"])
         transcript = adapter.transcript_path(cwd, sid, str(entry.get("config_dir") or "") or None)
-        why = mid_turn(
-            str(entry.get("raw_status") or ""),
-            lambda: transcript_turn_in_flight(transcript) if transcript else None,
+
+        def turn_open() -> bool | None:
+            return transcript_turn_in_flight(transcript) if transcript else None
+
+        why = mid_turn(str(entry.get("raw_status") or ""), turn_open) or registry_recheck(
+            entry, turn_open
         )
         if why:
             return why
@@ -749,7 +791,8 @@ def skip_idle(deps: ParkDeps, entries: list[dict[str, Any]], at: str) -> None:
     as it is — ``idle_skipped``: never asked (a park request would re-warm a cold cache with
     its whole context), never closed, no transfer, not relaunched after the restart.
 
-    RUNNING (:func:`_default_activity`) = mid-turn (:func:`mid_turn`: a permission prompt
+    RUNNING (:func:`_default_activity`) = not proven idle (:func:`mid_turn`: a permission
+    prompt, ``blocked``, a missing or unknown status or an unreadable registry entry
     included), or anything in flight (background task, ``tp wake-wait`` doorbell, subagent,
     unknown). Only ``pending`` entries with a live pid are judged; ``refused`` ones keep their
     refusal. The reason is kept as ``activity``.
@@ -1089,14 +1132,16 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
     def _woken(self, known: dict[str, dict[str, Any]], lives: dict[str, LiveSession]) -> int:
         """Promote every ``idle_skipped`` session that started working since the inventory
         (its Stop hook claimed the request at a turn boundary, or the registry shows it
-        mid-turn by :func:`mid_turn`: ``busy``, ``shell``, or ``waiting`` on a permission
-        prompt or question) back to ``pending``: it is parked like any running session.
-        Returns how many were promoted."""
+        no longer proven idle by :func:`mid_turn`: ``busy``, ``shell``, ``waiting`` on a
+        permission prompt or question, ``blocked``, or a missing or unknown status) back to
+        ``pending``: it is parked like any running session. A session the registry no longer
+        lists is left alone. Returns how many were promoted."""
         woken = 0
         for sid, entry in known.items():
             if entry["state"] != ST_IDLE_SKIPPED:
                 continue
-            raw = str(getattr(lives.get(sid), "raw_status", "") or "")
+            live = lives.get(sid)
+            raw = str(live.raw_status or "") if live is not None else "idle"
             busy = mid_turn(raw, lambda: None)  # a pass reads ``shell`` as busy, unchecked
             if claim_owner(self.root, self.gen, sid) == OWNER_STOP_HOOK:
                 why = "woke: its turn ended during the park"

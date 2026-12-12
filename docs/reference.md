@@ -650,9 +650,12 @@ is continued from its recorded states, no new snapshot or inventory), `-t` recor
 token, `-n` prints the inventory and changes nothing.
 
 **Running sessions only — a cold session stays cold.** The tick and `ccc reboot-park`
-(without `-a` or `-o`) park only the sessions that are RUNNING at the inventory: mid-turn
-(registry `busy`, `shell` with an open turn, or `waiting`: a permission prompt or a question
-the model asked holds a turn that has not ended) or with anything in flight by the in-flight
+(without `-a` or `-o`) park only the sessions that are RUNNING at the inventory. Fail safe:
+only a session proven idle (registry `idle`, or `shell` with no open turn, and nothing in
+flight) is skipped. RUNNING = not proven idle (registry `busy`, `shell` with an open turn,
+`waiting`: a permission prompt or a question the model asked holds a turn that has not ended,
+`blocked`: it needs a person before it continues, a missing or unknown status, or a registry
+entry that does not read back) or with anything in flight by the in-flight
 inventory `continue-session` uses (a background Bash or Monitor task — its own `tp
 wake-wait` doorbell included —, a subagent, a child `claude`, or anything unreadable: fail
 closed). Keep-warm timers do not count. Every other session — its turn ended and it waits at
@@ -660,8 +663,8 @@ its prompt for your next message, nothing in flight, however warm its cache — 
 `idle_skipped`: it is never asked (a park request would re-write a cold cache with the whole
 context), never closed, gets no transfer and is NOT relaunched after the restart; you bring it
 back yourself if you want it. A skipped session that starts working while the generation is
-open (its Stop hook fires at a turn boundary, or a pass sees it mid-turn, a permission prompt
-included) is promoted back to `pending` and parked like any other; a session started after
+open (its Stop hook fires at a turn boundary, or a pass no longer sees it idle, a permission
+prompt included) is promoted back to `pending` and parked like any other; a session started after
 the inventory is parked regardless. The manifest records the choice as `skip_idle`.
 
 **Park request and delivery.** The request says: macOS update restart; start no new work,
