@@ -62,6 +62,16 @@ One run (a *generation*) does, in this order:
    clean intent existed; tp's report of another owner is kept, never overwritten; a
    salvage left without one is flagged ``reservation_missing``.
 
+**Running sessions only** (tp#3247 A3, 2026-12-12; ``ccc update-window`` and
+``ccc reboot-park`` without ``-a``/``-o``): at the inventory every ``pending`` session that
+is not RUNNING is recorded ``idle_skipped`` (:func:`skip_idle`) — never asked, never closed,
+no transfer, not relaunched: a cold session stays cold. RUNNING = mid-turn (registry
+``busy``, or ``shell`` with an open turn) or anything in flight (``inflight.inventory``: a
+background task or ``tp wake-wait`` doorbell, a subagent, anything unknown; keep-warm
+timers do not count). A skipped session that starts working while the generation is open
+(its Stop hook fires, or a pass sees it mid-turn) is promoted back to ``pending``; sessions
+found after the inventory are parked as before.
+
 ``-g ID`` naming an existing manifest of THIS boot continues it from its recorded states (no
 new snapshot, no new inventory) — the recovery path after an interrupted run.
 ``ccc reboot-resume`` consumes the manifest.
@@ -134,8 +144,14 @@ ST_EXITED = "exited"
 ST_PANE_CLOSED = "pane_closed"
 ST_HARD = "hard"
 ST_SALVAGE_DEFERRED = "salvage_deferred"
-#: States no further pass changes (``hard`` still gets its salvage at the end of the run).
-FINAL_STATES = frozenset({ST_PANE_CLOSED, ST_HARD, ST_REFUSED, ST_SALVAGE_DEFERRED})
+#: Not running at the inventory (idle or waiting, nothing in flight): never asked, never
+#: closed, no transfer, not relaunched (tp#3247 A3, 2026-12-12: cold stays cold).
+ST_IDLE_SKIPPED = "idle_skipped"
+#: States no further pass changes (``hard`` still gets its salvage at the end of the run;
+#: an ``idle_skipped`` session that wakes is promoted back to ``pending`` by the rescan).
+FINAL_STATES = frozenset(
+    {ST_PANE_CLOSED, ST_HARD, ST_REFUSED, ST_SALVAGE_DEFERRED, ST_IDLE_SKIPPED}
+)
 #: States whose session is still running (the deadline turns them ``hard``).
 RUNNING_STATES = frozenset(
     {ST_PENDING, ST_ASKED, ST_HANDOFF_VALID, ST_TRANSFER_DEFERRED, ST_CLOSE_INTENT}
@@ -289,6 +305,44 @@ def _default_inflight(entry: dict[str, Any]) -> list[str]:
     return [] if inv.clear else [*inv.reasons, *inv.unknown_processes()]
 
 
+def _default_activity(entry: dict[str, Any]) -> str:
+    """Why the session counts as RUNNING (``""`` = not running: idle or waiting on a person,
+    nothing in flight). Read-only; anything unreadable fails closed (running).
+
+    * mid-turn: the registry says ``busy``, or ``shell`` with an open turn
+      (:func:`livestatus.effective_status`; an unknown turn keeps ``shell`` busy);
+    * in flight: ``inflight.inventory`` has a veto reason — a background Bash task (its own
+      ``tp wake-wait`` doorbell included: the session waits for work to come back), a
+      subagent, a child ``claude``, or something unknown. Keep-warm timers never count.
+    """
+    try:
+        from . import inflight
+        from .adapters.claude import ClaudeAdapter, transcript_turn_in_flight
+        from .livestatus import BUSY_RAW_STATUSES, effective_status
+        from .store import Store
+
+        adapter = ClaudeAdapter()
+        sid, cwd = str(entry["session_id"]), str(entry["cwd"])
+        transcript = adapter.transcript_path(cwd, sid, str(entry.get("config_dir") or "") or None)
+        raw = str(entry.get("raw_status") or "").strip().lower()
+        turn = transcript_turn_in_flight(transcript) if raw == "shell" and transcript else None
+        if effective_status(raw, turn) in BUSY_RAW_STATUSES:
+            return f"mid-turn ({raw})"
+        with Store() as store:
+            inv = inflight.inventory(
+                adapter,
+                int(entry["pid"]),
+                transcript,
+                active_subagents=store.active_subagents(sid),
+                subagent_started_at=store.subagent_started_at(sid),
+            )
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return f"activity unknown ({type(exc).__name__}: {exc})"[:300]
+    if inv.clear:
+        return ""
+    return ("in flight: " + "; ".join([*inv.reasons, *inv.unknown_processes()]))[:300]
+
+
 def parse_boottime(text: str) -> str:
     """``kern.boottime`` (``{ sec = 1765000000, usec = 12345 } …``) → ``"1765000000.12345"``."""
     match = re.search(r"sec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)", text)
@@ -334,6 +388,7 @@ class ParkDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     account_label: Callable[[str], tuple[str, str]] = _default_account_label
     ccc: Callable[[list[str]], tuple[int, str, str]] = _default_ccc
     inflight: Callable[[dict[str, Any]], list[str]] = _default_inflight
+    activity: Callable[[dict[str, Any]], str] = _default_activity
     reservations: Reservations = field(default_factory=_default_reservations)
     sleep: Callable[[float], None] = time.sleep
     monotonic: Callable[[], float] = time.monotonic
@@ -526,9 +581,11 @@ def _hook_manifest(
 def stop_request(session_id: str, *, root: Path, now: datetime | None = None) -> str | None:
     """The Stop hook's side: the park request to block this stop with, claimed once.
 
-    Only for an in-scope session the open generation's manifest holds as ``pending``; an
-    in-scope session it does not hold yet is enrolled (the parker records it on its next
-    pass, and the next turn boundary claims it). ``None`` = nothing to do.
+    Only for an in-scope session the open generation's manifest holds as ``pending`` — or
+    as ``idle_skipped``: a turn boundary proves it works again, and the parker promotes it
+    on its next pass; an in-scope session it does not hold yet is enrolled (the parker
+    records it on its next pass, and the next turn boundary claims it). ``None`` = nothing
+    to do.
     """
     when = now or _hook_now()
     found = _hook_manifest(root, session_id, when)
@@ -540,8 +597,8 @@ def stop_request(session_id: str, *, root: Path, now: datetime | None = None) ->
     if entry is None:
         enroll(root, generation, session_id, cwd="", config_dir="", source="stop", at=stamp)
         return None
-    if entry.get("state") != ST_PENDING:
-        return None
+    if entry.get("state") not in (ST_PENDING, ST_IDLE_SKIPPED):
+        return None  # an idle_skipped one ends a turn: it works again (the parker promotes it)
     if not take_claim(root, generation, session_id, OWNER_STOP_HOOK, stamp):
         return None
     return park_request(
@@ -656,6 +713,33 @@ def inventory(deps: ParkDeps, bridge: BridgeDeps, only: Sequence[str] = ()) -> l
         for live in sorted(bridge.discover(), key=lambda s: s.session_id)
         if interactive_claude(live) and (not wanted or live.session_id in wanted)
     ]
+
+
+#: The reason an ``idle_skipped`` entry carries.
+IDLE_REASON = "not running (idle, nothing in flight): not parked, not relaunched"
+
+
+def skip_idle(deps: ParkDeps, entries: list[dict[str, Any]], at: str) -> None:
+    """tp#3247 A3 (2026-12-12): a session that is not RUNNING at the inventory stays
+    as it is — ``idle_skipped``: never asked (a park request would re-warm a cold cache with
+    its whole context), never closed, no transfer, not relaunched after the restart.
+
+    RUNNING (:func:`_default_activity`) = mid-turn, or anything in flight (background task,
+    ``tp wake-wait`` doorbell, subagent, unknown). Only ``pending`` entries with a live pid
+    are judged; ``refused`` ones keep their refusal. The reason is kept as ``activity``.
+    """
+    for entry in entries:
+        if entry["state"] != ST_PENDING or not entry.get("pid"):
+            continue
+        why = deps.activity(entry)
+        if why:
+            entry["activity"] = why
+            continue
+        entry["state"] = ST_IDLE_SKIPPED
+        entry["reason"] = IDLE_REASON
+        entry.setdefault("history", []).append(
+            {"state": ST_IDLE_SKIPPED, "at": at, "reason": IDLE_REASON}
+        )
 
 
 def park_request(generation: str, path: Path, *, scoped: bool = False) -> str:
@@ -953,7 +1037,7 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
             table = self.bridge.ps_table() if lives else {}
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             return 0  # an unreadable registry: the next pass tries again
-        added = 0
+        added = self._woken(known, lives)
         for sid in sorted(lives):
             if not in_scope(self.data, sid):
                 continue
@@ -975,6 +1059,28 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         if added:
             self.save()
         return added
+
+    def _woken(self, known: dict[str, dict[str, Any]], lives: dict[str, LiveSession]) -> int:
+        """Promote every ``idle_skipped`` session that started working since the inventory
+        (its Stop hook claimed the request at a turn boundary, or the registry shows it
+        mid-turn) back to ``pending``: it is parked like any running session. Returns how
+        many were promoted."""
+        from .livestatus import BUSY_RAW_STATUSES
+
+        woken = 0
+        for sid, entry in known.items():
+            if entry["state"] != ST_IDLE_SKIPPED:
+                continue
+            raw = str(getattr(lives.get(sid), "raw_status", "") or "").strip().lower()
+            if claim_owner(self.root, self.gen, sid) == OWNER_STOP_HOOK:
+                why = "woke: its turn ended during the park"
+            elif raw in BUSY_RAW_STATUSES:
+                why = f"woke: mid-turn ({raw})"
+            else:
+                continue
+            self.set_state(entry, ST_PENDING, why, activity=why)
+            woken += 1
+        return woken
 
     def _enrolled(self, known: dict[str, dict[str, Any]]) -> int:
         """Entries for enrollment files of sessions the registry does not list yet."""
@@ -1408,7 +1514,7 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
     counts: dict[str, int] = {}
     for entry in data.get("entries", []):
         counts[entry["state"]] = counts.get(entry["state"], 0) + 1
-    keys = ("session_id", "state", "reason", "pane", "pid", "tty", "transfer_id")
+    keys = ("session_id", "state", "reason", "activity", "pane", "pid", "tty", "transfer_id")
     return {
         "generation": data.get("generation"),
         "manifest": str(path) if path else None,
@@ -1454,6 +1560,34 @@ def _mark_open(root: Path, data: dict[str, Any]) -> None:
     )
 
 
+def _dry_run(  # pylint: disable=too-many-arguments
+    deps: ParkDeps,
+    bridge: BridgeDeps,
+    path: Path,
+    gen: str,
+    only: Sequence[str],
+    *,
+    skip: bool,
+) -> dict[str, Any]:
+    """``-n``: the recorded entries of an existing manifest, else the inventory (with the
+    idle skip a real run would record); changes nothing."""
+    data: dict[str, Any] = {
+        "generation": gen,
+        "phase": "dry_run",
+        "boot_id": deps.boot_id(),
+        "snapshot": None,
+    }
+    if path.exists():
+        data["entries"] = load_manifest(path)["entries"]
+    else:
+        data["entries"] = inventory(deps, bridge, only)
+        if skip:
+            skip_idle(deps, data["entries"], deps.now().isoformat(timespec="seconds"))
+    result = summary(data, None)
+    result["dry_run"] = True
+    return result
+
+
 def park(  # pylint: disable=too-many-arguments,too-many-locals
     deps: ParkDeps,
     *,
@@ -1464,8 +1598,14 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     dry_run: bool = False,
     fields: dict[str, Any] | None = None,
     on_open: Callable[[Path, dict[str, Any]], None] | None = None,
+    idle: bool = True,
 ) -> dict[str, Any]:
     """Run (or continue) one park generation; the summary (raises ``RuntimeError``).
+
+    *idle* ``False`` (``ccc update-window``, ``ccc reboot-park`` without ``-a``/``-o``)
+    records every session that is not running at the inventory ``idle_skipped``
+    (:func:`skip_idle`); ``True`` parks every session; a scoped park (*only*) always parks
+    the named ones. Recorded in a NEW manifest as ``skip_idle``.
 
     *fields* are recorded in a NEW manifest only (``ccc update-window``'s window, window
     end and hold end: a continued run never changes them); core keys win. *on_open* runs
@@ -1483,18 +1623,7 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     gen = generation or new_generation(now)
     path = manifest_path(root, gen)
     if dry_run:
-        data: dict[str, Any] = {
-            "generation": gen,
-            "phase": "dry_run",
-            "boot_id": deps.boot_id(),
-            "snapshot": None,
-        }
-        data["entries"] = (
-            load_manifest(path)["entries"] if path.exists() else inventory(deps, bridge, only)
-        )
-        result = summary(data, None)
-        result["dry_run"] = True
-        return result
+        return _dry_run(deps, bridge, path, gen, only, skip=not idle and not only)
     with park_lock(root):
         boot = deps.boot_id()
         if not boot:
@@ -1535,9 +1664,12 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
                 "snapshot_error": snap_error or None,
                 "handoff_dir": str(root / gen),
                 "only": list(only),
+                "skip_idle": not idle and not only,
                 "phase": "parking",
                 "entries": inventory(deps, bridge, only),
             }
+            if data["skip_idle"]:
+                skip_idle(deps, data["entries"], data["created_at"])
             write_manifest(path, data)  # every park request is durable BEFORE any send
             deadline_mono = started + deadline_min * 60
         _ensure_dir(root / gen)
@@ -1561,6 +1693,7 @@ def run(args: argparse.Namespace, deps: ParkDeps | None = None) -> int:
             only=args.only or (),
             hold_token=args.hold_token,
             dry_run=args.dry_run,
+            idle=bool(getattr(args, "all", False)),
         )
     except (RuntimeError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

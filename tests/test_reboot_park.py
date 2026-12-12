@@ -10,6 +10,7 @@ deadline. The bridge, process, terminal and ``continue-session`` seams are fakes
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import json
 import signal
@@ -1100,3 +1101,133 @@ def test_unscoped_park_texts_keep_every_session(machine: Machine) -> None:
     assert "ccc is parking every session" in rp.park_request(GEN, machine.root / "h.md")
     scoped = rp.park_request(GEN, machine.root / "h.md", scoped=True)
     assert "ccc is parking this session" in scoped
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 A3: running sessions only — a cold session stays cold
+# --------------------------------------------------------------------------- #
+class _Activity:
+    """An ``activity`` seam: *running* maps a session id to its reason; others are idle."""
+
+    def __init__(self, running: dict[str, str]) -> None:
+        self.running = running
+        self.seen: list[str] = []
+
+    def __call__(self, entry: dict[str, Any]) -> str:
+        self.seen.append(str(entry["session_id"]))
+        return self.running.get(str(entry["session_id"]), "")
+
+
+def test_an_idle_session_is_skipped_never_asked_closed_or_prepared(machine: Machine) -> None:
+    deps = machine.deps()
+    deps.activity = _Activity({})
+    result = rp.park(deps, generation=GEN, idle=False)
+    assert result["counts"] == {rp.ST_IDLE_SKIPPED: 1}
+    data = machine.manifest()
+    assert data["skip_idle"] is True and data["phase"] == "parked"
+    entry = machine.entry()
+    assert entry["reason"] == rp.IDLE_REASON and _states(machine) == [rp.ST_IDLE_SKIPPED]
+    assert machine.world.texts == [] and machine.calls == []
+    assert machine.killed == [] and machine.closed == []
+    assert rp.claim_owner(machine.root, GEN, SID) == ""
+
+
+def test_a_running_session_is_parked_and_its_activity_recorded(machine: Machine) -> None:
+    deps = machine.deps()
+    deps.activity = _Activity({SID: "in flight: a background Bash task shell is running"})
+    result = rp.park(deps, generation=GEN, idle=False)
+    assert result["counts"] == {rp.ST_PANE_CLOSED: 1}
+    entry = machine.entry()
+    assert entry["activity"].startswith("in flight:") and entry["exit_receipt"]
+    assert len(machine.world.texts) == 1
+
+
+def test_a_scoped_park_parks_the_named_idle_session(machine: Machine) -> None:
+    deps = machine.deps()
+    activity = _Activity({})
+    deps.activity = activity
+    result = rp.park(deps, generation=GEN, only=(SID,), idle=False)
+    assert result["counts"] == {rp.ST_PANE_CLOSED: 1}
+    assert machine.manifest()["skip_idle"] is False and not activity.seen
+
+
+def test_dry_run_shows_the_idle_skip(machine: Machine) -> None:
+    deps = machine.deps()
+    deps.activity = _Activity({})
+    result = rp.park(deps, generation=GEN, idle=False, dry_run=True)
+    assert result["counts"] == {rp.ST_IDLE_SKIPPED: 1}
+    assert not rp.manifest_path(machine.root, GEN).exists()
+
+
+def test_cli_parks_running_only_unless_all(machine: Machine) -> None:
+    deps = machine.deps()
+    deps.activity = _Activity({})
+    args = argparse.Namespace(
+        generation=GEN, deadline=20, only=[], hold_token=None, dry_run=False, json=True, all=False
+    )
+    assert rp.run(args, deps) == 0
+    assert machine.entry()["state"] == rp.ST_IDLE_SKIPPED
+    args.generation, args.all = "gen-test-2", True
+    assert rp.run(args, deps) == 0
+    data = rp.load_manifest(rp.manifest_path(machine.root, "gen-test-2"))
+    assert data["skip_idle"] is False and data["entries"][0]["state"] != rp.ST_IDLE_SKIPPED
+
+
+def _two_sessions(machine: Machine) -> rp.ParkDeps:
+    """SID idle (skipped) beside a busy LATE_SID that keeps the park loop running."""
+    deps = machine.deps()
+    bridge = machine.world.deps()
+    busy = dataclasses.replace(
+        machine.world.live(), session_id=LATE_SID, pid=5000, raw_status="busy"
+    )
+    bridge.discover = lambda: [machine.world.live(), busy]
+    deps.bridge = lambda: bridge
+    deps.activity = _Activity({LATE_SID: "mid-turn (busy)"})
+    return deps
+
+
+def test_a_skipped_session_whose_turn_ends_is_promoted_and_parked(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    replies: list[str | None] = []
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        if not replies:  # SID wakes up: its turn boundary meets the open generation
+            replies.append(rp.stop_request(SID, root=machine.root, now=NOW))
+            machine.write_handoff()
+            machine.world.write(*turn_end("handoff written"))
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    assert replies[0] is not None and GEN in replies[0]
+    states = _states(machine)
+    assert states[:3] == [rp.ST_IDLE_SKIPPED, rp.ST_PENDING, rp.ST_ASKED]
+    assert states[-1] == rp.ST_PANE_CLOSED and machine.entry()["exit_receipt"]
+    assert machine.entry()["activity"].startswith("woke: its turn ended")
+    assert machine.entry()["via"] == rp.OWNER_STOP_HOOK and machine.world.texts == []
+    assert machine.entry(LATE_SID)["activity"] == "mid-turn (busy)"
+
+
+def test_a_skipped_session_seen_mid_turn_is_promoted(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        machine.world.status = "busy"
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    history = machine.entry()["history"]
+    assert history[0]["state"] == rp.ST_IDLE_SKIPPED
+    assert (history[1]["state"], history[1]["reason"]) == (rp.ST_PENDING, "woke: mid-turn (busy)")
+    assert machine.entry()["state"] == rp.ST_SALVAGE_DEFERRED  # never reached a boundary
+
+
+def test_default_activity_reads_mid_turn_and_fails_closed() -> None:
+    # pylint: disable=protected-access  # the real seam, read-only
+    entry = {"session_id": SID, "cwd": "/repo", "config_dir": "", "raw_status": "busy"}
+    assert rp._default_activity(entry) == "mid-turn (busy)"
+    broken = {"session_id": SID, "cwd": "/repo", "raw_status": "idle"}  # no pid
+    assert rp._default_activity(broken).startswith("activity unknown")

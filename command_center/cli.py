@@ -9185,11 +9185,20 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
             "continue-session transfer; the session is closed only after its process, "
             "payload and transcript are revalidated, and its exit leaves a clean-exit "
             "receipt. Anything else at the deadline is left running as `hard` with a "
-            "facts-only salvage transfer. `ccc reboot-resume` brings them back."
+            "facts-only salvage transfer. `ccc reboot-resume` brings them back. Only "
+            "RUNNING sessions are parked (mid-turn, or a background task, doorbell or "
+            "subagent in flight): an idle one is recorded `idle_skipped` and left alone, "
+            "never relaunched (-a parks it too; -o parks the named sessions as they are)."
         ),
     )
     p_rpark.add_argument(
         "-n", "--dry-run", action="store_true", help="print the inventory, change nothing"
+    )
+    p_rpark.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="park idle sessions too (default: only running ones; idle = idle_skipped)",
     )
     p_rpark.add_argument(
         "-d",

@@ -241,7 +241,12 @@ def _default_park(
     token: str | None, generation: str, fields: dict[str, Any] | None, on_open: OnOpen | None
 ) -> dict[str, Any]:
     return rp.park(
-        rp.ParkDeps(), generation=generation, hold_token=token, fields=fields, on_open=on_open
+        rp.ParkDeps(),
+        generation=generation,
+        hold_token=token,
+        fields=fields,
+        on_open=on_open,
+        idle=False,  # running sessions only: a cold one stays cold (tp#3247 A3)
     )
 
 
@@ -405,6 +410,18 @@ def _record_late(ctx: _Ctx, path: Path, data: dict[str, Any], late: list[str]) -
         pass  # a parker holds it: the next tick records them
 
 
+def _woken(path: Path, data: dict[str, Any]) -> list[str]:
+    """``idle_skipped`` sessions whose Stop hook claimed the park request since: they work
+    again, and the continued park promotes them (tp#3247 A3)."""
+    gen = str(data.get("generation") or path.stem)
+    return [
+        str(e.get("session_id"))
+        for e in data.get("entries", [])
+        if e.get("state") == rp.ST_IDLE_SKIPPED
+        and rp.claim_owner(path.parent, gen, str(e.get("session_id"))) == rp.OWNER_STOP_HOOK
+    ]
+
+
 def _rescan(ctx: _Ctx, path: Path, data: dict[str, Any], step: dict[str, Any]) -> int:
     """A parked generation inside its window: park sessions started since its inventory."""
     try:
@@ -415,6 +432,10 @@ def _rescan(ctx: _Ctx, path: Path, data: dict[str, Any], step: dict[str, Any]) -
     only = set(data.get("only") or ())
     known = {str(e.get("session_id")) for e in data.get("entries", [])}
     late = [sid for sid in live if sid not in known and (not only or sid in only)]
+    woken = _woken(path, data)
+    if woken:
+        step["woken_sessions"] = woken
+    late += woken
     if not late:
         return 0
     step["late_sessions"] = late

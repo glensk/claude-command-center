@@ -131,9 +131,11 @@ RS_LEFT_RUNNING = "left_running"
 RS_INCIDENT = "incident"
 RS_HEADLESS = "headless"
 RS_BLOCKED = "blocked"
+#: The park left the session alone (``idle_skipped``: not running) — nothing to launch.
+RS_IDLE = "idle"
 #: Resume states no further pass changes.
 RESOLVED = frozenset(
-    {RS_ACCEPTED, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_INCIDENT, RS_HEADLESS, RS_BLOCKED}
+    {RS_ACCEPTED, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_INCIDENT, RS_HEADLESS, RS_BLOCKED, RS_IDLE}
 )
 #: Outcomes that release every recorded reboot reservation of the entry (tp#3247 B5i).
 RELEASING = frozenset({RS_INCIDENT, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_BLOCKED})
@@ -563,9 +565,20 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
                 self._abort(entry, tid, f"incident: {reason}")
         self.set_state(entry, RS_INCIDENT, reason)
 
-    def _start(self, entry: dict[str, Any]) -> None:
+    def _settled(self, entry: dict[str, Any]) -> bool:
+        """An entry with nothing to launch: headless (its executor's checkpoint) or
+        ``idle_skipped`` (not running at the park: never relaunched, live or not; tp#3247
+        A3). True once its outcome is recorded."""
         if entry.get("headless"):
             self.set_state(entry, RS_HEADLESS, "settled by its executor checkpoint")
+            return True
+        if entry.get("state") == rp.ST_IDLE_SKIPPED:
+            self.set_state(entry, RS_IDLE, "idle at the park: not relaunched")
+            return True
+        return False
+
+    def _start(self, entry: dict[str, Any]) -> None:
+        if self._settled(entry):
             return
         if self.source_live(entry):
             self._source_running(entry)
@@ -880,12 +893,13 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         self.save()
 
 
-COUNT_KEYS = ("clean", "degraded", "hard", "headless", "incident", "blocked")
+COUNT_KEYS = ("clean", "degraded", "hard", "headless", "incident", "blocked", "idle")
 
 
 def outcome_counts(data: dict[str, Any]) -> dict[str, int]:
     """clean / degraded (accepted successors) / hard (old session left running or live
-    again) / headless / incident / blocked."""
+    again) / headless / incident / blocked / idle (not running at the park, not
+    relaunched)."""
     counts = dict.fromkeys(COUNT_KEYS, 0)
     for entry in data.get("entries", []):
         rec = entry.get("resume") or {}
@@ -900,6 +914,8 @@ def outcome_counts(data: dict[str, Any]) -> dict[str, int]:
             counts["incident"] += 1
         elif state == RS_BLOCKED:
             counts["blocked"] += 1
+        elif state == RS_IDLE:
+            counts["idle"] += 1
     return counts
 
 

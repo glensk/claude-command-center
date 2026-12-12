@@ -477,6 +477,37 @@ def test_refused_entry_and_hard_without_salvage_are_blocked(machine: Machine) ->
     assert machine.launches() == [] and "2 blocked" in machine.notes[0]
 
 
+def test_idle_skipped_entry_is_never_relaunched_live_or_not(machine: Machine) -> None:
+    """tp#3247 A3: a session the park left idle stays cold — no successor, no abort, not
+    ``hard`` even when its old UUID is live again; counted ``idle``."""
+    path = _manifest(
+        machine.root,
+        [
+            _entry(SID_A, rp.ST_IDLE_SKIPPED),
+            _entry(SID_B, rp.ST_IDLE_SKIPPED),
+            _clean(machine, SID_C),
+        ],
+    )
+    machine.live.add(SID_B)  # the user (or macOS) brought the old conversation back
+    rr.resume(machine.deps())
+    assert _states(path) == {SID_A: rr.RS_IDLE, SID_B: rr.RS_IDLE, SID_C: rr.RS_ACCEPTED}
+    assert machine.launches() == ["t-cccc"]
+    assert not [c for c in machine.calls if c[0] in ("abort", "start")]
+    assert "1 clean, 0 degraded, 0 hard" in machine.notes[0] and "2 idle" in machine.notes[0]
+    assert _load(path)["resume"]["counts"]["idle"] == 2
+    assert machine.released == ["tok-1"]
+
+
+def test_same_boot_idle_skipped_entry_is_left_alone(machine: Machine) -> None:
+    machine.boot = OLD_BOOT
+    machine.live.add(SID_A)
+    machine.alive_pids.add(100)
+    path = _manifest(machine.root, [_entry(SID_A, rp.ST_IDLE_SKIPPED)])
+    rr.resume(machine.deps())
+    assert _states(path) == {SID_A: rr.RS_IDLE}
+    assert machine.calls == [] and "0 hard" in machine.notes[0] and "1 idle" in machine.notes[0]
+
+
 def test_blocked_account_route_drift(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)])
     machine.behaviour["t-aaaa"] = "refuse:route drift: the 'main' account is disabled"

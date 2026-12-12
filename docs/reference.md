@@ -136,7 +136,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc rm` · `ccc prune` — drop a tracked row / delete leftovers (contentless, headless `claude -p`, and dead-launched jobs that never had a turn).
 - `ccc peek` (`--print`) · `ccc jump` — the macOS peek panel / the ccc↔session toggle.
 - `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards.
-- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`) · `ccc reboot-park` (`-n/--dry-run`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) — park every interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards; see "macOS update restart" below.
+- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
 - `ccc sessions` · `ccc inspect` · `ccc send` · `ccc answer` · `ccc close` · `ccc lineage` · `ccc user-aims` · `ccc delivery` · `ccc events` · `ccc sent` · `ccc name` (all `-j`) — the voice-bridge JSON CLI: list, read, message, answer and close live sessions, list a session's predecessors, every session's hand-set AIM and done flag, what ccc itself typed into a session; see "The voice-bridge JSON CLI" below.
 - `ccc input-ledger [-S | -A [-F] | -D] [-j]` — show, arm or disarm the input ledger's coverage watermark (the read side of `ccc sent`); see "The input ledger" below.
 
@@ -636,7 +636,7 @@ worker generation not stopped) — and asks each item once: `tp dispatch reboot-
 request is retried by the next pass, an executor that is not installed is skipped
 (`absent`). The executors checkpoint, exit and requeue the work themselves.
 
-**The manifest.** `ccc reboot-park [-n] [-d MIN] [-o SID] [-g ID] [-t TOKEN] [-j]` first takes
+**The manifest.** `ccc reboot-park [-n] [-a] [-d MIN] [-o SID] [-g ID] [-t TOKEN] [-j]` first takes
 a `ccc snapshot`, then writes `$CLAUDE_HOME/command-center/reboot-park/<generation>.json`
 (dir `0700`, file `0600`, atomic + fsync) BEFORE anything is typed anywhere: boot id
 (`kern.boottime`), generation, hold token, snapshot name, window and deadline, and a park
@@ -645,9 +645,23 @@ configured label, `no_codex`, cwd, iTerm tab/pane, pid, tty). A session whose ac
 unknown, ambiguous or conflicted is recorded `refused` with the reason, never dropped;
 headless and background sessions are not inventoried. `active.json` beside the manifests
 marks the generation open for the hooks. `-d` is the deadline (default 20 min), `-o`
-parks only the named sessions, `-g` names the generation (an existing manifest of this boot
+parks only the named sessions (idle or not), `-a` parks idle sessions too, `-g` names the generation (an existing manifest of this boot
 is continued from its recorded states, no new snapshot or inventory), `-t` records the hold
 token, `-n` prints the inventory and changes nothing.
+
+**Running sessions only — a cold session stays cold.** The tick and `ccc reboot-park`
+(without `-a` or `-o`) park only the sessions that are RUNNING at the inventory: mid-turn
+(registry `busy`, or `shell` with an open turn) or with anything in flight by the in-flight
+inventory `continue-session` uses (a background Bash or Monitor task — its own `tp
+wake-wait` doorbell included —, a subagent, a child `claude`, or anything unreadable: fail
+closed). Keep-warm timers do not count. Every other session — idle at its prompt or waiting
+for an answer, nothing in flight, however warm its cache — is recorded `idle_skipped`: it is
+never asked (a park request would re-write a cold cache with the whole context), never
+closed, gets no transfer and is NOT relaunched after the restart; you bring it back yourself
+if you want it. A skipped session that starts working while the generation is open (its
+Stop hook fires at a turn boundary, or a pass sees it mid-turn) is promoted back to
+`pending` and parked like any other; a session started after the inventory is parked
+regardless. The manifest records the choice as `skip_idle`.
 
 **Park request and delivery.** The request says: macOS update restart; start no new work,
 stop or wait for your subagents and background tasks; fill the continue-session handoff
@@ -665,6 +679,7 @@ the `SessionStart` hook enrolls a session started while the generation is open.
 | State | Meaning |
 | :-- | :-- |
 | `refused` | unknown / ambiguous / conflicted account; never asked |
+| `idle_skipped` | not running at the inventory: never asked, never closed, no transfer, not relaunched (promoted to `pending` if it starts working while the generation is open) |
 | `pending` | recorded, not asked yet (or a busy turn that has not ended) |
 | `asked` | the request was delivered |
 | `handoff_valid` | the handoff file exists, is non-empty and names the generation |
@@ -708,9 +723,10 @@ open manifests and changes nothing.
 | `left_running` | same boot, the source is still alive: its transfers aborted |
 | `incident` | still unresolved 2 h after the first recovery attempt, or the launched transfer failed: terminal, transfer aborted, evidence kept, never replayed |
 | `blocked` | cannot be launched (refused account, no transfer, route drift, …) |
+| `idle` | the park left it `idle_skipped`: nothing launched, nothing aborted, also when its old UUID is live |
 
 When every entry is resolved, the hold is released, ONE notification reports the clean /
-degraded / hard / headless / incident / blocked counts, and the manifest is marked `done`
+degraded / hard / headless / incident / blocked / idle counts, and the manifest is marked `done`
 — so the next window can park again.
 
 **tp's reboot reservation.** A parked source's tp holdings (claims, pending wakes,

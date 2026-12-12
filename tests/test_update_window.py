@@ -401,6 +401,37 @@ def test_a_late_session_before_the_deadline_is_parked_in_the_same_generation(
     assert rec["manifests"][0]["action"] == "wait" and len(fake.parks) == 1
 
 
+def test_a_skipped_session_whose_stop_hook_claimed_is_parked_again(fake: Fake) -> None:
+    """tp#3247 A3: an ``idle_skipped`` session that ended a turn while the generation was
+    open is running again — the tick continues the park, which promotes it."""
+    path = fake.manifest("g1", created=_at(1, 0), sessions=("s-1",))
+    data = rp.load_manifest(path)
+    data["entries"].append({"session_id": "s-3", "state": rp.ST_IDLE_SKIPPED})
+    rp.write_manifest(path, data)
+    fake.live = ["s-1", "s-3"]
+    fake.now = _at(1, 10)
+    _, rec = uw.tick(fake.deps())
+    assert rec["manifests"][0]["action"] == "wait" and not fake.parks  # no claim: left alone
+    assert rp.take_claim(fake.root, "g1", "s-3", rp.OWNER_STOP_HOOK, "now")
+    rc, rec = uw.tick(fake.deps())
+    step = rec["manifests"][0]
+    assert rc == 0 and step["action"] == "rescan_park" and step["woken_sessions"] == ["s-3"]
+    assert fake.parks == [("tok-old", "g1")]
+
+
+def test_the_tick_parks_running_sessions_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def park(deps: Any, **kw: Any) -> dict[str, Any]:
+        del deps
+        seen.update(kw)
+        return {}
+
+    monkeypatch.setattr(rp, "park", park)
+    uw._default_park("tok", "g1", None, None)  # pylint: disable=protected-access
+    assert seen["idle"] is False and seen["hold_token"] == "tok"
+
+
 def test_a_session_after_the_deadline_is_a_coverage_failure_once(fake: Fake) -> None:
     path = fake.manifest("g1", created=_at(1, 0), sessions=("s-1",))
     fake.live = ["s-1", "s-9"]

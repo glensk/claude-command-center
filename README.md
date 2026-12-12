@@ -174,7 +174,8 @@ A few features that don't fit in a one-liner but are the reason people keep it r
 - **Survive the automatic macOS update restart.** With the opt-in tick agent
   (`ccc install-update-window`; `-u` removes it), `ccc update-window` notices a pending
   restart-required update in the night window, holds tp's dispatcher, and asks every
-  interactive session to write a handoff and end its turn; each is closed only after it is
+  running interactive session (mid-turn or with work in flight; an idle one is left alone
+  and stays cold) to write a handoff and end its turn; each is closed only after it is
   re-verified, and after the restart comes back as a NEW session started from that handoff
   (`ccc reboot-park` / `ccc reboot-resume`). Sessions that could not park cleanly keep
   running and get a facts-only salvage successor; headless work checkpoints itself.
