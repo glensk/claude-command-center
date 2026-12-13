@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Headless park ledger for a park generation — ``ccc update-window``'s executor census.
 
 tp#3247 B5d, B9b. A park only asks interactive sessions; headless work (``cc-worker.py``
@@ -47,6 +48,16 @@ coverage failure is open; ``entries``: ids, outcomes, no prompt, token or capsul
 
 from __future__ import annotations
 
+if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
+    import os as _os
+    import sys as _sys
+
+    _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+    from command_center._direct import run as _direct_run
+
+    _direct_run(__file__)
+
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import errno
 import json
 import os

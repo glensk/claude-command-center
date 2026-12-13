@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """``ccc update-window -D/--diagnose``: why the night park cannot reach iTerm (tp#3247 B10a).
 
 Read-only. Run by the INSTALLED Aqua job's executable, environment and Automation identity
