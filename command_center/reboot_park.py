@@ -1516,6 +1516,8 @@ class Parker:
             entry["salvage_key"] = f"{self.gen}:{sid}{SALVAGE_SUFFIX}"
             self.save()  # durable BEFORE the call: a retry repeats the same key
         argv = ["start", "-s", sid, "-A", str(entry["account"]), "-L", "-F"]
+        if entry.get("transfer_id"):  # its clean handoff was prepared (validated), then revoked
+            argv.append("-H")
         argv += ["-K", str(entry["salvage_key"]), "-j"]
         code, out, err = self.deps.ccc(argv)
         doc = _json_doc(out)

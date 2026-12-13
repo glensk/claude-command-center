@@ -2408,12 +2408,33 @@ def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
 
 PROMPT_SUFFIX = ".prompt.md"  # the deferred transfer's stored first prompt (preamble + text)
 #: tp#3247 B5c: the first instruction of a salvage (``start -L -F``) successor's prompt.
-DEGRADED_NOTE = (
-    "DEGRADED RECOVERY: your predecessor was stopped without a handoff of its own; the "
-    "handoff below was built from facts only. Before anything else reconcile the worktree "
-    "(git status: uncommitted, half-applied or unpushed edits) and every pending action "
-    "(launches, pushes, messages, background work) the facts name — then continue.\n\n"
+DEGRADED_SUFFIX = ".degraded"  # the salvage transfer's persisted "original handoff validated"
+_DEGRADED_NOTE_HEAD = "DEGRADED RECOVERY: your predecessor was stopped "
+_DEGRADED_NOTE_TAIL = (
+    "; the handoff below was built from facts only. Before anything else reconcile the "
+    "worktree (git status: uncommitted, half-applied or unpushed edits) and every pending "
+    "action (launches, pushes, messages, background work) the facts name — then continue.\n\n"
 )
+DEGRADED_WRITTEN = "handoff written, clean exit unconfirmed"
+DEGRADED_NONE = "no valid handoff"
+DEGRADED_NOTE = f"{_DEGRADED_NOTE_HEAD}({DEGRADED_NONE}){_DEGRADED_NOTE_TAIL}"
+
+
+def degraded_note(written: bool) -> str:
+    """The salvage prompt's first instruction: *written* = the entry's original handoff
+    validated (tp#3247 B10c). Facts only either way; never points at the handoff path."""
+    why = DEGRADED_WRITTEN if written else DEGRADED_NONE
+    return f"{_DEGRADED_NOTE_HEAD}({why}){_DEGRADED_NOTE_TAIL}"
+
+
+def persisted_degraded_note(transfer: Any) -> str:
+    """The note of a salvage *transfer* from the fact persisted at preparation (its
+    ``.degraded`` sidecar), never from a handoff file that may have been replaced since."""
+    try:
+        written = sidecar_path(transfer, DEGRADED_SUFFIX).read_text("utf-8").strip() == "written"
+    except OSError:
+        written = False
+    return degraded_note(written)
 
 
 @dataclass(frozen=True)
@@ -2496,13 +2517,25 @@ def prompt_path(transfer: Any) -> Path:
 
 
 def _write_deferred_files(
-    transfer: Any, src: Source, composed: _Composed, *, degraded: bool = False
+    transfer: Any,
+    src: Source,
+    composed: _Composed,
+    *,
+    degraded: bool = False,
+    original_valid: bool = False,
 ) -> None:
     """Handoff, sidecars and the full first prompt (0600), written BEFORE the row exists:
     a crash after the store commit never leaves a transfer without its files. *degraded*
-    (a salvage, ``-L -F``): the prompt opens with :data:`DEGRADED_NOTE` (tp#3247 B5c)."""
+    (a salvage, ``-L -F``): the prompt opens with the degraded note (tp#3247 B5c); *original_valid*
+    (the entry's original handoff validated) is persisted in a sidecar first (B10c)."""
     _write_handoff(Path(transfer.handoff_path), composed.text)
     _write_sidecars(transfer, composed.sidecars)
+    note = ""
+    if degraded:
+        _write_handoff(
+            sidecar_path(transfer, DEGRADED_SUFFIX), "written\n" if original_valid else "none\n"
+        )
+        note = persisted_degraded_note(transfer)
     named = {
         key: str(path) if path.is_file() else ""
         for key, path in (
@@ -2511,7 +2544,7 @@ def _write_deferred_files(
         )
     }
     text = preamble(transfer, src.label, str(src.transcript or ""), **named) + composed.text
-    _write_handoff(prompt_path(transfer), (DEGRADED_NOTE if degraded else "") + text)
+    _write_handoff(prompt_path(transfer), note + text)
 
 
 def _store_deferred(
@@ -2527,7 +2560,11 @@ def _store_deferred(
     candidate.park_generation = key_generation(args.key)
     try:
         _write_deferred_files(
-            candidate, src, composed, degraded=bool(getattr(args, "facts_only", False))
+            candidate,
+            src,
+            composed,
+            degraded=bool(getattr(args, "facts_only", False)),
+            original_valid=bool(getattr(args, "handoff_written", False)),
         )
     except OSError as exc:
         return _fail(args, src.session_id, f"could not store the handoff: {exc}")
@@ -4090,7 +4127,7 @@ def dispatch(args: argparse.Namespace) -> int:
     return handler(args)
 
 
-def add_parser(sub: Any) -> None:
+def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
     """Register ``continue-session`` and its verbs on the ccc subparsers *sub*."""
     parser = sub.add_parser(
         "continue-session",
@@ -4225,6 +4262,13 @@ def add_parser(sub: Any) -> None:
         help="with -L and -f: the source session is gone (ccc reboot-resume's legacy "
         "manifests, tp#3247 B5c): no inside, liveness or in-flight check; refused while "
         "the source is live",
+    )
+    p_start.add_argument(
+        "-H",
+        "--handoff-written",
+        action="store_true",
+        help="with -L -F: the source's original handoff validated (its clean exit is "
+        "unconfirmed); the salvage prompt says so (tp#3247 B10c)",
     )
     p_start.add_argument(
         "-K",

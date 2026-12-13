@@ -5426,3 +5426,59 @@ def test_tp_failure_after_the_local_abort_committed(
     intent = _b5i_intent(tid)
     assert intent.release_state == "pending" and intent.attempts == 1
     assert intent.next_attempt > 0
+
+
+def _salvage_prompt(
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *extra: str,
+) -> dict[str, Any]:
+    monkeypatch.setattr(harness.adapter, "discover", list)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "the-park")
+    with Store() as store:
+        store.update_fields(SID, config_dir=str(harness.work))
+    capsys.readouterr()
+    argv = ["continue-session", "start", "-A", "private", "-F", "-L", "-K", KEY, "-s", SID, "-j"]
+    assert cli.main([*argv, *extra]) == 0
+    return dict(json.loads(capsys.readouterr().out))
+
+
+def test_salvage_note_says_handoff_written_when_the_original_validated(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _salvage_prompt(harness, capsys, monkeypatch, "-H")
+    prompt = Path(doc["prompt_path"]).read_text(encoding="utf-8")
+    head = prompt.split("\n\n", 1)[0]
+    assert prompt.startswith(continue_session.degraded_note(True))
+    assert continue_session.DEGRADED_WRITTEN in head
+    assert continue_session.DEGRADED_NONE not in head
+    assert "facts only" in head
+
+
+def test_salvage_note_says_no_valid_handoff_otherwise(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _salvage_prompt(harness, capsys, monkeypatch)
+    head = Path(doc["prompt_path"]).read_text(encoding="utf-8").split("\n\n", 1)[0]
+    assert continue_session.DEGRADED_NONE in head
+    assert continue_session.DEGRADED_WRITTEN not in head
+
+
+def test_salvage_note_follows_the_persisted_fact_not_a_replaced_handoff(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The handoff file replaced after preparation changes nothing: the fact persisted on
+    the transfer decides, and the successor is never pointed at the handoff path."""
+    doc = _salvage_prompt(harness, capsys, monkeypatch, "-H")
+    prompt_file = Path(doc["prompt_path"])
+    before = prompt_file.read_text(encoding="utf-8")
+    Path(doc["handoff_path"]).write_text("# a handoff written later\n", encoding="utf-8")
+    with Store() as store:
+        transfer = store.get_transfer(doc["transfer"])
+    assert transfer is not None
+    assert continue_session.persisted_degraded_note(transfer) == continue_session.degraded_note(
+        True
+    )
+    assert prompt_file.read_text(encoding="utf-8") == before
+    assert doc["handoff_path"] not in before.split("\n\n", 1)[0]
