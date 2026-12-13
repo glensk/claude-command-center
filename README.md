@@ -179,7 +179,8 @@ A few features that don't fit in a one-liner but are the reason people keep it r
   cold) to write a handoff and end its turn; each is closed only after it is
   re-verified, and after the restart comes back as a NEW session started from that handoff
   (`ccc reboot-park` / `ccc reboot-resume`). Sessions that could not park cleanly keep
-  running and get a facts-only salvage successor; headless work checkpoints itself.
+  running and get a facts-only salvage successor; headless work checkpoints itself, and
+  `headless_ready` says when every headless entry is proven done.
 
 ## Commands
 

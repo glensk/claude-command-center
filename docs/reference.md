@@ -614,8 +614,9 @@ The **gate** is `AutomaticallyInstallMacOSUpdates = 1` in
 takes it as true (the window still applies). `-n` decides and prints, changes and logs
 nothing. Every real tick appends one JSON line to
 `$CLAUDE_HOME/command-center/update-window.log` (`0600`, rotated to `.1` past 1 MiB), with
-its `coverage_failures` (a failed gate probe or headless census, a failed checkpoint
-request, a **late wake** — no tick for over 65 min across the window opening — and a session
+its `coverage_failures` (a failed gate probe, the headless ledger's open coverage failures
+— a failed census, request or status read, an `unresolved` worker, a box launch no worker
+carries, a local `tp drive -p` child — a **late wake** — no tick for over 65 min across the window opening — and a session
 found after the park deadline) and its `reservation_cleanup`.
 
 **Hold and token.** A park (`-F` included) REQUIRES the tp dispatcher hold `tp dispatch hold
@@ -628,13 +629,37 @@ manifest is written releases the hold again; otherwise `ccc reboot-resume` relea
 every entry is resolved (a transient error is retried by the next run; a hold that already
 expired or was released is a terminal result).
 
-**Headless checkpoints.** Once the manifest is durable the tick takes a census — `tp
-dispatch hold -s -j` (every launch leased or running) and `cc-worker.py list -n -j` (every
-worker generation not stopped) — and asks each item once: `tp dispatch reboot-checkpoint -l
-<launch> -g <generation> -j` and `cc-worker.py reboot-checkpoint -w <worker> -g <generation>
--j`. Each request and its outcome is recorded in the manifest under `headless`; a failed
-request is retried by the next pass, an executor that is not installed is skipped
-(`absent`). The executors checkpoint, exit and requeue the work themselves.
+**Headless checkpoints (the headless park ledger).** Once the manifest is durable the tick
+takes a census — `tp dispatch hold -s -j` (every launch leased or running, with its attempt
+and pid), `cc-worker.py list -n -j` (every worker with cc-worker's own `reboot_candidate`)
+and the local process table — and asks each new entry once: `tp dispatch reboot-checkpoint
+-l <launch> -g <generation> -j` and `cc-worker.py reboot-checkpoint -w <worker> -g
+<generation> -e <worker generation> -j`. Entries are keyed by (launch, attempt) and
+(worker, generation): a new attempt or worker generation is a new entry. Each JSON reply is
+parsed (`requested`, `already`, `checkpointed`, `skipped` with tp's reason, `duplicate`,
+`reported`, `refused` with its exit code and reason, `unreadable`) and saved in the
+manifest under `headless` before the next request; a refused or unreadable request is
+retried by the next pass. A worker `absent` (an old unleased row) is skipped; `unresolved`
+(or a cc-worker without candidacy) is a coverage failure. tp's `skipped` for a box launch
+routes it to the worker whose reply names that launch; a box launch no worker carries is a
+coverage failure. A plain local `tp drive -p` child (it bypasses the leased executor) is
+reported as an uncovered coverage failure. An executor that is not installed is skipped.
+
+The ledger is polled while the interactive park runs (at most once a minute, once more
+after its finish) and by every later tick of the open generation inside its window. An
+entry is done only by a proven outcome: `checkpointed_exited` (a launch: this park's
+request listed by `tp dispatch reboot-checkpoint -s -g <generation> -j` and the attempt's
+own record in `tp launch show <launch> -j` ended `requeue` code `reboot`; a worker: its
+`reboot-checkpoint -s` row for this park and generation carries the checkpoint; both plus
+the old process's exit), `completed` (the attempt or worker ended on its own, plus the
+exit) or `lease_returned` (the attempt was handed back before admission). tp's `settled`
+(the row moved past the attempt), an empty census, an unreadable status or plain
+disappearance from the running lists never count. Every tick that parked, continued or
+polled a generation reports the final readout: `headless` (entries with ids and outcomes,
+the census, the coverage failures; no token, prompt or capsule content) and
+`headless_ready` — true only when every census entry is done by a proven outcome and
+nothing is uncovered (at the top of the record for a new park, on the manifest step
+otherwise). The night drill gates the restart on it.
 
 **The manifest.** `ccc reboot-park [-n] [-a] [-d MIN] [-o SID] [-g ID] [-t TOKEN] [-j]` first takes
 a `ccc snapshot`, then writes `$CLAUDE_HOME/command-center/reboot-park/<generation>.json`

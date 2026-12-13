@@ -27,8 +27,19 @@ open ``ccc reboot-park`` manifests:
   ``tp`` or a refused hold = no park, action ``hold_refused`` (exit 1). The window, its end
   and the hold end are recorded in the new manifest (beside its deadline and token), so a
   retry never extends them. Once the manifest is durable, the headless executors are asked
-  to checkpoint their running work (:mod:`reboot_headless`; each request recorded in the
-  manifest). A park that fails before writing its manifest releases the hold again.
+  to checkpoint their running work (:mod:`reboot_headless`: the headless park ledger, each
+  request's parsed outcome saved in the manifest before the next request), and the ledger
+  is polled while the interactive park runs (at most every :data:`POLL_SEC`, once more after
+  its finish) and by every later tick of the open generation inside its window. A park that
+  fails before writing its manifest releases the hold again.
+
+**``headless_ready``** (tp#3247 B9b): every tick that parked, continued or polled a
+generation reports its final ledger readout — ``headless`` (``headless_ready``, the
+entries' ids and proven outcomes, the coverage failures; no token, prompt or capsule
+content) and ``headless_ready`` itself, at the top for a new park and on the manifest step
+otherwise. True only when every census entry is done by a proven outcome (checkpoint plus
+exit, normal completion, lease return) and nothing is uncovered; the night drill (B12a)
+gates the restart on it.
 
 * **No open manifest, outside the window** — nothing (a late wake never parks).
 
@@ -36,7 +47,9 @@ Every real tick (not ``-n``), open manifest or not, then drains tp's reboot rese
 release queue once, bounded (``reservation_cleanup`` in the log line; tp#3247 B5i).
 
 **Coverage failures** (``coverage_failures`` in the log line): a gate probe or headless
-census that failed, a failed headless checkpoint request, a late wake (no tick for more
+census that failed, the headless ledger's open coverage failures of its last poll (a failed
+request or status read, an ``unresolved`` worker, a box launch no worker carries, a local
+``tp drive -p`` child), a late wake (no tick for more
 than :data:`LATE_GAP` across the window opening) and a session discovered after the
 deadline.
 
@@ -83,6 +96,8 @@ HOLD_MAX = timedelta(hours=12) - timedelta(minutes=1)
 HOLD_REASON = "macOS update window"
 SOFTWAREUPDATE_TIMEOUT_SEC = 120
 SOFTWAREUPDATE_PREFS = "/Library/Preferences/com.apple.SoftwareUpdate"
+#: The headless ledger is polled at most this often while the interactive park runs.
+POLL_SEC = 60.0
 LOG_MAX_BYTES = 1 << 20
 
 _WINDOW_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
@@ -233,12 +248,17 @@ def _default_hold(until: datetime, reason: str) -> tuple[str | None, str]:
     return str(token), "held"
 
 
-#: ``on_open`` of :func:`reboot_park.park`: runs once the manifest is durable.
+#: ``on_open`` / ``on_pass`` of :func:`reboot_park.park`: once the manifest is durable /
+#: after every park pass.
 OnOpen = Callable[[Path, dict[str, Any]], None]
 
 
 def _default_park(
-    token: str | None, generation: str, fields: dict[str, Any] | None, on_open: OnOpen | None
+    token: str | None,
+    generation: str,
+    fields: dict[str, Any] | None,
+    on_open: OnOpen | None,
+    on_pass: OnOpen | None = None,
 ) -> dict[str, Any]:
     return rp.park(
         rp.ParkDeps(),
@@ -246,6 +266,7 @@ def _default_park(
         hold_token=token,
         fields=fields,
         on_open=on_open,
+        on_pass=on_pass,
         idle=False,  # running sessions only: a cold one stays cold (tp#3247 A3)
     )
 
@@ -288,9 +309,9 @@ class TickDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     pending: Callable[[], tuple[bool | None, str]] = _default_pending
     hold: Callable[[datetime, str], tuple[str | None, str]] = _default_hold
     release: Callable[[str], str] = rr._default_release  # pylint: disable=protected-access
-    park: Callable[[str | None, str, dict[str, Any] | None, OnOpen | None], dict[str, Any]] = (
-        _default_park
-    )
+    park: Callable[
+        [str | None, str, dict[str, Any] | None, OnOpen | None, OnOpen | None], dict[str, Any]
+    ] = _default_park
     live_sessions: Callable[[], list[str]] = _default_live_sessions
     headless: rh.HeadlessDeps = field(default_factory=rh.HeadlessDeps)
     resume: Callable[[Path], tuple[int, dict[str, Any] | str]] = _default_resume
@@ -359,28 +380,75 @@ class _Ctx:
     boot: str
     dry_run: bool
     record: dict[str, Any]
+    #: The headless ledger's last poll per generation: ``at``, ``readout``, ``failures``.
+    polls: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-def _headless_hook(ctx: _Ctx) -> OnOpen:
-    """The park's ``on_open``: ask the headless executors to checkpoint, record each."""
+def _poll(ctx: _Ctx, path: Path, data: dict[str, Any]) -> None:
+    """One headless ledger pass over *data* (saved), remembered as the generation's last."""
+    gen = str(data.get("generation") or path.stem)
 
-    def on_open(path: Path, data: dict[str, Any]) -> None:
-        try:
-            failures = rh.checkpoint(ctx.deps.headless, data, str(data["generation"]))
-        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            failures = [f"headless checkpoint crashed: {type(exc).__name__}: {exc}"]
-        for detail in failures:
-            _coverage(ctx.record, "headless", detail)
-        ctx.record["headless"] = data.get("headless")
+    def save() -> None:
         rp.write_manifest(path, data)
 
-    return on_open
+    try:
+        failures = rh.checkpoint(ctx.deps.headless, data, gen, save)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        failures = [f"headless ledger crashed: {type(exc).__name__}: {exc}"[:300]]
+        data.setdefault("headless", {})["readout"] = {
+            "generation": gen,
+            "headless_ready": False,
+            "entries": [],
+            "coverage_failures": failures,
+        }
+    save()
+    ctx.polls[gen] = {
+        "at": ctx.deps.now(),
+        "readout": data["headless"]["readout"],
+        "failures": failures,
+    }
+
+
+def _headless_hooks(ctx: _Ctx) -> tuple[OnOpen, OnOpen]:
+    """The park's ``on_open`` (a ledger pass) and ``on_pass`` (a pass every POLL_SEC)."""
+
+    def on_pass(path: Path, data: dict[str, Any]) -> None:
+        last = ctx.polls.get(str(data.get("generation") or path.stem))
+        if last and (ctx.deps.now() - last["at"]).total_seconds() < POLL_SEC:
+            return
+        _poll(ctx, path, data)
+
+    def on_open(path: Path, data: dict[str, Any]) -> None:
+        _poll(ctx, path, data)
+
+    return on_open, on_pass
+
+
+def _final_poll(ctx: _Ctx, path: Path) -> None:
+    """After the park returned: one more ledger pass under the park lock (a parker holding
+    the lock: the last pass inside the park stands)."""
+    try:
+        with rp.park_lock(path.parent):
+            _poll(ctx, path, rp.load_manifest(path))
+    except (RuntimeError, ValueError, OSError):
+        pass
+
+
+def _readout(ctx: _Ctx, gen: str, into: dict[str, Any]) -> None:
+    """*gen*'s last ledger readout into *into*; its failures into the record once."""
+    last = ctx.polls.get(gen)
+    if last is None:
+        return
+    into["headless"] = last["readout"]
+    into["headless_ready"] = bool(last["readout"].get("headless_ready"))
+    for detail in last["failures"]:
+        _coverage(ctx.record, "headless", detail)
 
 
 def _run_park(ctx: _Ctx, step: dict[str, Any], token: str | None, gen: str) -> int:
     """Continue the park of generation *gen* (its recorded deadline, token and window)."""
     try:
-        summary = ctx.deps.park(token, gen, None, _headless_hook(ctx))
+        summary = ctx.deps.park(token, gen, None, *_headless_hooks(ctx))
     except (RuntimeError, ValueError, OSError) as exc:
         step["result"] = f"error: {exc}"
         return 1
@@ -473,6 +541,8 @@ def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str,
     if end is not None and now_local < end:
         if "action" not in step:
             rc = _rescan(ctx, path, data, step)
+        if not dry_run:
+            _final_poll(ctx, path)
         step.setdefault("action", "wait")
         step.setdefault("result", "window not over")
         return step, rc
@@ -517,13 +587,16 @@ def _park_night(ctx: _Ctx) -> int:
         "hold_until": record["hold_until"],
     }
     try:
-        summary = deps.park(token, generation, fields, _headless_hook(ctx))
+        summary = deps.park(token, generation, fields, *_headless_hooks(ctx))
     except (RuntimeError, ValueError, OSError) as exc:
         record["result"] = f"error: {exc}"
         if not rp.manifest_path(deps.root(), generation).exists():
             record["hold_release"] = deps.release(token)  # no manifest will ever release it
+        _readout(ctx, generation, record)
         return 1
     record["result"] = {"phase": summary.get("phase"), "counts": summary.get("counts")}
+    _final_poll(ctx, rp.manifest_path(deps.root(), generation))
+    _readout(ctx, generation, record)
     return 0
 
 
@@ -599,6 +672,7 @@ def _reconcile(ctx: _Ctx, opened: list[tuple[Path, dict[str, Any]]]) -> int:
     steps, codes = [], []
     for path, data in opened:
         step, rc = _handle_open(ctx, path, data)
+        _readout(ctx, str(step["generation"]), step)
         steps.append(step)
         codes.append(rc)
     record["manifests"] = steps
@@ -655,8 +729,17 @@ def _human(record: dict[str, Any]) -> str:
         lines.append(f"  park {record.get('generation')}: {record['result']}")
     for m in record.get("manifests", []):
         lines.append(f"  {m['generation']} [{m.get('phase')}] {m.get('action')}: {m.get('result')}")
-    for req in (record.get("headless") or {}).get("requests", []):
-        lines.append(f"  headless {req['kind']} {req['id']}: {req['result']}")
+    books = [record.get("headless")] + [m.get("headless") for m in record.get("manifests", [])]
+    for book in books:
+        if not book:
+            continue
+        lines.append(f"  headless {book.get('generation')}: ready {book.get('headless_ready')}")
+        for entry in book.get("entries", []):
+            ident = entry.get("launch", entry.get("worker", entry.get("pid")))
+            lines.append(
+                f"    {entry['kind']} {ident}: {entry.get('request') or '-'} → "
+                f"{entry.get('outcome') or 'open'} ({entry.get('detail') or '-'})"
+            )
     for failure in record.get("coverage_failures", []):
         lines.append(f"  coverage failure ({failure['kind']}): {failure['detail']}")
     return "\n".join(lines)

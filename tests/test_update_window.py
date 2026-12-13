@@ -55,6 +55,11 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         self.park_error: Exception | None = None
         self.resume_rc = 0
         self.pending_calls = 0
+        self.live_pids: set[int] = set()
+        self.procs: list[tuple[int, list[str]]] | None = []
+        self.passes = 1  # on_pass calls the fake park makes
+        self.between: Any = None  # called between the fake park's passes
+        self.pass_ready: list[bool] = []  # headless_ready after each on_pass
 
     def deps(self) -> uw.TickDeps:
         return uw.TickDeps(
@@ -75,6 +80,8 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
                 which=lambda name: f"/bin/{name}" if name in self.installed else None,
                 run=self._run,
                 now=lambda: self.now,
+                alive=lambda pid: pid in self.live_pids,
+                processes=lambda: self.procs,
             ),
         )
 
@@ -83,15 +90,24 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
             raise self.live_error
         return list(self.live)
 
+    # pylint: disable-next=too-many-return-statements  # one default reply per verb
     def _run(self, argv: list[str]) -> tuple[int, str, str]:
         self.calls.append(argv)
-        key = " ".join(argv[1:3])
-        if key in self.answers:
-            return self.answers[key]
+        for key in (" ".join(argv[1:4]), " ".join(argv[1:3])):
+            if key in self.answers:
+                return self.answers[key]
         if argv[1:] == ["dispatch", "hold", "-s", "-j"]:
             return 0, json.dumps({"hold": {}, "launches": []}), ""
         if argv[1:] == ["list", "-n", "-j"]:
             return 0, "[]", ""
+        if "-s" in argv[1:4]:
+            return 0, "[]", ""  # a reboot-checkpoint status list
+        if argv[1:3] == ["launch", "show"]:
+            return 0, json.dumps({"attempts": []}), ""
+        if argv[1:4] == ["dispatch", "reboot-checkpoint", "-l"]:
+            return 0, json.dumps({"action": "requested"}), ""
+        if argv[1:3] == ["reboot-checkpoint", "-w"]:
+            return 0, json.dumps({"result": "requested"}), ""
         return 0, "{}", ""
 
     def _pending(self) -> tuple[bool | None, str]:
@@ -112,8 +128,11 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         generation: str,
         fields: dict[str, Any] | None,
         on_open: uw.OnOpen | None,
+        on_pass: uw.OnOpen | None = None,
     ) -> dict[str, Any]:
-        """A park that writes (or reloads) the manifest, runs *on_open*, adds live sessions."""
+        """A park that writes (or reloads) the manifest, runs *on_open*, then *on_pass*
+        :attr:`passes` times a minute apart (:attr:`between` before each), adds live
+        sessions."""
         self.parks.append((token, generation))
         self.fields.append(fields)
         if self.park_error is not None:
@@ -136,6 +155,13 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
             rp.write_manifest(path, data)
         if on_open is not None:
             on_open(path, data)
+        for _ in range(self.passes if on_pass is not None else 0):
+            if self.between is not None:
+                self.between()
+            self.now += timedelta(seconds=uw.POLL_SEC)
+            assert on_pass is not None
+            on_pass(path, data)
+            self.pass_ready.append(data["headless"]["readout"]["headless_ready"])
         known = {e["session_id"] for e in data["entries"]}
         data["entries"] += [
             {"session_id": s, "state": rp.ST_PANE_CLOSED} for s in self.live if s not in known
@@ -428,7 +454,7 @@ def test_the_tick_parks_running_sessions_only(monkeypatch: pytest.MonkeyPatch) -
         return {}
 
     monkeypatch.setattr(rp, "park", park)
-    uw._default_park("tok", "g1", None, None)  # pylint: disable=protected-access
+    uw._default_park("tok", "g1", None, None, None)  # pylint: disable=protected-access
     assert seen["idle"] is False and seen["hold_token"] == "tok"
 
 
@@ -456,15 +482,22 @@ def test_an_unreadable_registry_is_a_probe_failure(fake: Fake) -> None:
 def test_headless_checkpoint_requests_are_recorded(fake: Fake) -> None:
     fake.answers["dispatch hold"] = (
         0,
-        json.dumps({"launches": [{"id": 41, "state": "running"}, {"id": 7, "state": "done"}]}),
+        json.dumps(
+            {
+                "launches": [
+                    {"id": 41, "state": "running", "attempt_id": "a1"},
+                    {"id": 7, "state": "done", "attempt_id": "x"},
+                ]
+            }
+        ),
         "",
     )
     fake.answers["list -n"] = (
         0,
         json.dumps(
             [
-                {"name": "w-a", "runtime_state": "working", "protocol_state": "running"},
-                {"name": "w-b", "runtime_state": "stopped", "protocol_state": "reported"},
+                {"name": "w-a", "generation": 2, "reboot_candidate": "live"},
+                {"name": "w-b", "generation": 1, "reboot_candidate": "absent"},
             ]
         ),
         "",
@@ -473,14 +506,16 @@ def test_headless_checkpoint_requests_are_recorded(fake: Fake) -> None:
     assert rc == 0
     gen = rec["generation"]
     assert ["/bin/tp", "dispatch", "reboot-checkpoint", "-l", "41", "-g", gen, "-j"] in fake.calls
-    assert ["/bin/cc-worker.py", "reboot-checkpoint", "-w", "w-a", "-g", gen, "-j"] in fake.calls
+    want = ["/bin/cc-worker.py", "reboot-checkpoint", "-w", "w-a", "-g", gen, "-e", "2", "-j"]
+    assert want in fake.calls
     assert not [c for c in fake.calls if "7" in c or "w-b" in c]
     book = rp.load_manifest(rp.manifest_path(fake.root, gen))["headless"]
-    assert [(r["kind"], r["id"], r["ok"]) for r in book["requests"]] == [
-        ("launch", "41", True),
-        ("worker", "w-a", True),
+    assert [(e["key"], e["request"]["result"]) for e in book["entries"]] == [
+        ("launch:41:a1", "requested"),
+        ("worker:w-a:2", "requested"),
     ]
-    assert book["census"] == {"launch": "1 running", "worker": "1 running"}
+    assert book["census"] == {"launch": "1 listed", "worker": "2 listed", "local_drive": "0 listed"}
+    assert rec["headless_ready"] is False  # requested is no proof
     assert "coverage_failures" not in rec
     # a continued pass of the same generation never asks again
     fake.calls.clear()
@@ -489,14 +524,14 @@ def test_headless_checkpoint_requests_are_recorded(fake: Fake) -> None:
         {**rp.load_manifest(rp.manifest_path(fake.root, gen)), "phase": "parking"},
     )
     uw.tick(fake.deps())
-    assert not [c for c in fake.calls if "reboot-checkpoint" in c]
+    assert not [c for c in fake.calls if "-l" in c or "-w" in c]
 
 
 def test_headless_census_and_request_failures_are_coverage_failures(fake: Fake) -> None:
     fake.answers["dispatch hold"] = (0, json.dumps({"hold": {}}), "")  # no launches list
     fake.answers["list -n"] = (
         0,
-        json.dumps([{"name": "w-a", "runtime_state": "working", "protocol_state": "running"}]),
+        json.dumps([{"name": "w-a", "generation": 1, "reboot_candidate": "live"}]),
         "",
     )
     fake.answers["reboot-checkpoint -w"] = (2, "", "invalid choice: 'reboot-checkpoint'")
@@ -504,16 +539,184 @@ def test_headless_census_and_request_failures_are_coverage_failures(fake: Fake) 
     assert rc == 0  # the interactive park still ran
     kinds = [(f["kind"], f["detail"]) for f in rec["coverage_failures"]]
     assert ("headless", "launch census failed: census lists no running work") in kinds
-    assert any("w-a checkpoint request failed" in d for _, d in kinds)
+    assert any("w-a:1 checkpoint request refused" in d for _, d in kinds)
     book = rp.load_manifest(rp.manifest_path(fake.root, rec["generation"]))["headless"]
-    assert book["requests"][0]["ok"] is False
+    assert book["entries"][0]["request"]["result"] == "refused"
+    assert rec["headless_ready"] is False
+
+
+def _one_launch(fake: Fake, pid: int | None = 900) -> None:
+    fake.answers["dispatch hold"] = (
+        0,
+        json.dumps({"launches": [{"id": 41, "state": "running", "attempt_id": "a1", "pid": pid}]}),
+        "",
+    )
+
+
+def _attempt(fake: Fake, **record: Any) -> None:
+    fake.answers["launch show"] = (0, json.dumps({"attempts": [{"attempt": "a1", **record}]}), "")
+
+
+def test_headless_ready_is_polled_while_the_park_runs(fake: Fake) -> None:
+    """tp#3247 B9b: the checkpoint and the exit land during the interactive park; the
+    record's final readout says ready."""
+    _one_launch(fake)
+    fake.live_pids = {900}
+    fake.passes = 3
+
+    rounds: list[int] = []
+
+    def settle() -> None:
+        rounds.append(1)
+        if len(rounds) == 2:  # after the first in-park poll
+            fake.answers["dispatch reboot-checkpoint -s"] = (
+                0,
+                json.dumps([{"launch_id": 41, "attempt": "a1", "state": "settled"}]),
+                "",
+            )
+            _attempt(fake, outcome="requeue", code="reboot", pid=900)
+            fake.live_pids = set()
+
+    fake.between = settle
+    rc, rec = uw.tick(fake.deps(), force=True)
+    assert rc == 0 and rec["headless_ready"] is True
+    assert fake.pass_ready[0] is False and fake.pass_ready[-1] is True  # inside the park
+    entry = rec["headless"]["entries"][0]
+    assert (entry["launch"], entry["attempt"], entry["outcome"]) == (
+        41,
+        "a1",
+        "checkpointed_exited",
+    )
+    assert "coverage_failures" not in rec
+    book = rp.load_manifest(rp.manifest_path(fake.root, rec["generation"]))["headless"]
+    assert book["readout"]["headless_ready"] is True
+
+
+def test_on_pass_polls_at_most_every_poll_sec(fake: Fake) -> None:
+    _one_launch(fake)
+    fake.passes = 0
+    seen: list[int] = []
+
+    def park(
+        token: str | None,
+        gen: str,
+        fields: dict[str, Any] | None,
+        on_open: uw.OnOpen | None,
+        on_pass: uw.OnOpen | None = None,
+    ) -> dict[str, Any]:
+        out = fake._park(token, gen, fields, on_open, None)  # pylint: disable=protected-access
+        path = rp.manifest_path(fake.root, gen)
+        data = rp.load_manifest(path)
+        assert on_pass is not None
+        for step in (10, 10, 60):
+            fake.now += timedelta(seconds=step)
+            before = len(fake.calls)
+            on_pass(path, data)
+            seen.append(len(fake.calls) - before)
+        return out
+
+    deps = fake.deps()
+    deps.park = park
+    uw.tick(deps, force=True)
+    assert seen[0] == 0 and seen[1] == 0 and seen[2] > 0
+
+
+@pytest.mark.parametrize(
+    ("record", "outcome"),
+    [
+        ({"outcome": "ok", "pid": 900}, "completed"),
+        ({"outcome": "held", "held": "macOS update window"}, "lease_returned"),
+    ],
+)
+def test_completion_and_lease_return_are_their_own_outcomes(
+    fake: Fake, record: dict[str, Any], outcome: str
+) -> None:
+    _one_launch(fake)
+    _attempt(fake, **record)
+    rc, rec = uw.tick(fake.deps(), force=True)
+    assert rc == 0 and rec["headless_ready"] is True
+    assert rec["headless"]["entries"][0]["outcome"] == outcome
+
+
+@pytest.mark.parametrize(
+    ("status", "attempts"),
+    [
+        (json.dumps([{"launch_id": 41, "attempt": "a1", "state": "settled"}]), []),  # rollover
+        ("not json", [{"attempt": "a1", "outcome": "requeue", "code": "reboot"}]),  # unreadable
+    ],
+)
+def test_settled_or_unreadable_status_is_not_ready(
+    fake: Fake, status: str, attempts: list[dict[str, Any]]
+) -> None:
+    _one_launch(fake, pid=None)
+    fake.answers["dispatch reboot-checkpoint -s"] = (0, status, "")
+    fake.answers["launch show"] = (0, json.dumps({"attempts": attempts}), "")
+    _, rec = uw.tick(fake.deps(), force=True)
+    assert rec["headless_ready"] is False
+    assert rec["headless"]["entries"][0]["outcome"] is None
+
+
+def test_skipped_absent_unresolved_and_local_drive_in_the_readout(fake: Fake) -> None:
+    _one_launch(fake)
+    fake.answers["dispatch reboot-checkpoint -l"] = (
+        0,
+        json.dumps({"action": "skipped", "why": "a hand-started launch: its own session"}),
+        "",
+    )
+    fake.answers["list -n"] = (
+        0,
+        json.dumps(
+            [
+                {"name": "w-old", "generation": 1, "reboot_candidate": "absent"},
+                {"name": "w-u", "generation": 1, "reboot_candidate": "unresolved"},
+            ]
+        ),
+        "",
+    )
+    fake.procs = [(700, ["tp", "drive", "3247", "-H", "-p"])]
+    _, rec = uw.tick(fake.deps(), force=True)
+    assert rec["headless_ready"] is False
+    details = [f["detail"] for f in rec["coverage_failures"] if f["kind"] == "headless"]
+    assert "launch 41 skipped by tp: a hand-started launch: its own session" in details
+    assert any(d.startswith("worker w-u unresolved") for d in details)
+    assert any("pid 700" in d and "uncovered" in d for d in details)
+    assert not any("w-old" in d for d in details)
+    assert not [c for c in fake.calls if "-w" in c]
+    assert {e["kind"] for e in rec["headless"]["entries"]} == {"launch", "worker", "local_drive"}
+
+
+def test_an_empty_census_later_never_makes_it_ready(fake: Fake) -> None:
+    _one_launch(fake)
+    _, rec = uw.tick(fake.deps(), force=True)
+    assert rec["headless_ready"] is False
+    del fake.answers["dispatch hold"]  # the launch vanished from the running list
+    fake.now += timedelta(minutes=30)
+    _, rec = uw.tick(fake.deps())
+    step = rec["manifests"][0]
+    assert step["action"] == "wait" and step["headless_ready"] is False
+    assert step["headless"]["entries"][0]["outcome"] is None
+
+
+def test_a_wait_tick_polls_the_open_generation(fake: Fake) -> None:
+    _one_launch(fake)
+    _, rec = uw.tick(fake.deps(), force=True)
+    assert rec["headless_ready"] is False
+    _attempt(fake, outcome="ok", pid=900)
+    fake.now += timedelta(minutes=30)
+    _, rec = uw.tick(fake.deps())
+    assert rec["manifests"][0]["headless_ready"] is True
 
 
 def test_an_absent_executor_is_skipped(fake: Fake) -> None:
     fake.installed = set()
     rc, rec = uw.tick(fake.deps())
     assert rc == 0 and "coverage_failures" not in rec and not fake.calls
-    assert rec["headless"]["census"] == {"launch": "absent", "worker": "absent"}
+    assert rec["headless"]["census"] == {
+        "launch": "absent",
+        "worker": "absent",
+        "local_drive": "0 listed",
+    }
+    assert rec["headless_ready"] is True
 
 
 def test_a_failed_gate_probe_is_a_coverage_failure(fake: Fake) -> None:

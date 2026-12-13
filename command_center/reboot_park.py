@@ -867,7 +867,8 @@ def _tail(text: str, width: int = 300) -> str:
 # --------------------------------------------------------------------------- #
 # The state machine
 # --------------------------------------------------------------------------- #
-class Parker:  # pylint: disable=too-many-public-methods  # one method per state step
+# pylint: disable-next=too-many-public-methods,too-many-instance-attributes  # one method per step
+class Parker:
     """Drives one manifest's entries; every state change is saved before the next action."""
 
     def __init__(self, deps: ParkDeps, bridge: BridgeDeps, path: Path, data: dict[str, Any]):
@@ -878,6 +879,9 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         self.root = path.parent
         self.gen = str(data["generation"])
         self._until: float | None = None  # the end of the current tp budget (monotonic)
+        #: tp#3247 B9b: called after every pass and once after the finish (the tick's
+        #: headless ledger poll); it saves what it adds itself.
+        self.on_pass: Callable[[Path, dict[str, Any]], None] | None = None
 
     # -- persistence ------------------------------------------------------- #
     def _stamp(self) -> str:
@@ -1557,12 +1561,17 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
     def _running(self) -> bool:
         return any(e["state"] in RUNNING_STATES for e in self.data["entries"])
 
+    def _poll(self) -> None:
+        if self.on_pass is not None:
+            self.on_pass(self.path, self.data)
+
     def run(self, deadline_mono: float) -> None:
         self._until = deadline_mono
         while True:
             self.rescan()
             for entry in self.pending():
                 self.step(entry)
+            self._poll()
             if not self._running():
                 if self.rescan():  # a late arrival: another pass for it
                     continue
@@ -1574,6 +1583,7 @@ class Parker:  # pylint: disable=too-many-public-methods  # one method per state
         for entry in self.pending():
             if entry["state"] == ST_EXITED:
                 self._close_pane(entry)
+        self._poll()
         self.data["phase"] = "parked"
         self.save()
 
@@ -1670,6 +1680,7 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     fields: dict[str, Any] | None = None,
     on_open: Callable[[Path, dict[str, Any]], None] | None = None,
     idle: bool = True,
+    on_pass: Callable[[Path, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run (or continue) one park generation; the summary (raises ``RuntimeError``).
 
@@ -1681,7 +1692,8 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     *fields* are recorded in a NEW manifest only (``ccc update-window``'s window, window
     end and hold end: a continued run never changes them); core keys win. *on_open* runs
     once the manifest is durable and marked open, before the first pass (the tick's
-    headless checkpoints); it saves what it adds to the manifest itself.
+    headless checkpoints); it saves what it adds to the manifest itself. *on_pass* runs after
+    every pass and once after the finish (tp#3247 B9b: the headless ledger poll), the same.
     """
     if generation is not None and not _GEN_RE.match(generation):
         raise RuntimeError(f"invalid generation id {generation!r}")
@@ -1748,7 +1760,9 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
         try:
             if on_open is not None:
                 on_open(path, data)
-            Parker(deps, bridge, path, data).run(deadline_mono)
+            parker = Parker(deps, bridge, path, data)
+            parker.on_pass = on_pass
+            parker.run(deadline_mono)
         finally:
             active_path(root).unlink(missing_ok=True)
     return summary(data, path)
