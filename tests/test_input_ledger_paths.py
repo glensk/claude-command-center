@@ -238,6 +238,10 @@ SITES: dict[Key, tuple[int, str]] = {
         1,
         "exempt: " + _INNER.format("_iterm_api_tab"),
     ),
+    ("terminal", "_iterm_api_probe_pane._go", "async_send_text"): (
+        1,
+        "exempt: the reboot-resume probe pane prints a marker; no Claude session",
+    ),
     ("terminal", "_send_text_python_api._go", "async_send_text"): (
         2,
         "exempt: " + _INNER.format("_send_text_python_api"),

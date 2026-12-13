@@ -869,6 +869,7 @@ def start_job_launch(
     no_grant: bool = False,
     *,
     timeout: float | None = None,
+    iterm_only: bool = False,
 ) -> str:
     """Launch ``ccc start-job <id>`` in a new tab and report the rung that landed it.
 
@@ -891,6 +892,10 @@ def start_job_launch(
 
     *timeout* bounds the AppleScript rung (default :func:`launch_timeout`); ``continue-session``
     passes its clamp so the launch stays inside its accept deadline (tp#2449 B3a).
+
+    *iterm_only* (tp#3247 B11: a reboot transfer's successor): the iTerm rungs only —
+    never a tmux window, whatever the configured launcher mode; ``""`` when iTerm cannot
+    open the tab.
     """
     from . import automated
 
@@ -902,9 +907,9 @@ def start_job_launch(
         + (" --no-grant" if no_grant else "")
     )
     command = f"ccc start-job{flag} {shlex.quote(session_id)}"
-    if _launcher_mode() == "tmux":
+    if _launcher_mode() == "tmux" and not iterm_only:
         return LAUNCHER_TMUX if _tmux_window(command) else ""
-    return _open_tab(command, tmux_fallback=True, iterm_timeout=timeout)
+    return _open_tab(command, tmux_fallback=not iterm_only, iterm_timeout=timeout)
 
 
 def probe_launch() -> tuple[str, str]:
@@ -924,6 +929,111 @@ def probe_launch() -> tuple[str, str]:
     if _launcher_mode() == "tmux":
         return marker, (LAUNCHER_TMUX if _tmux_window(command) else "")
     return marker, _open_tab(command, tmux_fallback=True)
+
+
+#: The probe pane's AppleScript (tp#3247 B11): a NEW tab (or window) pinned by its session
+#: id, the marker typed into it, no ``activate`` (a login probe never steals focus); returns
+#: the pane's session id so exactly that pane is closed afterwards. The marker line arrives
+#: as an ``on run argv`` argument, never spliced into the source.
+_APPLESCRIPT_PROBE_PANE = """
+on run argv
+    set probeLine to item 1 of argv
+    tell application "iTerm2"
+        if (count of windows) = 0 then
+            set newSession to current session of (create window with default profile)
+        else
+            tell current window
+                set newSession to current session of (create tab with default profile)
+            end tell
+        end if
+        set paneId to id of newSession
+        tell newSession to write text probeLine
+        return paneId
+    end tell
+end run
+"""
+
+
+def iterm_probe_pane(timeout: float | None = None) -> tuple[str, str, str]:
+    """Prove an iTerm tab opens — iTerm rungs only, never tmux — and close exactly that pane.
+
+    The reboot-resume probe (tp#3247 B11): the AppleScript rung, else the Python-API rung
+    when it is TCC-free (:func:`_iterm_api_auth_is_tcc_free`), each opening a pane that
+    prints ``CCC-TERMINAL-PROBE <nonce>`` and reporting the pane's session id; the pane is
+    then closed by that id (:func:`close_iterm_session`), so no bare shell tab is left
+    behind. Returns ``(launcher, pane_id, closed)``: *launcher* ``""`` when no iTerm tab
+    opened; *closed* ``"tab"`` / ``"session"``, or ``""`` when the close failed.
+    """
+    import uuid  # pylint: disable=import-outside-toplevel
+
+    marker = f"{PROBE_MARKER_PREFIX} {uuid.uuid4().hex[:12]}"
+    command = f"printf '%s\\n' {shlex.quote(marker)}"
+    bound = launch_timeout() if timeout is None else timeout
+    pane = (_osascript(_APPLESCRIPT_PROBE_PANE, bound, args=(command,)) or "").strip()
+    if pane:
+        return LAUNCHER_ITERM_APPLESCRIPT, pane, close_iterm_session(pane)
+    pane = _iterm_api_probe_pane(command)
+    if pane:
+        return LAUNCHER_ITERM_API, pane, close_iterm_session(pane) or _iterm_api_close(pane)
+    return "", "", ""
+
+
+def _iterm_api_probe_pane(command: str) -> str:
+    """The Python-API probe rung: a new tab running *command*; its session id or ``""``."""
+    if not _iterm_api_auth_is_tcc_free():
+        return ""
+    try:
+        import asyncio  # pylint: disable=import-outside-toplevel
+
+        import iterm2  # pylint: disable=import-outside-toplevel
+
+        from .iterm_conn import open_connection  # pylint: disable=import-outside-toplevel
+
+        async def _go() -> str:
+            async with open_connection(iterm2, 8) as conn:
+                app = await iterm2.async_get_app(conn, create_if_needed=True)
+                if app is None:
+                    return ""
+                window = app.current_terminal_window
+                if window is None:
+                    window = await iterm2.Window.async_create(conn)
+                    tab = window.current_tab if window else None
+                else:
+                    tab = await window.async_create_tab()
+                session = tab.current_session if tab is not None else None
+                if session is None:
+                    return ""
+                await session.async_send_text(command + "\n")
+                return str(session.session_id or "")
+
+        return str(asyncio.run(_go()) or "")
+    except Exception:  # pylint: disable=broad-exception-caught
+        return ""
+
+
+def _iterm_api_close(pane: str) -> str:
+    """Close the probe pane *pane* over the Python API; ``"session"`` or ``""``."""
+    if not _iterm_api_auth_is_tcc_free():
+        return ""
+    try:
+        import asyncio  # pylint: disable=import-outside-toplevel
+
+        import iterm2  # pylint: disable=import-outside-toplevel
+
+        from .iterm_conn import open_connection  # pylint: disable=import-outside-toplevel
+
+        async def _go() -> str:
+            async with open_connection(iterm2, 8) as conn:
+                app = await iterm2.async_get_app(conn)
+                session = app.get_session_by_id(pane) if app is not None else None
+                if session is None:
+                    return ""
+                await session.async_close(force=True)
+                return "session"
+
+        return str(asyncio.run(_go()) or "")
+    except Exception:  # pylint: disable=broad-exception-caught
+        return ""
 
 
 def degraded_launch_warning(launcher: str) -> str:

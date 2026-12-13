@@ -8,10 +8,15 @@ recovery lock (``<root>/.resume.lock``; a concurrent run is refused), RELOADS ev
 under it before any side effect, and walks every manifest that is not ``done`` (``-m PATH``:
 just that one). Two modes per manifest:
 
-* **post-reboot** — the boot id differs from the manifest's (or ``-f``). First the iTerm
-  launch path is proven with :func:`terminal.probe_launch` (retried for at most
-  :data:`PROBE_WAIT_SEC`; not ready → exit :data:`EXIT_NOT_READY`, nothing touched). Every
-  entry's successor is launched, unless its old UUID is live again (``live_found``).
+* **post-reboot** — the boot id differs from the manifest's (or ``-f``). When an entry
+  still needs an interactive successor (a headless-only generation never does), iTerm is
+  made ready first (tp#3247 B11): not running → started ONCE with
+  ``/usr/bin/open -g -b com.googlecode.iterm2`` (argv, no shell; a failed start backs off,
+  :data:`ITERM_STATE`), then the launch path is proven on the iTerm rungs only with
+  :func:`terminal.iterm_probe_pane`, whose pane is closed by its session id (never a tmux
+  window, never a stray shell tab). Not ready inside the tick → exit
+  :data:`EXIT_NOT_READY`, nothing touched. Every entry's successor is launched, unless its
+  old UUID is live again (``live_found``).
 * **same boot** — no restart happened (B5 calls it after the window; only a manifest whose
   park finished, ``phase = parked``). Successors of sources with a clean-exit receipt are
   launched; the requests and deferred transfers of sources still alive are aborted
@@ -20,7 +25,8 @@ just that one). Two modes per manifest:
 Per entry (``entry["resume"]``), each state written durably before the next side effect:
 
 * ``pending`` — not launched yet (``reason`` says what it waits for).
-* ``launch_intent`` — recorded BEFORE ``ccc continue-session launch <transfer>`` runs. A
+* ``launch_intent`` — recorded BEFORE ``ccc continue-session launch -I <transfer>`` runs
+  (``-I``: the successor opens in an iTerm tab only, never tmux; tp#3247 B11). A
   retry reconciles the transfer's fixed target and its draft claim: only a PROVEN unclaimed
   launch (still ``authorized``, or ``prepared`` with no successor row) is launched again; a
   draft that may have been opened but is not claimed stays put (``reason``
@@ -63,10 +69,19 @@ saved; a transfer that can still accept keeps its protection, an accepted one is
 Every non-dry run then drains the release queue (bounded), with or without an open
 manifest; the drain never holds up an outcome, ``done`` or the hold release.
 
+**One tick, one budget** (tp#3247 B11): starting iTerm, the probe, opening successors and
+awaiting their accepts all share :data:`TICK_SEC`. Opening a target is separate from
+awaiting its accept: one ``launch`` waits at most :data:`OPEN_WAIT_SEC` (clamped to what is
+left; under :data:`MIN_OPEN_SEC` left, the entry waits for the next tick), and later passes
+reconcile the accept from the transfer store — one slow target never eats the budget.
+
 When every entry is resolved: the tp hold is released with the manifest's token (a
 transient failure is retried by the next run; a hold already expired or released is a
-terminal result), ONE notification with clean / degraded / hard / headless / incident /
-blocked counts, and the manifest is marked ``done``.
+terminal result), ONE generation-keyed notification with clean / degraded / hard /
+headless / incident / blocked counts plus the verified interactive and headless summary,
+and the manifest is marked ``done``. Its send intent is saved BEFORE the send
+(``resume.notify``): a run that finds the intent without the ``sent`` stamp (a crash
+between send and stamp, or a send that raised) records it ``ambiguous`` and never resends.
 """
 
 from __future__ import annotations
@@ -106,14 +121,24 @@ if TYPE_CHECKING:
 
 #: Exit status when iTerm cannot open a tab yet (EX_TEMPFAIL: the next tick retries).
 EXIT_NOT_READY = 75
-#: How long the iTerm probe is retried before giving up for this tick.
-PROBE_WAIT_SEC = 300.0
-PROBE_RETRY_SEC = 30.0
-#: How long one run keeps passing over unresolved entries before leaving them to the next tick.
-RUN_SEC = 300.0
+#: The ONE budget of a run (tp#3247 B11): iTerm start, probe, opening and accept share it.
+TICK_SEC = 300.0
+#: Pause between two iTerm probes inside the tick (a just-started iTerm needs a moment).
+PROBE_RETRY_SEC = 10.0
 PASS_SEC = 10.0
-#: Seconds one ``continue-session launch`` waits for its successor's accept.
-LAUNCH_WAIT_SEC = 60
+#: Seconds one ``continue-session launch`` may spend opening its target (the AppleScript
+#: rung's 30 s bound plus room); the accept is awaited by later passes, not by the call.
+OPEN_WAIT_SEC = 45
+#: Less than this left in the tick: no new launch starts, the next tick opens it.
+MIN_OPEN_SEC = 15
+#: iTerm2's bundle id and the argv that starts it in the background (no shell).
+ITERM_BUNDLE = "com.googlecode.iterm2"
+ITERM_START_ARGV = ("/usr/bin/open", "-g", "-b", ITERM_BUNDLE)
+#: The iTerm start back-off file under the manifest root (not ``*.json``: never a manifest).
+ITERM_STATE = ".iterm-start.state"
+#: A failed start waits this long before the next try, doubling up to the cap.
+ITERM_BACKOFF_SEC = 60.0
+ITERM_BACKOFF_MAX_SEC = 1800.0
 #: Launch calls of one entry refused before the CAS (still ``authorized``) before it blocks.
 MAX_LAUNCH_ATTEMPTS = 3
 #: An entry unresolved this long after the generation's first recovery attempt: incident.
@@ -163,10 +188,44 @@ _RELEASE_TERMINAL = ("no dispatcher hold", "wrong token", "stale token")
 # Seams
 # --------------------------------------------------------------------------- #
 def _default_probe() -> str:
-    """One ``ccc terminal-probe`` launch; the launcher that landed it (``""``: none)."""
+    """One iTerm-only probe pane, closed by its session id; the iTerm rung that opened it
+    (``""``: none — tmux is never tried)."""
     from . import terminal
 
-    return terminal.probe_launch()[1]
+    launcher, pane, closed = terminal.iterm_probe_pane()
+    if launcher and not closed:
+        print(f"warning: iTerm probe pane {pane} could not be closed", file=sys.stderr)
+    return launcher
+
+
+def _default_iterm_running() -> bool:
+    """Is iTerm2 running for this user (``pgrep -x iTerm2``)?"""
+    try:
+        proc = subprocess.run(  # noqa: S603  # fixed argv
+            ["/usr/bin/pgrep", "-x", "-U", str(os.getuid()), "iTerm2"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _default_start_iterm() -> str:
+    """``/usr/bin/open -g -b com.googlecode.iterm2`` (argv, no shell); ``""`` or why not."""
+    try:
+        proc = subprocess.run(  # noqa: S603  # fixed argv
+            list(ITERM_START_ARGV), capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"open failed: {type(exc).__name__}"
+    if proc.returncode == 0:
+        return ""
+    last = (proc.stderr or proc.stdout or "").strip().splitlines()
+    return (
+        f"open exit {proc.returncode}: {last[-1][:200]}" if last else f"open exit {proc.returncode}"
+    )
 
 
 def _default_transfer(transfer_id: str) -> dict[str, Any] | None:
@@ -260,6 +319,8 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
 
     bridge: Callable[[], BridgeDeps] = rp._default_bridge  # pylint: disable=protected-access
     probe: Callable[[], str] = _default_probe
+    iterm_running: Callable[[], bool] = _default_iterm_running
+    start_iterm: Callable[[], str] = _default_start_iterm
     ccc: Callable[[list[str]], tuple[int, str, str]] = rp._default_ccc  # pylint: disable=protected-access
     transfer: Callable[[str], dict[str, Any] | None] = _default_transfer
     authorize: Callable[[str, str, dict[str, Any]], str] = _default_authorize
@@ -354,6 +415,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         self.gen = str(data["generation"])
         self.legacy = int(data.get("version") or rp.VERSION) < 2
         self._live: set[str] = set()
+        #: The tick's shared deadline (monotonic), set by :meth:`run`.
+        self.until = float("inf")
 
     # -- persistence ------------------------------------------------------- #
     def _stamp(self) -> str:
@@ -754,11 +817,19 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         return ""
 
     def _launch(self, entry: dict[str, Any], tid: str) -> None:
-        """``launch_intent`` durably, THEN ``continue-session launch``, then reconcile."""
+        """``launch_intent`` durably, THEN ``continue-session launch -I``, then reconcile.
+
+        The call only OPENS the target (at most :data:`OPEN_WAIT_SEC`, clamped to the tick's
+        budget); its accept is reconciled by later passes. Under :data:`MIN_OPEN_SEC` left,
+        nothing starts: the entry stays where it is for the next tick."""
+        wait = int(min(float(OPEN_WAIT_SEC), self.until - self.deps.monotonic()))
+        if wait < MIN_OPEN_SEC:
+            self.note(entry, "tick budget spent: the next tick opens it")
+            return
         rec = self.rec(entry)
         rec["launch_calls"] = int(rec.get("launch_calls") or 0) + 1
         self.set_state(entry, RS_LAUNCH_INTENT, "")
-        code, out, err = self.deps.ccc(["launch", tid, "-w", str(LAUNCH_WAIT_SEC), "-j"])
+        code, out, err = self.deps.ccc(["launch", tid, "-w", str(wait), "-I", "-j"])
         rec["last_launch"] = {
             "code": code,
             "message": _tail(err) or _tail(out),
@@ -827,6 +898,7 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         return [e for e in self.data["entries"] if self.rec(e)["state"] not in RESOLVED]
 
     def run(self, until_mono: float) -> None:
+        self.until = until_mono
         meta = self.data.setdefault("resume", {})
         if meta.get("mode") != self.mode:
             meta.update({"mode": self.mode, "started_at": self._stamp()})
@@ -836,9 +908,10 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             self.refresh_live()
             for entry in self.pending():
                 self.step(entry)
-            if not self.pending() or self.deps.monotonic() >= until_mono:
+            left = until_mono - self.deps.monotonic()
+            if not self.pending() or left <= 0:
                 break
-            self.deps.sleep(PASS_SEC)
+            self.deps.sleep(min(PASS_SEC, left))  # never past the tick's budget
         if not self.pending():
             self.finish()
 
@@ -875,8 +948,9 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
 
         Each step is recorded before the next, and ``done`` comes last: a run interrupted
         in between finds the manifest still open with nothing pending and finishes only the
-        missing steps (the hold is never released twice, the notification not resent once
-        recorded). A transient release failure leaves the manifest open for the next run.
+        missing steps (the hold is never released twice, the notification never resent:
+        :meth:`_notify_once`). A transient release failure leaves the manifest open for the
+        next run.
         """
         meta = self.data.setdefault("resume", {})
         token = self.data.get("hold_token")
@@ -884,12 +958,37 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             return
         counts = outcome_counts(self.data)
         meta["counts"] = counts
-        if not meta.get("notified_at"):
-            self.deps.notify(notification(self.data, self.mode, counts))
-            meta["notified_at"] = self._stamp()
-            self.save()
+        meta["verified"] = verified_counts(self.data)
+        self._notify_once(meta, counts)
         self.data["phase"] = "done"
         meta["done_at"] = self._stamp()
+        self.save()
+
+    def _notify_once(self, meta: dict[str, Any], counts: dict[str, int]) -> None:
+        """The generation's ONE notification: its send intent saved BEFORE the send, the
+        ``sent`` stamp after. An intent found without the stamp (a crash in between) or a
+        send that raised is ``ambiguous``: recorded, never resent."""
+        sent = meta.get("notify")
+        if not isinstance(sent, dict) and meta.get("notified_at"):  # a pre-B11 manifest
+            sent = {"state": "sent", "at": meta["notified_at"]}
+            meta["notify"] = sent
+        if isinstance(sent, dict):
+            if sent.get("state") == "intent":
+                sent.update(state="ambiguous", reason="intent without a sent stamp: not resent")
+                self.save()
+            return
+        text = notification(self.data, self.mode, counts)
+        intent = {"key": f"reboot-resume:{self.gen}", "state": "intent", "at": self._stamp()}
+        meta["notify"] = intent
+        self.save()
+        try:
+            self.deps.notify(text)
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            intent.update(state="ambiguous", reason=f"send raised {type(exc).__name__}: not resent")
+            self.save()
+            return
+        intent.update(state="sent")
+        meta["notified_at"] = self._stamp()
         self.save()
 
 
@@ -919,10 +1018,37 @@ def outcome_counts(data: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
+def verified_counts(data: dict[str, Any]) -> dict[str, int]:
+    """The verified summary: interactive successors resumed (accepted AND first prompt
+    seen: ``accepted``) of the entries that needed one, and headless executors whose
+    checkpoint the ledger PROVED (``readout`` entries ``done``) of those it tracked."""
+    entries = data.get("entries", [])
+    interactive = [
+        e for e in entries if not e.get("headless") and e.get("state") != rp.ST_IDLE_SKIPPED
+    ]
+    book: Any = data.get("headless")
+    readout: Any = book.get("readout") if isinstance(book, dict) else None
+    found: Any = readout.get("entries") if isinstance(readout, dict) else None
+    ledger = [e for e in found or [] if isinstance(e, dict)]
+    return {
+        "interactive_resumed": sum(
+            1 for e in interactive if (e.get("resume") or {}).get("state") == RS_ACCEPTED
+        ),
+        "interactive_total": len(interactive),
+        "headless_verified": sum(1 for e in ledger if e.get("done") is True),
+        "headless_total": len(ledger) or sum(1 for e in entries if e.get("headless")),
+    }
+
+
 def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str:
     what = "after the macOS update restart" if mode == MODE_POST_REBOOT else "(no restart happened)"
     text = f"ccc reboot-resume {data.get('generation')} {what}: " + ", ".join(
         f"{counts[key]} {key}" for key in COUNT_KEYS
+    )
+    ver = verified_counts(data)
+    text += (
+        f"; verified: {ver['interactive_resumed']}/{ver['interactive_total']} interactive "
+        f"resumed, {ver['headless_verified']}/{ver['headless_total']} headless checkpointed"
     )
     live = [
         str(e.get("session_id"))[:8]
@@ -944,19 +1070,76 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
-def _wait_for_iterm(deps: ResumeDeps) -> str:
-    """The launcher once iTerm opens a tab; :class:`NotReady` after :data:`PROBE_WAIT_SEC`."""
-    give_up = deps.monotonic() + PROBE_WAIT_SEC
+def needs_iterm(data: dict[str, Any], mode: str | None) -> bool:
+    """A post-reboot manifest with an unresolved entry that needs an interactive
+    successor (a headless or idle-skipped entry never does)."""
+    if mode != MODE_POST_REBOOT:
+        return False
+    return any(
+        (e.get("resume") or {}).get("state", RS_PENDING) not in RESOLVED
+        and not e.get("headless")
+        and e.get("state") != rp.ST_IDLE_SKIPPED
+        for e in data.get("entries", [])
+    )
+
+
+def _start_iterm(deps: ResumeDeps, root: Path) -> None:
+    """Start the absent iTerm ONCE (:data:`ITERM_START_ARGV`); a failure backs off
+    (:data:`ITERM_STATE`, doubling from :data:`ITERM_BACKOFF_SEC`). :class:`NotReady`
+    while backing off or after a failed start."""
+    path = root / ITERM_STATE
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    now = deps.now()
+    try:
+        retry_after = datetime.fromisoformat(str(state["retry_after"]))
+    except (KeyError, ValueError):
+        retry_after = None
+    if retry_after is not None and now < retry_after:
+        raise NotReady(
+            f"iTerm is not running; its start is backing off until {state['retry_after']} "
+            f"({state.get('last_error') or '-'}) — the next tick retries"
+        )
+    error = deps.start_iterm()
+    state["last_attempt_at"] = now.isoformat(timespec="seconds")
+    if error:
+        failures = int(state.get("failures") or 0) + 1
+        delay = min(ITERM_BACKOFF_MAX_SEC, ITERM_BACKOFF_SEC * 2 ** (failures - 1))
+        state.update(
+            failures=failures,
+            last_error=error[:300],
+            retry_after=(now + timedelta(seconds=delay)).isoformat(timespec="seconds"),
+        )
+        rp.write_manifest(path, state)
+        raise NotReady(f"iTerm is not running and could not be started ({error}) — backing off")
+    state.update(failures=0, last_error="", started_at=state["last_attempt_at"])
+    state.pop("retry_after", None)
+    rp.write_manifest(path, state)
+
+
+def _wait_for_iterm(deps: ResumeDeps, root: Path, deadline: float) -> dict[str, Any]:
+    """iTerm ready inside the tick's *deadline*: started once when absent, then the
+    iTerm-only probe retried; ``{"launcher": …, "iterm_started": …}`` or :class:`NotReady`."""
+    got: dict[str, Any] = {"iterm_started": False}
+    if not deps.iterm_running():
+        _start_iterm(deps, root)
+        got["iterm_started"] = True
     while True:
         launcher = deps.probe()
         if launcher in _ITERM_LAUNCHERS:
-            return launcher
-        if deps.monotonic() >= give_up:
+            got["launcher"] = launcher
+            return got
+        left = deadline - deps.monotonic()
+        if left <= 0:
             raise NotReady(
                 f"iTerm cannot open a tab yet (probe landed {launcher or 'nowhere'}) — "
                 "the next tick retries"
             )
-        deps.sleep(PROBE_RETRY_SEC)
+        deps.sleep(min(PROBE_RETRY_SEC, left))
 
 
 def _summary(path: Path, data: dict[str, Any], mode: str | None) -> dict[str, Any]:
@@ -1007,13 +1190,13 @@ def resume(
         ]
         return result
     lock_root = manifest.parent if manifest is not None else root
+    until = deps.monotonic() + TICK_SEC  # ONE budget: start, probe, opening, accept
     with resume_lock(lock_root):
         # Reloaded UNDER the lock: a run that waited out another sees its writes.
         work = [(p, d, mode_for(d, boot, force)) for p, d in _picked(root, manifest)]
-        if any(m == MODE_POST_REBOOT for _, _, m in work):
-            result["launcher"] = _wait_for_iterm(deps)
+        if any(needs_iterm(d, m) for _, d, m in work):
+            result.update(_wait_for_iterm(deps, lock_root, until))
         bridge = deps.bridge() if any(m for _, _, m in work) else None
-        until = deps.monotonic() + RUN_SEC
         for path, data, mode in work:
             if mode is not None and bridge is not None:
                 Resumer(deps, bridge, path, data, mode).run(until)

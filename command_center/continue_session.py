@@ -446,6 +446,16 @@ def _launch(target_session: str, *, timeout: float) -> str:
     return terminal.start_job_launch(target_session, timeout=timeout, no_grant=True)
 
 
+def _launch_iterm_only(target_session: str, *, timeout: float) -> str:
+    """:func:`_launch` on the iTerm rungs only, never tmux (``continue-session launch -I``,
+    tp#3247 B11: a reboot transfer's successor); ``""`` when iTerm opened nothing."""
+    from . import terminal
+
+    return terminal.start_job_launch(
+        target_session, timeout=timeout, no_grant=True, iterm_only=True
+    )
+
+
 def _launch_timeout(deadline: float) -> float:
     """The AppleScript launch bound: ``terminal.launch_timeout()`` (30 s, tp#2449 B3a) clamped
     to the time left before the accept *deadline* (≥ 1 s), so the launch and the late-launch
@@ -1433,12 +1443,14 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     rewrite: bool = True,
     sidecars: Sidecars = NO_SIDECARS,
     prompt: str | None = None,
+    iterm_only: bool = False,
 ) -> int | None:
     """Write the handoff, create and (re)launch a still-draft successor: ``None`` = go on
     waiting, else the exit code of a refused or failed launch (already reported).
 
     *prompt* (``continue-session launch``, tp#3247 B5a): the deferred transfer's stored
-    first prompt (:func:`_create_successor`).
+    first prompt (:func:`_create_successor`). *iterm_only* (``launch -I``, tp#3247 B11):
+    the successor opens on the iTerm rungs only (:func:`_launch_iterm_only`), never tmux.
 
     ``rewrite=False`` (D6: a differing re-run meets a live or starting successor) leaves
     the stored handoff file untouched: the successor already read it. A rewrite also writes
@@ -1471,7 +1483,8 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         refused = _reserve_before_launch(store, transfer)
         if refused is not None:
             return refused
-    launcher = _launch(  # never started: (re)launch it
+    opener = _launch_iterm_only if iterm_only else _launch
+    launcher = opener(  # never started: (re)launch it
         transfer.target_session, timeout=_launch_timeout(deadline)
     ) or _late_launch(store, transfer, deadline, shared_on=shared_on)
     if not launcher:
@@ -1704,6 +1717,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
         rewrite=rewrite,
         sidecars=sidecars,
         prompt=deferred.prompt if deferred is not None else None,
+        iterm_only=deferred is not None and deferred.iterm_only,
     )
     if code is not None:
         return code
@@ -2404,9 +2418,11 @@ DEGRADED_NOTE = (
 
 @dataclass(frozen=True)
 class DeferredLaunch:
-    """What :func:`_drive` needs for a deferred transfer's launch: its stored prompt."""
+    """What :func:`_drive` needs for a deferred transfer's launch: its stored prompt, and
+    whether the target opens on the iTerm rungs only (``launch -I``, tp#3247 B11)."""
 
     prompt: str
+    iterm_only: bool = False
 
 
 def key_generation(key: str) -> str:
@@ -2700,9 +2716,8 @@ def cmd_launch(args: argparse.Namespace) -> int:  # pylint: disable=too-many-ret
             config_dir=current.source_config_dir,
         )
         try:
-            return _drive(
-                store, current, src, text, args, rewrite=False, deferred=DeferredLaunch(prompt)
-            )
+            deferred = DeferredLaunch(prompt, iterm_only=bool(getattr(args, "iterm_only", False)))
+            return _drive(store, current, src, text, args, rewrite=False, deferred=deferred)
         except SuccessorDied as exc:
             return _launch_out(args, current, 1, str(exc))
 
@@ -4269,6 +4284,12 @@ def add_parser(sub: Any) -> None:
         type=int,
         default=ACCEPT_WAIT_DEFAULT_SEC,
         help=f"seconds to wait for the successor's accept (default {ACCEPT_WAIT_DEFAULT_SEC})",
+    )
+    p_launch.add_argument(
+        "-I",
+        "--iterm-only",
+        action="store_true",
+        help="open the target in an iTerm tab only, never a tmux window (reboot-resume)",
     )
     p_launch.add_argument(
         "-n", "--dry-run", action="store_true", help="check and report; launch nothing"

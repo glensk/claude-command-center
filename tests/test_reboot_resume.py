@@ -6,6 +6,7 @@ the bounded incident, hold release and ONE notification. Every side effect is a 
 
 from __future__ import annotations
 
+# pylint: disable=too-many-lines  # one state machine, its fakes and every recovery path
 import argparse
 import dataclasses
 import json
@@ -32,6 +33,10 @@ class _Crash(Exception):
     """An interruption injected by a fake."""
 
 
+class _Kill(BaseException):
+    """The process killed outright (no ``except Exception`` catches it)."""
+
+
 @dataclasses.dataclass
 class FakeLive:
     session_id: str
@@ -46,7 +51,8 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     boot: str = NEW_BOOT
     live: set[str] = dataclasses.field(default_factory=set)
     transfers: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
-    #: per transfer: accept | claim | crash_after_tab | crash_before_cas | refuse:<msg>
+    #: per transfer: accept | claim | slow | tab_failed | tab_unsure | crash_after_tab |
+    #: crash_before_cas | refuse:<msg>
     behaviour: dict[str, str] = dataclasses.field(default_factory=dict)
     calls: list[list[str]] = dataclasses.field(default_factory=list)
     receipts: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
@@ -55,6 +61,12 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     notes: list[str] = dataclasses.field(default_factory=list)
     probes: list[str] = dataclasses.field(default_factory=list)
     probe_result: str = "iterm_applescript"
+    #: iTerm2 (tp#3247 B11): running?, the starts asked for, their results, and how many
+    #: probes still miss right after a start (iTerm is still coming up).
+    iterm_up: bool = True
+    starts: list[str] = dataclasses.field(default_factory=list)
+    start_results: list[str] = dataclasses.field(default_factory=list)
+    probe_misses: int = 0
     unknown_accounts: set[str] = dataclasses.field(default_factory=set)
     alive_pids: set[int] = dataclasses.field(default_factory=set)
     clock: float = 0.0
@@ -137,9 +149,13 @@ class Machine:  # pylint: disable=too-many-instance-attributes
             }
             return 0, json.dumps(doc), ""
         assert verb == "launch", argv
-        return self._launch(argv[1])
+        wait = int(argv[argv.index("-w") + 1])
+        assert wait == 0 or "-I" in argv, argv  # an opening launch is iTerm-only
+        return self._launch(argv[1], wait)
 
-    def _launch(self, tid: str) -> tuple[int, str, str]:
+    def _launch(  # pylint: disable=too-many-return-statements  # one per behaviour
+        self, tid: str, wait: int = 0
+    ) -> tuple[int, str, str]:
         t = self.transfers[tid]
         how = self.behaviour.get(tid, "accept")
         if t["state"] in ("accepted",):
@@ -155,8 +171,16 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         t.update(state="prepared", launch_at=1, target_row="draft")
         if how == "crash_after_tab":
             raise _Crash("the tab opened, killed before `opened`")
+        if how == "tab_failed":  # no iTerm tab; the draft withdrawn, the transfer failed
+            t.update(state="failed", failure="launch: no terminal tab", target_row="none")
+            return 1, "", "error: could not open a terminal tab for the successor"
+        if how == "tab_unsure":  # the Apple event timed out: the draft may yet be claimed
+            return 1, "", "error: could not open a terminal tab for the successor"
         self.claim(tid)
         if how == "claim":
+            return 3, "", "waiting: still opened"
+        if how == "slow":  # opened, the accept takes longer than the whole open window
+            self.sleep(wait)
             return 3, "", "waiting: still opened"
         self.accept(tid)
         return 0, "", ""
@@ -167,8 +191,19 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         return self.release_results.pop(0) if self.release_results else "released"
 
     def probe(self) -> str:
-        self.probes.append(self.probe_result)
-        return self.probe_result
+        got = self.probe_result if self.iterm_up else ""
+        if self.iterm_up and self.probe_misses > 0:
+            self.probe_misses -= 1
+            got = ""
+        self.probes.append(got)
+        return got
+
+    def start_iterm(self) -> str:
+        self.starts.append(" ".join(rr.ITERM_START_ARGV))
+        error = self.start_results.pop(0) if self.start_results else ""
+        if not error:
+            self.iterm_up = True
+        return error
 
     def sleep(self, sec: float) -> None:
         self.clock += sec
@@ -178,6 +213,8 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         return rr.ResumeDeps(
             bridge=self.bridge,
             probe=self.probe,
+            iterm_running=lambda: self.iterm_up,
+            start_iterm=self.start_iterm,
             ccc=self.ccc,
             transfer=self.transfer,
             authorize=self.authorize,
@@ -321,6 +358,8 @@ def test_one_successor_per_entry_releases_and_notifies_once(machine: Machine) ->
     assert machine.receipts["t-aaaa"]["payload_digest"] == "sha-t-aaaa"  # the park's receipt
     assert machine.released == ["tok-1"] and len(machine.notes) == 1
     assert "2 clean, 0 degraded, 0 hard, 0 headless, 0 incident, 0 blocked" in machine.notes[0]
+    assert "verified: 2/2 interactive resumed, 0/0 headless checkpointed" in machine.notes[0]
+    assert machine.starts == []  # iTerm was running: never started
     data = _load(path)
     assert data["phase"] == "done" and data["resume"]["hold_release"] == "released"
     assert result["manifests"][0]["counts"]["clean"] == 2
@@ -871,3 +910,190 @@ def test_cleanup_is_retried_after_done_and_after_the_hold_release(machine: Machi
     assert not later["manifests"]
     assert later["reservation_cleanup"]["results"] == {"t-aaaa": "released"}
     assert machine.tp.slots == {} and _intent("t-aaaa").release_state == "released"
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B11: cold login — iTerm start, iTerm-only route, one budget, one notification
+# --------------------------------------------------------------------------- #
+def test_iterm_absent_is_started_once_and_one_tick_resumes(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A), _clean(machine, SID_B)])
+    machine.iterm_up = False
+    machine.probe_misses = 2  # iTerm still coming up for the first two probes
+    result = rr.resume(machine.deps())
+    assert machine.starts == ["/usr/bin/open -g -b com.googlecode.iterm2"]
+    assert result["iterm_started"] is True and result["launcher"] == "iterm_applescript"
+    assert machine.probes == ["", "", "iterm_applescript"]
+    assert _states(path) == {SID_A: rr.RS_ACCEPTED, SID_B: rr.RS_ACCEPTED}
+    assert _load(path)["phase"] == "done" and len(machine.notes) == 1
+    for argv in machine.calls:
+        assert "-I" in argv  # the successor opens in an iTerm tab only, never tmux
+    rr.resume(machine.deps())  # nothing open any more: no second start
+    assert len(machine.starts) == 1
+
+
+def test_iterm_start_failure_backs_off(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.iterm_up = False
+    machine.start_results = ["open exit 1: unable to find application"]
+    with pytest.raises(rr.NotReady, match="could not be started"):
+        rr.resume(machine.deps())
+    with pytest.raises(rr.NotReady, match="backing off"):
+        rr.resume(machine.deps())  # the next tick inside the back-off: no start
+    assert len(machine.starts) == 1 and machine.calls == [] and machine.probes == []
+    assert _states(path)[SID_A] == rr.RS_PENDING
+    machine.wall += timedelta(seconds=rr.ITERM_BACKOFF_SEC + 1)
+    rr.resume(machine.deps())
+    assert len(machine.starts) == 2 and _states(path)[SID_A] == rr.RS_ACCEPTED
+
+
+def test_headless_only_generation_never_starts_iterm(machine: Machine) -> None:
+    headless = _entry(SID_A, rp.ST_EXITED)
+    headless["headless"] = True
+    path = _manifest(machine.root, [headless, _entry(SID_B, rp.ST_IDLE_SKIPPED)])
+    data = _load(path)
+    data["headless"] = {"readout": {"entries": [{"done": True}, {"done": False}]}}
+    rp.write_manifest(path, data)
+    machine.iterm_up = False
+    rr.resume(machine.deps())
+    assert machine.starts == [] and machine.probes == []
+    assert _states(path) == {SID_A: rr.RS_HEADLESS, SID_B: rr.RS_IDLE}
+    assert "verified: 0/0 interactive resumed, 1/2 headless checkpointed" in machine.notes[0]
+
+
+@pytest.mark.parametrize(
+    ("how", "state"),
+    [("tab_failed", rr.RS_INCIDENT), ("tab_unsure", rr.RS_LAUNCH_INTENT)],
+)
+def test_launcher_failure_after_a_good_probe(machine: Machine, how: str, state: str) -> None:
+    """The probe proved iTerm, then the successor's tab failed: the launch is reconciled
+    from the transfer store — a failed transfer is an incident, a draft that may still be
+    claimed stays put — and is never retried blindly (no second tab, no tmux)."""
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = how
+    rr.resume(machine.deps())
+    rr.resume(machine.deps())  # a later tick launches nothing either
+    assert machine.probes == ["iterm_applescript"] * (1 if state == rr.RS_INCIDENT else 2)
+    assert machine.launches() == ["t-aaaa"]
+    rec = _rec(path, SID_A)
+    assert rec["state"] == state
+    assert "could not open a terminal tab" in rec["last_launch"]["message"]
+    if state == rr.RS_LAUNCH_INTENT:
+        assert rec["reason"].startswith("launch_unconfirmed") and machine.notes == []
+    else:
+        assert "1 incident" in machine.notes[0]
+
+
+def test_several_successors_with_one_slow_accept(machine: Machine) -> None:
+    path = _manifest(
+        machine.root,
+        [_clean(machine, SID_A), _clean(machine, SID_B), _clean(machine, SID_C)],
+    )
+    machine.behaviour["t-aaaa"] = "slow"  # opened, its accept outlasts the open window
+    rr.resume(machine.deps())
+    assert sorted(machine.launches()) == ["t-aaaa", "t-bbbb", "t-cccc"]  # all opened
+    waits = [int(c[c.index("-w") + 1]) for c in machine.calls if c[0] == "launch"]
+    assert max(waits) <= rr.OPEN_WAIT_SEC and machine.clock <= rr.TICK_SEC
+    assert _states(path) == {
+        SID_A: rr.RS_LAUNCHED,
+        SID_B: rr.RS_ACCEPTED,
+        SID_C: rr.RS_ACCEPTED,
+    }
+    assert machine.notes == []
+    machine.accept("t-aaaa")  # the slow successor accepts after the tick
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED and len(machine.notes) == 1
+    assert sorted(machine.launches()) == ["t-aaaa", "t-bbbb", "t-cccc"]  # never reopened
+
+
+def test_opening_shares_the_tick_budget(machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rr, "TICK_SEC", 60.0)
+    path = _manifest(
+        machine.root,
+        [_clean(machine, SID_A), _clean(machine, SID_B), _clean(machine, SID_C)],
+    )
+    for tid in ("t-aaaa", "t-bbbb", "t-cccc"):
+        machine.behaviour[tid] = "slow"
+    rr.resume(machine.deps())
+    waits = [int(c[c.index("-w") + 1]) for c in machine.calls if c[0] == "launch"]
+    assert waits == [rr.OPEN_WAIT_SEC, 15]  # the second clamped, the third left for later
+    assert _rec(path, SID_C)["reason"] == "tick budget spent: the next tick opens it"
+    assert _states(path)[SID_C] == rr.RS_PENDING
+    machine.behaviour["t-cccc"] = "accept"
+    rr.resume(machine.deps())
+    assert _states(path)[SID_C] == rr.RS_ACCEPTED
+
+
+def test_crash_between_send_and_stamp_sends_no_second_notification(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    deps = machine.deps()
+
+    def _send_then_die(text: str) -> None:
+        machine.notes.append(text)
+        raise _Kill("killed after the send, before the stamp")
+
+    deps.notify = _send_then_die
+    with pytest.raises(_Kill):
+        rr.resume(deps)
+    meta = _load(path)["resume"]
+    assert meta["notify"]["state"] == "intent" and "notified_at" not in meta
+    assert meta["notify"]["key"] == f"reboot-resume:{GEN}"
+    rr.resume(machine.deps())
+    data = _load(path)
+    assert len(machine.notes) == 1 and data["phase"] == "done"
+    assert data["resume"]["notify"]["state"] == "ambiguous"
+
+
+def test_a_send_that_raises_is_never_resent(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    deps = machine.deps()
+
+    def _broken(text: str) -> None:
+        machine.notes.append(text)
+        raise OSError("push hook timed out")
+
+    deps.notify = _broken
+    rr.resume(deps)
+    rr.resume(machine.deps())
+    data = _load(path)
+    assert len(machine.notes) == 1 and data["phase"] == "done"
+    assert data["resume"]["notify"]["state"] == "ambiguous"
+
+
+def test_successor_route_is_iterm_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``continue-session launch -I`` → ``start_job_launch(iterm_only=True)``: the iTerm
+    rungs only, never tmux, even with the tmux launcher mode configured."""
+    from command_center import automated, cli, continue_session, terminal
+
+    seen: list[tuple[str, bool]] = []
+
+    def _open_tab(command: str, *, tmux_fallback: bool, iterm_timeout: Any = None) -> str:
+        del iterm_timeout
+        seen.append((command, tmux_fallback))
+        return ""
+
+    monkeypatch.setattr(automated, "refuse_start", lambda *_a: False)
+    monkeypatch.setattr(terminal, "_launcher_mode", lambda: "tmux")
+    monkeypatch.setattr(terminal, "_tmux_window", lambda _c: pytest.fail("tmux window"))
+    monkeypatch.setattr(terminal, "_open_tab", _open_tab)
+    assert continue_session._launch_iterm_only("abc", timeout=5.0) == ""  # pylint: disable=W0212
+    assert seen == [("ccc start-job --no-grant abc", False)]
+    args = cli.build_parser().parse_args(["continue-session", "launch", "t-1", "-I", "-j"])
+    assert args.iterm_only is True
+
+
+def test_probe_pane_is_closed_by_its_own_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from command_center import terminal
+
+    closed: list[str] = []
+
+    def _close(pane: str) -> str:
+        closed.append(pane)
+        return "tab"
+
+    monkeypatch.setattr(terminal, "_osascript", lambda *_a, **_k: "PANE-UUID-1\n")
+    monkeypatch.setattr(terminal, "close_iterm_session", _close)
+    assert terminal.iterm_probe_pane(5.0) == ("iterm_applescript", "PANE-UUID-1", "tab")
+    assert closed == ["PANE-UUID-1"]
+    monkeypatch.setattr(terminal, "_osascript", lambda *_a, **_k: None)
+    monkeypatch.setattr(terminal, "_iterm_api_probe_pane", lambda _c: "")
+    assert terminal.iterm_probe_pane(5.0) == ("", "", "")  # no tmux rung at all

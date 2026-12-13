@@ -732,15 +732,26 @@ target collision revalidated; anything not authorized refused; never a `--resume
 **Resume.** `ccc reboot-resume [-n] [-f] [-m PATH] [-j]` takes the recovery lock (a
 concurrent run is refused), reloads every manifest not `done` under it (`-m`: just that
 one) and launches only the park's prepared transfers through `continue-session launch`.
-**Post-reboot** (boot id changed, or `-f/--force`): iTerm's launch path is probed first
-(not ready = exit, the next tick retries); every entry's successor is launched unless its
-old UUID is live again. **Same boot** (park finished, window over, no restart): successors
+**Post-reboot** (boot id changed, or `-f/--force`): when an entry still needs an
+interactive successor (a headless-only generation never does), iTerm is made ready first —
+not running, it is started once with `/usr/bin/open -g -b com.googlecode.iterm2` (a failed
+start backs off from 60 s, doubling up to 30 min, recorded in `.iterm-start.state` under the
+manifest root), then a probe pane proves an iTerm tab opens (iTerm rungs only, never tmux)
+and that exact pane is closed by its session id (not ready = exit 75, the next tick
+retries). Every entry's successor is launched with `continue-session launch -I` (iTerm tab
+only, never a tmux window) unless its old UUID is live again. **Same boot** (park finished, window over, no restart): successors
 of cleanly exited sources are launched, the transfers of sources still alive aborted. Clean
 transfers are authorized with the clean-exit receipt; salvage ones (degraded — the first
 prompt opens with a degraded-recovery note: reconcile the worktree and pending actions
 first) only after the source's exit is confirmed. A version-1 manifest (no transfer) is
 prepared via `start -L -G` only with source-exit evidence, else `blocked`. `-n` prints the
 open manifests and changes nothing.
+
+One run has ONE budget (300 s) shared by the iTerm start, the probe, opening successors and
+awaiting their accepts. Opening is separate from accepting: each `launch` call waits at most
+45 s (clamped to what is left; under 15 s left, the entry is opened by the next tick), and
+later passes pick the accept up from the transfer store, so one slow successor never uses
+the whole budget.
 
 | Resume state | Meaning |
 | :-- | :-- |
@@ -755,8 +766,12 @@ open manifests and changes nothing.
 | `idle` | the park left it `idle_skipped`: nothing launched, nothing aborted, also when its old UUID is live |
 
 When every entry is resolved, the hold is released, ONE notification reports the clean /
-degraded / hard / headless / incident / blocked / idle counts, and the manifest is marked `done`
-— so the next window can park again.
+degraded / hard / headless / incident / blocked / idle counts plus a verified summary
+(interactive successors accepted with their first prompt seen, of those needed; headless
+checkpoints the ledger proved, of those it tracked), and the manifest is marked `done`
+— so the next window can park again. The send intent (keyed by the generation) is saved
+before the send; a run that finds it without the `sent` stamp, or a send that raised,
+records `ambiguous` and never sends again.
 
 **tp's reboot reservation.** A parked source's tp holdings (claims, pending wakes,
 Boxes-done evidence) must survive until its successor accepts, however late that is.
@@ -2794,7 +2809,8 @@ compare-and-set (`authorize_transfer`) moves it to `authorized` only with its pa
 generation and the source's clean-exit receipt (`generation`, `source_session`, `pid`,
 `process_start`, `payload_digest` = the transfer's `prompt_sha256`); the launch grace and the
 daemon's timeout start at the authorization / launch, never at `created_at`. `ccc
-continue-session launch <transfer> [-w S] [-n] [-j]` refuses anything not `authorized` (a
+continue-session launch <transfer> [-w S] [-I] [-n] [-j]` (`-I/--iterm-only`: the target
+opens in an iTerm tab only, never a tmux window) refuses anything not `authorized` (a
 retry of a launch already under way goes on waiting), revalidates the route (the label
 still names the same account directory and only it, enabled and logged in, the launch
 profile resolves) and the folder trust, refuses while the source is live and when the fixed
