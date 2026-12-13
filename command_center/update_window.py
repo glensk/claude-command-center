@@ -746,7 +746,11 @@ def _human(record: dict[str, Any]) -> str:
 
 
 def run(args: argparse.Namespace, deps: TickDeps | None = None) -> int:
-    """``ccc update-window`` entry point."""
+    """``ccc update-window`` entry point (``-D`` = the read-only iTerm diagnose, tp#3247 B10a)."""
+    if getattr(args, "diagnose", False) or getattr(args, "plist", False):
+        from . import iterm_diagnose  # pylint: disable=import-outside-toplevel
+
+        return iterm_diagnose.run(args)
     deps = deps or TickDeps()
     rc, record = tick(deps, force=args.force, dry_run=args.dry_run)
     record["rc"] = rc

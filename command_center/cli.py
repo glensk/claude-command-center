@@ -9287,6 +9287,27 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         help="take the gate (auto-install on, restart pending) as true; the window applies",
     )
     p_uwin.add_argument("-j", "--json", action="store_true", help="print the decision as JSON")
+    p_uwin.add_argument(
+        "-D",
+        "--diagnose",
+        action="store_true",
+        help=(
+            "read-only: walk the park's path to iTerm (app, Automation, cookie, transport, "
+            "with -p the pane's screen, foreground process and composer); no tick, no log"
+        ),
+    )
+    p_uwin.add_argument(
+        "-p", "--pane", default="", help="with -D: the fixture pane's iTerm session id to read"
+    )
+    p_uwin.add_argument(
+        "-P",
+        "--plist",
+        action="store_true",
+        help=(
+            "with -D: print the scratch agent <prefix>.ccc-iterm-diagnose (the installed "
+            "update-window agent's program and environment); writes and loads nothing"
+        ),
+    )
     p_uwin.set_defaults(func=cmd_update_window)
 
     p_iuwin = sub.add_parser(

@@ -136,7 +136,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc rm` · `ccc prune` — drop a tracked row / delete leftovers (contentless, headless `claude -p`, and dead-launched jobs that never had a turn).
 - `ccc peek` (`--print`) · `ccc jump` — the macOS peek panel / the ccc↔session toggle.
 - `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards.
-- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
+- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
 - `ccc sessions` · `ccc inspect` · `ccc send` · `ccc answer` · `ccc close` · `ccc lineage` · `ccc user-aims` · `ccc delivery` · `ccc events` · `ccc sent` · `ccc name` (all `-j`) — the voice-bridge JSON CLI: list, read, message, answer and close live sessions, list a session's predecessors, every session's hand-set AIM and done flag, what ccc itself typed into a session; see "The voice-bridge JSON CLI" below.
 - `ccc input-ledger [-S | -A [-F] | -D] [-j]` — show, arm or disarm the input ledger's coverage watermark (the read side of `ccc sent`); see "The input ledger" below.
 
@@ -801,6 +801,23 @@ per-source lock, inherited by the tp child, serializes the writes.
 tick runs after that. An open manifest can still be finished by hand with `ccc
 reboot-resume` (`-f` treats every manifest as post-restart; without it a same-boot
 manifest is resumed in same-boot mode once its window is over).
+
+**Diagnosing an unreachable iTerm.** `ccc update-window -D [-p UUID] [-j]` is read-only (no
+tick, no log line): it walks the park's own path to iTerm and stops at the first failing
+stage — `app` (iTerm running, no Apple event sent to an absent app), `automation` (a
+bounded `version` Apple event; the error number names a missing Automation consent,
+`-1743`, or a pending prompt, a timeout), `cookie` (the bounded cookie request the
+`iterm2` package otherwise sends unbounded, in-process), `transport` (the websocket
+handshake with exactly that cookie) and, with `-p`, the fixture pane's `screen`,
+`foreground` process (`jobPid`/`tty`) and `composer` classification. The outcome is one of
+`app_absent`, `automation_failed`, `cookie_failed`, `transport_failed`, `pane_missing`,
+`screen_failed`, `foreground_failed`, `composer_unreadable` or `ok`; the record also
+carries `screen_locked` and the running identity (executable, launchd label). The cookie
+and the screen text never leave the process. A run from a terminal proves only that
+terminal's Automation identity: `ccc update-window -D -P [-p UUID]` prints a scratch agent
+`<prefix>.ccc-iterm-diagnose` with the installed update-window agent's own program,
+environment and session type (it writes and loads nothing), so the diagnose runs as the
+night job does.
 
 ### Future jobs — park a thought, start it later (`f`+`n`)
 
