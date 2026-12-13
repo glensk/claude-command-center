@@ -35,6 +35,9 @@ START = "Thu Dec 10 00:30:00 2026"
 NOW = datetime(2026, 12, 10, 1, 0, tzinfo=UTC)
 LATE_SID = "00000000-0000-4000-8000-00000000c002"
 ENROLLED_SID = "00000000-0000-4000-8000-00000000c003"
+#: A second session on the same pane (nested, a newcomer or a twin row; tp#3247 B10d).
+NESTED_SID = "00000000-0000-4000-8000-00000000c004"
+NESTED_PID = 4200
 
 
 class _Crash(Exception):
@@ -458,6 +461,97 @@ def test_a_pane_that_changed_owner_is_kept(machine: Machine) -> None:
     entry = machine.entry()
     assert entry["pane_kept"].startswith("pane_owner_changed") and machine.closed == []
     assert entry["exit_receipt"]["process_start"] == START  # the exit itself was clean
+
+
+def _scoped_with(machine: Machine, discover: Any) -> dict[str, Any]:
+    """Park only :data:`SID` while the registry seam answers *discover* (tp#3247 B10d)."""
+    deps = machine.deps()
+    bridge = machine.world.deps()
+    bridge.discover = discover
+    deps.bridge = lambda: bridge
+    return rp.park(deps, generation=GEN, only=[SID], deadline_min=1)
+
+
+def test_a_nested_claude_owns_the_pane_and_its_outer_session_is_never_typed_into(
+    machine: Machine,
+) -> None:
+    # A second claude started from the session's own tool shell is the pane's foreground:
+    # its ancestry still reaches the outer pid, but the nearest registered process owns it.
+    inner = dataclasses.replace(machine.world.live(), session_id=NESTED_SID, pid=NESTED_PID)
+    table = machine.world.table
+
+    def nested() -> dict[int, Any]:
+        rows = dict(table())
+        rows[NESTED_PID] = PsRow(PID + 1, TTY.removeprefix("/dev/"), "S", "claude")
+        return rows
+
+    machine.world.table = nested  # type: ignore[method-assign]
+    machine.world.job_pid = NESTED_PID
+    pane = {"tty": TTY, "jobPid": str(NESTED_PID)}
+    owner, code, _why = rp.pane_owner(pane, nested(), [machine.world.live(), inner])
+    assert owner is not None and owner.session_id == NESTED_SID and code == ""
+    unregistered, code, why = rp.pane_owner(pane, nested(), [machine.world.live()])
+    assert unregistered is None and code == rp.OWNER_AMBIGUOUS and "unregistered" in why
+
+    _scoped_with(machine, lambda: [machine.world.live(), inner])
+    entry = machine.entry()
+    assert machine.world.texts == [] and machine.killed == [] and machine.closed == []
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED  # left running, salvaged at the deadline
+    assert entry["coverage"]["outcome"] == rp.COVERAGE_PANE_UNTOUCHED
+    assert entry["coverage"]["step"] == "ask"
+    assert entry["coverage"]["reason"].startswith(rp.OWNER_OTHER)
+    assert NESTED_SID in entry["coverage"]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("foreground", "kept"),
+    [(True, "pane_owner_changed: session"), (False, rp.OWNER_AMBIGUOUS)],
+)
+def test_a_pane_that_changes_owner_between_inventory_and_close_is_untouched(
+    machine: Machine, foreground: bool, kept: str
+) -> None:
+    # After the SIGTERM a newly registered session (not argv[0] ``claude``: only the
+    # registry knows it) runs on the pane's tty — as its foreground, or in the background.
+    newcomer = dataclasses.replace(machine.world.live(), session_id=NESTED_SID, pid=5555)
+    machine.pane_taken = foreground
+    table = machine.world.table
+
+    def taken() -> dict[int, Any]:
+        rows = dict(table())
+        rows[5555] = PsRow(9999, TTY.removeprefix("/dev/"), "S", "node cli.js")
+        return rows
+
+    machine.world.table = taken  # type: ignore[method-assign]
+    result = _scoped_with(
+        machine,
+        lambda: [machine.world.live()] + ([] if machine.world.alive else [newcomer]),
+    )
+    assert result["counts"] == {rp.ST_EXITED: 1}
+    entry = machine.entry()
+    assert machine.closed == [] and entry["pane_kept"].startswith(kept)
+    assert NESTED_SID in entry["pane_kept"]
+    assert entry["coverage"]["outcome"] == rp.COVERAGE_PANE_UNTOUCHED
+    assert entry["coverage"]["step"] == "close"
+    assert entry["exit_receipt"]["process_start"] == START  # the exit itself was clean
+    assert result["entries"][0]["coverage"]["step"] == "close"
+
+
+def test_two_registry_rows_on_one_pane_leave_it_untouched(machine: Machine) -> None:
+    twin = dataclasses.replace(machine.world.live(), session_id=NESTED_SID)  # the same pid
+    deps = machine.deps()
+    bridge = machine.world.deps()
+    bridge.discover = lambda: [machine.world.live(), twin]
+    deps.bridge = lambda: bridge
+    rp.park(deps, generation=GEN, deadline_min=1)
+    entries = {e["session_id"]: e for e in machine.manifest()["entries"]}
+    assert set(entries) == {SID, NESTED_SID}
+    assert {e["pane"] for e in entries.values()} == {"AAAA-BBBB-CCCC"}  # both kept, no dedupe
+    assert machine.world.texts == [] and machine.killed == [] and machine.closed == []
+    for entry in entries.values():
+        assert entry["state"] == rp.ST_SALVAGE_DEFERRED
+        assert entry["coverage"]["outcome"] == rp.COVERAGE_PANE_UNTOUCHED
+        assert entry["coverage"]["reason"].startswith(rp.OWNER_AMBIGUOUS)
+        assert "share the pane's pid" in entry["coverage"]["reason"]
 
 
 def test_late_arrivals_are_asked_before_the_deadline(machine: Machine) -> None:

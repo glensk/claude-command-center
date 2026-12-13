@@ -42,6 +42,14 @@ One run (a *generation*) does, in this order:
    requires) → ``pane_closed`` (only after the pane is shown not to belong to another
    process; else the pane is kept, ``pane_kept`` says why).
 
+   tp#3247 B10d, the proven pane owner: the inventory keeps every pane UUID (two entries may
+   name one pane). Typing into a pane (and reading its composer for the acknowledgment and
+   the SIGTERM) goes only to its uniquely proven current owner — a fresh pane read, the
+   nearest registered process on its foreground ancestry, the incarnation recorded at the
+   inventory (:func:`pane_owner`); closing it only when the exited session's pane shows no
+   other owner. Ambiguous attribution leaves the pane untouched and records the session's
+   ``coverage`` outcome (``pane_untouched``, the step and why).
+
    Any mismatch leaves the session running as ``hard`` with the reason, and its clean
    transfer is revoked (``continue-session abort``), so a stale handoff is never replayed.
 
@@ -172,6 +180,15 @@ _TYPED_CODES = frozenset({"delivery_unknown"})
 _GONE_CODES = frozenset({"not_running", "background", "account_conflict"})
 #: Refusals before the SIGTERM that prove nothing changed — retried, never ``hard``.
 _TRANSIENT_CODES = frozenset({"input_unknown", "iterm_unreachable", "ps_unreadable"})
+
+#: tp#3247 B10d: the pane-owner proof's refusals. Typing into or closing a pane goes only
+#: to its uniquely proven current owner; any other answer leaves the pane untouched.
+OWNER_OTHER = "pane_owner_other"
+OWNER_AMBIGUOUS = "pane_owner_ambiguous"
+#: The coverage outcome recorded on a session whose pane was left untouched (B10d).
+COVERAGE_PANE_UNTOUCHED = "pane_untouched"
+#: Bound of the foreground-ancestry walk (a cycle or a runaway table stops it).
+_ANCESTRY_MAX = 64
 
 _GEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
@@ -731,6 +748,59 @@ def _tab_parts(iterm_session_id: str) -> tuple[str, str]:
     return tab, tab_titles.uuid_of(iterm_session_id)
 
 
+def _claude_program(row: Any) -> bool:
+    """*row*'s argv[0] is the ``claude`` CLI (the program name, never a path substring)."""
+    head = str(getattr(row, "command", "") or "").split(maxsplit=1)
+    return bool(head) and os.path.basename(head[0]) == "claude"
+
+
+def _ancestry(pid: int, table: dict[int, Any]) -> list[int]:
+    """*pid* and its parents, nearest first (bounded; stops at a pid the table lacks)."""
+    chain: list[int] = []
+    current = pid
+    while current > 0 and current not in chain and len(chain) < _ANCESTRY_MAX:
+        chain.append(current)
+        row = table.get(current)
+        current = row.ppid if row is not None else 0
+    return chain
+
+
+def pane_owner(  # pylint: disable=too-many-return-statements  # one per refusal
+    pane: dict[str, str] | None, table: dict[int, Any], lives: Sequence[LiveSession]
+) -> tuple[LiveSession | None, str, str]:
+    """``(owner, code, why)``: the ONE live session that owns *pane* right now (tp#3247 B10d).
+
+    *pane* is a fresh ``tab_vars`` read (``tty``, ``jobPid``), *table* a fresh ``ps`` table,
+    *lives* the fresh registry. The owner is the nearest registered process on the
+    foreground job's ancestry: a nested Claude started inside another one owns the pane,
+    its outer session does not. No owner (``code`` :data:`OWNER_AMBIGUOUS`) when the pane is
+    unreadable, the foreground is not on the pane's tty, an unregistered ``claude`` sits
+    nearer the foreground than any registered one, two registry rows name that process, or
+    no registered process is on the ancestry at all.
+    """
+    from . import snapshot, terminal
+
+    if pane is None:
+        return None, OWNER_AMBIGUOUS, "the pane could not be read"
+    tty = snapshot.normalize_tty(pane.get("tty"))
+    job = str(pane.get("jobPid") or "")
+    if not tty or not job.isdigit():
+        return None, OWNER_AMBIGUOUS, "the pane shows no tty or foreground process"
+    if terminal.pid_tty(int(job), table) != tty:
+        return None, OWNER_AMBIGUOUS, f"the foreground pid {job} is not on {tty}"
+    alive = [s for s in lives if s.alive and s.pid > 0]
+    for pid in _ancestry(int(job), table):
+        rows = [s for s in alive if s.pid == pid]
+        if len(rows) > 1:
+            names = ", ".join(sorted(s.session_id for s in rows))
+            return None, OWNER_AMBIGUOUS, f"registry rows {names} share the pane's pid {pid}"
+        if rows:
+            return rows[0], "", ""
+        if _claude_program(table.get(pid)):
+            return None, OWNER_AMBIGUOUS, f"an unregistered claude (pid {pid}) runs in the pane"
+    return None, OWNER_AMBIGUOUS, "no registered session is the pane's foreground"
+
+
 def _account(deps: ParkDeps, live: LiveSession) -> tuple[str, str]:
     """``(label, refusal)`` of *live*'s account (a refusal records the entry ``refused``)."""
     if live.conflict:
@@ -763,6 +833,8 @@ def _entry(deps: ParkDeps, bridge: BridgeDeps, live: LiveSession, table: Any) ->
         "pane": pane,
         "pid": live.pid,
         "tty": terminal.pid_tty(live.pid, table) or "",
+        # the incarnation every later pane mutation is checked against (B10d)
+        "process_start": deps.pid_start(live.pid) if live.pid else "",
         "raw_status": live.raw_status,
         "state": ST_REFUSED if refusal else ST_PENDING,
         "reason": refusal or note,
@@ -772,7 +844,11 @@ def _entry(deps: ParkDeps, bridge: BridgeDeps, live: LiveSession, table: Any) ->
 
 
 def inventory(deps: ParkDeps, bridge: BridgeDeps, only: Sequence[str] = ()) -> list[dict[str, Any]]:
-    """A park request per live interactive Claude session (``only`` restricts by session id)."""
+    """A park request per live interactive Claude session (``only`` restricts by session id).
+
+    Every entry keeps the pane UUID it resolved to, even when two entries name the same pane
+    (a nested Claude, two registry rows): nothing is deduped here — each pane mutation
+    proves the pane's current owner at that moment instead (tp#3247 B10d)."""
     wanted = set(only)
     table = bridge.ps_table()
     return [
@@ -928,8 +1004,9 @@ class Parker:
             return None
         return [st.st_ino, st.st_mtime_ns, st.st_size]
 
-    def _target(self, entry: dict[str, Any]) -> Any:
-        """Fresh revalidation of the inventoried identity (raises :class:`BridgeError`)."""
+    def _target(self, entry: dict[str, Any], step: str = "") -> Any:
+        """Fresh revalidation of the inventoried identity (raises :class:`BridgeError`),
+        the session proven the pane's one current owner (:meth:`_prove_owner`)."""
         from . import bridge_target
 
         if not entry.get("iterm_session_id") or not entry.get("pid"):
@@ -942,7 +1019,54 @@ class Parker:
             raise BridgeError("tty_changed", f"tty {target.tty} != {entry['tty']}")
         if target.live.config_dir != entry["config_dir"]:
             raise BridgeError("account_changed", "the session's account changed")
+        self._prove_owner(entry, step)
         return target
+
+    # -- the pane's proven owner (tp#3247 B10d) ----------------------------- #
+    def _untouched(self, entry: dict[str, Any], step: str, why: str) -> None:
+        """Record the session's coverage outcome: its pane was left untouched at *step*."""
+        cov = {"outcome": COVERAGE_PANE_UNTOUCHED, "step": step, "reason": why[:300]}
+        have = entry.get("coverage") or {}
+        if {k: have.get(k) for k in cov} != cov:
+            entry["coverage"] = {**cov, "at": self._stamp()}
+            self.save()
+
+    def _covered(self, entry: dict[str, Any], step: str) -> None:
+        """*step* went through after all: drop its stale untouched outcome."""
+        if (entry.get("coverage") or {}).get("step") == step:
+            entry.pop("coverage", None)
+            self.save()
+
+    def _prove_owner(self, entry: dict[str, Any], step: str) -> None:
+        """A fresh pane read, ``ps`` table and registry prove the entry's session the pane's
+        ONE current owner (:func:`pane_owner`: nearest registered process on the foreground
+        ancestry) in the incarnation the inventory recorded; else :class:`BridgeError`, the
+        pane is left untouched and the session's coverage outcome recorded."""
+        from . import snapshot
+
+        sid, pid = str(entry["session_id"]), int(entry["pid"])
+        table = self.bridge.ps_table()
+        if snapshot.ps_timed_out(table):
+            raise BridgeError("ps_unreadable", "the process table could not be read in time")
+        pane = self.bridge.tab_vars(str(entry["iterm_session_id"]))
+        owner, code, why = pane_owner(pane, table, self.bridge.discover())
+        if owner is not None and (owner.session_id != sid or owner.pid != pid):
+            code = OWNER_OTHER
+            why = f"the pane's foreground belongs to session {owner.session_id} (pid {owner.pid})"
+        if code:
+            self._untouched(entry, step, f"{code}: {why}")
+            raise BridgeError(code, why)
+        start = self.deps.pid_start(pid)
+        if not start:
+            raise BridgeError("ps_unreadable", f"the start time of pid {pid} is unreadable")
+        if not entry.get("process_start"):  # a manifest written before B10d: bind it now
+            entry["process_start"] = start
+            self.save()
+        elif start != entry["process_start"]:
+            why = f"pid {pid} is another process incarnation than at the inventory"
+            self._untouched(entry, step, f"incarnation_changed: {why}")
+            raise BridgeError("incarnation_changed", why)
+        self._covered(entry, step)
 
     def _quiet_box(self, entry: dict[str, Any], target: Any) -> None:
         """Nobody typing into the tab and a provably empty composer (raises BridgeError)."""
@@ -1231,7 +1355,7 @@ class Parker:
             self.set_state(entry, ST_ASKED, "handoff_already_written")
             return
         try:
-            target = self._target(entry)
+            target = self._target(entry, "ask")
         except BridgeError as exc:
             if exc.code in _GONE_CODES:
                 self.hard(entry, f"{exc.code} before the park request")
@@ -1336,7 +1460,7 @@ class Parker:
             self.note(entry, f"reservation_unconfirmed: {why}"[:300])
             return
         try:
-            target = self._target(entry)
+            target = self._target(entry, "close_intent")
             if target.status != "idle":
                 self.note(entry, f"not_idle:{target.raw_status}")
                 return
@@ -1382,17 +1506,21 @@ class Parker:
             "payload_digest": str(ack["payload_digest"]),
         }
 
-    def _close_refusal(self, entry: dict[str, Any]) -> str:
+    def _close_refusal(  # pylint: disable=too-many-return-statements  # one per refusal
+        self, entry: dict[str, Any]
+    ) -> str:
         """Why the acknowledged session may NOT be signalled now (``""`` = it may).
 
         A ``transient:`` prefix = nothing proves a change (retried next pass)."""
         ack = entry["ack"]
         try:
-            target = self._target(entry)
+            target = self._target(entry, "sigterm")
             if target.status != "idle":
                 return f"not idle ({target.raw_status})"
             self._quiet_box(entry, target)
         except BridgeError as exc:
+            if exc.code == "incarnation_changed":
+                return "process incarnation changed (pid reused)"
             return f"transient:{exc.code}" if exc.code in _TRANSIENT_CODES else exc.code
         if self.deps.pid_start(int(ack["pid"])) != ack["process_start"]:
             return "process incarnation changed (pid reused)"
@@ -1467,35 +1595,76 @@ class Parker:
             return
         self.set_state(entry, ST_EXITED, "", exit_receipt=self._receipt(entry))
 
-    def _pane_owner_problem(self, entry: dict[str, Any]) -> str:
-        """Positive evidence the pane now belongs to another process (``""`` = none)."""
-        from . import snapshot
+    def _incarnation_runs(self, entry: dict[str, Any]) -> bool:
+        """The session's own process incarnation (or an unreadable one) still runs."""
+        pid = int(entry.get("pid") or 0)
+        if pid <= 0 or not self.deps.pid_alive(pid):
+            return False
+        start = str(
+            (entry.get("ack") or {}).get("process_start") or entry.get("process_start") or ""
+        )
+        now = self.deps.pid_start(pid)
+        return not now or not start or now == start
+
+    def _pane_owner_problem(  # pylint: disable=too-many-return-statements  # one per refusal
+        self, entry: dict[str, Any]
+    ) -> tuple[str, bool]:
+        """``(problem, kept)``: why the exited session's pane may NOT be closed now (``""`` =
+        it may). A close goes only to a pane proven still the session's by a fresh pane
+        read: its own incarnation gone, the pane on its tty, no other registered session or
+        ``claude`` on the foreground ancestry and none left on that tty (tp#3247 B10d).
+        *kept*: positive evidence of another owner (the pane is kept for good); else the
+        attribution is merely unproven now and a later pass may look again."""
+        from . import snapshot, terminal
 
         tab = str(entry.get("iterm_session_id") or "")
         if not tab:
-            return "no tab recorded"
+            return "no tab recorded", True
+        if self._incarnation_runs(entry):
+            return f"{OWNER_AMBIGUOUS}: the session's process {entry['pid']} still runs", False
         info = self.bridge.tab_vars(tab)
         if info is None:
-            return ""  # unreachable: the pane helper decides (it closes nothing it cannot find)
+            return f"{OWNER_AMBIGUOUS}: the pane could not be read", False
         have = snapshot.normalize_tty(info.get("tty"))
         if entry.get("tty") and have and have != entry["tty"]:
-            return f"pane_owner_changed: the pane is on {have}, the session ran on {entry['tty']}"
+            why = f"the pane is on {have}, the session ran on {entry['tty']}"
+            return f"pane_owner_changed: {why}", True
         job = str(info.get("jobPid") or "")
-        if job.isdigit() and int(job) != int(entry["pid"]):
-            row = self.bridge.ps_table().get(int(job))
-            command = str(getattr(row, "command", "") or "")
-            if "claude" in command:
-                return f"pane_owner_changed: another claude (pid {job}) runs in the pane"
-        return ""
+        table = self.bridge.ps_table()
+        if not have or not job.isdigit() or snapshot.ps_timed_out(table):
+            return f"{OWNER_AMBIGUOUS}: no tty, foreground process or ps table read", False
+        pid, sid = int(entry.get("pid") or 0), str(entry["session_id"])
+        others = [
+            s
+            for s in self.bridge.discover()
+            if s.alive and s.pid > 0 and not (s.session_id == sid and s.pid == pid)
+        ]
+        for proc in _ancestry(int(job), table):
+            if proc == pid:
+                continue  # the exited incarnation's number (gone: checked above)
+            rows = [s for s in others if s.pid == proc]
+            if rows:
+                why = f"session {rows[0].session_id} (pid {proc}) runs in the pane"
+                return f"pane_owner_changed: {why}", True
+            if _claude_program(table.get(proc)):
+                return f"pane_owner_changed: another claude (pid {proc}) runs in the pane", True
+        on_tty = sorted(s.session_id for s in others if terminal.pid_tty(s.pid, table) == have)
+        if on_tty:
+            why = f"session {', '.join(on_tty)} still runs on the pane's tty {have}"
+            return f"{OWNER_AMBIGUOUS}: {why}", True
+        return "", False
 
     def _close_pane(self, entry: dict[str, Any]) -> None:
-        problem = self._pane_owner_problem(entry)
+        problem, kept = self._pane_owner_problem(entry)
         if problem:
-            entry["pane_kept"] = problem
+            if kept:
+                entry["pane_kept"] = problem
+            self._untouched(entry, "close", problem)
             self.note(entry, problem)
             return
         closed = self.deps.close_pane(str(entry["iterm_session_id"]))
         if closed:
+            entry.pop("coverage", None)
             self.set_state(entry, ST_PANE_CLOSED, "", closed=closed)
         else:
             self.note(entry, "pane_close_failed")
@@ -1597,7 +1766,17 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
     counts: dict[str, int] = {}
     for entry in data.get("entries", []):
         counts[entry["state"]] = counts.get(entry["state"], 0) + 1
-    keys = ("session_id", "state", "reason", "activity", "pane", "pid", "tty", "transfer_id")
+    keys = (
+        "session_id",
+        "state",
+        "reason",
+        "activity",
+        "pane",
+        "pid",
+        "tty",
+        "transfer_id",
+        "coverage",
+    )
     return {
         "generation": data.get("generation"),
         "manifest": str(path) if path else None,
