@@ -27,6 +27,7 @@ SID_A = "aaaaaaaa-0000-0000-0000-000000000001"
 SID_B = "bbbbbbbb-0000-0000-0000-000000000002"
 SID_C = "cccccccc-0000-0000-0000-000000000003"
 ACCOUNT = "/acct/main"
+NO_TAB = "launch: no terminal tab"
 
 
 class _Crash(Exception):
@@ -51,9 +52,13 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     boot: str = NEW_BOOT
     live: set[str] = dataclasses.field(default_factory=set)
     transfers: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
-    #: per transfer: accept | claim | slow | tab_failed | tab_unsure | crash_after_tab |
-    #: crash_before_cas | refuse:<msg>
+    #: per transfer: accept | claim | slow | tab_failed | tab_lost | tab_unsure |
+    #: late_claim | crash_after_tab | crash_before_cas | refuse:<msg>
     behaviour: dict[str, str] = dataclasses.field(default_factory=dict)
+    #: per transfer: the behaviours of its next launch calls, in order (then ``behaviour``).
+    scripts: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    #: per transfer: the successful draft claims (one successor = one claim).
+    claims: dict[str, int] = dataclasses.field(default_factory=dict)
     calls: list[list[str]] = dataclasses.field(default_factory=list)
     receipts: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     released: list[str] = dataclasses.field(default_factory=list)
@@ -120,6 +125,7 @@ class Machine:  # pylint: disable=too-many-instance-attributes
 
     def claim(self, tid: str) -> None:
         """The successor's tab claims its draft (start-job ran)."""
+        self.claims[tid] = self.claims.get(tid, 0) + 1
         self.transfers[tid].update(target_row="claimed", target_launched_at=5, state="opened")
 
     def accept(self, tid: str) -> None:
@@ -157,7 +163,8 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         self, tid: str, wait: int = 0
     ) -> tuple[int, str, str]:
         t = self.transfers[tid]
-        how = self.behaviour.get(tid, "accept")
+        script = self.scripts.get(tid)
+        how = script.pop(0) if script else self.behaviour.get(tid, "accept")
         if t["state"] in ("accepted",):
             t["state"] = "finalized"
             return 0, "", ""
@@ -174,6 +181,13 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         if how == "tab_failed":  # no iTerm tab; the draft withdrawn, the transfer failed
             t.update(state="failed", failure="launch: no terminal tab", target_row="none")
             return 1, "", "error: could not open a terminal tab for the successor"
+        if how == "tab_lost":  # tp#3247 B11b: provably nothing opened, authorized again
+            t.update(state="authorized", failure=f"{NO_TAB}; returned to authorized for a retry")
+            return 1, "", "error: could not open a terminal tab for the successor"
+        if how == "late_claim":  # attempt 1's late start-job claims the re-created draft…
+            self.claim(tid)
+            self.accept(tid)  # …so attempt 2's own start-job finds no draft to claim
+            return 0, "", ""
         if how == "tab_unsure":  # the Apple event timed out: the draft may yet be claimed
             return 1, "", "error: could not open a terminal tab for the successor"
         self.claim(tid)
@@ -1097,3 +1111,64 @@ def test_probe_pane_is_closed_by_its_own_id(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(terminal, "_osascript", lambda *_a, **_k: None)
     monkeypatch.setattr(terminal, "_iterm_api_probe_pane", lambda _c: "")
     assert terminal.iterm_probe_pane(5.0) == ("", "", "")  # no tmux rung at all
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B11b: a tab that provably opened nothing is retried in the same run
+# --------------------------------------------------------------------------- #
+def test_b11b_no_tab_note_matches_the_transfer_store() -> None:
+    from command_center import transfer_store  # pylint: disable=import-outside-toplevel
+
+    assert rr._NO_TAB == transfer_store.NO_TAB_FAILURE == NO_TAB  # pylint: disable=W0212
+    assert transfer_store.REAUTHORIZED_NOTE.startswith(NO_TAB)
+
+
+def test_b11b_transient_tab_failure_is_retried_in_the_same_run(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.scripts["t-aaaa"] = ["tab_lost"]  # the first tab never opened, then iTerm is fine
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa", "t-aaaa"]  # retried inside the same run
+    assert machine.clock <= rr.TICK_SEC
+    assert machine.claims == {"t-aaaa": 1}  # one successor, the same fixed target
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_ACCEPTED and rec["launch_calls"] == 2
+    assert rec["target"] == "target-t-aaaa"
+    assert len(machine.notes) == 1 and "0 incident" in machine.notes[0]
+
+
+def test_b11b_uncertain_launch_is_not_retried_blindly(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.scripts["t-aaaa"] = ["tab_unsure"]  # the draft may still be claimed
+    rr.resume(machine.deps())
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa"]  # no second tab
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_LAUNCH_INTENT and rec["reason"].startswith("launch_unconfirmed")
+    assert machine.claims == {}
+
+
+def test_b11b_late_start_job_of_attempt_one_still_one_successor(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.scripts["t-aaaa"] = ["tab_lost", "late_claim"]
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa", "t-aaaa"]
+    assert machine.claims == {"t-aaaa": 1}  # attempt 1's late claim won; attempt 2 got none
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa", "t-aaaa"]
+
+
+def test_b11b_attempts_exhausted_is_an_incident_without_a_further_retry(
+    machine: Machine,
+) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "tab_lost"  # iTerm never opens the successor's tab
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa"] * rr.MAX_LAUNCH_ATTEMPTS
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_INCIDENT
+    assert rec["reason"] == f"no terminal tab after {rr.MAX_LAUNCH_ATTEMPTS} launch attempts"
+    assert machine.transfers["t-aaaa"]["state"] == "failed"  # aborted: reservations released
+    assert len(machine.notes) == 1 and "1 incident" in machine.notes[0]
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa"] * rr.MAX_LAUNCH_ATTEMPTS  # never retried again

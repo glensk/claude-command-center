@@ -13,8 +13,8 @@ from) plus the state machine::
 tp#3247 B5a, the deferred transfer (``start -L``): a handoff stored WITHOUT a launch::
 
     deferred ──► authorized ──► prepared ──► … (as above)
-        │             │
-        └──► failed ◄─┘
+        │             │  ▲          │
+        └──► failed ◄─┘  └──────────┘ reauthorize_unopened (tp#3247 B11b)
 
 ``deferred`` = validated and stored, idempotent by its preparation key (``prep_key``);
 ``authorized`` = :meth:`TransferStoreMixin.authorize_transfer` CASed it with its park
@@ -23,6 +23,9 @@ generation and the source's clean-exit receipt; ``continue-session launch`` then
 exclusivity (``idx_transfers_live_source``) and hold the await reservation; neither is
 judged by the launch timeout or the daemon's dead-transfer scan, whose clock starts at the
 authorization / launch (:attr:`Transfer.clock_start`), never at ``created_at``.
+``prepared → authorized`` is no generic edge (:data:`TRANSITIONS`): only
+:meth:`TransferStoreMixin.reauthorize_unopened` takes it, for an iTerm-only launch that
+provably opened nothing (tp#3247 B11b).
 
 ``prepared`` = validated and snapshot written; ``opened`` = a launcher accepted the
 successor's ``start-job``; ``accepted`` = the successor ran ``continue-session accept`` and
@@ -102,7 +105,13 @@ ACTIVE_STATES = (PREPARED, OPENED, ACCEPTED)
 #: States waiting for a later launch: exclusive per source, never timed out (tp#3247 B5a).
 DEFERRED_STATES = (DEFERRED, AUTHORIZED)
 
-# The legal edges of the state machine (from → allowed targets).
+#: The failure of a launch whose terminal tab never opened (``continue-session``).
+NO_TAB_FAILURE = "launch: no terminal tab"
+#: The note :meth:`TransferStoreMixin.reauthorize_unopened` leaves (tp#3247 B11b).
+REAUTHORIZED_NOTE = f"{NO_TAB_FAILURE}; returned to authorized for a retry"
+
+# The legal edges of the state machine (from → allowed targets). ``prepared → authorized``
+# is deliberately absent: only :meth:`TransferStoreMixin.reauthorize_unopened` takes it.
 TRANSITIONS: dict[str, tuple[str, ...]] = {
     PREPARED: (OPENED, FAILED),
     OPENED: (ACCEPTED, FAILED),
@@ -738,6 +747,32 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
             return ""
         state = again.state if again is not None else "missing"
         return f"transfer {transfer_id} is {state}, not deferred — not authorized"
+
+    @_locked_retried(writes=True)
+    def reauthorize_unopened(self, transfer_id: str, now: int) -> bool:
+        """CAS ``prepared → authorized`` (tp#3247 B11b): an iTerm-only launch that provably
+        opened nothing goes back to waiting for its launch — same transfer id, same fixed
+        target, its reservations kept — instead of ``failed``.
+
+        Only a transfer launched from ``authorized`` (``authorized_at`` and ``launch_at``
+        set), never opened (``opened_at`` 0) and never claimed (``target_launched_at`` 0)
+        whose target has no session row or a WITHDRAWN draft (``draft = 1 AND archived =
+        1``: the caller's ``withdraw_draft`` won, so no ``start-job`` can claim it). The
+        draft stays withdrawn until the next launch restores it
+        (:meth:`Store.restore_withdrawn_draft`), so a late ``start-job`` of this attempt
+        finds nothing to claim. ``failure`` records :data:`REAUTHORIZED_NOTE`. ``False``:
+        nothing changed (the caller fails the transfer as before).
+        """
+        with immediate(self.conn):
+            cur = self.conn.execute(
+                "UPDATE transfers SET state = 'authorized', failure = ?, updated_at = ? "
+                "WHERE transfer_id = ? AND state = 'prepared' AND authorized_at > 0 "
+                "AND launch_at > 0 AND opened_at = 0 AND target_launched_at = 0 "
+                "AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = "
+                "transfers.target_session AND NOT (s.draft = 1 AND s.archived = 1))",
+                (REAUTHORIZED_NOTE, now, transfer_id),
+            )
+        return cur.rowcount == 1
 
     def active_transfer(self, source_session: str) -> Transfer | None:
         """The one prepared / opened / accepted transfer of *source_session*, if any."""

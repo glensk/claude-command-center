@@ -1450,7 +1450,10 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
 
     *prompt* (``continue-session launch``, tp#3247 B5a): the deferred transfer's stored
     first prompt (:func:`_create_successor`). *iterm_only* (``launch -I``, tp#3247 B11):
-    the successor opens on the iTerm rungs only (:func:`_launch_iterm_only`), never tmux.
+    the successor opens on the iTerm rungs only (:func:`_launch_iterm_only`), never tmux;
+    when that tab provably opened nothing the transfer goes back to ``authorized`` for a
+    retry (:func:`_late_launch`, tp#3247 B11b), and the retry's launch restores the
+    withdrawn draft here, after its ``authorized → prepared`` CAS.
 
     ``rewrite=False`` (D6: a differing re-run meets a live or starting successor) leaves
     the stored handoff file untouched: the successor already read it. A rewrite also writes
@@ -1460,7 +1463,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     A launcher that reports ``""`` is not trusted (tp#2449): the store's draft claim is the
     ground truth, polled for a grace inside *deadline* (the call's accept window); a still
     ``prepared`` transfer is failed only after an atomic ``withdraw_draft`` won."""
-    from .transfer_store import OPENED, PREPARED
+    from .transfer_store import OPENED, PREPARED, REAUTHORIZED_NOTE
 
     if transfer.state not in (PREPARED, OPENED):
         return None
@@ -1471,6 +1474,8 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         _checked_profile(transfer.launch_profile)
     except StartRefused as exc:
         return _profile_refused(store, transfer, exc)
+    if iterm_only and transfer.state == PREPARED and transfer.failure == REAUTHORIZED_NOTE:
+        store.restore_withdrawn_draft(transfer.target_session)  # B11b: the retry's draft
     _create_successor(store, transfer, src, text, prompt=prompt)
     target_row = store.get(transfer.target_session)
     if target_row is None or not target_row.draft:
@@ -1486,7 +1491,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     opener = _launch_iterm_only if iterm_only else _launch
     launcher = opener(  # never started: (re)launch it
         transfer.target_session, timeout=_launch_timeout(deadline)
-    ) or _late_launch(store, transfer, deadline, shared_on=shared_on)
+    ) or _late_launch(store, transfer, deadline, shared_on=shared_on, reauthorize=iterm_only)
     if not launcher:
         print(
             "error: could not open a terminal tab for the successor — the source "
@@ -1554,15 +1559,23 @@ def _withdrawn(store: Store, target: str) -> bool:
     return store.get(target) is None or store.withdraw_draft(target)
 
 
-def _late_launch(store: Store, transfer: Any, deadline: float, *, shared_on: bool) -> str:
+def _late_launch(
+    store: Store, transfer: Any, deadline: float, *, shared_on: bool, reauthorize: bool = False
+) -> str:
     """The launcher reported ``""``: :data:`LAUNCHER_UNCONFIRMED` when the successor claimed
     its draft anyway, else ``""`` (tp#2449 D1/D2).
+
+    *reauthorize* (``launch -I``, tp#3247 B11b): a launch that provably opened nothing (no
+    tab, no claim, the withdraw won) goes back to ``authorized`` instead of ``failed``
+    (:meth:`TransferStoreMixin.reauthorize_unopened`) — same transfer and fixed target,
+    its reservations kept, the shared op left pending for the retry; ``reboot-resume``
+    relaunches it inside its run. Refused (not launched from ``authorized``): failed.
 
     A still ``prepared`` transfer (re-read from the store, never the snapshot; debate O2: an
     OPENED re-run leaves the draft alone) is failed only after the atomic ``withdraw_draft``
     won — then the shared-store op is cancelled too; a lost withdraw means the claim landed
     after the last poll: launched after all."""
-    from .transfer_store import FAILED, PREPARED
+    from .transfer_store import FAILED, NO_TAB_FAILURE, PREPARED
 
     if _late_launch_claimed(store, transfer.transfer_id, deadline):
         return _unconfirmed_launch(transfer)
@@ -1571,9 +1584,14 @@ def _late_launch(store: Store, transfer: Any, deadline: float, *, shared_on: boo
         return ""
     if not store.withdraw_draft(transfer.target_session):
         return _unconfirmed_launch(transfer)  # claimed after the last poll
-    store.transition_transfer(
-        transfer.transfer_id, FAILED, _now_ms(), failure="launch: no terminal tab"
-    )
+    if reauthorize and store.reauthorize_unopened(transfer.transfer_id, _now_ms()):
+        print(
+            f"note: no terminal tab opened for successor {transfer.target_session}; "
+            f"transfer {transfer.transfer_id} is authorized again and may be relaunched",
+            file=sys.stderr,
+        )
+        return ""
+    store.transition_transfer(transfer.transfer_id, FAILED, _now_ms(), failure=NO_TAB_FAILURE)
     if shared_on:
         _shared_cancel(store, transfer.transfer_id)
     return ""

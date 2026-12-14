@@ -756,7 +756,7 @@ the whole budget.
 | Resume state | Meaning |
 | :-- | :-- |
 | `pending` | not launched yet; `reason` says what it waits for |
-| `launch_intent` | recorded BEFORE `continue-session launch`; a retry relaunches only a proven unclaimed launch, an unclaimed draft stays `launch_unconfirmed` (no second tab, no second prompt) |
+| `launch_intent` | recorded BEFORE `continue-session launch`; a retry relaunches only a proven unclaimed launch, an unclaimed draft stays `launch_unconfirmed` (no second tab, no second prompt); a tab that provably opened nothing returns the transfer to `authorized` and the same run relaunches it (same transfer, same target), at most 3 attempts, then `incident` |
 | `launched` | the target claimed its draft |
 | `accepted` | the transfer is accepted AND the target's first prompt was seen |
 | `live_found` | the old UUID is live: its transfer aborted, no successor, no kill |
@@ -2830,6 +2830,11 @@ claimed its draft anyway (during the grace, or between the last check and the wi
 transfer is `opened` with the launcher `unconfirmed` and the normal accept wait follows. Without
 a claim, a still-`prepared` transfer has its draft withdrawn once the grace ends and is failed
 (`launch: no terminal tab`); an `opened` re-run whose relaunch reports failure never withdraws.
+An iTerm-only `continue-session launch -I` of an authorized transfer (a reboot successor) is
+not failed then: its transfer goes back to `authorized` (same id, same fixed target, its
+reservations kept, the draft left withdrawn), and the next `launch -I` restores the draft after
+its `authorized → prepared` CAS, so a late `start-job` of the earlier tab and the new tab's
+compete for one claim — one successor at most.
 A withdrawn draft that a tab later starts is refused: `start-job` exits 1 with `job <id> was
 withdrawn by its launcher (...)`, and `ccc mark-done --undo`, `ccc restore-job` and
 `ccc archive -u` will not revive a withdrawn draft. The tab-open bound itself is in

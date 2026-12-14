@@ -30,7 +30,11 @@ Per entry (``entry["resume"]``), each state written durably before the next side
   retry reconciles the transfer's fixed target and its draft claim: only a PROVEN unclaimed
   launch (still ``authorized``, or ``prepared`` with no successor row) is launched again; a
   draft that may have been opened but is not claimed stays put (``reason``
-  ``launch_unconfirmed``) — no second tab, no second prompt.
+  ``launch_unconfirmed``) — no second tab, no second prompt. A tab that provably opened
+  nothing (no tab, draft unclaimed, its withdraw won) puts the transfer back to
+  ``authorized`` (tp#3247 B11b, ``transfer_store.reauthorize_unopened``): the next pass of
+  the SAME run relaunches it (same transfer, same fixed target), counted by
+  :data:`MAX_LAUNCH_ATTEMPTS`; the last such attempt failing is an ``incident``.
 * ``launched`` — the target claimed its draft (``target_launched_at``).
 * ``accepted`` — the transfer is accepted AND the target's first prompt was seen
   (:func:`continue_session.first_turn_seen`); tab creation and ``SessionStart`` prove
@@ -139,7 +143,8 @@ ITERM_STATE = ".iterm-start.state"
 #: A failed start waits this long before the next try, doubling up to the cap.
 ITERM_BACKOFF_SEC = 60.0
 ITERM_BACKOFF_MAX_SEC = 1800.0
-#: Launch calls of one entry refused before the CAS (still ``authorized``) before it blocks.
+#: Launch calls of one entry left ``authorized`` (refused before the CAS: blocked; a tab
+#: that opened nothing, tp#3247 B11b: incident) before it gives up.
 MAX_LAUNCH_ATTEMPTS = 3
 #: An entry unresolved this long after the generation's first recovery attempt: incident.
 INCIDENT_AFTER = timedelta(hours=2)
@@ -182,6 +187,9 @@ _FATAL_LAUNCH = ("route drift", "launch: folder", "collision", "the stored first
 _ITERM_LAUNCHERS = frozenset({"iterm_applescript", "iterm_api"})  # terminal.LAUNCHER_ITERM_*
 #: tp's terminal hold-release refusals (``tp_dispatch_hold._released``): the hold is gone.
 _RELEASE_TERMINAL = ("no dispatcher hold", "wrong token", "stale token")
+#: The failure note of a transfer whose tab opened nothing (``transfer_store.NO_TAB_FAILURE``;
+#: on an ``authorized`` transfer: put back by ``reauthorize_unopened``, tp#3247 B11b).
+_NO_TAB = "launch: no terminal tab"
 
 
 # --------------------------------------------------------------------------- #
@@ -882,7 +890,14 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             if any(m in message for m in _FATAL_LAUNCH):
                 self.block(entry, f"launch refused: {message}")
             elif int(rec.get("launch_calls") or 0) >= MAX_LAUNCH_ATTEMPTS:
-                self.block(entry, f"launch refused {MAX_LAUNCH_ATTEMPTS} times: {message or '-'}")
+                if state == "authorized" and str(info.get("failure") or "").startswith(_NO_TAB):
+                    self.incident(
+                        entry, f"no terminal tab after {MAX_LAUNCH_ATTEMPTS} launch attempts"
+                    )
+                else:
+                    self.block(
+                        entry, f"launch refused {MAX_LAUNCH_ATTEMPTS} times: {message or '-'}"
+                    )
             else:
                 self.note(entry, f"launch not under way: {message or '-'}")
             return

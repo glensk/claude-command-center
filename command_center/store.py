@@ -1468,6 +1468,22 @@ class Store(  # pylint: disable=too-many-public-methods
         self.conn.commit()
         return cur.rowcount == 1
 
+    def restore_withdrawn_draft(self, session_id: str) -> bool:
+        """Un-archive a withdrawn, still-unclaimed draft: ``True`` iff it was restored.
+
+        tp#3247 B11b: the relaunch of a transfer that went back to ``authorized`` after
+        its tab never opened (``reauthorize_unopened``) re-creates its fixed target's draft
+        this way, only after the ``authorized → prepared`` CAS. From then on the one-shot
+        :meth:`claim_draft` decides: a late ``start-job`` of the earlier attempt and the new
+        tab's cannot both claim it — one successor at most."""
+        cur = self.conn.execute(
+            "UPDATE sessions SET archived = 0, updated_at = ? "
+            "WHERE session_id = ? AND draft = 1 AND archived = 1",
+            (now_ms(), session_id),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
     def armed_draft_summary(self, now: int | None = None) -> tuple[int, int] | None:
         """``(earliest fire_at, count)`` over ALL armed fire times, or ``None``.
 

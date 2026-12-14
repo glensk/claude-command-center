@@ -5482,3 +5482,166 @@ def test_salvage_note_follows_the_persisted_fact_not_a_replaced_handoff(
     )
     assert prompt_file.read_text(encoding="utf-8") == before
     assert doc["handoff_path"] not in before.split("\n\n", 1)[0]
+
+
+# ------------------------- tp#3247 B11b: an iTerm-only tab that provably opened nothing
+
+
+def _iterm_script(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, steps: list[Any]
+) -> list[str]:
+    """``_launch_iterm_only`` taking *steps* in turn: a launcher string, or a callable run
+    with the target first (a racing ``start-job``) whose result is the launcher."""
+    targets: list[str] = []
+
+    def _open(target: str, *, timeout: float) -> str:
+        del timeout
+        targets.append(target)
+        harness.launches.append(target)
+        step = steps.pop(0)
+        return str(step(target)) if callable(step) else str(step)
+
+    monkeypatch.setattr(continue_session, "_launch_iterm_only", _open)
+    return targets
+
+
+def _b11b_authorized(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    doc = _defer(harness, capsys)
+    _authorize(doc["transfer"])
+    _source_gone(harness, monkeypatch)
+    return doc
+
+
+def _b11b_state(transfer_id: str) -> Any:
+    with Store() as store:
+        transfer = store.get_transfer(transfer_id)
+    assert transfer is not None
+    return transfer
+
+
+def test_b11b_tab_that_opened_nothing_is_authorized_again_and_relaunched(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient tab failure: the same transfer and fixed target go back to
+    ``authorized`` (no ``failed``, reservations kept) and the next ``launch -I`` opens
+    exactly one successor."""
+    from command_center.transfer_store import REAUTHORIZED_NOTE  # pylint: disable=C0415
+
+    doc = _b11b_authorized(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    claims: list[bool] = []
+
+    def _tab_claims(sid: str) -> str:  # attempt 2's tab: its start-job claims the draft
+        with Store() as store:
+            claims.append(store.claim_draft(sid))
+        return "iterm_api"
+
+    opened = _iterm_script(harness, monkeypatch, ["", _tab_claims])
+    assert _launch_cmd(tid, "-I") == 1
+    assert "authorized again" in capsys.readouterr().err
+    first = _b11b_state(tid)
+    assert first.state == "authorized" and first.failure == REAUTHORIZED_NOTE
+    assert first.target_session == target and first.launch_at > 0
+    assert _archived(target)  # withdrawn: attempt 1's late start-job finds nothing
+    with Store() as store:
+        assert not store.claim_draft(target)
+    assert _launch_cmd(tid, "-I") == 0
+    assert opened == [target, target]  # the same fixed target both times
+    done = _b11b_state(tid)
+    assert done.state == "finalized" and done.launcher == "iterm_api"
+    with Store() as store:
+        assert [t.transfer_id for t in store.transfers_of(SID)] == [tid]  # one transfer
+        assert not store.claim_draft(target)  # its one claim is taken: one successor
+    assert claims == [True]
+
+
+def test_b11b_uncertain_launch_is_not_reauthorized(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The withdraw lost (the tab's start-job claimed after all): launched, never put back
+    to ``authorized`` and never retried; the existing reconcile owns it."""
+    doc = _b11b_authorized(harness, capsys, monkeypatch)
+    harness.accept_on_sleep = False
+    _iterm_script(harness, monkeypatch, [""])
+    withdrawn = _claim_inside_withdraw(monkeypatch)
+    assert _launch_cmd(doc["transfer"], "-I", "-w", "0") == continue_session.EXIT_WAITING
+    assert withdrawn == [False]
+    got = _b11b_state(doc["transfer"])
+    assert got.state == "opened" and got.launcher == "unconfirmed" and not got.failure
+
+
+def test_b11b_ordinary_launch_without_iterm_only_still_fails(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _b11b_authorized(harness, capsys, monkeypatch)
+    harness.launcher = ""
+    assert _launch_cmd(doc["transfer"]) == 1
+    got = _b11b_state(doc["transfer"])
+    assert got.state == "failed" and got.failure == "launch: no terminal tab"
+
+
+def test_b11b_late_start_job_of_attempt_one_opens_no_second_successor(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attempt 2 re-created the draft; attempt 1's late ``start-job`` claims it first, so
+    attempt 2's own tab finds no draft: one successor, the one claim decides."""
+    doc = _b11b_authorized(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    claims: list[bool] = []
+
+    def _late_then_own(sid: str) -> str:
+        with Store() as store:
+            claims.append(store.claim_draft(sid))  # attempt 1's late start-job
+            claims.append(store.claim_draft(sid))  # attempt 2's own tab's start-job
+        return "iterm_api"
+
+    _iterm_script(harness, monkeypatch, ["", _late_then_own])
+    assert _launch_cmd(tid, "-I") == 1
+    assert _launch_cmd(tid, "-I") == 0
+    assert claims == [True, False]
+    assert _b11b_state(tid).state == "finalized"
+    with Store() as store:
+        job = store.get(target)
+        assert job is not None and not job.draft and not job.archived
+
+
+def test_b11b_claim_before_the_reopen_skips_the_second_tab(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attempt 1's late ``start-job`` claims the restored draft before attempt 2 opens:
+    attempt 2 opens no tab at all."""
+    doc = _b11b_authorized(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    opened = _iterm_script(harness, monkeypatch, [""])
+    assert _launch_cmd(tid, "-I") == 1
+    real = continue_session._create_successor  # pylint: disable=protected-access
+
+    def _create_then_late_claim(store: Store, transfer: Any, *a: Any, **k: Any) -> None:
+        real(store, transfer, *a, **k)
+        assert store.claim_draft(transfer.target_session)  # attempt 1's tab, late
+
+    monkeypatch.setattr(continue_session, "_create_successor", _create_then_late_claim)
+    harness.accept_on_sleep = False
+    assert _launch_cmd(tid, "-I", "-w", "0") == continue_session.EXIT_WAITING
+    assert opened == [target]  # attempt 2 opened nothing: the draft was already claimed
+
+
+def test_b11b_reauthorize_needs_a_withdrawn_unclaimed_draft(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from command_center.transfer_store import AUTHORIZED, PREPARED  # pylint: disable=C0415
+
+    doc = _b11b_authorized(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    with Store() as store:
+        assert not store.reauthorize_unopened(tid, 9)  # authorized, never launched
+        assert store.transition_transfer(tid, PREPARED, 10)
+        assert not store.transition_transfer(tid, AUTHORIZED, 11)  # no generic edge
+        store.create_draft(target, "/repo", "aim")
+        assert not store.reauthorize_unopened(tid, 12)  # a live draft can still be claimed
+        assert store.claim_draft(target)
+        assert not store.withdraw_draft(target)
+        assert not store.reauthorize_unopened(tid, 13)  # claimed: the successor started
+        assert store.get_transfer(tid).state == PREPARED  # type: ignore[union-attr]
