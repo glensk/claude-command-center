@@ -1100,24 +1100,16 @@ def test_b10a_degraded_tick_types_nothing_and_salvages_at_the_deadline(
 def test_b10a_degraded_park_honours_the_stop_hook_claim_without_a_sigterm(
     tmp_path: Path,
 ) -> None:
-    from bridgestub import World, turn_end  # pylint: disable=import-outside-toplevel
-    from test_reboot_park import GEN, NOW, SID, Machine  # pylint: disable=import-outside-toplevel
+    from bridgestub import World  # pylint: disable=import-outside-toplevel
+    from test_reboot_park import (  # pylint: disable=import-outside-toplevel
+        GEN,
+        Machine,
+        _stop_hook_handoff,
+    )
 
     machine = Machine(World(tmp_path), tmp_path / "reboot-park")
-    machine.world.status = "busy"
     deps = machine.deps()
-    replies: list[str | None] = []
-    play_sleep = machine.world.sleep
-
-    def sleep(seconds: float) -> None:
-        play_sleep(seconds)
-        if not replies:
-            replies.append(rp.stop_request(SID, root=machine.root, now=NOW))
-            machine.write_handoff()
-            machine.world.write(*turn_end("handoff written"))
-            machine.world.status = "idle"
-
-    deps.sleep = sleep
+    replies = _stop_hook_handoff(machine, deps)
     result = rp.park(deps, generation=GEN, deadline_min=1, fields=_degraded_fields())
     assert replies and replies[0] is not None and GEN in replies[0]
     assert result[rp.ITERM_UNRESPONSIVE]["stage"] == "automation"
@@ -1125,6 +1117,10 @@ def test_b10a_degraded_park_honours_the_stop_hook_claim_without_a_sigterm(
     assert entry["via"] == rp.OWNER_STOP_HOOK
     assert rp.ST_CLOSE_INTENT in [h["state"] for h in entry["history"]]
     assert not machine.killed and not machine.world.texts and not machine.closed
-    assert entry["state"] == rp.ST_SALVAGE_DEFERRED and entry["degraded"] is True
+    # B10b: an acknowledged entry without exit proof keeps its clean transfer; the salvage
+    # is prepared by reboot-resume under the recorded key (one live transfer per source).
+    assert entry["state"] == rp.ST_SALVAGE_PENDING_RESUME and entry["degraded"] is True
     assert "iterm_unresponsive: no SIGTERM" in entry["hard_reason"]
-    assert machine.aborted  # the clean transfer is revoked, the salvage replaces it
+    assert entry[rp.EXIT_UNCONFIRMED]["transcript_stamp"] == entry["ack"]["transcript_stamp"]
+    assert entry["salvage_key"].endswith(rp.SALVAGE_SUFFIX)
+    assert not machine.aborted and not entry.get("transfer_revoked")

@@ -90,6 +90,36 @@ and asks a session at its turn boundary), no acknowledged session is signalled (
 running and is salvaged at the deadline); the claim, the handoff, the transfer, the
 reservation and the deadline salvage are unchanged.
 
+**Park without terminal proof** (tp#3247 B10b): a failed ``ccc snapshot`` is recorded on
+the manifest (``snapshot_error``) and never moves an entry out of ``pending``, so the Stop
+hook can still claim it. While ``snapshot_error`` is set (or an entry's typing is paused, see
+below), each rescan pass retakes the snapshot at most once (bounded by
+:data:`SNAPSHOT_RETAKE_SEC`, B10a's probe bound); a retake that succeeds clears the error and
+binds pane UUID, tty and pid to every running entry that lacks them — only when a fresh pane
+read proves the session the pane's one current owner (:func:`pane_owner`, B10d). ``no_tab``
+of an entry that has never been bound is transient until the deadline, never ``hard``. After
+an entry's first ``iterm_unreachable`` the parker stops typing to it (``typing_paused``)
+until a later pass's snapshot succeeds; handoff listening (the Stop-hook claim, the handoff
+file) goes on to the deadline. Without terminal proof (``no_tab`` / ``iterm_unreachable``):
+
+* a validated handoff is prepared from registry and process identity alone (the registry
+  row of the session with its pid and account, the recorded process incarnation, idle);
+* the acknowledgment is taken the same way (incarnation, payload digest, transcript stamp,
+  nothing in flight, the confirmed reservation) and marked ``terminal_proof: false``: it
+  never leads to a SIGTERM (``close_intent`` and every pre-signal check still need the
+  proven pane and its empty composer); a draft or a typing user seen later voids it
+  (``ack_voided``);
+* at the deadline such an entry — and any acknowledged one without exit proof — keeps its
+  clean transfer (still ``deferred``, its reservation kept), marked ``exit_unconfirmed`` with
+  the ack's transcript stamp, when the transcript is still unchanged. No salvage transfer is
+  stored before the reboot (``continue-session`` keeps ONE live transfer per source): the
+  entry becomes ``salvage_pending_resume`` with its ``salvage_key`` recorded. ``ccc
+  reboot-resume`` launches the clean handoff only after a boot change with the stamp still
+  equal; otherwise it aborts the clean transfer first, then prepares the salvage under that
+  key and launches it degraded. A session that exits by itself after such an
+  acknowledgment (incarnation gone, transcript unchanged, reservation confirmed) is
+  ``exited`` with its receipt; its pane may stay open.
+
 ``-g ID`` naming an existing manifest of THIS boot continues it from its recorded states (no
 new snapshot, no new inventory) — the recovery path after an interrupted run.
 ``ccc reboot-resume`` consumes the manifest.
@@ -119,6 +149,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -164,13 +195,23 @@ ST_EXITED = "exited"
 ST_PANE_CLOSED = "pane_closed"
 ST_HARD = "hard"
 ST_SALVAGE_DEFERRED = "salvage_deferred"
+#: tp#3247 B10b: validated handoff without exit proof — the clean transfer stays deferred,
+#: the salvage is prepared by ``ccc reboot-resume`` under the recorded ``salvage_key``.
+ST_SALVAGE_PENDING_RESUME = "salvage_pending_resume"
 #: Not running at the inventory (idle or waiting, nothing in flight): never asked, never
 #: closed, no transfer, not relaunched (tp#3247 A3, 2026-12-12: cold stays cold).
 ST_IDLE_SKIPPED = "idle_skipped"
 #: States no further pass changes (``hard`` still gets its salvage at the end of the run;
 #: an ``idle_skipped`` session that wakes is promoted back to ``pending`` by the rescan).
 FINAL_STATES = frozenset(
-    {ST_PANE_CLOSED, ST_HARD, ST_REFUSED, ST_SALVAGE_DEFERRED, ST_IDLE_SKIPPED}
+    {
+        ST_PANE_CLOSED,
+        ST_HARD,
+        ST_REFUSED,
+        ST_SALVAGE_DEFERRED,
+        ST_SALVAGE_PENDING_RESUME,
+        ST_IDLE_SKIPPED,
+    }
 )
 #: States whose session is still running (the deadline turns them ``hard``).
 RUNNING_STATES = frozenset(
@@ -189,6 +230,17 @@ _TYPED_CODES = frozenset({"delivery_unknown"})
 _GONE_CODES = frozenset({"not_running", "background", "account_conflict"})
 #: Refusals before the SIGTERM that prove nothing changed — retried, never ``hard``.
 _TRANSIENT_CODES = frozenset({"input_unknown", "iterm_unreachable", "ps_unreadable"})
+#: tp#3247 B10b: refusals that mean "no terminal proof right now", not a mismatch.
+_NO_TERMINAL_CODES = frozenset({"no_tab", "iterm_unreachable"})
+#: Composer refusals that show the person engaging after the handoff (B10b: they void an
+#: acknowledgment taken without terminal proof).
+_DRAFT_CODES = frozenset({"input_not_empty", "user_active"})
+#: Hard bound on one snapshot retake (tp#3247 B10b; B10a's iTerm probe bound).
+SNAPSHOT_RETAKE_SEC = 45.0
+#: Entry key: typed retries stopped after an ``iterm_unreachable`` (until a snapshot works).
+TYPING_PAUSED = "typing_paused"
+#: Entry key: the deadline kept the clean transfer, no exit proof (resume decides).
+EXIT_UNCONFIRMED = "exit_unconfirmed"
 
 #: tp#3247 B10d: the pane-owner proof's refusals. Typing into or closing a pane goes only
 #: to its uniquely proven current owner; any other answer leaves the pane untouched.
@@ -487,6 +539,44 @@ class ParkDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     monotonic: Callable[[], float] = time.monotonic
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+def bounded_snapshot(
+    take: Callable[[], str], timeout: float = SNAPSHOT_RETAKE_SEC
+) -> tuple[str, str]:
+    """``(name, "")`` of one snapshot taken under a hard *timeout*, else ``("", why)``: a
+    snapshot that raises or does not answer in time failed (tp#3247 B10b)."""
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["name"] = take()
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            box["error"] = f"{type(exc).__name__}: {exc}"[:300]
+
+    worker = threading.Thread(target=work, name="park-snapshot", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        return "", f"snapshot: no answer within {timeout:g} s"
+    if box.get("error") or not box.get("name"):
+        return "", str(box.get("error") or "snapshot: no name returned")
+    return str(box["name"]), ""
+
+
+def transcript_stamp(bridge: BridgeDeps, entry: dict[str, Any]) -> list[int] | None:
+    """The transcript identity ``[inode, mtime_ns, size]`` of *entry*'s session (``None`` =
+    unreadable): what an acknowledgment binds and ``ccc reboot-resume`` compares."""
+    path = bridge.transcript(
+        str(entry.get("cwd") or ""), str(entry["session_id"]), str(entry.get("config_dir") or "")
+    )
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return [st.st_ino, st.st_mtime_ns, st.st_size]
 
 
 # --------------------------------------------------------------------------- #
@@ -994,9 +1084,11 @@ class Parker:
             self.save()
 
     def hard(self, entry: dict[str, Any], reason: str) -> None:
-        """Leave the session running as ``hard``; its clean transfer is revoked."""
+        """Leave the session running as ``hard``; its clean transfer is revoked — unless
+        the deadline kept it (``exit_unconfirmed``, tp#3247 B10b)."""
         self.set_state(entry, ST_HARD, reason, hard_reason=reason)
-        self._revoke(entry, reason)
+        if not entry.get(EXIT_UNCONFIRMED):
+            self._revoke(entry, reason)
 
     # -- helpers ----------------------------------------------------------- #
     def handoff(self, entry: dict[str, Any]) -> Path:
@@ -1004,16 +1096,45 @@ class Parker:
 
     def _transcript_stamp(self, entry: dict[str, Any]) -> list[int] | None:
         """The transcript identity ``[inode, mtime_ns, size]`` (``None`` = unreadable)."""
-        path = self.bridge.transcript(
-            str(entry["cwd"]), str(entry["session_id"]), str(entry["config_dir"])
-        )
-        if path is None:
-            return None
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        return [st.st_ino, st.st_mtime_ns, st.st_size]
+        return transcript_stamp(self.bridge, entry)
+
+    @staticmethod
+    def _never_bound(entry: dict[str, Any]) -> bool:
+        """No pane or pid was ever bound to the entry (its ``no_tab`` proves nothing)."""
+        return not entry.get("iterm_session_id") or not entry.get("pid")
+
+    def _transient(self, entry: dict[str, Any], code: str) -> bool:
+        """*code* proves no change: retried next pass, never ``hard`` (tp#3247 B10b:
+        ``no_tab`` of a never-bound entry too)."""
+        return code in _TRANSIENT_CODES or (code == "no_tab" and self._never_bound(entry))
+
+    def _identity(self, entry: dict[str, Any]) -> tuple[str, str]:
+        """``(status, raw status)`` from registry and process identity alone (tp#3247 B10b;
+        raises :class:`BridgeError`): the session's live registry row with the recorded pid
+        and account, and the recorded process incarnation. No terminal is read."""
+        from . import bridge_target
+        from .adapters.claude_agents import contract_status
+
+        sid, pid = str(entry["session_id"]), int(entry.get("pid") or 0)
+        if pid <= 0:
+            raise BridgeError("no_pid", "no process is known for the session")
+        live = bridge_target.require_live(self.bridge, sid)
+        if live.pid != pid:
+            raise BridgeError("pid_changed", f"registry pid {live.pid} != {pid}")
+        if live.config_dir != entry["config_dir"]:
+            raise BridgeError("account_changed", "the session's account changed")
+        start = self.deps.pid_start(pid)
+        if not start:
+            raise BridgeError("ps_unreadable", f"the start time of pid {pid} is unreadable")
+        if not entry.get("process_start"):
+            entry["process_start"] = start
+            self.save()
+        elif start != entry["process_start"]:
+            raise BridgeError(
+                "incarnation_changed", f"pid {pid} is another process incarnation now"
+            )
+        raw = str(live.raw_status or "")
+        return contract_status(raw), raw or "unknown"
 
     def _target(self, entry: dict[str, Any], step: str = "") -> Any:
         """Fresh revalidation of the inventoried identity (raises :class:`BridgeError`),
@@ -1266,7 +1387,114 @@ class Parker:
         added += self._enrolled(known)
         if added:
             self.save()
+        self._recover_terminal()
         return added
+
+    # -- terminal recovery (tp#3247 B10b) ------------------------------------ #
+    def _recover_terminal(self) -> None:
+        """While the snapshot failed (or an entry's typing is paused): retake it once, bounded;
+        on success clear the error and the pauses and bind the unbound running entries."""
+        running = [e for e in self.data["entries"] if e["state"] in RUNNING_STATES]
+        paused = [e for e in running if e.get(TYPING_PAUSED)]
+        if not running or not (self.data.get("snapshot_error") or paused):
+            return
+        name, error = bounded_snapshot(self.deps.snapshot)
+        if error:
+            last = self.data.get("snapshot_retake") or {}
+            self.data["snapshot_retake"] = {
+                "ok": False,
+                "attempts": int(last.get("attempts") or 0) + 1,
+                "at": self._stamp(),
+                "error": error,
+            }
+            self.save()
+            return
+        if self.data.get("snapshot_error"):
+            self.data["snapshot_recovered"] = {
+                "at": self._stamp(),
+                "snapshot": name,
+                "error": self.data["snapshot_error"],
+            }
+            self.data["snapshot"] = name
+            self.data["snapshot_error"] = None
+        self.data["snapshot_retake"] = {"ok": True, "at": self._stamp(), "snapshot": name}
+        for entry in paused:
+            entry.pop(TYPING_PAUSED, None)
+        self.save()
+        self._bind_unbound(running)
+
+    def _bind_unbound(self, entries: list[dict[str, Any]]) -> None:
+        """Bind pane, tty and pid to every entry that lacks one (fresh reads, B10d's rule)."""
+        from . import snapshot
+
+        unbound = [
+            e for e in entries if not (e.get("iterm_session_id") and e.get("pid") and e.get("tty"))
+        ]
+        if not unbound:
+            return
+        try:
+            lives = list(self.bridge.discover())
+            table = self.bridge.ps_table()
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            return  # the next successful retake binds them
+        if snapshot.ps_timed_out(table):
+            return
+        for entry in unbound:
+            self._bind(entry, lives, table)
+
+    def _bind(  # pylint: disable=too-many-return-statements  # one per refusal
+        self, entry: dict[str, Any], lives: list[LiveSession], table: Any
+    ) -> None:
+        """Bind the entry's pane only when the session is proven its one current owner."""
+        from . import bridge_target, terminal
+
+        sid = str(entry["session_id"])
+        rows = [s for s in lives if s.session_id == sid and interactive_claude(s)]
+        if len(rows) != 1:
+            return
+        live = rows[0]
+        if entry.get("pid") and live.pid != entry["pid"]:
+            self._untouched(entry, "bind", f"pid_changed: registry pid {live.pid}")
+            return
+        if entry.get("config_dir") and live.config_dir != entry["config_dir"]:
+            return
+        try:
+            tab_id = str(entry.get("iterm_session_id") or "") or bridge_target.tab_for(
+                self.bridge, live
+            )
+        except BridgeError:
+            return
+        owner, code, why = pane_owner(self.bridge.tab_vars(tab_id), table, lives)
+        if owner is None or owner.session_id != sid or owner.pid != live.pid:
+            if owner is not None:
+                code, why = OWNER_OTHER, f"the pane's foreground belongs to {owner.session_id}"
+            self._untouched(entry, "bind", f"{code}: {why}")
+            return
+        start = self.deps.pid_start(live.pid)
+        if not start:
+            return
+        if entry.get("process_start") and start != entry["process_start"]:
+            self._untouched(entry, "bind", f"incarnation_changed: pid {live.pid}")
+            return
+        tab, pane = _tab_parts(tab_id)
+        entry.update(
+            iterm_session_id=tab_id,
+            tab=tab,
+            pane=pane,
+            pid=live.pid,
+            tty=terminal.pid_tty(live.pid, table) or "",
+            process_start=start,
+            terminal_bound_at=self._stamp(),
+        )
+        if (entry.get("coverage") or {}).get("step") == "bind":
+            entry.pop("coverage", None)
+        self.save()
+
+    def _pause_typing(self, entry: dict[str, Any], code: str) -> None:
+        """Stop typed retries after the first ``iterm_unreachable`` (until a snapshot works)."""
+        if code == "iterm_unreachable" and not entry.get(TYPING_PAUSED):
+            entry[TYPING_PAUSED] = {"code": code, "at": self._stamp()}
+            self.save()
 
     def _woken(self, known: dict[str, dict[str, Any]], lives: dict[str, LiveSession]) -> int:
         """Promote every ``idle_skipped`` session that started working since the inventory
@@ -1348,6 +1576,12 @@ class Parker:
             self._prepare(entry)
         if entry["state"] == ST_TRANSFER_DEFERRED:
             self._protect(entry)  # every pass while unconfirmed, not only after _prepare
+        if (
+            entry["state"] == ST_TRANSFER_DEFERRED
+            and self._unproven(entry)
+            and self._exited_unsignalled(entry)
+        ):
+            return
         if entry["state"] == ST_TRANSFER_DEFERRED:
             self._intend_close(entry)
         if entry["state"] == ST_CLOSE_INTENT:
@@ -1371,12 +1605,17 @@ class Parker:
             # No claim taken: the Stop hook still asks the session at its turn boundary.
             self.note(entry, f"{ITERM_UNRESPONSIVE}: nothing typed")
             return
+        if entry.get(TYPING_PAUSED):
+            # B10b: no typed retry until a later pass's snapshot succeeds (Stop hook still asks).
+            self.note(entry, "iterm_unreachable: typing paused until a snapshot succeeds")
+            return
         try:
             target = self._target(entry, "ask")
         except BridgeError as exc:
             if exc.code in _GONE_CODES:
                 self.hard(entry, f"{exc.code} before the park request")
             else:
+                self._pause_typing(entry, exc.code)
                 self.note(entry, exc.code)
             return
         if target.status != "idle":
@@ -1404,6 +1643,7 @@ class Parker:
                 self.hard(entry, f"{exc.code} before the park request")
             else:
                 drop_claim(self.root, self.gen, sid)  # nothing typed: the Stop hook may ask
+                self._pause_typing(entry, exc.code)
                 self.note(entry, exc.code)
             return
         self.set_state(entry, ST_ASKED, "", via=OWNER_PARK, delivery_id=data.get("delivery_id"))
@@ -1417,7 +1657,9 @@ class Parker:
         else:
             self.note(entry, "waiting_for_handoff")
 
-    def _prepare(self, entry: dict[str, Any]) -> None:
+    def _prepare(  # pylint: disable=too-many-return-statements  # one per refusal
+        self, entry: dict[str, Any]
+    ) -> None:
         """Store the handoff as a deferred transfer (idempotent by the preparation key)."""
         sid = str(entry["session_id"])
         if not entry.get("account"):
@@ -1439,16 +1681,28 @@ class Parker:
                 prepare_recovered=True,
             )
             return
+        via = ""
         try:
             target = self._target(entry)
+            status, raw = target.status, target.raw_status
         except BridgeError as exc:
             if exc.code in _GONE_CODES:
                 self.hard(entry, f"{exc.code} after the handoff")
-            else:
+                return
+            if exc.code not in _NO_TERMINAL_CODES:
                 self.note(entry, exc.code)
-            return
-        if target.status != "idle":
-            self.note(entry, f"not_idle:{target.raw_status}")
+                return
+            try:  # B10b: no terminal proof — registry and process identity alone
+                status, raw = self._identity(entry)
+            except BridgeError as again:
+                if again.code in _GONE_CODES:
+                    self.hard(entry, f"{again.code} after the handoff")
+                else:
+                    self.note(entry, f"{exc.code}; {again.code}")
+                return
+            via = "registry"
+        if status != "idle":
+            self.note(entry, f"not_idle:{raw}")
             return
         argv = ["start", "-X", "-s", sid, "-A", str(entry["account"]), "-L"]
         argv += ["-K", str(entry["prep_key"]), "-f", str(self.handoff(entry)), "-j"]
@@ -1462,6 +1716,7 @@ class Parker:
                 transfer_id=str(doc["transfer"]),
                 target_session=str(doc.get("target_session") or ""),
                 payload_digest=str(doc.get("prompt_sha256") or ""),
+                **({"prepared_via": via} if via else {}),
             )
             return
         why = _tail(err) or str(doc.get("failure") or doc.get("error") or f"exit {code}")
@@ -1485,23 +1740,33 @@ class Parker:
         except BridgeError as exc:
             if exc.code in _GONE_CODES:
                 self.hard(entry, f"{exc.code} after the transfer")
+            elif exc.code in _NO_TERMINAL_CODES:
+                self._ack_unproven(entry, exc.code, tid, have.expires)
             else:
+                if exc.code in _DRAFT_CODES:
+                    self._void_unproven(entry, exc.code)
                 self.note(entry, exc.code)
             return
+        ack = self._ack_doc(entry, tid, have.expires)
+        if ack is not None:
+            self.set_state(entry, ST_CLOSE_INTENT, "", ack=ack)
+
+    def _ack_doc(self, entry: dict[str, Any], tid: str, expires: str) -> dict[str, Any] | None:
+        """The acknowledgment's binding (``None`` = not now; the reason is noted)."""
         pid = int(entry["pid"])
         start = self.deps.pid_start(pid)
         if not start:
             self.note(entry, "process_start_unreadable")
-            return
+            return None
         stamp = self._transcript_stamp(entry)
         if stamp is None:
             self.note(entry, "transcript_unreadable")
-            return
+            return None
         busy = self.deps.inflight(entry)
         if busy:
             self.note(entry, "in_flight: " + "; ".join(busy)[:200])
-            return
-        ack = {
+            return None
+        return {
             "generation": self.gen,
             "session_id": str(entry["session_id"]),
             "pid": pid,
@@ -1509,9 +1774,72 @@ class Parker:
             "payload_digest": str(entry.get("payload_digest") or ""),
             "transcript_stamp": stamp,
             "reservation_transfer": tid,
-            "reservation_expires": have.expires,
+            "reservation_expires": expires,
         }
-        self.set_state(entry, ST_CLOSE_INTENT, "", ack=ack)
+
+    @staticmethod
+    def _unproven(entry: dict[str, Any]) -> bool:
+        """The entry holds an acknowledgment taken without terminal proof (B10b)."""
+        ack = entry.get("ack")
+        return isinstance(ack, dict) and ack.get("terminal_proof") is False
+
+    def _ack_unproven(self, entry: dict[str, Any], code: str, tid: str, expires: str) -> None:
+        """tp#3247 B10b: no terminal proof — acknowledge from registry and process identity
+        alone, ONCE (never refreshed: a later transcript change shows work after it). Such an
+        acknowledgment never leads to a SIGTERM; the entry stays ``transfer_deferred``."""
+        why = f"{code}: acknowledged without terminal proof, never signalled"
+        if self._unproven(entry):
+            self.note(entry, why)
+            return
+        if entry.get("ack_voided"):
+            self.note(entry, f"{code}: a draft was seen after the handoff, no acknowledgment")
+            return
+        try:
+            status, raw = self._identity(entry)
+        except BridgeError as exc:
+            if exc.code in _GONE_CODES:
+                self.hard(entry, f"{exc.code} after the transfer")
+            else:
+                self.note(entry, f"{code}; {exc.code}")
+            return
+        if status != "idle":
+            self.note(entry, f"not_idle:{raw}")
+            return
+        ack = self._ack_doc(entry, tid, expires)
+        if ack is None:
+            return
+        entry["ack"] = {**ack, "terminal_proof": False}
+        entry["reason"] = why
+        self.save()
+
+    def _void_unproven(self, entry: dict[str, Any], code: str) -> None:
+        """A draft or a typing user after the handoff: no acknowledgment without terminal
+        proof stands (or is taken later)."""
+        if self._unproven(entry):
+            entry.pop("ack", None)
+        if not entry.get("ack_voided"):
+            entry["ack_voided"] = {"code": code, "at": self._stamp()}
+            self.save()
+
+    def _exited_unsignalled(self, entry: dict[str, Any]) -> bool:
+        """An unproven acknowledgment's session ended by itself (never signalled): a clean
+        exit only with the confirmed reservation and an unmoved transcript. True once the
+        entry moved (``exited`` or ``hard``)."""
+        ack = entry["ack"]
+        if not self._gone(int(ack["pid"]), str(ack["process_start"])):
+            return False
+        if not self._ack_protected(entry):
+            self.hard(entry, "exited without a confirmed reboot reservation (not clean)")
+        elif self._transcript_stamp(entry) != ack["transcript_stamp"]:
+            self.hard(entry, "exited after a transcript change (not a clean park)")
+        else:
+            self.set_state(
+                entry,
+                ST_EXITED,
+                "exited by itself, never signalled",
+                exit_receipt=self._receipt(entry),
+            )
+        return True
 
     def _receipt(self, entry: dict[str, Any]) -> dict[str, Any]:
         ack = entry["ack"]
@@ -1538,7 +1866,7 @@ class Parker:
         except BridgeError as exc:
             if exc.code == "incarnation_changed":
                 return "process incarnation changed (pid reused)"
-            return f"transient:{exc.code}" if exc.code in _TRANSIENT_CODES else exc.code
+            return f"transient:{exc.code}" if self._transient(entry, exc.code) else exc.code
         if self.deps.pid_start(int(ack["pid"])) != ack["process_start"]:
             return "process incarnation changed (pid reused)"
         if self._transcript_stamp(entry) != ack["transcript_stamp"]:
@@ -1725,15 +2053,58 @@ class Parker:
         entry["salvage_error"] = _tail(err) or str(doc.get("failure") or f"exit {code}")
         self.save()
 
+    def _keep_unconfirmed(self, entry: dict[str, Any]) -> None:
+        """tp#3247 B10b: an acknowledged entry (validated handoff, deferred transfer) without
+        exit proof keeps its clean transfer — ``exit_unconfirmed`` with the ack's transcript
+        stamp — while the transcript still equals that stamp."""
+        ack = entry.get("ack")
+        if (
+            entry["state"] not in (ST_TRANSFER_DEFERRED, ST_CLOSE_INTENT)
+            or not isinstance(ack, dict)
+            or not entry.get("transfer_id")
+            or entry.get("transfer_revoked")
+            or ack.get("payload_digest") != entry.get("payload_digest")
+        ):
+            return
+        stamp = self._transcript_stamp(entry)
+        if stamp is None or stamp != ack.get("transcript_stamp"):
+            entry["exit_unconfirmed_refused"] = "transcript changed after the acknowledgment"
+            return
+        entry[EXIT_UNCONFIRMED] = {
+            "transcript_stamp": ack["transcript_stamp"],
+            "terminal_proof": ack.get("terminal_proof") is not False,
+            "at": self._stamp(),
+        }
+
+    def _salvage_at_resume(self, entry: dict[str, Any]) -> None:
+        """tp#3247 B10b (overseer option A): the clean transfer stays deferred (one live
+        transfer per source), so no salvage transfer is stored now: its key is recorded and
+        ``ccc reboot-resume`` prepares it only when it does not launch the clean handoff."""
+        sid = str(entry["session_id"])
+        if not entry.get("salvage_key"):
+            entry["salvage_key"] = f"{self.gen}:{sid}{SALVAGE_SUFFIX}"
+        self.set_state(
+            entry,
+            ST_SALVAGE_PENDING_RESUME,
+            str(entry.get("hard_reason") or entry.get("reason") or ""),
+            degraded=True,
+        )
+
     def finish(self) -> None:
-        """Every entry without a clean-exit receipt is ``hard`` and gets its salvage."""
+        """Every entry without a clean-exit receipt is ``hard`` and gets its salvage; an
+        acknowledged one without exit proof keeps its clean transfer and leaves the salvage
+        to ``ccc reboot-resume`` (B10b)."""
         self._until = self.deps.monotonic() + FINISH_BUDGET_SEC
         for entry in self.data["entries"]:
             if entry["state"] in RUNNING_STATES:
                 last = entry.get("reason") or entry["state"]
+                self._keep_unconfirmed(entry)
                 self.hard(entry, f"deadline ({entry['state']}: {last})")
         for entry in self.data["entries"]:
             if entry["state"] != ST_HARD:
+                continue
+            if entry.get(EXIT_UNCONFIRMED):
+                self._salvage_at_resume(entry)
                 continue
             self._revoke(entry, str(entry.get("hard_reason") or "hard"))
             self._salvage(entry)
@@ -1796,6 +2167,7 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
         "tty",
         "transfer_id",
         "coverage",
+        EXIT_UNCONFIRMED,
     )
     return {
         "generation": data.get("generation"),
@@ -1803,6 +2175,7 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
         "phase": data.get("phase"),
         "boot_id": data.get("boot_id"),
         "snapshot": data.get("snapshot"),
+        "snapshot_error": data.get("snapshot_error"),
         ITERM_UNRESPONSIVE: data.get(ITERM_UNRESPONSIVE),
         "counts": counts,
         "degraded": sum(1 for e in data.get("entries", []) if e.get("degraded")),

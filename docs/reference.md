@@ -718,6 +718,7 @@ the `SessionStart` hook enrolls a session started while the generation is open.
 | `pane_closed` | the exact pane closed (split siblings survive) after it is shown not to belong to another process; else `pane_kept` says why |
 | `hard` | any mismatch, or no clean-exit receipt at the deadline: left running, its clean transfer revoked (`continue-session abort`) |
 | `salvage_deferred` | a `hard` entry's bounded facts-only salvage (`continue-session start -L -F`), flagged `degraded` |
+| `salvage_pending_resume` | a validated, acknowledged handoff without exit proof at the deadline (`exit_unconfirmed`): left running, its clean transfer kept `deferred` with its reservation; only the salvage key is recorded and `ccc reboot-resume` picks clean or salvage |
 
 **Deferred transfers and salvage.** `ccc continue-session start -L/--later -K/--key KEY`
 validates and stores the handoff + first prompt as a `deferred` transfer without launching;
@@ -848,6 +849,27 @@ and before the park, the probe decides the mode, never whether the night runs. U
 park types nothing and sends no SIGTERM, while the Stop-hook claim, the headless
 checkpoints, the deadline salvage and the hold stay; one notification. `app_absent` parks
 normally. Only the night drill (B12a) turns an unresponsive probe into a shutdown veto.
+
+**Park without terminal proof.** A failed `ccc snapshot` is recorded (`snapshot_error`) and
+never moves an entry out of `pending`, so the Stop hook can still claim it. While it is set,
+each pass retakes the snapshot at most once (45 s bound); a retake that works clears the error
+and binds pane, tty and pid to entries that lack them, only where a fresh pane read proves
+the session the pane's one current owner. `no_tab` of a never-bound entry is transient until
+the deadline. After an entry's first `iterm_unreachable` the parker stops typing to it
+(`typing_paused`) until a later snapshot works; handoff listening goes on to the deadline.
+Without terminal proof a validated handoff is prepared from registry and process identity
+alone (`prepared_via: registry`) and acknowledged the same way (`terminal_proof: false`):
+such an entry is never signalled, and a draft or a typing user seen later voids the
+acknowledgment (`ack_voided`, salvaged at the deadline). At the deadline an acknowledged
+entry without exit proof whose transcript still equals the acknowledgment's stamp keeps its
+clean transfer (`exit_unconfirmed`, state `salvage_pending_resume`); no salvage transfer is
+stored before the reboot, since `continue-session` keeps one live transfer per source.
+`ccc reboot-resume` launches the clean handoff only when the boot id changed AND the
+transcript stamp still equals the acknowledgment's. Otherwise it aborts the clean transfer
+first, prepares the salvage (`continue-session start -s SID -A LABEL -L -F -H -K
+<salvage_key>`) and launches it degraded; a failed prepare is an `incident`. On the same
+boot with the source alive, the live-source rule applies: the old UUID stays and gets no
+successor.
 
 ### Future jobs — park a thought, start it later (`f`+`n`)
 

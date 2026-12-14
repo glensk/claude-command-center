@@ -54,6 +54,16 @@ Which transfer an entry launches:
 * **degraded** — a ``salvage_deferred`` entry: launched only after the source's exit is
   confirmed (a changed boot, or the old pid gone on the same boot) and the route is
   revalidated by ``launch``; the stored prompt opens with the degraded-recovery note.
+* **exit unconfirmed** (tp#3247 B10b) — a ``salvage_pending_resume`` entry: the park kept
+  its clean transfer deferred (``exit_unconfirmed``: a validated handoff without exit proof)
+  and stored no salvage transfer (one live transfer per source), only its ``salvage_key``.
+  After a boot change the clean handoff is launched only while the transcript stamp still
+  equals the acknowledgment's; a changed or unreadable stamp, or a source gone on the same
+  boot, takes the salvage: the clean transfer is aborted FIRST, then ``continue-session start
+  -s SID -A LABEL -L -F -H -K <salvage_key> -j`` prepares it and it is launched degraded (a
+  failed prepare is an ``incident``). Without a restart and the source alive the live-source
+  rule applies (the old UUID stays, no successor). The choice is recorded
+  (``exit_unconfirmed_choice``) before anything is aborted or authorized.
 * **legacy** — a rev-5 (version 1, B3) manifest has no transfer: only with positive
   source-exit evidence (the old pid gone after a boot change, or B3's ``exited`` /
   ``pane_closed`` whose pid B3 revalidated) and a valid handoff is one prepared
@@ -688,7 +698,9 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             return
         self.set_state(entry, state, why)
 
-    def _plan(self, entry: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+    def _plan(  # pylint: disable=too-many-return-statements  # one per park outcome
+        self, entry: dict[str, Any]
+    ) -> tuple[str, str, dict[str, Any]] | None:
         """A v2 entry → ``(kind, transfer, receipt)``; ``None`` after blocking/settling it."""
         state = str(entry.get("state") or "")
         if state == rp.ST_REFUSED:
@@ -699,6 +711,10 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         if isinstance(receipt, dict) and tid and not entry.get("transfer_revoked"):
             return KIND_CLEAN, tid, receipt
         salvage = str(entry.get("salvage_transfer") or "")
+        if state == rp.ST_SALVAGE_PENDING_RESUME:
+            unconfirmed = entry.get(rp.EXIT_UNCONFIRMED)
+            if isinstance(unconfirmed, dict) and tid and not entry.get("transfer_revoked"):
+                return self._unconfirmed_plan(entry, tid, unconfirmed)
         if state == rp.ST_SALVAGE_DEFERRED and salvage:
             evidence = self.exit_evidence(entry)
             if not evidence:
@@ -723,6 +739,90 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         why = entry.get("salvage_error") or entry.get("hard_reason") or entry.get("reason") or "-"
         self.block(entry, f"no launchable transfer (park state {state or '?'}: {why})")
         return None
+
+    def _unconfirmed_plan(
+        self, entry: dict[str, Any], tid: str, unconfirmed: dict[str, Any]
+    ) -> tuple[str, str, dict[str, Any]] | None:
+        """tp#3247 B10b: the clean handoff only after a boot change with the transcript
+        stamp still the acknowledgment's, else the salvage — the clean transfer aborted
+        first, then the salvage prepared under the park's key. ``None`` = waiting, or settled
+        (running, incident)."""
+        evidence = self.exit_evidence(entry)
+        if not evidence:
+            if self.mode == MODE_SAME_BOOT:
+                self._source_running(entry)  # the old UUID stays, no successor
+            else:
+                self.note(entry, "waiting: source exit not confirmed")
+            return None
+        rec = self.rec(entry)
+        choice = rec.get("exit_unconfirmed_choice")
+        if not isinstance(choice, dict) or choice.get("kind") not in (KIND_CLEAN, KIND_DEGRADED):
+            want = [int(x) for x in unconfirmed.get("transcript_stamp") or []]
+            stamp = rp.transcript_stamp(self.bridge, entry)
+            if self.mode != MODE_POST_REBOOT:
+                kind, why = KIND_DEGRADED, "no restart: the clean handoff needs a boot change"
+            elif stamp is None:
+                kind, why = KIND_DEGRADED, "transcript unreadable: the stamp is unproven"
+            elif stamp != want:
+                kind, why = KIND_DEGRADED, "transcript changed after the acknowledgment"
+            else:
+                kind, why = KIND_CLEAN, "boot changed, transcript unchanged since the ack"
+            choice = {"kind": kind, "reason": why, "at": self._stamp()}
+            rec["exit_unconfirmed_choice"] = choice
+            self.save()  # durable BEFORE any abort: the choice never flips
+        if choice["kind"] == KIND_CLEAN:
+            proof = f"{evidence}; {choice['reason']}"
+            return (
+                KIND_CLEAN,
+                tid,
+                self._evidence_receipt(entry, entry.get("payload_digest"), proof),
+            )
+        if not self._abort(entry, tid, f"exit unconfirmed: salvage instead ({choice['reason']})"):
+            self.note(entry, f"abort_pending: {tid}")
+            return None
+        salvage = self._salvage_prepare(entry)
+        if not salvage:
+            return None
+        return (
+            KIND_DEGRADED,
+            salvage,
+            self._evidence_receipt(entry, entry.get("salvage_digest"), evidence),
+        )
+
+    def _salvage_prepare(self, entry: dict[str, Any]) -> str:
+        """The salvage transfer of a ``salvage_pending_resume`` entry, prepared now under the
+        park's ``salvage_key`` (a lost reply recovered by that key); ``""`` after recording
+        the failure as an ``incident``."""
+        have = str(entry.get("salvage_transfer") or "")
+        if have:
+            return have
+        sid, key = str(entry["session_id"]), str(entry.get("salvage_key") or "")
+        if not key:
+            self.incident(entry, "salvage prepare at resume: the park recorded no salvage key")
+            return ""
+        doc = self._lost_prepare(entry, key)
+        if doc is None or doc.get("state") not in ("deferred", "authorized"):
+            label = str(entry.get("account") or "")
+            if not label:
+                label, problem = self.deps.account_label(str(entry.get("config_dir") or ""))
+                if not label:
+                    self.incident(entry, f"salvage prepare at resume: account: {problem}")
+                    return ""
+            argv = ["start", "-s", sid, "-A", label, "-L", "-F", "-H", "-K", key, "-j"]
+            code, out, err = self.deps.ccc(argv)
+            doc = _json_doc(out)
+            if not (code == 0 and doc.get("transfer") and doc.get("state") == "deferred"):
+                why = _tail(err) or str(doc.get("failure") or doc.get("error") or f"exit {code}")
+                self.incident(entry, f"salvage prepare at resume failed: {why}")
+                return ""
+        entry.update(
+            salvage_transfer=str(doc["transfer"]),
+            salvage_target=str(doc.get("target_session") or ""),
+            salvage_digest=str(doc.get("prompt_sha256") or ""),
+            salvage_prepared_at=self._stamp(),
+        )
+        self.save()
+        return str(doc["transfer"])
 
     def _legacy_plan(self, entry: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
         """A rev-5 (B3) entry: a handoff transfer prepared only with source-exit evidence."""

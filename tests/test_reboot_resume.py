@@ -74,6 +74,9 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     probe_misses: int = 0
     unknown_accounts: set[str] = dataclasses.field(default_factory=set)
     alive_pids: set[int] = dataclasses.field(default_factory=set)
+    #: per session: its transcript (tp#3247 B10b's stamp); a ``start -F`` refusal message.
+    transcripts: dict[str, Path] = dataclasses.field(default_factory=dict)
+    salvage_refusal: str = ""
     clock: float = 0.0
     wall: datetime = datetime(2026, 12, 10, 7, 0, tzinfo=UTC)
     #: tp's reboot reservation (tp#3247 B5i), on the fake's own clock.
@@ -88,6 +91,10 @@ class Machine:  # pylint: disable=too-many-instance-attributes
 
     def bridge(self) -> Any:
         return self
+
+    def transcript(self, cwd: str, session_id: str, config_dir: str) -> Path | None:
+        del cwd, config_dir
+        return self.transcripts.get(session_id)
 
     # -- transfer store ---------------------------------------------------- #
     def add_transfer(self, tid: str, source: str, *, state: str = "deferred") -> None:
@@ -144,7 +151,9 @@ class Machine:  # pylint: disable=too-many-instance-attributes
             return 0, json.dumps({"code": 0}), ""
         if verb == "start":
             sid = argv[argv.index("-s") + 1]
-            tid = f"t-legacy-{sid[:4]}"
+            if "-F" in argv and self.salvage_refusal:
+                return 1, "", f"error: {self.salvage_refusal}"
+            tid = f"s-{sid[:4]}" if "-F" in argv else f"t-legacy-{sid[:4]}"
             if tid not in self.transfers:
                 self.add_transfer(tid, sid)
             doc = {
@@ -1172,3 +1181,95 @@ def test_b11b_attempts_exhausted_is_an_incident_without_a_further_retry(
     assert len(machine.notes) == 1 and "1 incident" in machine.notes[0]
     rr.resume(machine.deps())
     assert machine.launches() == ["t-aaaa"] * rr.MAX_LAUNCH_ATTEMPTS  # never retried again
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B10b: a validated handoff without exit proof (exit_unconfirmed)
+# --------------------------------------------------------------------------- #
+def _unconfirmed(machine: Machine, sid: str) -> dict[str, Any]:
+    """A v2 entry whose deadline kept its clean transfer (deferred) without exit proof and
+    left the salvage to the resume (``salvage_pending_resume``, salvage key recorded)."""
+    transcript = machine.root.parent / f"{sid}.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text('{"type": "user"}\n', encoding="utf-8")
+    machine.transcripts[sid] = transcript
+    st = transcript.stat()
+    stamp = [st.st_ino, st.st_mtime_ns, st.st_size]
+    tid = f"t-{sid[:4]}"
+    machine.add_transfer(tid, sid)
+    entry = _entry(sid, rp.ST_SALVAGE_PENDING_RESUME)
+    entry.update(
+        transfer_id=tid,
+        target_session=f"target-{tid}",
+        payload_digest=f"sha-{tid}",
+        ack={"process_start": "start-1", "pid": 100, "transcript_stamp": stamp},
+        degraded=True,
+        salvage_key=f"{GEN}:{sid}{rp.SALVAGE_SUFFIX}",
+        hard_reason="deadline (transfer_deferred: no_tab: acknowledged without terminal proof)",
+    )
+    entry[rp.EXIT_UNCONFIRMED] = {"transcript_stamp": stamp, "terminal_proof": False}
+    return entry
+
+
+def _salvage_starts(machine: Machine) -> list[list[str]]:
+    return [c for c in machine.calls if c[0] == "start" and "-F" in c]
+
+
+def test_b10b_boot_change_with_an_unchanged_stamp_launches_the_clean_handoff(
+    machine: Machine,
+) -> None:
+    path = _manifest(machine.root, [_unconfirmed(machine, SID_A)])
+    rr.resume(machine.deps())
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_ACCEPTED and rec["kind"] == rr.KIND_CLEAN
+    assert rec["exit_unconfirmed_choice"]["kind"] == rr.KIND_CLEAN
+    assert machine.launches() == ["t-aaaa"] and _salvage_starts(machine) == []
+    assert not [c for c in machine.calls if c[0] == "abort"]
+    receipt = machine.receipts["t-aaaa"]
+    assert receipt["payload_digest"] == "sha-t-aaaa" and "boot changed" in receipt["evidence"]
+    assert "transcript unchanged" in receipt["evidence"]
+
+
+def test_b10b_boot_change_with_a_changed_stamp_launches_the_salvage(machine: Machine) -> None:
+    path = _manifest(machine.root, [_unconfirmed(machine, SID_A)])
+    with machine.transcripts[SID_A].open("a", encoding="utf-8") as handle:
+        handle.write('{"type": "user", "late": true}\n')  # work after the acknowledgment
+    rr.resume(machine.deps())
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_ACCEPTED and rec["kind"] == rr.KIND_DEGRADED
+    assert rec["exit_unconfirmed_choice"]["reason"] == "transcript changed after the acknowledgment"
+    key = f"{GEN}:{SID_A}{rp.SALVAGE_SUFFIX}"
+    assert _salvage_starts(machine) == [
+        ["start", "-s", SID_A, "-A", "main", "-L", "-F", "-H", "-K", key, "-j"]
+    ]
+    verbs = [c[0] if c[0] != "start" else "salvage" for c in machine.calls]
+    assert verbs.index("abort") < verbs.index("salvage")  # the clean transfer aborted FIRST
+    assert machine.transfers["t-aaaa"]["state"] == "failed"
+    assert machine.launches() == ["s-aaaa"]
+    assert machine.receipts["s-aaaa"]["payload_digest"] == "sha-s-aaaa"
+    entry = _load(path)["entries"][0]
+    assert entry["salvage_transfer"] == "s-aaaa" and entry["salvage_digest"] == "sha-s-aaaa"
+    assert "0 clean, 1 degraded" in machine.notes[0]
+
+
+def test_b10b_same_boot_with_the_source_alive_gets_no_successor(machine: Machine) -> None:
+    machine.boot = OLD_BOOT
+    machine.alive_pids.add(100)
+    machine.live.add(SID_A)  # the old UUID is still running
+    path = _manifest(machine.root, [_unconfirmed(machine, SID_A)])
+    rr.resume(machine.deps())
+    assert _states(path)[SID_A] == rr.RS_LEFT_RUNNING
+    assert machine.launches() == [] and _salvage_starts(machine) == []
+    assert machine.transfers["t-aaaa"]["state"] == "failed"  # no successor will claim it
+
+
+def test_b10b_failed_salvage_prepare_at_resume_is_an_incident(machine: Machine) -> None:
+    machine.salvage_refusal = "the source transcript is unreadable"
+    path = _manifest(machine.root, [_unconfirmed(machine, SID_A)])
+    machine.transcripts.pop(SID_A)  # unreadable stamp: the salvage is chosen
+    rr.resume(machine.deps())
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_INCIDENT
+    assert rec["reason"].startswith("salvage prepare at resume failed:")
+    assert "transcript is unreadable" in rec["reason"]
+    assert machine.launches() == [] and machine.transfers["t-aaaa"]["state"] == "failed"

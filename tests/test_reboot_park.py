@@ -1498,3 +1498,174 @@ def test_a_skipped_session_gone_from_the_registry_stays_skipped(machine: Machine
     deps.sleep = sleep
     rp.park(deps, generation=GEN, idle=False, deadline_min=1)
     assert _states(machine) == [rp.ST_IDLE_SKIPPED]
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B10b: park without terminal proof
+# --------------------------------------------------------------------------- #
+class _Snapshots:
+    """A ``snapshot`` seam that fails while ``down`` (``ccc snapshot`` unreachable)."""
+
+    def __init__(self, down: bool = True) -> None:
+        self.down = down
+        self.calls = 0
+
+    def __call__(self) -> str:
+        self.calls += 1
+        if self.down:
+            raise RuntimeError("snapshot: iTerm2 is not reachable")
+        return f"2026-12-10_0100-{self.calls}.json"
+
+
+def _unbound(machine: Machine) -> None:
+    """No iTerm pane can be resolved for SID: the inventory binds none (``no_tab``)."""
+    with Store(machine.world.db) as store:
+        store.update_fields(SID, iterm_session_id="")
+    machine.world.tab_listed = False
+
+
+def _idle_beside(machine: Machine, deps: rp.ParkDeps) -> None:
+    """An idle LATE_SID beside SID (running): skipped, never asked, never closed."""
+    bridge = machine.world.deps()
+    idle = dataclasses.replace(machine.world.live(), session_id=LATE_SID, pid=5000)
+    bridge.discover = lambda: [machine.world.live(), idle]
+    deps.bridge = lambda: bridge
+    deps.activity = _Activity({SID: "mid-turn (busy)"})
+
+
+def _stop_hook_handoff(machine: Machine, deps: rp.ParkDeps, then: Any = None) -> list[Any]:
+    """SID is busy; at its first turn boundary the Stop hook claims the request, the
+    handoff is written and the session goes idle. *then* runs on every later pass."""
+    machine.world.status = "busy"
+    replies: list[str | None] = []
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        if not replies:
+            replies.append(rp.stop_request(SID, root=machine.root, now=NOW))
+            machine.write_handoff()
+            machine.world.write(*turn_end("handoff written"))
+            machine.world.status = "idle"
+        elif then is not None:
+            then()
+
+    deps.sleep = sleep
+    return replies
+
+
+def test_b10b_transient_outage_then_recovery_binds_and_parks(machine: Machine) -> None:
+    _unbound(machine)
+    snaps = _Snapshots()
+    deps = machine.deps()
+    deps.snapshot = snaps
+    _idle_beside(machine, deps)
+    play_sleep = machine.world.sleep
+    passes: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        passes.append(seconds)
+        if len(passes) == 2:  # iTerm answers again
+            snaps.down = False
+            machine.world.tab_listed = True
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    data = machine.manifest()
+    assert data["snapshot_error"] is None and data["snapshot_recovered"]["error"]
+    assert data["snapshot"] == data["snapshot_recovered"]["snapshot"]
+    assert snaps.calls <= len(passes) + 2  # the initial try + at most one retake per pass
+    entry = machine.entry()
+    assert TAB.endswith(entry["iterm_session_id"]) and entry["tty"] == TTY and entry["pid"] == PID
+    assert entry["terminal_bound_at"]
+    states = _states(machine)
+    assert rp.ST_HARD not in states  # no_tab of a never-bound entry was transient
+    assert states[-1] == rp.ST_PANE_CLOSED and entry["exit_receipt"]
+    assert len(machine.world.texts) == 1  # asked once the pane was proven, never before
+    assert machine.entry(LATE_SID)["state"] == rp.ST_IDLE_SKIPPED
+    assert machine.closed == [entry["iterm_session_id"]]  # never the idle session's pane
+
+
+def test_b10b_stop_hook_handoff_after_a_snapshot_failure_is_prepared_from_identity(
+    machine: Machine,
+) -> None:
+    _unbound(machine)
+    snaps = _Snapshots()
+    deps = machine.deps()
+    deps.snapshot = snaps
+    replies = _stop_hook_handoff(machine, deps)
+    rp.park(deps, generation=GEN, deadline_min=1)
+    assert replies and replies[0] is not None and GEN in replies[0]
+    data = machine.manifest()
+    assert data["snapshot_error"] and data["snapshot_retake"]["ok"] is False
+    entry = machine.entry()
+    assert entry["via"] == rp.OWNER_STOP_HOOK
+    assert entry["prepared_via"] == "registry" and entry["transfer_id"] == "t000000000001"
+    assert entry["ack"]["terminal_proof"] is False
+    assert entry["ack"]["reservation_transfer"] == "t000000000001"
+    assert rp.ST_TRANSFER_DEFERRED in _states(machine)
+    assert rp.ST_CLOSE_INTENT not in _states(machine)  # never on the way to a SIGTERM
+    assert machine.killed == [] and machine.world.texts == [] and machine.closed == []
+
+
+def test_b10b_draft_after_the_handoff_voids_the_ack_no_sigterm_salvage(
+    machine: Machine,
+) -> None:
+    _unbound(machine)
+    snaps = _Snapshots()
+    deps = machine.deps()
+    deps.snapshot = snaps
+
+    def recover() -> None:  # iTerm back, and the person has typed a draft meanwhile
+        if machine.entry().get("ack", {}).get("terminal_proof") is False:
+            snaps.down = False
+            machine.world.tab_listed = True
+            machine.world.screen = fixture_screen("draft_one_line")
+
+    _stop_hook_handoff(machine, deps, recover)
+    rp.park(deps, generation=GEN, deadline_min=1)
+    entry = machine.entry()
+    assert entry["terminal_bound_at"] and entry["ack_voided"]["code"] == "input_not_empty"
+    assert "ack" not in entry and rp.EXIT_UNCONFIRMED not in entry
+    assert machine.killed == [] and machine.world.texts == [] and machine.closed == []
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED and entry["degraded"] is True
+    assert entry["transfer_revoked"] is True and machine.aborted == ["t000000000001"]
+    assert entry["salvage_transfer"] == "t000000000002"
+
+
+def test_b10b_deadline_without_terminal_proof_keeps_the_clean_transfer(
+    machine: Machine,
+) -> None:
+    machine.world.tab_reachable = False  # bound at the inventory, then iTerm stops answering
+    snaps = _Snapshots()
+    deps = machine.deps()
+    deps.snapshot = snaps
+    machine.world.status = "idle"
+    replies: list[str | None] = []
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        if machine.entry().get(rp.TYPING_PAUSED) and not replies:
+            replies.append(rp.stop_request(SID, root=machine.root, now=NOW))
+            machine.write_handoff()
+            machine.world.write(*turn_end("handoff written"))
+
+    deps.sleep = sleep
+    result = rp.park(deps, generation=GEN, deadline_min=1)
+    assert replies and replies[0] is not None  # the Stop hook still asked after the pause
+    entry = machine.entry()
+    assert entry[rp.TYPING_PAUSED]["code"] == "iterm_unreachable"
+    assert machine.world.texts == [] and machine.killed == [] and machine.closed == []
+    assert entry["state"] == rp.ST_SALVAGE_PENDING_RESUME and entry["degraded"] is True
+    assert result["counts"] == {rp.ST_SALVAGE_PENDING_RESUME: 1}
+    kept = entry[rp.EXIT_UNCONFIRMED]
+    assert kept["terminal_proof"] is False
+    assert kept["transcript_stamp"] == entry["ack"]["transcript_stamp"]
+    # the clean transfer stays deferred with its reservation; no salvage transfer yet
+    assert machine.aborted == [] and not entry.get("transfer_revoked")
+    assert _transfer_state(entry["transfer_id"]) == DEFERRED
+    assert machine.tp.reservations().confirmed(entry["transfer_id"]) is not None
+    assert entry["salvage_key"] == f"{GEN}:{SID}{rp.SALVAGE_SUFFIX}"
+    assert machine.starts("-F") == [] and "salvage_transfer" not in entry
