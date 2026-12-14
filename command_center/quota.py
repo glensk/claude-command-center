@@ -2432,6 +2432,13 @@ def _agy_quotas(now: int, cooldowns: dict[str, dict]) -> list[ProviderQuota]:
     """
     snap = usage.read_agy_usage()
     off = snap is None and not config.load_config().agy_usage
+    # A probe that found agy signed out says so instead of a bare "no usage snapshot":
+    # the fix is the user's (`agy login`), and ccc deliberately never starts it.
+    missing = (
+        "login needed (run `agy login`)"
+        if usage.agy_login_needed() is not None
+        else "no usage snapshot" + (" (agy_usage is off)" if off else "")
+    )
     rows: list[ProviderQuota] = []
     for pid, bucket_id, _name in _AGY_ROWS:
         windows = _agy_window(snap, bucket_id, now)
@@ -2444,7 +2451,7 @@ def _agy_quotas(now: int, cooldowns: dict[str, dict]) -> list[ProviderQuota]:
                     id=pid,
                     kind="agy",
                     state=UNKNOWN,
-                    reason="no usage snapshot" + (" (agy_usage is off)" if off else ""),
+                    reason=missing,
                     source="meter",
                     captured_at=snap.captured_at if snap is not None else 0,
                 )

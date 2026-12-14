@@ -2838,33 +2838,87 @@ def test_agy_usage_fetch_failures_leave_the_cache_alone(
     assert usage.read_agy_usage() is None
 
     monkeypatch.setattr(usage, "_agy_exe", lambda: "/bin/echo")
-    monkeypatch.setattr(
-        usage.subprocess,
-        "run",
-        lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "boom"),
-    )
+    monkeypatch.setattr(usage, "_run_agy", lambda *a, **k: (1, "", False))
     assert usage.fetch_agy_usage(_NOW) is None
     assert usage.read_agy_usage() is None
 
-    monkeypatch.setattr(
-        usage.subprocess,
-        "run",
-        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "not json", ""),
-    )
+    monkeypatch.setattr(usage, "_run_agy", lambda *a, **k: (0, "not json", False))
     assert usage.fetch_agy_usage(_NOW) is None
     assert usage.read_agy_usage() is None
+    assert usage.agy_login_needed() is None  # a plain failure is not "signed out"
 
 
 def test_agy_usage_fetch_writes_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(usage, "_agy_exe", lambda: "/bin/echo")
-    monkeypatch.setattr(
-        usage.subprocess,
-        "run",
-        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, json.dumps(_AGY_USAGE_JSON), ""),
-    )
+    monkeypatch.setattr(usage, "_run_agy", lambda *a, **k: (0, json.dumps(_AGY_USAGE_JSON), False))
     snap = usage.fetch_agy_usage(_NOW)
     assert snap is not None
     assert usage.read_agy_usage() is not None
+
+
+def test_agy_probe_is_headless_and_killed_at_the_login_marker(tmp_path: Path) -> None:
+    """A signed-out agy prints the OAuth URL and then waits for the callback: the probe
+    must run with the headless env (no browser tab) and kill it at the marker, not sit
+    out the wait. A fake agy records its env and would hang for 30 s."""
+    fake = tmp_path / "agy"
+    env_dump = tmp_path / "env.txt"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s|%s" "$SSH_CONNECTION" "$BROWSER" > "{env_dump}"\n'
+        'echo "Authentication required. Please visit the URL to log in:" >&2\n'
+        "sleep 30\n"
+    )
+    fake.chmod(0o755)
+    start = time.monotonic()
+    rc, _out, login_needed = usage._run_agy([str(fake)], str(tmp_path), 20.0)
+    assert time.monotonic() - start < 10
+    assert login_needed is True
+    assert rc is None
+    ssh, browser = env_dump.read_text().split("|")
+    assert ssh and browser == "/usr/bin/true"
+
+
+def test_agy_signed_out_backs_off_until_login_status_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Login marker → recorded; later fetches skip `/usage` and only recheck
+    `agy login --status` once per interval; a passing status clears it and probes."""
+    monkeypatch.setattr(usage, "_agy_exe", lambda: "/bin/echo")
+    calls: list[tuple[str, ...]] = []
+    status_rc = {"rc": 1}
+
+    def fake_run(argv: list[str], _cwd: str, _timeout: float) -> tuple[int | None, str, bool]:
+        calls.append(tuple(argv[1:]))
+        if tuple(argv[1:]) == usage._AGY_STATUS_ARGS:
+            return status_rc["rc"], "", status_rc["rc"] != 0
+        if status_rc["rc"] == 0:
+            return 0, json.dumps(_AGY_USAGE_JSON), False
+        return None, "", True
+
+    monkeypatch.setattr(usage, "_run_agy", fake_run)
+    now = int(time.time())
+    assert usage.fetch_agy_usage(now) is None
+    assert usage.agy_login_needed() == now
+    assert calls == [usage._AGY_USAGE_ARGS]
+
+    # Within the recheck interval: nothing runs at all.
+    calls.clear()
+    assert usage.fetch_agy_usage(now + 60) is None
+    assert not calls
+
+    # Past it: only the non-interactive status check, still signed out.
+    later = now + usage._AGY_LOGIN_RECHECK_SEC + 1
+    assert usage.fetch_agy_usage(later) is None
+    assert calls == [usage._AGY_STATUS_ARGS]
+    assert usage.agy_login_needed() == now  # first detection is kept
+
+    # Signed in again: status passes, the marker goes, the real probe runs.
+    calls.clear()
+    status_rc["rc"] = 0
+    os.utime(usage._agy_login_needed_path(), (0, 0))
+    assert usage.fetch_agy_usage(later + 10) is not None
+    assert calls == [usage._AGY_STATUS_ARGS, usage._AGY_USAGE_ARGS]
+    assert usage.agy_login_needed() is None
 
 
 # ── the plain-terminal bar (`ccc quota`) ─────────────────────────────────────

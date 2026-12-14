@@ -57,6 +57,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -3041,6 +3042,32 @@ def render_copilot_usage(usage: CopilotUsage | None, now: int | None = None) -> 
 _AGY_USAGE_ARGS = ("-p", "/usage", "--output-format", "json")
 _AGY_TIMEOUT_SEC = 30.0
 
+# **A background probe must never start an interactive login.** With a revoked refresh
+# token, print mode falls back to an interactive OAuth flow: it prints the sign-in URL
+# on stderr, OPENS IT IN THE DEFAULT BROWSER and waits 60 s for the callback — one
+# "Sign in with Google" tab per daemon refresh. agy has no flag to forbid that in print
+# mode, and it does not open the URL via a `$PATH`-resolved `open` (a shim there is never
+# called). Verified 2026-12-14 against a logged-out agy: with `SSH_CONNECTION` set, the
+# same run prints the URL but opens NO tab, while the control run opened one — agy treats
+# an SSH session as headless. `BROWSER` is pointed at a no-op on top, for any build that
+# honours it. Belt and braces: the probe streams stderr and kills agy at the first
+# login marker instead of sitting out its callback wait.
+_AGY_HEADLESS_ENV = {"SSH_CONNECTION": "127.0.0.1 0 127.0.0.1 0", "BROWSER": "/usr/bin/true"}
+_AGY_LOGIN_MARKERS = (
+    b"Authentication required",
+    b"Please visit the URL to log in",
+    b"accounts.google.com/o/oauth2",
+    b"not logged into Antigravity",
+    b"not signed in",
+    b"authentication failed or timed out",
+)
+# `agy login --status` is the non-interactive check (exit 0 = signed in, ~1 s, never a
+# browser): while the login-needed marker stands, it replaces the `/usage` probe, at most
+# once per recheck interval, and the marker is dropped the moment it passes again.
+_AGY_STATUS_ARGS = ("login", "--status")
+_AGY_STATUS_TIMEOUT_SEC = 15.0
+_AGY_LOGIN_RECHECK_SEC = 1800
+
 
 @dataclass
 class AgyBucket:
@@ -3155,6 +3182,124 @@ def _write_agy_usage(snap: AgyUsage) -> None:
         pass
 
 
+def _agy_login_needed_path() -> Path:
+    return config.app_home() / "agy_login_needed.json"
+
+
+def agy_login_needed() -> int | None:
+    """Epoch at which a probe last found agy signed out, or ``None`` when it is not.
+
+    Set by :func:`fetch_agy_usage` on a login marker, cleared by the next successful
+    fetch or a passing ``agy login --status`` recheck.
+    """
+    data = _load_json_dict(_agy_login_needed_path())
+    if data is None:
+        return None
+    try:
+        return int(data.get("detected_at", 0) or 0) or None
+    except (TypeError, ValueError):
+        return None
+
+
+def _mark_agy_login_needed(now: int) -> None:
+    path = _agy_login_needed_path()
+    detected_at = agy_login_needed() or now
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _flock(path.with_name(path.name + ".lock")):
+            # Rewritten on every failed recheck: the file's mtime is the last-check time.
+            _atomic_write_json(path, {"detected_at": detected_at, "checked_at": now})
+    except OSError:
+        pass
+
+
+def _clear_agy_login_needed() -> None:
+    with contextlib.suppress(OSError):
+        _agy_login_needed_path().unlink()
+
+
+def _agy_env() -> dict[str, str]:
+    """The probe's environment: the caller's, made headless (see :data:`_AGY_HEADLESS_ENV`)."""
+    return {**os.environ, **_AGY_HEADLESS_ENV}
+
+
+def _run_agy(argv: list[str], cwd: str, timeout: float) -> tuple[int | None, str, bool]:
+    """Run one headless ``agy`` command → ``(returncode, stdout, login_needed)``.
+
+    stdout and stderr are streamed under ``select`` so a login marker on either one ends
+    the run at once (the whole process group is killed — agy may fork helpers): waiting
+    out agy's 60 s OAuth callback would only hold the daemon tick. ``returncode`` is
+    ``None`` when the run was cut short (marker, timeout) or could not start.
+    """
+    try:
+        proc = subprocess.Popen(  # noqa: S603  # pylint: disable=consider-using-with  # killed in finally
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=_agy_env(),
+            start_new_session=True,
+        )
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None, "", False
+    assert proc.stdout is not None and proc.stderr is not None  # noqa: S101  # Popen(PIPE)
+    out, err = bytearray(), bytearray()
+    bufs = {proc.stdout.fileno(): out, proc.stderr.fileno(): err}
+    deadline = time.monotonic() + timeout
+    login_needed = False
+    finished = False
+    try:
+        while bufs and time.monotonic() < deadline:
+            ready, _, _ = select.select(list(bufs), [], [], max(0.0, deadline - time.monotonic()))
+            for fd in ready:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    del bufs[fd]
+                    continue
+                bufs[fd].extend(chunk)
+            if any(m in out or m in err for m in _AGY_LOGIN_MARKERS):
+                login_needed = True
+                break
+        finished = not bufs and not login_needed
+        if finished:
+            try:
+                proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                finished = False
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError):
+                stream.close()
+    rc = proc.returncode if finished else None
+    return rc, out.decode("utf-8", errors="replace"), login_needed
+
+
+def _agy_login_recheck(exe: str, sandbox: str, now: int) -> bool:
+    """While the login-needed marker stands: ``True`` when agy is signed in again.
+
+    At most one ``agy login --status`` per :data:`_AGY_LOGIN_RECHECK_SEC` (the marker's
+    mtime is the last check); in between, and on any failure, the probe stays skipped.
+    """
+    try:
+        last = int(_agy_login_needed_path().stat().st_mtime)
+    except OSError:
+        last = 0
+    if now - last < _AGY_LOGIN_RECHECK_SEC:
+        return False
+    rc, _out, _login = _run_agy([exe, *_AGY_STATUS_ARGS], sandbox, _AGY_STATUS_TIMEOUT_SEC)
+    if rc == 0:
+        _clear_agy_login_needed()
+        return True
+    _mark_agy_login_needed(now)
+    return False
+
+
 def fetch_agy_usage(now: int | None = None) -> AgyUsage | None:
     """Ask the Antigravity CLI for its own quota and cache the answer.
 
@@ -3162,6 +3307,11 @@ def fetch_agy_usage(now: int | None = None) -> AgyUsage | None:
     every failure mode — no binary, a timeout, a non-zero exit, unparseable JSON — and
     each one returns ``None`` with the previous cache untouched, because a provider we
     briefly could not measure must degrade to ``unknown``, never to "blocked".
+
+    A signed-out agy is the one failure that is remembered: the run is killed at the
+    login marker, :func:`agy_login_needed` starts answering, and further probes are
+    skipped until a periodic ``agy login --status`` passes (see :data:`_AGY_HEADLESS_ENV`
+    for why the probe can never open a browser).
 
     Runs in a temporary directory: ``agy`` treats its working directory as a workspace,
     and metering the account has no business touching the repo the caller happens to
@@ -3173,26 +3323,23 @@ def fetch_agy_usage(now: int | None = None) -> AgyUsage | None:
         return None
     try:
         with tempfile.TemporaryDirectory(prefix="ccc-agy-") as sandbox:
-            result = subprocess.run(  # noqa: S603
-                [exe, *_AGY_USAGE_ARGS],
-                capture_output=True,
-                text=True,
-                timeout=_AGY_TIMEOUT_SEC,
-                check=False,
-                cwd=sandbox,
-            )
-    except (OSError, subprocess.SubprocessError):
+            if agy_login_needed() is not None and not _agy_login_recheck(exe, sandbox, now):
+                return None
+            rc, stdout, login_needed = _run_agy([exe, *_AGY_USAGE_ARGS], sandbox, _AGY_TIMEOUT_SEC)
+    except OSError:
         return None
-    if result.returncode != 0:
+    if login_needed:
+        _mark_agy_login_needed(now)
+    if rc != 0 or login_needed:
         return None
     try:
-        data = json.loads(result.stdout)
+        snap = _parse_agy_usage(json.loads(stdout), now)
     except (json.JSONDecodeError, ValueError):
-        return None
-    snap = _parse_agy_usage(data, now)
+        snap = None
     if snap is None:
         return None
     _write_agy_usage(snap)
+    _clear_agy_login_needed()
     return snap
 
 

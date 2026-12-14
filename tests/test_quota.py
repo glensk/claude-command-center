@@ -749,6 +749,15 @@ def test_agy_without_a_snapshot_is_unknown_not_blocked() -> None:
         assert "no usage snapshot" in row.reason
 
 
+def test_agy_signed_out_reads_login_needed_not_unknown_snapshot() -> None:
+    """A probe that hit agy's login wall says so — still UNKNOWN (fail-open), but with
+    the user's fix in the reason instead of a bare "no usage snapshot"."""
+    usage._mark_agy_login_needed(NOW)  # noqa: SLF001
+    for row in _agy_rows().values():
+        assert row.state == quota.UNKNOWN
+        assert row.reason == "login needed (run `agy login`)"
+
+
 def test_each_agy_row_owns_exactly_one_weekly_bucket() -> None:
     """One account, two INDEPENDENT allowances — so two rows, one window each."""
     _agy_snapshot(gemini_pct=12.0, third_party_pct=3.0)
