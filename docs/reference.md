@@ -834,6 +834,21 @@ terminal's Automation identity: `ccc update-window -D -P [-p UUID]` prints a scr
 environment and session type (it writes and loads nothing), so the diagnose runs as the
 night job does.
 
+**The stuck-iTerm guard** (no resident connection; the same probe, `iterm_diagnose.diagnose`
+without a pane, under a hard 45 s bound: no answer or a crash counts as unresponsive, every
+outcome but `ok` and `app_absent` too). *Evening warning*: a tick in the six hours before the
+window opens probes only with the gate open (auto-install on with a restart pending, or a
+drill armed) and, on an unresponsive iTerm, sends at most one notification per night (the
+marker `iterm-warning.json` beside the log, written atomically before the send): "iTerm2 is
+not answering Apple events; tonight's park cannot type into its tabs. Park first (`ccc
+reboot-park`), then restart iTerm2 — restarting it now ends every session in its tabs
+without a handoff." `app_absent` never warns. *Park mode*: inside the window, after the hold
+and before the park, the probe decides the mode, never whether the night runs. Unresponsive
+= degraded: the manifest records `iterm_unresponsive` (outcome, failing stage, error), the
+park types nothing and sends no SIGTERM, while the Stop-hook claim, the headless
+checkpoints, the deadline salvage and the hold stay; one notification. `app_absent` parks
+normally. Only the night drill (B12a) turns an unresponsive probe into a shutdown veto.
+
 ### Future jobs — park a thought, start it later (`f`+`n`)
 
 A **future job** is a Claude Code session you *describe now and start later* — a way to

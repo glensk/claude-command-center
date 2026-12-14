@@ -41,7 +41,21 @@ otherwise. True only when every census entry is done by a proven outcome (checkp
 exit, normal completion, lease return) and nothing is uncovered; the night drill (B12a)
 gates the restart on it.
 
-* **No open manifest, outside the window** — nothing (a late wake never parks).
+* **No open manifest, outside the window** — no park (a late wake never parks). Within
+  :data:`EVENING_LEAD` before the window opens, the **evening warning** (tp#3247 B10a): only
+  with the gate open (auto-install on and a restart pending, or a drill armed:
+  ``TickDeps.drill_armed``) the iTerm probe runs (:func:`probe_iterm`); an unresponsive
+  iTerm (any failure but ``app_absent``, a probe timeout included) sends at most one
+  notification per night (:data:`WARNING_TEXT`; the once-per-night marker
+  ``iterm-warning.json`` beside the log is written before the send).
+
+**The park mode** (tp#3247 B10a): inside the window, after the hold and before the park, the
+same probe decides the MODE, never whether the night runs. An unresponsive iTerm parks
+degraded: the new manifest records ``iterm_unresponsive`` (the probe's outcome, failing
+stage and error), :mod:`reboot_park` types nothing and sends no SIGTERM, while the Stop-hook
+claim, the headless checkpoints, the deadline salvage and the hold all stay; one
+notification (:data:`DEGRADED_TEXT`). ``app_absent`` parks normally. Only the night drill
+(B12a) turns an unresponsive probe into a shutdown veto.
 
 Every real tick (not ``-n``), open manifest or not, then drains tp's reboot reservation
 release queue once, bounded (``reservation_cleanup`` in the log line; tp#3247 B5i).
@@ -77,6 +91,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta, tzinfo
@@ -99,6 +115,24 @@ SOFTWAREUPDATE_PREFS = "/Library/Preferences/com.apple.SoftwareUpdate"
 #: The headless ledger is polled at most this often while the interactive park runs.
 POLL_SEC = 60.0
 LOG_MAX_BYTES = 1 << 20
+
+#: The evening warning's probe runs only this long before the window opens.
+EVENING_LEAD = timedelta(hours=6)
+#: Hard bound on one iTerm probe (its stages are bounded too); no answer = unresponsive.
+PROBE_TIMEOUT_SEC = 45.0
+#: The evening warning's once-per-night marker, beside the log.
+WARN_MARKER = "iterm-warning.json"
+#: Probe outcomes that do not degrade the park (``app_absent``: nothing to type into).
+PROBE_FINE = frozenset({"ok", "app_absent"})
+WARNING_TEXT = (
+    "iTerm2 is not answering Apple events; tonight's park cannot type into its tabs. "
+    "Park first (`ccc reboot-park`), then restart iTerm2 — restarting it now ends every "
+    "session in its tabs without a handoff."
+)
+DEGRADED_TEXT = (
+    "iTerm2 is not answering Apple events: tonight's park runs degraded — nothing typed, "
+    "no session closed; sessions are asked by their Stop hook or salvaged at the deadline."
+)
 
 _WINDOW_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
 _RESTART_RE = re.compile(r"Action:\s*restart", re.IGNORECASE)
@@ -294,6 +328,78 @@ def _default_drain() -> dict[str, Any]:
     return rr.drain_reservations(Reservations())
 
 
+def _probe_record(record: dict[str, Any]) -> dict[str, Any]:
+    """A diagnose record → ``outcome``, ``ok``, the first failing ``stage`` and its ``error``."""
+    outcome = str(record.get("outcome") or "probe_failed")
+    failed: dict[str, Any] = next((s for s in record.get("stages") or [] if not s.get("ok")), {})
+    out: dict[str, Any] = {"outcome": outcome, "ok": outcome == "ok"}
+    if failed:
+        out["stage"] = failed.get("stage")
+        out["error"] = str(failed.get("error") or failed.get("meaning") or "")[:200]
+    out["unresponsive"] = outcome not in PROBE_FINE
+    return out
+
+
+def probe_iterm(
+    diagnose: Callable[[], dict[str, Any]] | None = None,
+    timeout: float = PROBE_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """:func:`iterm_diagnose.diagnose` (no pane) under a hard *timeout*; fails closed: a probe
+    that raises or does not answer in time counts as unresponsive."""
+    if diagnose is None:
+        from . import iterm_diagnose  # pylint: disable=import-outside-toplevel
+
+        diagnose = iterm_diagnose.diagnose
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["record"] = diagnose()
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            box["error"] = f"{type(exc).__name__}: {exc}"[:200]
+
+    worker = threading.Thread(target=work, name="iterm-probe", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        return {
+            "outcome": "probe_timeout",
+            "ok": False,
+            "stage": "timeout",
+            "error": f"no answer within {timeout:g} s",
+            "unresponsive": True,
+        }
+    if "record" not in box or not isinstance(box["record"], dict):
+        error = box.get("error") or "no diagnose record"
+        return {
+            "outcome": "probe_failed",
+            "ok": False,
+            "stage": "probe",
+            "error": error,
+            "unresponsive": True,
+        }
+    return _probe_record(box["record"])
+
+
+def _default_probe() -> dict[str, Any]:
+    return probe_iterm()
+
+
+def _default_notify(message: str) -> None:
+    """ONE push through the push hook, else the configured desktop channels."""
+    from . import codex_login, config  # pylint: disable=import-outside-toplevel
+    from .notify import notify  # pylint: disable=import-outside-toplevel
+
+    if codex_login._push(message, Path.home()):  # pylint: disable=protected-access
+        return
+    notify("ccc update-window", message, list(config.load_config().notify))
+
+
+def _default_drill_armed() -> bool:
+    """Is the night drill armed? The drill runner (tp#3247 B12a) wires this; none yet."""
+    return False
+
+
 def _default_log_path() -> Path:
     from . import config
 
@@ -319,6 +425,10 @@ class TickDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     root: Callable[[], Path] = rp._default_root  # pylint: disable=protected-access
     log_path: Callable[[], Path] = _default_log_path
     drain_reservations: Callable[[], dict[str, Any]] = _default_drain
+    #: tp#3247 B10a: the iTerm probe, the notification and the drill's arming.
+    probe: Callable[[], dict[str, Any]] = _default_probe
+    notify: Callable[[str], None] = _default_notify
+    drill_armed: Callable[[], bool] = _default_drill_armed
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     tz: tzinfo | None = None  # None = the system's local zone
 
@@ -586,6 +696,7 @@ def _park_night(ctx: _Ctx) -> int:
         "window_end": window_end.isoformat(timespec="seconds"),
         "hold_until": record["hold_until"],
     }
+    _park_mode(ctx, fields)
     try:
         summary = deps.park(token, generation, fields, *_headless_hooks(ctx))
     except (RuntimeError, ValueError, OSError) as exc:
@@ -598,6 +709,99 @@ def _park_night(ctx: _Ctx) -> int:
     _final_poll(ctx, rp.manifest_path(deps.root(), generation))
     _readout(ctx, generation, record)
     return 0
+
+
+def _probe(ctx: _Ctx) -> dict[str, Any]:
+    """The iTerm probe (a crashing seam counts as unresponsive), recorded as ``iterm``."""
+    try:
+        probe = dict(ctx.deps.probe())
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        probe = {"outcome": "probe_failed", "ok": False, "stage": "probe"}
+        probe["error"] = f"{type(exc).__name__}: {exc}"[:200]
+    probe["unresponsive"] = str(probe.get("outcome")) not in PROBE_FINE
+    ctx.record["iterm"] = probe
+    return probe
+
+
+def _notify(ctx: _Ctx, message: str, key: str) -> None:
+    try:
+        ctx.deps.notify(message)
+        ctx.record[key] = "sent"
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        ctx.record[key] = f"send failed: {type(exc).__name__}"
+
+
+def _park_mode(ctx: _Ctx, fields: dict[str, Any]) -> None:
+    """The probe decides the park MODE: unresponsive = degraded (recorded, one notice)."""
+    probe = _probe(ctx)
+    if not probe["unresponsive"]:
+        ctx.record["park_mode"] = "normal"
+        return
+    ctx.record["park_mode"] = "degraded"
+    fields[rp.ITERM_UNRESPONSIVE] = {
+        "outcome": probe.get("outcome"),
+        "stage": probe.get("stage"),
+        "error": probe.get("error"),
+        "at": ctx.deps.now().isoformat(timespec="seconds"),
+    }
+    _notify(ctx, DEGRADED_TEXT, "iterm_notice")
+
+
+def _warned_night(path: Path) -> str:
+    try:
+        return str(json.loads(path.read_text(encoding="utf-8")).get("night") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _write_marker(path: Path, night: str, at: str) -> None:
+    """The once-per-night marker, atomically (``mkstemp`` + ``os.replace``, ``0600``)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"night": night, "at": at}, stream)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _warn_gate(deps: TickDeps) -> bool:
+    """The evening warning's gate: a drill armed, or auto-install on with a restart pending
+    (no coverage failure outside the window)."""
+    try:
+        if deps.drill_armed():
+            return True
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        pass
+    on, _ = deps.auto_install()
+    if not on:
+        return False
+    pending, _ = deps.pending()
+    return bool(pending)
+
+
+def _evening(ctx: _Ctx) -> None:
+    """Before the window opens: warn once per night that iTerm will not take the park."""
+    opening = ctx.window.start_after(ctx.now_local)
+    if ctx.dry_run or opening - ctx.now_local > EVENING_LEAD:
+        return
+    night = opening.date().isoformat()
+    marker = ctx.deps.log_path().with_name(WARN_MARKER)
+    if _warned_night(marker) == night:
+        ctx.record["iterm_warning"] = "already sent tonight"
+        return
+    if not _warn_gate(ctx.deps):
+        return
+    if not _probe(ctx)["unresponsive"]:
+        return
+    try:
+        _write_marker(marker, night, ctx.record["at"])
+    except OSError as exc:
+        ctx.record["iterm_warning"] = f"not sent: marker unwritable ({type(exc).__name__})"
+        return
+    _notify(ctx, WARNING_TEXT, "iterm_warning")
 
 
 def _last_tick(path: Path) -> datetime | None:
@@ -686,6 +890,7 @@ def _no_manifest(ctx: _Ctx, force: bool) -> int:
     record = ctx.record
     if not record["in_window"]:
         record.update(action="idle", result="outside the window")
+        _evening(ctx)
         return 0
     if not ctx.boot:
         record.update(action="error", result="cannot read the boot id — nothing parked")
@@ -725,6 +930,12 @@ def _human(record: dict[str, Any]) -> str:
     lines = [line]
     if record.get("hold"):
         lines.append(f"  tp hold until {record.get('hold_until')}: {record['hold']}")
+    if record.get("iterm"):
+        probe = record["iterm"]
+        mode = f", park {record['park_mode']}" if record.get("park_mode") else ""
+        lines.append(f"  iTerm probe: {probe.get('outcome')} {probe.get('stage') or ''}{mode}")
+    if record.get("iterm_warning"):
+        lines.append(f"  iTerm warning: {record['iterm_warning']}")
     if isinstance(record.get("result"), dict):
         lines.append(f"  park {record.get('generation')}: {record['result']}")
     for m in record.get("manifests", []):

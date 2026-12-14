@@ -21,6 +21,7 @@ from command_center import reboot_resume as rr
 from command_center import update_window as uw
 
 # pylint: disable=redefined-outer-name  # pytest fixtures are injected by parameter name
+# pylint: disable=too-many-lines  # one tick fake serves every scenario here
 
 ZRH = ZoneInfo("Europe/Zurich")
 BOOT = "1765000000.1"
@@ -60,6 +61,10 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         self.passes = 1  # on_pass calls the fake park makes
         self.between: Any = None  # called between the fake park's passes
         self.pass_ready: list[bool] = []  # headless_ready after each on_pass
+        self.probe: dict[str, Any] = {"outcome": "ok", "ok": True}  # tp#3247 B10a
+        self.probes = 0
+        self.notices: list[str] = []
+        self.drill = False
 
     def deps(self) -> uw.TickDeps:
         return uw.TickDeps(
@@ -76,6 +81,9 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
             now=lambda: self.now,
             tz=ZRH,
             live_sessions=self._live,
+            probe=self._probe,
+            notify=self.notices.append,
+            drill_armed=lambda: self.drill,
             headless=rh.HeadlessDeps(
                 which=lambda name: f"/bin/{name}" if name in self.installed else None,
                 run=self._run,
@@ -84,6 +92,10 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
                 processes=lambda: self.procs,
             ),
         )
+
+    def _probe(self) -> dict[str, Any]:
+        self.probes += 1
+        return dict(self.probe)
 
     def _live(self) -> list[str]:
         if self.live_error is not None:
@@ -860,3 +872,259 @@ def test_a_failing_drain_never_fails_the_tick(fake: Fake) -> None:
     deps.drain_reservations = boom
     rc, rec = uw.tick(deps)
     assert rc == 0 and rec["reservation_cleanup"] == {"error": "RuntimeError: store unreadable"}
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B10a: the stuck-iTerm guard (evening warning, degraded park mode)
+# --------------------------------------------------------------------------- #
+STUCK = {
+    "outcome": "automation_failed",
+    "ok": False,
+    "stage": "automation",
+    "error": "no answer within 8 s",
+}
+
+
+def _marker(fake: Fake) -> Path:
+    return fake.log.with_name(uw.WARN_MARKER)
+
+
+def test_b10a_evening_warning_only_with_the_gate_open(fake: Fake) -> None:
+    fake.now = _at(21, 0, day=9)  # four hours before the 01:00 opening
+    fake.probe = dict(STUCK)
+    fake.auto = (False, "AutomaticallyInstallMacOSUpdates = 0")
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0 and rec["action"] == "idle"
+    assert fake.probes == 0 and fake.notices == [] and not _marker(fake).exists()
+    fake.auto = (True, "AutomaticallyInstallMacOSUpdates = 1")
+    fake.pend = (False, "no restart-required update pending")
+    uw.tick(fake.deps())
+    assert fake.probes == 0 and fake.notices == []
+    fake.pend = (True, "restart-required update pending")
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0 and fake.probes == 1 and fake.notices == [uw.WARNING_TEXT]
+    assert rec["iterm_warning"] == "sent" and rec["iterm"]["stage"] == "automation"
+    assert "Park first (`ccc reboot-park`)" in uw.WARNING_TEXT
+    assert "without a handoff" in uw.WARNING_TEXT
+    assert json.loads(_marker(fake).read_text(encoding="utf-8"))["night"] == "2026-12-10"
+    assert not fake.holds and not fake.parks  # a warning never parks
+
+
+def test_b10a_evening_warning_with_a_drill_armed(fake: Fake) -> None:
+    fake.now = _at(22, 30, day=9)
+    fake.probe = dict(STUCK)
+    fake.auto = (False, "AutomaticallyInstallMacOSUpdates = 0")
+    fake.drill = True
+    uw.tick(fake.deps())
+    assert fake.notices == [uw.WARNING_TEXT] and fake.pending_calls == 0
+
+
+def test_b10a_evening_warning_once_per_night(fake: Fake) -> None:
+    fake.now = _at(20, 0, day=9)
+    fake.probe = dict(STUCK)
+    uw.tick(fake.deps())
+    fake.now = _at(22, 0, day=9)
+    _, rec = uw.tick(fake.deps())
+    assert fake.notices == [uw.WARNING_TEXT] and fake.probes == 1
+    assert rec["iterm_warning"] == "already sent tonight"
+    fake.now = _at(21, 0, day=10)  # the next night warns again
+    uw.tick(fake.deps())
+    assert fake.notices == [uw.WARNING_TEXT, uw.WARNING_TEXT]
+    assert json.loads(_marker(fake).read_text(encoding="utf-8"))["night"] == "2026-12-11"
+
+
+def test_b10a_no_evening_warning_far_from_the_window_or_in_a_dry_run(fake: Fake) -> None:
+    fake.probe = dict(STUCK)
+    fake.now = _at(12, 0, day=9)  # 13 h before the opening
+    uw.tick(fake.deps())
+    fake.now = _at(21, 0, day=9)
+    uw.tick(fake.deps(), dry_run=True)
+    assert fake.probes == 0 and fake.notices == []
+
+
+@pytest.mark.parametrize("outcome", ["app_absent", "ok"])
+def test_b10a_no_evening_warning_for_app_absent_or_a_healthy_iterm(
+    fake: Fake, outcome: str
+) -> None:
+    fake.now = _at(21, 0, day=9)
+    fake.probe = {"outcome": outcome, "ok": outcome == "ok"}
+    _, rec = uw.tick(fake.deps())
+    assert fake.probes == 1 and fake.notices == [] and not _marker(fake).exists()
+    assert "iterm_warning" not in rec and rec["iterm"]["unresponsive"] is False
+
+
+def test_b10a_an_unwritable_marker_sends_nothing(fake: Fake) -> None:
+    fake.now = _at(21, 0, day=9)
+    fake.probe = dict(STUCK)
+    _marker(fake).mkdir(parents=True)  # os.replace onto a directory fails
+    _, rec = uw.tick(fake.deps())
+    assert fake.notices == [] and rec["iterm_warning"].startswith("not sent: marker")
+
+
+def test_b10a_probe_timeout_counts_as_unresponsive() -> None:
+    import threading  # pylint: disable=import-outside-toplevel
+
+    release = threading.Event()
+
+    def stuck() -> dict[str, Any]:
+        release.wait(5)
+        return {"outcome": "ok", "ok": True, "stages": []}
+
+    try:
+        probe = uw.probe_iterm(stuck, timeout=0.05)
+    finally:
+        release.set()
+    assert probe["outcome"] == "probe_timeout" and probe["unresponsive"] is True
+    assert probe["stage"] == "timeout"
+
+    def boom() -> dict[str, Any]:
+        raise RuntimeError("osascript wedged")
+
+    failed = uw.probe_iterm(boom, timeout=5)
+    assert failed["outcome"] == "probe_failed" and failed["unresponsive"] is True
+    assert "osascript wedged" in failed["error"]
+
+
+def test_b10a_probe_reads_the_diagnose_record() -> None:
+    record = {
+        "outcome": "automation_failed",
+        "ok": False,
+        "stages": [
+            {"stage": "app", "ok": True},
+            {"stage": "automation", "ok": False, "error": "timed out", "errno": -1712},
+        ],
+    }
+    probe = uw.probe_iterm(lambda: record, timeout=5)
+    assert probe == {
+        "outcome": "automation_failed",
+        "ok": False,
+        "stage": "automation",
+        "error": "timed out",
+        "unresponsive": True,
+    }
+    absent = {"outcome": "app_absent", "ok": False, "stages": [{"stage": "app", "ok": False}]}
+    assert uw.probe_iterm(lambda: absent, timeout=5)["unresponsive"] is False
+    ok = {"outcome": "ok", "ok": True, "stages": [{"stage": "app", "ok": True}]}
+    assert uw.probe_iterm(lambda: ok, timeout=5)["unresponsive"] is False
+
+
+def test_b10a_unresponsive_in_window_parks_degraded(fake: Fake) -> None:
+    fake.probe = dict(STUCK)
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0 and rec["action"] == "park"  # the probe never decides whether
+    assert fake.holds and fake.parks[0][0] == "tok-1"  # the hold stays
+    fields = fake.fields[0]
+    assert fields is not None
+    stuck = fields[rp.ITERM_UNRESPONSIVE]
+    assert stuck["outcome"] == "automation_failed" and stuck["stage"] == "automation"
+    assert stuck["error"] == "no answer within 8 s" and stuck["at"]
+    data = rp.load_manifest(rp.manifest_path(fake.root, rec["generation"]))
+    assert data[rp.ITERM_UNRESPONSIVE] == stuck
+    assert rec["park_mode"] == "degraded" and rec["iterm_notice"] == "sent"
+    assert fake.notices == [uw.DEGRADED_TEXT]
+    assert "headless" in data  # the headless checkpoints still ran
+
+
+def test_b10a_a_crashing_probe_parks_degraded(fake: Fake) -> None:
+    deps = fake.deps()
+
+    def boom() -> dict[str, Any]:
+        raise OSError("no osascript")
+
+    deps.probe = boom
+    _, rec = uw.tick(deps)
+    assert rec["park_mode"] == "degraded" and fake.fields[0]
+    assert fake.fields[0][rp.ITERM_UNRESPONSIVE]["outcome"] == "probe_failed"
+
+
+@pytest.mark.parametrize("outcome", ["ok", "app_absent"])
+def test_b10a_healthy_or_absent_iterm_parks_normally(fake: Fake, outcome: str) -> None:
+    fake.probe = {"outcome": outcome, "ok": outcome == "ok"}
+    rc, rec = uw.tick(fake.deps())
+    assert rc == 0 and rec["park_mode"] == "normal" and fake.notices == []
+    assert fake.fields[0] is not None and rp.ITERM_UNRESPONSIVE not in fake.fields[0]
+
+
+def test_b10a_a_continued_park_never_probes_again(fake: Fake) -> None:
+    fake.manifest("g-open", phase="parking", created=_at(1, 10))
+    uw.tick(fake.deps())
+    assert fake.probes == 0 and fake.notices == []
+
+
+# -- the degraded park itself (the real park machine) ----------------------- #
+def _degraded_fields() -> dict[str, Any]:
+    return {rp.ITERM_UNRESPONSIVE: {"outcome": "automation_failed", "stage": "automation"}}
+
+
+def test_b10a_degraded_tick_types_nothing_and_salvages_at_the_deadline(
+    fake: Fake, tmp_path: Path
+) -> None:
+    from bridgestub import World  # pylint: disable=import-outside-toplevel
+    from test_reboot_park import SID, Machine  # pylint: disable=import-outside-toplevel
+
+    machine = Machine(World(tmp_path), fake.root)
+    fake.probe = dict(STUCK)
+    deps = fake.deps()
+
+    def park(
+        token: str | None,
+        gen: str,
+        fields: dict[str, Any] | None,
+        on_open: uw.OnOpen | None,
+        on_pass: uw.OnOpen | None = None,
+    ) -> dict[str, Any]:
+        return rp.park(
+            machine.deps(),
+            generation=gen,
+            hold_token=token,
+            fields=fields,
+            on_open=on_open,
+            on_pass=on_pass,
+            deadline_min=1,
+        )
+
+    deps.park = park
+    rc, rec = uw.tick(deps)
+    assert rc == 0 and rec["result"]["counts"] == {rp.ST_SALVAGE_DEFERRED: 1}
+    data = rp.load_manifest(rp.manifest_path(fake.root, rec["generation"]))
+    assert data[rp.ITERM_UNRESPONSIVE]["stage"] == "automation"
+    assert data["hold_token"] == "tok-1" and "headless" in data
+    (entry,) = data["entries"]
+    assert entry["session_id"] == SID and entry["degraded"] is True
+    assert "iterm_unresponsive: nothing typed" in entry["hard_reason"]
+    assert not machine.world.texts and not machine.killed and not machine.closed
+    assert rp.claim_owner(fake.root, rec["generation"], SID) == ""  # the hook may still ask
+    assert fake.notices == [uw.DEGRADED_TEXT]
+
+
+def test_b10a_degraded_park_honours_the_stop_hook_claim_without_a_sigterm(
+    tmp_path: Path,
+) -> None:
+    from bridgestub import World, turn_end  # pylint: disable=import-outside-toplevel
+    from test_reboot_park import GEN, NOW, SID, Machine  # pylint: disable=import-outside-toplevel
+
+    machine = Machine(World(tmp_path), tmp_path / "reboot-park")
+    machine.world.status = "busy"
+    deps = machine.deps()
+    replies: list[str | None] = []
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        if not replies:
+            replies.append(rp.stop_request(SID, root=machine.root, now=NOW))
+            machine.write_handoff()
+            machine.world.write(*turn_end("handoff written"))
+            machine.world.status = "idle"
+
+    deps.sleep = sleep
+    result = rp.park(deps, generation=GEN, deadline_min=1, fields=_degraded_fields())
+    assert replies and replies[0] is not None and GEN in replies[0]
+    assert result[rp.ITERM_UNRESPONSIVE]["stage"] == "automation"
+    entry = machine.entry()
+    assert entry["via"] == rp.OWNER_STOP_HOOK
+    assert rp.ST_CLOSE_INTENT in [h["state"] for h in entry["history"]]
+    assert not machine.killed and not machine.world.texts and not machine.closed
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED and entry["degraded"] is True
+    assert "iterm_unresponsive: no SIGTERM" in entry["hard_reason"]
+    assert machine.aborted  # the clean transfer is revoked, the salvage replaces it

@@ -83,6 +83,13 @@ while the generation is open (its Stop hook fires, or a pass no longer sees it i
 permission prompt included) is promoted back to ``pending``;
 sessions found after the inventory are parked as before.
 
+**Degraded mode** (tp#3247 B10a): a manifest carrying ``iterm_unresponsive`` (recorded by
+``ccc update-window`` when its iTerm probe found iTerm2 not answering Apple events) parks
+without typing and without a SIGTERM: no park request is typed (the Stop hook still claims
+and asks a session at its turn boundary), no acknowledged session is signalled (it stays
+running and is salvaged at the deadline); the claim, the handoff, the transfer, the
+reservation and the deadline salvage are unchanged.
+
 ``-g ID`` naming an existing manifest of THIS boot continues it from its recorded states (no
 new snapshot, no new inventory) — the recovery path after an interrupted run.
 ``ccc reboot-resume`` consumes the manifest.
@@ -134,6 +141,8 @@ VERSION = 2
 READABLE_VERSIONS = frozenset({1, 2})
 #: Default busy-session deadline in minutes (the plan's settled default).
 DEFAULT_DEADLINE_MIN = 20
+#: Manifest key of the degraded park mode (tp#3247 B10a): the iTerm probe's failure.
+ITERM_UNRESPONSIVE = "iterm_unresponsive"
 #: Seconds between two passes over the pending entries.
 PASS_SEC = 10.0
 #: Seconds one pass waits for a SIGTERMed pid to go away before moving on.
@@ -958,6 +967,8 @@ class Parker:
         #: tp#3247 B9b: called after every pass and once after the finish (the tick's
         #: headless ledger poll); it saves what it adds itself.
         self.on_pass: Callable[[Path, dict[str, Any]], None] | None = None
+        #: tp#3247 B10a: iTerm does not answer Apple events: nothing typed, no SIGTERM.
+        self.degraded = bool(data.get(ITERM_UNRESPONSIVE))
 
     # -- persistence ------------------------------------------------------- #
     def _stamp(self) -> str:
@@ -1344,7 +1355,9 @@ class Parker:
         if entry["state"] == ST_EXITED and not entry.get("pane_kept"):
             self._close_pane(entry)
 
-    def _ask(self, entry: dict[str, Any]) -> None:
+    def _ask(  # pylint: disable=too-many-return-statements,too-many-branches  # one per refusal
+        self, entry: dict[str, Any]
+    ) -> None:
         sid = str(entry["session_id"])
         owner = claim_owner(self.root, self.gen, sid)
         if owner == OWNER_STOP_HOOK:
@@ -1353,6 +1366,10 @@ class Parker:
         if handoff_ok(self.handoff(entry), self.gen):
             # Asked by an interrupted run that did not get to record it.
             self.set_state(entry, ST_ASKED, "handoff_already_written")
+            return
+        if self.degraded:
+            # No claim taken: the Stop hook still asks the session at its turn boundary.
+            self.note(entry, f"{ITERM_UNRESPONSIVE}: nothing typed")
             return
         try:
             target = self._target(entry, "ask")
@@ -1554,6 +1571,9 @@ class Parker:
                 self.hard(entry, "exited after a transcript change (not a clean park)")
                 return
             self.set_state(entry, ST_EXITED, "", exit_receipt=self._receipt(entry))
+            return
+        if self.degraded:
+            self.note(entry, f"{ITERM_UNRESPONSIVE}: no SIGTERM")
             return
         if not self._ack_protected(entry):
             # A pre-wiring acknowledgment (or a lapsed confirmation): protection first.
@@ -1783,6 +1803,7 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
         "phase": data.get("phase"),
         "boot_id": data.get("boot_id"),
         "snapshot": data.get("snapshot"),
+        ITERM_UNRESPONSIVE: data.get(ITERM_UNRESPONSIVE),
         "counts": counts,
         "degraded": sum(1 for e in data.get("entries", []) if e.get("degraded")),
         "reservation_missing": [
