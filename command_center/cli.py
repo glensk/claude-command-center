@@ -6960,6 +6960,13 @@ def cmd_update_window(args: argparse.Namespace) -> int:
     return update_window.run(args)
 
 
+def cmd_update_window_drill(args: argparse.Namespace) -> int:
+    """``ccc update-window-drill`` — see :mod:`command_center.update_window_drill`."""
+    from . import update_window_drill
+
+    return update_window_drill.run(args)
+
+
 def cmd_install_update_window(args: argparse.Namespace) -> int:
     """``ccc install-update-window`` — write (``-n`` print, ``-u`` remove) the tick agent."""
     from . import launchd
@@ -9309,6 +9316,70 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         ),
     )
     p_uwin.set_defaults(func=cmd_update_window)
+
+    p_uwd = sub.add_parser(
+        "update-window-drill",
+        help="the night drill: record fixtures, preflight, arm a one-shot restart run",
+        description=(
+            "The update-window night drill (one mode per call). -F records the fixture specs\n"
+            "(the known idle session, the four fixture kinds and their seats, the two *-test\n"
+            "tp items); -P stages its own disposable fixtures and runs a fixture-scoped park\n"
+            "under a drill-only window with its own hold (never a non-fixture session, never a\n"
+            "shutdown); -a writes and loads the one-shot agent <prefix>.ccc-update-window-drill\n"
+            "for the next in-window -t time (refused on battery); -s shows the arming, the\n"
+            "specs and the last run; -u boots the agent out and removes it. -r is the agent's\n"
+            "firing: caffeinate -i -s, a one-shot claim (another boot, date, window or a second\n"
+            "firing does nothing), auto-install off, the iTerm probe, all-HID idle >= 1800 s,\n"
+            "the fixtures staged and proven (else inconclusive), `ccc update-window -F`, the\n"
+            "park outcome and headless_ready required, the probe and the HID idle again, then\n"
+            "sudo -n /sbin/shutdown -r now. A veto or a failed shutdown reconciles the\n"
+            "generation on the same boot (the hold's release), reported once."
+        ),
+        epilog=(
+            "examples:\n"
+            "  ccc update-window-drill -P -j            preflight (fixture-scoped, no shutdown)\n"
+            "  ccc update-window-drill -F -W 101 -D 102 record the fixture specs\n"
+            "  ccc update-window-drill -a -t 01:30      arm the next 01:30 in the window\n"
+            "  ccc update-window-drill -s -j            status\n"
+            "  ccc update-window-drill -u               disarm\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_uwd.add_argument(
+        "-P", "--preflight", action="store_true", help="fixture-scoped dry run, no shutdown"
+    )
+    p_uwd.add_argument(
+        "-F", "--fixtures", action="store_true", help="record the fixture specs (starts nothing)"
+    )
+    p_uwd.add_argument("-a", "--arm", action="store_true", help="write and load the drill agent")
+    p_uwd.add_argument(
+        "-t", "--time", metavar="HH:MM", help="with -a: the firing time (default: window start)"
+    )
+    p_uwd.add_argument("-s", "--status", action="store_true", help="arming, specs, last run")
+    p_uwd.add_argument("-u", "--disarm", action="store_true", help="boot out and remove the agent")
+    p_uwd.add_argument("-r", "--run", action="store_true", help="the agent's firing (launchd)")
+    p_uwd.add_argument(
+        "-i", "--idle", metavar="UUID", help="with -F/-P: the known idle session (default: one)"
+    )
+    p_uwd.add_argument(
+        "-W", "--worker-item", type=int, metavar="N", help="with -F/-P: the worker's *-test item"
+    )
+    p_uwd.add_argument(
+        "-D",
+        "--drive-item",
+        type=int,
+        metavar="N",
+        help="with -F/-P: the drive child's *-test item",
+    )
+    p_uwd.add_argument(
+        "-S",
+        "--seat",
+        action="append",
+        metavar="KIND=LABEL",
+        help="with -F/-P: a fixture's seat (typed, stop_hook, worker, drive; repeatable)",
+    )
+    p_uwd.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
+    p_uwd.set_defaults(func=cmd_update_window_drill)
 
     p_iuwin = sub.add_parser(
         "install-update-window",

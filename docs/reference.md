@@ -136,7 +136,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc rm` · `ccc prune` — drop a tracked row / delete leftovers (contentless, headless `claude -p`, and dead-launched jobs that never had a turn).
 - `ccc peek` (`--print`) · `ccc jump` — the macOS peek panel / the ccc↔session toggle.
 - `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards.
-- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
+- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) · `ccc update-window-drill` (`-P`, `-F`, `-a`, `-t HH:MM`, `-s`, `-u`, `-r`, `-i UUID`, `-W N`, `-D N`, `-S KIND=LABEL`, `-j`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
 - `ccc sessions` · `ccc inspect` · `ccc send` · `ccc answer` · `ccc close` · `ccc lineage` · `ccc user-aims` · `ccc delivery` · `ccc events` · `ccc sent` · `ccc name` (all `-j`) — the voice-bridge JSON CLI: list, read, message, answer and close live sessions, list a session's predecessors, every session's hand-set AIM and done flag, what ccc itself typed into a session; see "The voice-bridge JSON CLI" below.
 - `ccc input-ledger [-S | -A [-F] | -D] [-j]` — show, arm or disarm the input ledger's coverage watermark (the read side of `ccc sent`); see "The input ledger" below.
 
@@ -849,6 +849,45 @@ and before the park, the probe decides the mode, never whether the night runs. U
 park types nothing and sends no SIGTERM, while the Stop-hook claim, the headless
 checkpoints, the deadline salvage and the hold stay; one notification. `app_absent` parks
 normally. Only the night drill (B12a) turns an unresponsive probe into a shutdown veto.
+
+**The night drill** (`ccc update-window-drill`; `-P/--preflight`, `-F/--fixtures`,
+`-a/--arm`, `-t/--time HH:MM`, `-s/--status`, `-u/--disarm`, `-r/--run`, `-i/--idle UUID`,
+`-W/--worker-item N`, `-D/--drive-item N`, `-S/--seat KIND=LABEL`, `-j/--json`; state in
+`update-window-drill/` under the ccc home, log `update-window-drill.log`, JSON lines, `0600`).
+It proves the park on a real night. `-F` only records the fixture specs: the known idle
+session (`-i`, default one live session proven idle now), the kinds `typed`, `stop_hook`,
+`worker`, `drive` with their seats (`-S`, default the default account) and the two tp items
+of the headless fixtures (`-W`, `-D`; each item's repo must end in `-test`). `-a` writes and
+bootstraps the one-shot Aqua agent `<prefix>.ccc-update-window-drill` (a
+`StartCalendarInterval` pinned to month, day, hour and minute of the next in-window `-t`,
+default the window opening; no `RunAtLoad`), bound by `armed.json` to the boot id, the date
+and the window; refused on battery power (`pmset -g batt`), a warning when the lid is closed
+without an external display (`ioreg` clamshell state), no `pmset` change. An armed drill
+opens the evening warning's gate. `-u` boots the agent out and removes it. The firing (`-r`)
+holds `caffeinate -i -s` for its lifetime and takes a one-shot claim (`claims/<arm id>.json`,
+exclusive create): another boot, date, a time outside the window or a second firing does
+nothing. Vetoes, in order: auto-install not off, an unresponsive iTerm probe, all-HID idle
+under 1800 s. It then stages the fixtures and proves each state within 7 min — `typed`: a
+scratch session (`ccc new-job` + `ccc open-job`) with `sleep 3600` in the background (only
+typed delivery reaches it), `stop_hook`: a session in a foreground `sleep 300` turn (the Stop
+hook delivers), `worker`: `tp launch plan` of the worker item leased by one in-process sweep
+with the seat pinned (`TP_CLAUDE_ACCOUNT`) and a live dispatch-owned cc-worker worker on that
+seat, `drive`: a `-k work` launch of the drive item running on that seat. Each fixture gets a
+per-run nonce (`runs/<run>.json`) it can recover only through its handoff or checkpoint
+(never written to a file). An unproven fixture, or an idle session no longer idle, makes the
+run `inconclusive` (no park, no restart). Then `ccc update-window -F`, the generation's park
+outcome required (`parked`, every entry exited, closed, transferred, salvaged or idle-skipped),
+ticks of the open generation (each rescans) until `headless_ready` (at most 30 min; a session
+found after the deadline vetoes), the probe again and a fresh HID sample showing no input
+since the first, then `sudo -n /sbin/shutdown -r now`. A veto after the park or a failed
+shutdown runs `ccc reboot-resume -m` for that generation on the same boot (it releases the
+hold) and sends one notification. `-P` stages its own fixtures, takes its own hold, parks
+only the interactive fixtures (`only`) under a drill-only window override (now to deadline +
+15 min), scopes the headless ledger to the two headless fixtures (the manifest's
+`headless_only`), waits for both receipts, reconciles the generation on the same boot and
+never shuts down; it reports the typed fixture's clean close (`exited`/`pane_closed` after a
+park-claimed typed request) and both executor receipts (`checkpointed_exited`), exit 0 only
+with all three (2 = inconclusive).
 
 **Park without terminal proof.** A failed `ccc snapshot` is recorded (`snapshot_error`) and
 never moves an entry out of `pending`, so the Stop hook can still claim it. While it is set,

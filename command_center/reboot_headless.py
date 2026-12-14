@@ -44,6 +44,10 @@ Each pass writes the ledger's ``readout`` (``headless_ready``: true only when ev
 read and status read of the pass succeeded, every entry is done by a proven outcome and no
 coverage failure is open; ``entries``: ids, outcomes, no prompt, token or capsule content;
 ``coverage_failures``). An executor that is not installed is skipped (``absent``).
+
+A manifest with ``headless_only`` (``{"launches": [...], "workers": [...]}``, the night
+drill's preflight, tp#3247 B12a) scopes the ledger to those ids: no other launch or worker
+is asked, and no local drive child is counted.
 """
 
 from __future__ import annotations
@@ -602,6 +606,22 @@ def readout(book: dict[str, Any], park: str, reads_ok: bool, failures: list[str]
     }
 
 
+def _scope(got: _Pass, only: Any) -> None:
+    """A scoped ledger (the manifest's ``headless_only``, the night drill's preflight,
+    tp#3247 B12a): only the named launches and workers are entries; no local drive child.
+    Missing or ``null`` = every census row; any other shape fails closed (nothing)."""
+    if only is None:
+        return
+    launches = set(only.get("launches") or ()) if isinstance(only, dict) else set()
+    workers = set(only.get("workers") or ()) if isinstance(only, dict) else set()
+    if got.launches is not None:
+        got.launches = [r for r in got.launches if r["launch"] in launches]
+    if got.workers is not None:
+        got.workers = [r for r in got.workers if r["worker"] in workers]
+    if got.local is not None:
+        got.local = []
+
+
 def checkpoint(
     deps: HeadlessDeps,
     data: dict[str, Any],
@@ -619,6 +639,7 @@ def checkpoint(
     failures: list[str] = []
     now = deps.now().isoformat(timespec="seconds")
     got = _census(deps, book, failures)
+    _scope(got, data.get("headless_only"))
     _merge_census(book, got, now)
     _requests(deps, book, got, generation, save or (lambda: None))
     _prove(deps, book, got, generation, failures)

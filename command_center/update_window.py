@@ -395,9 +395,28 @@ def _default_notify(message: str) -> None:
     notify("ccc update-window", message, list(config.load_config().notify))
 
 
+#: The night drill's state dir under the ccc home and its arming record (tp#3247 B12a).
+DRILL_DIR = "update-window-drill"
+DRILL_ARMED = "armed.json"
+
+
+def drill_armed(path: Path, today: str) -> bool:
+    """The drill arming at *path* is live: not disarmed, its night (``date``) today or later."""
+    try:
+        armed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(armed, dict) or armed.get("disarmed_at"):
+        return False
+    return str(armed.get("date") or "") >= today
+
+
 def _default_drill_armed() -> bool:
-    """Is the night drill armed? The drill runner (tp#3247 B12a) wires this; none yet."""
-    return False
+    """Is the night drill armed (``ccc update-window-drill -a``, tp#3247 B12a)?"""
+    from . import config  # pylint: disable=import-outside-toplevel
+
+    path = config.app_home() / DRILL_DIR / DRILL_ARMED
+    return drill_armed(path, datetime.now().astimezone().date().isoformat())
 
 
 def _default_log_path() -> Path:

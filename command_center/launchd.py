@@ -114,6 +114,43 @@ def update_window_plist_path(cfg: config.Config | None = None) -> Path:
     return _plist_path(update_window_label(cfg))
 
 
+def update_window_drill_label(cfg: config.Config | None = None) -> str:
+    """Label of the one-shot night drill agent (``<prefix>.ccc-update-window-drill``)."""
+    return f"{update_window_label(cfg)}-drill"
+
+
+def update_window_drill_plist_path(cfg: config.Config | None = None) -> Path:
+    """Where ``ccc update-window-drill -a`` writes the drill agent (``-u`` removes it)."""
+    return _plist_path(update_window_drill_label(cfg))
+
+
+def update_window_drill_plist_content(
+    ccc_path: str, agent_label: str, log_path: str, when: tuple[int, int, int, int]
+) -> str:
+    """The one-shot night drill agent (tp#3247 B12a): ``ccc update-window-drill -r`` once,
+    at *when* = ``(month, day, hour, minute)`` local (a ``StartCalendarInterval`` pinned to
+    that date; the runner's one-shot claim refuses any other firing). Aqua only, never at
+    load, no ``KeepAlive``; ``AI_NO_AUTOCOMMIT`` only (it is no headless ``claude -p``)."""
+    month, day, hour, minute = when
+    return _dump(
+        {
+            "Label": agent_label,
+            "ProgramArguments": [ccc_path, "update-window-drill", "-r"],
+            "EnvironmentVariables": _agent_env({"AI_NO_AUTOCOMMIT": "1"}),
+            "StartCalendarInterval": {
+                "Month": month,
+                "Day": day,
+                "Hour": hour,
+                "Minute": minute,
+            },
+            "RunAtLoad": False,
+            "LimitLoadToSessionType": "Aqua",
+            "StandardOutPath": log_path,
+            "StandardErrorPath": log_path,
+        }
+    )
+
+
 def state_badge(running: bool) -> str:
     """The shared ``✅ (running)`` / ``❌ (not running)`` badge for a process state."""
     return RUNNING_BADGE if running else NOT_RUNNING_BADGE
