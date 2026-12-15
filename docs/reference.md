@@ -2687,6 +2687,18 @@ as for any outside caller; no process ancestry is ignored by the in-flight detec
 other preflight check still applies. An automatic trigger (a relay hook that starts it after N ignored
 relay requests) lives outside ccc.
 
+**In this terminal: `-T/--this-terminal`.** A person running `start` (usually `-X`) from an
+interactive shell can get the successor right there instead of a new tab or tmux window: the
+opener starts `ccc start-job --no-grant <id>` as a CHILD that inherits the terminal (stdin,
+stdout, stderr, process group; `start-job` pins the account and execs `claude` as always), and
+`start` goes on driving the transfer with fd 0 on `/dev/null` and fds 1/2 on a private log
+(SIGINT/SIGQUIT ignored), so nothing it prints lands on the session's screen. It returns once
+the session exits, prints the log, and exits with the transfer's code. The transfer's
+`launcher` is `this_terminal`; a dead successor is never relaunched (one terminal holds one
+successor: `SuccessorDied`). Refused with exit 2 before anything is written when stdin or
+stdout is no terminal, and together with `-L`/`-C`. The default stays the launcher ladder:
+only an explicit `-T` changes it.
+
 **Validation** (every path): the model part is ≤ 10 KB and carries no `##` heading but the
 three model section names (`validate_model_part`); the composed document is strict UTF-8,
 ≤ 24 KB, no control characters but newline and tab, every template section present and

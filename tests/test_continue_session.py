@@ -5645,3 +5645,118 @@ def test_b11b_reauthorize_needs_a_withdrawn_unclaimed_draft(
         assert not store.withdraw_draft(target)
         assert not store.reauthorize_unopened(tid, 13)  # claimed: the successor started
         assert store.get_transfer(tid).state == PREPARED  # type: ignore[union-attr]
+
+
+# ------------------------------------------- start -T: the successor in this terminal
+
+
+class _FakeChild:
+    """A ``ccc start-job`` child that never runs anything (``wait`` returns at once)."""
+
+    def __init__(self, argv: list[str]) -> None:
+        self.argv = argv
+        self.waited = 0
+
+    def wait(self) -> int:
+        self.waited += 1
+        return 0
+
+
+def _here(harness: _Harness, monkeypatch: pytest.MonkeyPatch, *, tty: bool = True) -> list[Any]:
+    """``start -T`` seams: the terminal check, the child spawn (recorded as a launch) and the
+    fd/signal switch (a no-op here; ``tests/test_foreground.py`` covers it for real)."""
+    from command_center import foreground  # pylint: disable=import-outside-toplevel
+
+    children: list[Any] = []
+
+    def _popen(argv: list[str]) -> _FakeChild:
+        harness.launches.append(argv[-1])
+        children.append(_FakeChild(argv))
+        return children[-1]
+
+    monkeypatch.setattr(continue_session, "terminal_ok", lambda: tty)
+    monkeypatch.setattr(foreground, "_popen", _popen)
+    monkeypatch.setattr(foreground.ForegroundChild, "_quiet", lambda self: None)
+    monkeypatch.setattr(foreground.ForegroundChild, "_restore", lambda self: None)
+    monkeypatch.setattr(
+        continue_session,
+        "_launch",
+        lambda *_a, **_k: pytest.fail("the tab ladder must not run under -T"),
+    )
+    return children
+
+
+def test_this_terminal_runs_the_successor_as_a_child_and_finalizes(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    children = _here(harness, monkeypatch)
+    assert harness.start("-T") == 0
+    (transfer,) = _transfers()
+    assert len(children) == 1
+    child = children[0]
+    assert child.argv == ["ccc", "start-job", "--no-grant", transfer.target_session]
+    assert child.waited == 1  # start returns only once the session has exited
+    assert transfer.state == "finalized" and transfer.launcher == "this_terminal"
+    assert "(this_terminal); waiting for it to accept" in capsys.readouterr().out
+
+
+def test_this_terminal_refuses_without_a_terminal_and_writes_nothing(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    children = _here(harness, monkeypatch, tty=False)
+    assert harness.start("-T") == 2
+    assert not children and not _transfers()
+    assert "needs a terminal on stdin and stdout" in capsys.readouterr().err
+
+
+def test_this_terminal_excludes_later(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _here(harness, monkeypatch)
+    assert harness.start("-T", "-L", "-K", "g:x") == 2
+    assert _transfers() == []
+    assert "excludes -L/--later" in capsys.readouterr().err
+
+
+def test_this_terminal_never_relaunches_a_dead_successor(
+    world: _World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    children = _here(world.harness, monkeypatch)
+
+    def script(w: _World) -> None:
+        if w.target not in w.registered:
+            w.start_up(prompted=True)  # its first prompt, then it hangs: no-accept
+
+    world.script = script
+    assert world.harness.start("-T") == 1
+    assert len(children) == 1 and children[0].waited == 1  # one child, still awaited
+    assert [t.state for t in _transfers()] == ["failed"]
+    assert "a successor in this terminal is never relaunched" in capsys.readouterr().err
+
+
+def test_this_terminal_opener_refuses_a_second_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from command_center import foreground  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(foreground, "_popen", _FakeChild)
+    monkeypatch.setattr(foreground.ForegroundChild, "_quiet", lambda self: None)
+    monkeypatch.setattr(foreground.ForegroundChild, "_restore", lambda self: None)
+    here = foreground.ForegroundChild()
+    assert here.launch("a", timeout=1.0) == foreground.LAUNCHER_THIS_TERMINAL
+    assert here.launch("b", timeout=1.0) == ""
+    assert here.finish() == 0
+
+
+def test_start_help_lists_this_terminal(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["continue-session", "start", "-h"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "-T, --this-terminal" in out

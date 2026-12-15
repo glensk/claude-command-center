@@ -735,6 +735,15 @@ fixture). Do **not** relax `prune_headless` to "fix" a vanished job — delibera
 subagent runs (`claude -p`) are *supposed* to stay invisible; the tab is what makes a real job
 visible. Tests: `tests/test_start_job_tty.py`.
 
+**The one launch without a tab: `continue-session start -T`** (`foreground.py`). A person's
+interactive shell may run the relay successor in its own foreground: `start` refuses `-T`
+(exit 2, before any state change) unless fds 0 and 1 are terminals, then starts `ccc
+start-job --no-grant <id>` as a child on that terminal and drives the transfer with its own
+fds on `/dev/null` + a log (replayed when the child exits). Never make it a default, never
+reach it from the TUI, the daemon, a hook or a park: those keep the ladder. A `-T` successor
+is never relaunched. Tests: `tests/test_foreground.py`, `test_continue_session.py`
+(`this_terminal`).
+
 ## Assets / package data
 
 Installable assets (slash commands, the Obsidian plugin manifest) live

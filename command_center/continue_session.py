@@ -41,6 +41,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .foreground import ForegroundChild, terminal_ok
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -1444,6 +1446,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     sidecars: Sidecars = NO_SIDECARS,
     prompt: str | None = None,
     iterm_only: bool = False,
+    opener: Callable[..., str] | None = None,
 ) -> int | None:
     """Write the handoff, create and (re)launch a still-draft successor: ``None`` = go on
     waiting, else the exit code of a refused or failed launch (already reported).
@@ -1453,7 +1456,9 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     the successor opens on the iTerm rungs only (:func:`_launch_iterm_only`), never tmux;
     when that tab provably opened nothing the transfer goes back to ``authorized`` for a
     retry (:func:`_late_launch`, tp#3247 B11b), and the retry's launch restores the
-    withdrawn draft here, after its ``authorized → prepared`` CAS.
+    withdrawn draft here, after its ``authorized → prepared`` CAS. *opener*
+    (``start -T``): the launcher to use instead of the ladder
+    (:meth:`foreground.ForegroundChild.launch`, the successor in this terminal).
 
     ``rewrite=False`` (D6: a differing re-run meets a live or starting successor) leaves
     the stored handoff file untouched: the successor already read it. A rewrite also writes
@@ -1488,7 +1493,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         refused = _reserve_before_launch(store, transfer)
         if refused is not None:
             return refused
-    opener = _launch_iterm_only if iterm_only else _launch
+    opener = opener or (_launch_iterm_only if iterm_only else _launch)
     launcher = opener(  # never started: (re)launch it
         transfer.target_session, timeout=_launch_timeout(deadline)
     ) or _late_launch(store, transfer, deadline, shared_on=shared_on, reauthorize=iterm_only)
@@ -1705,8 +1710,12 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     rewrite: bool = True,
     sidecars: Sidecars = NO_SIDECARS,
     deferred: DeferredLaunch | None = None,
+    here: ForegroundChild | None = None,
 ) -> int:
     """Launch (or re-launch) the successor, wait for ``accepted``, finalize.
+
+    *here* (``start -T``): the successor runs in this terminal (its child); never relaunched
+    (a terminal holds one successor, so a death raises :class:`SuccessorDied`).
 
     *deferred* (``continue-session launch``, tp#3247 B5a): the fixed target opens with the
     stored first prompt, is never relaunched (a death raises :class:`SuccessorDied`), and
@@ -1736,6 +1745,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
         sidecars=sidecars,
         prompt=deferred.prompt if deferred is not None else None,
         iterm_only=deferred is not None and deferred.iterm_only,
+        opener=here.launch if here is not None else None,
     )
     if code is not None:
         return code
@@ -1762,6 +1772,11 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
             raise SuccessorDied(
                 f"successor {first} died ({why}); a deferred transfer is never relaunched; "
                 "nothing moved"
+            )
+        if here is not None:  # one successor per terminal: never a second one here
+            raise SuccessorDied(
+                f"successor {first} died ({why}); a successor in this terminal is never "
+                "relaunched; nothing moved"
             )
         try:
             chosen = _reuse_or_create(store, adapter, _relaunch_candidate(current), _now_ms())
@@ -2298,8 +2313,35 @@ def _apply_pick(args: argparse.Namespace, active: Any, sid: str) -> str:
     return ""
 
 
-def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
-    """``continue-session start``: hand this session's work to a NEW session."""
+def cmd_start(args: argparse.Namespace) -> int:
+    """``continue-session start``: hand this session's work to a NEW session.
+
+    ``-T/--this-terminal``: the successor runs in THIS terminal's foreground
+    (:class:`foreground.ForegroundChild`) instead of a new tab; refused (exit 2, nothing
+    written) without a terminal on stdin and stdout, and with ``-L``/``-C``. The call returns
+    once that session has exited, with the transfer's exit code."""
+    if not getattr(args, "this_terminal", False):
+        return _cmd_start(args, None)
+    if getattr(args, "later", False) or getattr(args, "capped", False):
+        print("error: -T/--this-terminal excludes -L/--later and -C/--capped", file=sys.stderr)
+        return 2
+    if not args.dry_run and not terminal_ok():
+        print(
+            "error: -T/--this-terminal needs a terminal on stdin and stdout — no transfer started",
+            file=sys.stderr,
+        )
+        return 2
+    here = ForegroundChild()
+    try:
+        return _cmd_start(args, here)
+    finally:
+        here.finish()
+
+
+def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
+    args: argparse.Namespace, here: ForegroundChild | None
+) -> int:
+    """:func:`cmd_start`'s body; *here* = the ``-T`` foreground launcher or ``None``."""
     from .models import now_ms
     from .transfer_store import ACCEPTED
 
@@ -2409,6 +2451,7 @@ def cmd_start(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retu
                 args,
                 rewrite=not chosen.ignored,
                 sidecars=composed.sidecars,
+                here=here,
             )
         except SuccessorDied as exc:  # both successors died: two failed rows, nothing moved
             return _fail(args, src.session_id, str(exc))
@@ -4295,6 +4338,15 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
         help="preparation key of -L (e.g. <generation>:<source uuid>): a retry with the same "
         "key returns the same transfer and target; the part before the last ':' is the park "
         "generation its authorization must name",
+    )
+    p_start.add_argument(
+        "-T",
+        "--this-terminal",
+        action="store_true",
+        help="run the successor in THIS terminal's foreground (ccc start-job --no-grant as a "
+        "child), not a new tab or tmux window; the accept wait and finalize run quietly "
+        "meanwhile and their output is shown when the session exits; needs a terminal on "
+        "stdin and stdout; excludes -L and -C",
     )
     p_start.add_argument(
         "-n", "--dry-run", action="store_true", help="print prompt and argv; launch nothing"
