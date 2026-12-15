@@ -2695,7 +2695,11 @@ stdout, stderr, process group; `start-job` pins the account and execs `claude` a
 (SIGINT/SIGQUIT ignored), so nothing it prints lands on the session's screen. It returns once
 the session exits, prints the log, and exits with the transfer's code. The transfer's
 `launcher` is `this_terminal`; a dead successor is never relaunched (one terminal holds one
-successor: `SuccessorDied`). Refused with exit 2 before anything is written when stdin or
+successor: `SuccessorDied`). The accept wait has no `-w` deadline while that child runs: it ends
+on the accept (exit 0) or a death, the child's exit before any accept included
+(`exited-in-this-terminal`, exit 1), never with the `waiting` exit 3. After the child exits the
+terminal's modes saved before the spawn are put back (a killed or crashed `claude` leaves it
+raw). Refused with exit 2 before anything is written when stdin or
 stdout is no terminal, and together with `-L`/`-C`. The default stays the launcher ladder:
 only an explicit `-T` changes it.
 

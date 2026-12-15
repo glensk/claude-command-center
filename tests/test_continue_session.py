@@ -5651,11 +5651,16 @@ def test_b11b_reauthorize_needs_a_withdrawn_unclaimed_draft(
 
 
 class _FakeChild:
-    """A ``ccc start-job`` child that never runs anything (``wait`` returns at once)."""
+    """A ``ccc start-job`` child that never runs anything (``wait`` returns at once); it
+    counts as running (``poll`` → ``None``) until a test sets ``exited``."""
 
     def __init__(self, argv: list[str]) -> None:
         self.argv = argv
         self.waited = 0
+        self.exited = False
+
+    def poll(self) -> int | None:
+        return 0 if self.exited else None
 
     def wait(self) -> int:
         self.waited += 1
@@ -5738,6 +5743,66 @@ def test_this_terminal_never_relaunches_a_dead_successor(
     assert len(children) == 1 and children[0].waited == 1  # one child, still awaited
     assert [t.state for t in _transfers()] == ["failed"]
     assert "a successor in this terminal is never relaunched" in capsys.readouterr().err
+
+
+def _on_sleep(harness: _Harness, monkeypatch: pytest.MonkeyPatch, after: float, act: Any) -> None:
+    """Run *act* at every ``_sleep`` once the harness clock reached *after* seconds."""
+    inner = continue_session._sleep  # pylint: disable=protected-access
+
+    def _sleep(seconds: float) -> None:
+        inner(seconds)
+        if harness.clock >= after:
+            act()
+
+    monkeypatch.setattr(continue_session, "_sleep", _sleep)
+
+
+def test_this_terminal_waits_past_the_deadline_while_the_child_runs(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``-w 0`` would time out (exit 3) on the ladder; with ``-T`` the wait goes on while the
+    child runs and the late accept finalizes (exit 0)."""
+    from command_center.transfer_store import ACCEPTED  # pylint: disable=C0415
+
+    children = _here(harness, monkeypatch)
+    harness.accept_on_sleep = False
+
+    def _accept() -> None:
+        with Store() as store:
+            active = store.active_transfer(SID)
+            if active is not None:
+                store.transition_transfer(active.transfer_id, ACCEPTED, 1)
+
+    _on_sleep(harness, monkeypatch, 20.0, _accept)
+    assert harness.start("-T", "-w", "0") == 0
+    assert harness.clock >= 20.0
+    (transfer,) = _transfers()
+    assert transfer.state == "finalized"
+    assert len(children) == 1 and children[0].waited == 1
+    assert "still" not in capsys.readouterr().err
+
+
+def test_this_terminal_child_exit_before_accept_fails_not_waits(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The child exits unaccepted: the transfer fails (exit 1, nothing moved), never the
+    ``waiting`` exit 3 whose re-run would start a second successor."""
+    children = _here(harness, monkeypatch)
+    harness.accept_on_sleep = False
+
+    def _exit() -> None:
+        children[0].exited = True
+
+    _on_sleep(harness, monkeypatch, 6.0, _exit)
+    assert harness.start("-T", "-w", "600") == 1
+    assert harness.clock < 600
+    (transfer,) = _transfers()
+    assert transfer.state == "failed"
+    assert transfer.failure == (f"aborted: successor dead: {continue_session.EXITED_HERE}")
+    assert len(children) == 1 and children[0].waited == 1
+    err = capsys.readouterr().err
+    assert "a successor in this terminal is never relaunched" in err
+    assert "Re-run" not in err
 
 
 def test_this_terminal_opener_refuses_a_second_child(

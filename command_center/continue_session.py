@@ -1075,6 +1075,7 @@ LIVE = "live"
 DEAD_PREFIX = "dead:"
 NO_FIRST_TURN = "no-first-turn"  # tp#2326 D3: registered, alive, its first prompt never sent
 NEVER_STARTED = "never-started"  # still a draft LAUNCH_GRACE_S after its (re)launch
+EXITED_HERE = "exited-in-this-terminal"  # start -T: the child session ended unaccepted
 NO_FIRST_TURN_CAUSES = (
     "a trust dialog, a stalled start hook, or a launch route that did not submit the prompt"
 )
@@ -1249,11 +1250,23 @@ def _stuck_verdict(store: Store, adapter: ClaudeAdapter, transfer: Any) -> str:
     return DEAD_PREFIX + ("no-accept" if seen else NO_FIRST_TURN)
 
 
-def _wait_accepted_or_dead(
-    store: Store, adapter: ClaudeAdapter, transfer_id: str, deadline: float, watch: SuccessorWatch
+def _wait_accepted_or_dead(  # pylint: disable=too-many-arguments
+    store: Store,
+    adapter: ClaudeAdapter,
+    transfer_id: str,
+    deadline: float,
+    watch: SuccessorWatch,
+    *,
+    child_alive: Callable[[], bool] | None = None,
 ) -> tuple[Any, str]:
     """Poll *transfer_id* until it leaves ``prepared``/``opened``, its successor is dead,
     or *deadline* (``_monotonic``) passes: ``(transfer, "")`` or ``(transfer, "dead:<why>")``.
+
+    *child_alive* (``start -T``, the successor is this process's child): no deadline at
+    all; the wait ends on the accept, a dead verdict or the child's exit, which is
+    ``dead:exited-in-this-terminal`` when the transfer is still unaccepted then (checked
+    after the exit, so an accept just before it wins). A re-run could only start a second
+    successor, so a timeout's ``waiting`` would be a false outcome.
 
     Every poll first refreshes the transfer's ``start_pid``/``start_heartbeat_at`` (D5:
     the daemon sweep leaves a transfer with a fresh heartbeat to this call)."""
@@ -1261,14 +1274,17 @@ def _wait_accepted_or_dead(
 
     pid = os.getpid()
     while True:
+        gone = child_alive is not None and not child_alive()
         store.heartbeat_transfer(transfer_id, pid, _now_ms())
         current = store.get_transfer(transfer_id)
         if current is None or current.state not in (PREPARED, OPENED):
             return current, ""
+        if gone:
+            return current, DEAD_PREFIX + EXITED_HERE
         verdict = successor_state(store, adapter, current, _now_ms(), watch)
         if verdict.startswith(DEAD_PREFIX):
             return current, verdict
-        if _monotonic() >= deadline:
+        if child_alive is None and _monotonic() >= deadline:
             return current, ""
         _sleep(ACCEPT_POLL_SEC)
 
@@ -1715,7 +1731,9 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     """Launch (or re-launch) the successor, wait for ``accepted``, finalize.
 
     *here* (``start -T``): the successor runs in this terminal (its child); never relaunched
-    (a terminal holds one successor, so a death raises :class:`SuccessorDied`).
+    (a terminal holds one successor, so a death raises :class:`SuccessorDied`). Its wait
+    never times out while the child runs (:func:`_wait_accepted_or_dead`): the exit code
+    is the accept's (0) or the death's (1), never ``EXIT_WAITING``.
 
     *deferred* (``continue-session launch``, tp#3247 B5a): the fixed target opens with the
     stored first prompt, is never relaunched (a death raises :class:`SuccessorDied`), and
@@ -1749,7 +1767,14 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     )
     if code is not None:
         return code
-    current, dead = _wait_accepted_or_dead(store, adapter, transfer.transfer_id, deadline, watch)
+    current, dead = _wait_accepted_or_dead(
+        store,
+        adapter,
+        transfer.transfer_id,
+        deadline,
+        watch,
+        child_alive=here.alive if here is not None else None,
+    )
     deaths: list[str] = []
     while dead:
         why = dead.removeprefix(DEAD_PREFIX)

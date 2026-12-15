@@ -10,7 +10,9 @@ terminal (stdin, stdout, stderr and the foreground process group; ``start-job`` 
 ``/dev/null`` and a private log file, so nothing it or a subprocess it spawns prints lands on
 the session's screen and nothing it runs reads the keyboard. SIGINT and SIGQUIT are ignored
 here while the child runs (a Ctrl-C belongs to the session). :meth:`ForegroundChild.finish`
-waits for the child, restores the fds and signal handlers and replays the log.
+waits for the child, restores the fds, signal handlers and the terminal's modes (saved before
+the spawn: a successor killed or crashed in raw mode would leave the terminal raw) and replays
+the log.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 from typing import Any
 
 #: The transfer's ``launcher`` when its successor runs in the invoking terminal. Not a rung of
@@ -40,6 +43,31 @@ def _popen(argv: list[str]) -> subprocess.Popen[bytes]:
     return subprocess.Popen(argv)  # noqa: S603 - fixed argv, no shell
 
 
+def save_tty() -> tuple[int, list[Any]] | None:
+    """``(fd, termios attributes)`` of the first of fds 0/1/2 that is a terminal, ``None``
+    without one (or when it cannot be read): what :func:`restore_tty` puts back."""
+    for fd in (0, 1, 2):
+        if os.isatty(fd):
+            try:
+                return fd, termios.tcgetattr(fd)
+            except termios.error:
+                return None
+    return None
+
+
+def restore_tty(saved: tuple[int, list[Any]] | None) -> None:
+    """Put back the modes :func:`save_tty` read (a child killed or crashed in raw mode
+    leaves the terminal raw); a no-op without them or when the fd is no terminal now."""
+    if saved is None:
+        return
+    fd, attrs = saved
+    try:
+        if os.isatty(fd):
+            termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+    except termios.error:
+        pass
+
+
 class ForegroundChild:
     """At most one ``ccc start-job --no-grant <id>`` child in this terminal, per run."""
 
@@ -48,13 +76,15 @@ class ForegroundChild:
         self.log_path = ""
         self._saved: list[int] = []
         self._handlers: dict[int, Any] = {}
+        self._tty: tuple[int, list[Any]] | None = None
 
     def launch(self, session_id: str, *, timeout: float = 0.0) -> str:
         """The relay opener: start the child; :data:`LAUNCHER_THIS_TERMINAL` or ``""``.
 
         Same signature as ``continue_session._launch`` (*timeout* is unused: nothing is
         scripted). ``""`` when a child already ran in this run (a terminal holds one
-        successor), when ``AI_AUTOMATED`` enforce refuses the start, or ``ccc`` cannot run."""
+        successor), when ``AI_AUTOMATED`` enforce refuses the start, or ``ccc`` cannot run.
+        The terminal's modes are saved before the spawn (:meth:`finish` restores them)."""
         del timeout
         from . import automated
 
@@ -65,31 +95,54 @@ class ForegroundChild:
             return ""
         sys.stdout.flush()
         sys.stderr.flush()
+        self._tty = save_tty()
         try:
             self.proc = _popen(["ccc", "start-job", "--no-grant", session_id])
         except OSError as exc:
+            self._tty = None
             print(f"error: cannot run ccc start-job: {exc}", file=sys.stderr)
             return ""
         self._quiet()
         return LAUNCHER_THIS_TERMINAL
 
+    def alive(self) -> bool:
+        """True while the child runs (the ``-T`` accept wait has no deadline meanwhile)."""
+        return self.proc is not None and self.proc.poll() is None
+
     def _quiet(self) -> None:
         """Point fds 0/1/2 at /dev/null and the log; ignore SIGINT/SIGQUIT (after the spawn,
-        so the child keeps the default dispositions)."""
-        fd, self.log_path = tempfile.mkstemp(prefix="ccc-this-terminal-", suffix=".log")
-        self._saved = [os.dup(0), os.dup(1), os.dup(2)]
-        null = os.open(os.devnull, os.O_RDONLY)
-        os.dup2(null, 0)
-        os.close(null)
-        os.dup2(fd, 1)
-        os.dup2(fd, 2)
-        os.close(fd)
+        so the child keeps the default dispositions). A redirect that fails half-way puts
+        the fds back and says so; the child still runs and :meth:`finish` waits for it."""
+        try:
+            self._redirect()
+        except OSError as exc:
+            self._restore_fds()
+            print(
+                f"warning: cannot quiet this terminal ({exc}); the relay's output may show "
+                "in the session",
+                file=sys.stderr,
+            )
         for sig in _QUIET_SIGNALS:
             self._handlers[sig] = signal.signal(sig, signal.SIG_IGN)
 
+    def _redirect(self) -> None:
+        fd, self.log_path = tempfile.mkstemp(prefix="ccc-this-terminal-", suffix=".log")
+        try:
+            for target in (0, 1, 2):
+                self._saved.append(os.dup(target))
+            null = os.open(os.devnull, os.O_RDONLY)
+            try:
+                os.dup2(null, 0)
+            finally:
+                os.close(null)
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+        finally:
+            os.close(fd)
+
     def finish(self) -> int | None:
-        """Wait for the child, restore this terminal and replay the log; the child's exit
-        status, ``None`` when no child was started."""
+        """Wait for the child, restore this terminal (fds, signal handlers, modes) and
+        replay the log; the child's exit status, ``None`` when no child was started."""
         if self.proc is None:
             return None
         try:
@@ -98,16 +151,23 @@ class ForegroundChild:
             self._restore()
         return code
 
-    def _restore(self) -> None:
+    def _restore_fds(self) -> None:
         sys.stdout.flush()
         sys.stderr.flush()
         for fd, saved in enumerate(self._saved):
             os.dup2(saved, fd)
             os.close(saved)
         self._saved = []
-        for sig, handler in self._handlers.items():
-            signal.signal(sig, handler)
-        self._handlers = {}
+
+    def _restore(self) -> None:
+        try:
+            self._restore_fds()
+            for sig, handler in self._handlers.items():
+                signal.signal(sig, handler)
+            self._handlers = {}
+        finally:
+            restore_tty(self._tty)
+            self._tty = None
         if not self.log_path:
             return
         try:
