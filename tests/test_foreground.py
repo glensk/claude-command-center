@@ -175,6 +175,31 @@ def test_a_failed_redirect_restores_the_fds_and_still_waits(
     assert "cannot quiet this terminal" in capfd.readouterr().err
 
 
+def test_a_failed_restore_still_closes_every_saved_dup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``dup2`` fails on fd 1 while putting the fds back: the error propagates, yet all
+    three saved dups are closed (none leaks) and the list is emptied."""
+    here = foreground.ForegroundChild()
+    here._saved = [os.dup(fd) for fd in (0, 1, 2)]  # pylint: disable=protected-access
+    saved = list(here._saved)  # pylint: disable=protected-access
+    real_dup2 = os.dup2
+    failed: list[int] = []
+
+    def _dup2(src: int, dst: int) -> int:
+        if dst == 1 and not failed:  # once: pytest's own capture dup2s fd 1 too
+            failed.append(dst)
+            raise OSError(9, "Bad file descriptor")
+        return real_dup2(src, dst)
+
+    monkeypatch.setattr(foreground.os, "dup2", _dup2)
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        here._restore_fds()  # pylint: disable=protected-access
+    assert failed == [1]
+    assert here._saved == []  # pylint: disable=protected-access
+    for dup in saved:
+        with pytest.raises(OSError):
+            os.fstat(dup)
+
+
 def test_a_failed_log_file_keeps_the_fds(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:

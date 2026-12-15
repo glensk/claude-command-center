@@ -1767,13 +1767,9 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     )
     if code is not None:
         return code
+    child_alive = here.alive if here is not None else None  # every wait: -T never times out
     current, dead = _wait_accepted_or_dead(
-        store,
-        adapter,
-        transfer.transfer_id,
-        deadline,
-        watch,
-        child_alive=here.alive if here is not None else None,
+        store, adapter, transfer.transfer_id, deadline, watch, child_alive=child_alive
     )
     deaths: list[str] = []
     while dead:
@@ -1784,7 +1780,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
             break
         if healed is not None:  # tp#2449: claimed between the verdict and the withdraw
             current, dead = _wait_accepted_or_dead(
-                store, adapter, healed.transfer_id, deadline, watch
+                store, adapter, healed.transfer_id, deadline, watch, child_alive=child_alive
             )
             continue
         deaths.append(why)
@@ -1823,7 +1819,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
         if code is not None:
             return code
         current, dead = _wait_accepted_or_dead(
-            store, adapter, transfer.transfer_id, deadline, watch
+            store, adapter, transfer.transfer_id, deadline, watch, child_alive=child_alive
         )
     if current is None or current.state == FAILED:
         print(f"error: transfer {transfer.transfer_id} failed: {current and current.failure}")

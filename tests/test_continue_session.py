@@ -5805,6 +5805,32 @@ def test_this_terminal_child_exit_before_accept_fails_not_waits(
     assert "Re-run" not in err
 
 
+def test_this_terminal_claim_after_never_started_waits_past_the_deadline(
+    world: _World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The draft is claimed between the ``never-started`` verdict and the withdraw: the
+    re-wait under ``-T`` also ignores the ``-w`` deadline while the child runs, so the late
+    accept finalizes (exit 0), never the ``waiting`` exit 3."""
+    children = _here(world.harness, monkeypatch)
+    claimed = _claim_after_never_started(world, monkeypatch)
+    wait = continue_session.LAUNCH_GRACE_S + 5
+    accept_at = wait + 60
+
+    def script(w: _World) -> None:
+        if claimed and w.harness.clock >= accept_at:
+            w.accept()
+
+    world.script = script
+    assert world.harness.start("-T", "-w", str(wait)) == 0
+    assert world.harness.clock >= accept_at
+    assert claimed == ["dead:never-started"]
+    (transfer,) = _transfers()
+    assert transfer.state == "finalized" and not transfer.failure
+    assert len(children) == 1 and children[0].waited == 1
+    err = capsys.readouterr().err
+    assert continue_session.ABORT_STARTED_PREFIX in err and "still" not in err
+
+
 def test_this_terminal_opener_refuses_a_second_child(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

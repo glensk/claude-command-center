@@ -17,6 +17,7 @@ the log.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -152,12 +153,18 @@ class ForegroundChild:
         return code
 
     def _restore_fds(self) -> None:
+        """Put the saved fds 0/1/2 back; every saved dup is closed even when a ``dup2``
+        fails half-way (that error still propagates)."""
         sys.stdout.flush()
         sys.stderr.flush()
-        for fd, saved in enumerate(self._saved):
-            os.dup2(saved, fd)
-            os.close(saved)
-        self._saved = []
+        saved, self._saved = self._saved, []
+        try:
+            for fd, dup in enumerate(saved):
+                os.dup2(dup, fd)
+        finally:
+            for dup in saved:
+                with contextlib.suppress(OSError):
+                    os.close(dup)
 
     def _restore(self) -> None:
         try:
