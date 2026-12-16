@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open a session in a new terminal tab (macOS: iTerm2 only — never Terminal.app).
+"""Open a session in a new terminal tab (macOS: iTerm2 or Ghostty — never Terminal.app).
 
 Used by the TUI's one-key "resume" action: open a fresh tab rooted in the
 session's cwd and run ``claude --resume <id>``.
@@ -54,18 +54,25 @@ _TAB_COLORS: dict[str, tuple[int, int, int]] = {
 
 #: Rungs of the tab-launch ladder, as reported by ``ccc open-job -j`` and
 #: ``ccc terminal-probe -j`` (``"launcher"``). ``iterm_applescript`` = an iTerm2 tab via
-#: ``osascript``; ``iterm_api`` = an iTerm2 tab via the Python-API socket; ``tmux`` = a
-#: window in the persistent tmux session — the job runs, but nobody is looking at it.
+#: ``osascript``; ``iterm_api`` = an iTerm2 tab via the Python-API socket; ``ghostty`` = a
+#: Ghostty tab via ``osascript`` (config ``launcher = "ghostty"``; the launch may be
+#: unconfirmed — :func:`launch_uncertain`); ``tmux`` = a window in the persistent tmux
+#: session — the job runs, but nobody is looking at it.
 LAUNCHER_ITERM_APPLESCRIPT = "iterm_applescript"
 LAUNCHER_ITERM_API = "iterm_api"
+LAUNCHER_GHOSTTY = "ghostty"
 LAUNCHER_TMUX = "tmux"
-LAUNCHERS = frozenset({LAUNCHER_ITERM_APPLESCRIPT, LAUNCHER_ITERM_API, LAUNCHER_TMUX})
+LAUNCHERS = frozenset(
+    {LAUNCHER_ITERM_APPLESCRIPT, LAUNCHER_ITERM_API, LAUNCHER_GHOSTTY, LAUNCHER_TMUX}
+)
+#: Ghostty's bundle id: every Ghostty script addresses ``application id`` (not the name).
+GHOSTTY_BUNDLE_ID = "com.mitchellh.ghostty"
 #: Not a rung (never in :data:`LAUNCHERS`): a relay transfer's launcher when the ladder
 #: reported failure but the successor claimed its draft anyway (tp#2449: under load a timed-out
 #: Apple event may still open the tab), so where it runs is unknown.
 LAUNCHER_UNCONFIRMED = "unconfirmed"
-#: The rungs that put a visible iTerm2 tab on screen.
-TAB_LAUNCHERS = frozenset({LAUNCHER_ITERM_APPLESCRIPT, LAUNCHER_ITERM_API})
+#: The rungs that put a visible terminal tab (iTerm2 or Ghostty) on screen.
+TAB_LAUNCHERS = frozenset({LAUNCHER_ITERM_APPLESCRIPT, LAUNCHER_ITERM_API, LAUNCHER_GHOSTTY})
 #: The marker ``ccc terminal-probe`` prints into the tab it opens (followed by a nonce).
 PROBE_MARKER_PREFIX = "CCC-TERMINAL-PROBE"
 
@@ -1036,35 +1043,49 @@ def _iterm_api_close(pane: str) -> str:
         return ""
 
 
-def degraded_launch_warning(launcher: str) -> str:
-    """The stderr warning for a launch that fell through to tmux on a Mac set to iTerm2.
+#: The configured GUI backends (config ``launcher``) and the app name a warning shows.
+_GUI_BACKEND_NAMES = {"iterm": "iTerm2", LAUNCHER_GHOSTTY: "Ghostty"}
 
-    Returns ``""`` for every other case: only an iTerm2-configured macOS launch whose
-    AppleScript rung failed is a *degradation* (typically a missing or still-pending
-    Automation grant for the launchd job's executable — ``ccc doctor``, Terminal
-    section). ``launcher = "tmux"`` in the config, and the automatic tmux mode on a
-    host without ``osascript`` (Linux), are the intended path and stay silent.
+
+def degraded_launch_warning(launcher: str) -> str:
+    """The stderr warning for a launch that fell through to tmux on a Mac set to a GUI backend.
+
+    Fires when the configured GUI backend (``launcher = "iterm"`` or ``"ghostty"``) was
+    refused and the launch fell to tmux; names the backend and ``ccc terminal-probe -j``.
+    Returns ``""`` for every other case: only a GUI-configured macOS launch whose tab
+    rung was refused is a *degradation* (typically a missing or still-pending Automation
+    grant for the launchd job's executable — ``ccc doctor``, Terminal section; an
+    unconfirmed Ghostty launch never falls to tmux). ``launcher = "tmux"`` in the config,
+    and the automatic tmux mode on a host without ``osascript`` (Linux), are the intended
+    path and stay silent.
     """
-    if launcher != LAUNCHER_TMUX or sys.platform != "darwin" or _launcher_mode() != "iterm":
+    if launcher != LAUNCHER_TMUX or sys.platform != "darwin":
+        return ""
+    app = _GUI_BACKEND_NAMES.get(_launcher_mode(), "")
+    if not app:
         return ""
     session = _tmux_session()
     return (
-        "warning: no iTerm2 tab could be opened — the command is running in a window of "
-        f"tmux session {session!r} (attach: tmux attach -t {shlex.quote(session)}). From "
-        "launchd this usually means macOS Automation has not granted (or has denied) iTerm2 "
-        "control to the launchd job's executable — the process launchd started, not "
-        "necessarily ccc's interpreter. Click Allow on the pending prompt, or run "
-        "`ccc doctor` (Terminal section)."
+        f"warning: no {app} tab could be opened (launcher {_launcher_mode()!r}) — the command "
+        f"is running in a window of tmux session {session!r} (attach: tmux attach -t "
+        f"{shlex.quote(session)}). From launchd this usually means macOS Automation has not "
+        f"granted (or has denied) {app} control to the launchd job's executable — the process "
+        "launchd started, not necessarily ccc's interpreter. Click Allow on the pending "
+        "prompt, check with `ccc terminal-probe -j`, or run `ccc doctor` (Terminal section)."
     )
 
 
-def describe_launcher(launcher: str) -> str:
+def describe_launcher(launcher: str) -> str:  # pylint: disable=too-many-return-statements  # one phrase per rung
     """Human phrase for a rung of :data:`LAUNCHERS` (or :data:`LAUNCHER_UNCONFIRMED`): where
     the launched command runs."""
     if launcher == LAUNCHER_ITERM_APPLESCRIPT:
         return "in a new iTerm2 tab (AppleScript)"
     if launcher == LAUNCHER_ITERM_API:
         return "in a new iTerm2 tab (Python API)"
+    if launcher == LAUNCHER_GHOSTTY:
+        if launch_uncertain(launcher):
+            return "probably in a new Ghostty tab (the launch was not confirmed)"
+        return "in a new Ghostty tab"
     if launcher == LAUNCHER_TMUX:
         return f"in a new window of tmux session {_tmux_session()!r} — NOT an iTerm2 tab"
     if launcher == LAUNCHER_UNCONFIRMED:
@@ -1072,24 +1093,88 @@ def describe_launcher(launcher: str) -> str:
     return "nowhere (no launcher succeeded)"
 
 
-def _open_tab(command: str, *, tmux_fallback: bool, iterm_timeout: float | None = None) -> str:
-    """Run *command* in a new iTerm2 tab; return the rung that landed it (or ``""``).
+class LaunchOutcome(str):
+    """A launcher string (one of :data:`LAUNCHERS`) that also carries how sure the launch is.
 
-    The ladder every launch path shares: AppleScript (``osascript``, bounded by
-    :func:`_osascript`'s timeout) → the iTerm2 Python API, but ONLY when iTerm2's
-    auth-disable switch makes that path Apple-event-free (otherwise it would re-run
-    the very Apple event that just failed, with no timeout) → tmux when
-    *tmux_fallback* (job launches, attached-prompt fires) — never for a resume or
-    a ``tmux attach``, where a tmux window would be nonsense. *command* must
-    already be shell-quoted. *iterm_timeout* overrides the AppleScript rung's bound
-    (:func:`_iterm`); ``None`` keeps :func:`launch_timeout`.
+    Compares, hashes and serializes as the plain launcher string, so the public string API
+    is unchanged; a caller that cares reads :func:`launch_uncertain`. Only a Ghostty launch
+    can be uncertain (a timeout or failure after the create event, or a readback mismatch):
+    the tab may exist, so nothing falls back to another rung.
     """
-    # The one-argument call stays the default, so `_iterm(command)` seams keep working.
-    iterm_args = () if iterm_timeout is None else (iterm_timeout,)
-    if _iterm(command, *iterm_args):
-        return LAUNCHER_ITERM_APPLESCRIPT
-    if _iterm_api_tab(command):
-        return LAUNCHER_ITERM_API
+
+    uncertain: bool
+    terminal_id: str
+
+    def __new__(
+        cls, value: str, *, uncertain: bool = False, terminal_id: str = ""
+    ) -> LaunchOutcome:
+        obj = super().__new__(cls, value)
+        obj.uncertain = uncertain
+        obj.terminal_id = terminal_id
+        return obj
+
+
+def launch_uncertain(launcher: str) -> bool:
+    """True when *launcher* reports a launch that may or may not have opened its tab."""
+    return bool(getattr(launcher, "uncertain", False))
+
+
+def _tab_backend() -> str:
+    """The GUI backend :func:`_open_tab` dispatches on: ``"ghostty"`` or ``"iterm"``.
+
+    Minimal stand-in for B2's ``resolve_backend()`` (tp#3396): the config ``launcher``
+    value, every non-Ghostty value meaning iTerm2 (the ``tmux`` mode never reaches
+    :func:`_open_tab` — callers route it first).
+    """
+    from . import config  # local import: this module is used by lightweight CLI paths
+
+    mode = str(getattr(config.load_config(), "launcher", "iterm") or "iterm").strip().lower()
+    return LAUNCHER_GHOSTTY if mode == LAUNCHER_GHOSTTY else "iterm"
+
+
+def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of one ladder
+    command: str,
+    *,
+    tmux_fallback: bool,
+    tab_timeout: float | None = None,
+    iterm_timeout: float | None = None,
+    backend: str | None = None,
+    cwd: str = "",
+    env: Sequence[str] = (),
+) -> str:
+    """Run *command* in a new terminal tab; return the rung that landed it (or ``""``).
+
+    The ladder every launch path shares dispatches on the resolved GUI *backend* (``None``
+    = the configured one, :func:`_tab_backend`):
+
+    - ``iterm``: AppleScript (``osascript``, bounded by :func:`_osascript`'s timeout) → the
+      iTerm2 Python API, but ONLY when iTerm2's auth-disable switch makes that path
+      Apple-event-free (otherwise it would re-run the very Apple event that just failed,
+      with no timeout) → tmux.
+    - ``ghostty``: :func:`_ghostty` → tmux ONLY after a definite refusal; an uncertain
+      Ghostty launch returns :data:`LAUNCHER_GHOSTTY` flagged :func:`launch_uncertain`
+      (the tab may exist — a second backend could start the command twice).
+
+    tmux only when *tmux_fallback* (job launches, attached-prompt fires) — never for a
+    resume or a ``tmux attach``, where a tmux window would be nonsense. *command* must
+    already be shell-quoted. *tab_timeout* (legacy alias *iterm_timeout*) overrides the
+    AppleScript rung's bound; ``None`` keeps :func:`launch_timeout`. *cwd* and *env*
+    (``KEY=VALUE`` lines) reach the Ghostty surface configuration only.
+    """
+    timeout = tab_timeout if tab_timeout is not None else iterm_timeout
+    if (backend or _tab_backend()) == LAUNCHER_GHOSTTY:
+        result = _ghostty(command, timeout=timeout, cwd=cwd, env=env)
+        if result.outcome == TAB_CONFIRMED:
+            return LaunchOutcome(LAUNCHER_GHOSTTY, terminal_id=result.terminal_id)
+        if result.outcome == TAB_UNCERTAIN:
+            return LaunchOutcome(LAUNCHER_GHOSTTY, uncertain=True, terminal_id=result.terminal_id)
+    else:
+        # The one-argument call stays the default, so `_iterm(command)` seams keep working.
+        iterm_args = () if timeout is None else (timeout,)
+        if _iterm(command, *iterm_args):
+            return LAUNCHER_ITERM_APPLESCRIPT
+        if _iterm_api_tab(command):
+            return LAUNCHER_ITERM_API
     if tmux_fallback and _tmux_window(command):
         return LAUNCHER_TMUX
     return ""
@@ -1293,8 +1378,28 @@ def _osascript(script: str, timeout: float = 10, args: Sequence[str] = ()) -> st
     screen; once Allow is clicked the grant persists for that executable path).
     *args* reach the script's ``on run argv`` handler — the way to hand it untrusted text.
     """
+    rc, out, _err = _osascript_detailed(script, timeout, args)
+    return out if rc == 0 else None
+
+
+#: :func:`_osascript_detailed`'s return code when there is no ``osascript`` on PATH.
+OSASCRIPT_MISSING_RC = 127
+#: :func:`_osascript_detailed`'s return code when ``osascript`` could not be started.
+OSASCRIPT_SPAWN_FAILED_RC = 126
+
+
+def _osascript_detailed(
+    script: str, timeout: float = 10, args: Sequence[str] = ()
+) -> tuple[int | None, str, str]:
+    """Run an AppleScript; return ``(returncode, stdout, stderr)``.
+
+    *returncode* is ``None`` when the call timed out (the Apple event may still be
+    delivered), :data:`OSASCRIPT_MISSING_RC` without ``osascript`` and
+    :data:`OSASCRIPT_SPAWN_FAILED_RC` when it could not be started. *args* reach the
+    script's ``on run argv`` handler. :func:`_osascript` is the thin stdout-or-None twin.
+    """
     if not shutil.which("osascript"):
-        return None
+        return OSASCRIPT_MISSING_RC, "", "no osascript on PATH"
     try:
         result = subprocess.run(
             ["osascript", "-e", script, *args],
@@ -1303,9 +1408,11 @@ def _osascript(script: str, timeout: float = 10, args: Sequence[str] = ()) -> st
             timeout=timeout,
             check=False,
         )
-    except (subprocess.SubprocessError, OSError):
-        return None
-    return result.stdout if result.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        return None, "", f"osascript timed out after {timeout} s"
+    except (subprocess.SubprocessError, OSError) as exc:
+        return OSASCRIPT_SPAWN_FAILED_RC, "", str(exc)
+    return result.returncode, result.stdout or "", result.stderr or ""
 
 
 def _iterm_api_auth_is_tcc_free() -> bool:
@@ -2603,6 +2710,234 @@ def _iterm(command: str, timeout: float | None = None) -> bool:
     '''
     bound = launch_timeout() if timeout is None else timeout
     return _osascript(script, bound) is not None
+
+
+# --------------------------------- Ghostty --------------------------------- #
+#: :class:`TabResult` outcomes. ``confirmed``: created, selected and read back.
+#: ``refused``: definitely nothing was created (no osascript, Ghostty missing, Automation
+#: denied -1743, or any error raised before ``new tab``) — the only outcome that lets the
+#: ladder move on. ``uncertain``: a timeout, an error after the create event was sent, or
+#: a readback mismatch — the tab may exist.
+TAB_CONFIRMED = "confirmed"
+TAB_REFUSED = "refused"
+TAB_UNCERTAIN = "uncertain"
+#: The script's progress marker: a readback or an error carrying it was raised AFTER
+#: ``new tab`` / ``new window`` (the surface may exist).
+_GHOSTTY_CREATED_MARK = "created:"
+#: Readback field separator (``ASCII character 31``, the unit separator).
+_GHOSTTY_FS = "\x1f"
+#: Apple Event codes that mean "the event may still be processed" even without the marker
+#: (-1712: the Apple event timed out) — never a refusal.
+_GHOSTTY_UNCERTAIN_CODES = frozenset({-1712})
+_AS_ERROR_CODE_RE = re.compile(r"\((-?\d+)\)\s*$")
+
+#: The Ghostty tab-launch script (tp#3396 B1, spiked against Ghostty 1.4.0). Static: the
+#: command, cwd and ``KEY=VALUE`` env lines arrive as ``on run argv`` items, never spliced
+#: into the source. The surface configuration applies at creation (nothing is typed into a
+#: "current" terminal); ``initial input`` = the command plus a newline, so the tab runs the
+#: user's login shell. ``new tab`` / ``new window`` return id-keyed specifiers, so the
+#: select/activate/readback hit exactly the created tab. Every error after the create is
+#: re-raised with the ``created:`` marker so Python can tell pre- from post-create.
+_APPLESCRIPT_GHOSTTY_TAB = """
+on run argv
+    set theCommand to item 1 of argv
+    set theCwd to item 2 of argv
+    set envList to {}
+    if (count of argv) > 2 then set envList to items 3 thru -1 of argv
+    set FS to (ASCII character 31)
+    tell application id "com.mitchellh.ghostty"
+        set cfg to new surface configuration
+        set initial input of cfg to theCommand & linefeed
+        if theCwd is not "" then set initial working directory of cfg to theCwd
+        if (count of envList) > 0 then set environment variables of cfg to envList
+        if (count of windows) > 0 then
+            set targetWindow to front window
+            set newTab to new tab in targetWindow with configuration cfg
+        else
+            set targetWindow to new window with configuration cfg
+            set newTab to selected tab of targetWindow
+        end if
+        try
+            select tab newTab
+            activate window targetWindow
+            set tabId to id of newTab
+            set termId to id of focused terminal of newTab
+            set isSel to selected of newTab
+            return "created:" & tabId & FS & termId & FS & (isSel as text)
+        on error errMsg number errNum
+            error "created:" & errMsg number errNum
+        end try
+    end tell
+end run
+"""
+
+
+@dataclass(frozen=True)
+class TabResult:
+    """One Ghostty tab launch: ``outcome`` is :data:`TAB_CONFIRMED`, :data:`TAB_REFUSED` or
+    :data:`TAB_UNCERTAIN`; the ids are Ghostty's (``tab-…`` / terminal UUID), ``""`` when
+    not read back; ``detail`` says why (stderr or the readback) for diagnostics."""
+
+    outcome: str
+    terminal_id: str = ""
+    tab_id: str = ""
+    detail: str = ""
+
+
+def _applescript_error_code(stderr: str) -> int | None:
+    """The ``(-NNNN)`` error number ending an ``osascript`` execution error, if any."""
+    match = _AS_ERROR_CODE_RE.search(stderr.strip())
+    return int(match.group(1)) if match else None
+
+
+def _ghostty_readback(stdout: str) -> TabResult:
+    """Classify the script's ``created:<tab>\\x1f<terminal>\\x1f<selected>`` readback."""
+    line = stdout.strip()
+    if not line.startswith(_GHOSTTY_CREATED_MARK):
+        return TabResult(TAB_UNCERTAIN, detail=f"unexpected readback {line!r}")
+    parts = line[len(_GHOSTTY_CREATED_MARK) :].split(_GHOSTTY_FS)
+    if len(parts) != 3:
+        return TabResult(TAB_UNCERTAIN, detail=f"unexpected readback {line!r}")
+    tab_id, terminal_id, selected = (part.strip() for part in parts)
+    if not tab_id or not terminal_id or selected.lower() != "true":
+        return TabResult(
+            TAB_UNCERTAIN,
+            terminal_id=terminal_id,
+            tab_id=tab_id,
+            detail=f"readback mismatch (tab {tab_id!r}, terminal {terminal_id!r}, "
+            f"selected {selected!r})",
+        )
+    return TabResult(TAB_CONFIRMED, terminal_id=terminal_id, tab_id=tab_id)
+
+
+def _ghostty(
+    command: str, *, timeout: float | None = None, cwd: str = "", env: Sequence[str] = ()
+) -> TabResult:
+    """Open a Ghostty tab (front window, else a new window) running *command*.
+
+    *command* (already shell-quoted) becomes the surface's ``initial input``; *cwd* its
+    ``initial working directory``; *env* (``KEY=VALUE`` lines) its ``environment
+    variables`` — all passed as ``on run argv`` items of the static
+    :data:`_APPLESCRIPT_GHOSTTY_TAB`. Bounded by *timeout* (default :func:`launch_timeout`).
+
+    Three outcomes (:class:`TabResult`): ``confirmed`` (created, selected, both ids read
+    back); ``refused`` (osascript missing or a non-zero exit whose error was raised before
+    the create event — e.g. -1743 not authorised, -600 / -10814 app missing); ``uncertain``
+    (a timeout, an error after the create, -1712, or a readback mismatch). Only
+    ``refused`` may move a caller to another rung.
+    """
+    bound = launch_timeout() if timeout is None else timeout
+    rc, out, err = _osascript_detailed(
+        _APPLESCRIPT_GHOSTTY_TAB, bound, args=(command, cwd or "", *env)
+    )
+    if rc is None:
+        return TabResult(TAB_UNCERTAIN, detail=err or "osascript timed out")
+    if rc != 0:
+        detail = err.strip() or f"osascript exit {rc}"
+        if _GHOSTTY_CREATED_MARK in err or _applescript_error_code(err) in _GHOSTTY_UNCERTAIN_CODES:
+            return TabResult(TAB_UNCERTAIN, detail=detail)
+        return TabResult(TAB_REFUSED, detail=detail)
+    return _ghostty_readback(out)
+
+
+#: Finds the terminal on a tty and selects/focuses it (``focus`` = "true"), or returns its
+#: id (``id`` mode). The tty arrives as an ``on run argv`` item.
+_APPLESCRIPT_GHOSTTY_TTY = """
+on run argv
+    set wantTty to item 1 of argv
+    set mode to item 2 of argv
+    tell application id "com.mitchellh.ghostty"
+        repeat with aWindow in windows
+            set theWindow to contents of aWindow
+            repeat with aTab in tabs of theWindow
+                set theTab to contents of aTab
+                repeat with aTerm in terminals of theTab
+                    set theTerm to contents of aTerm
+                    if (tty of theTerm) is wantTty then
+                        if mode is "id" then return id of theTerm
+                        select tab theTab
+                        focus theTerm
+                        activate window theWindow
+                        return "true"
+                    end if
+                end repeat
+            end repeat
+        end repeat
+    end tell
+    return ""
+end run
+"""
+
+#: Closes exactly one terminal by id (never ``close tab``: sibling splits survive).
+_APPLESCRIPT_GHOSTTY_CLOSE = """
+on run argv
+    set wantId to item 1 of argv
+    tell application id "com.mitchellh.ghostty"
+        repeat with aTerm in terminals
+            set theTerm to contents of aTerm
+            if (id of theTerm) is wantId then
+                close theTerm
+                return "true"
+            end if
+        end repeat
+    end tell
+    return ""
+end run
+"""
+
+
+def ghostty_terminal_for_tty(tty: str) -> str:
+    """The id of the Ghostty terminal whose device is *tty* (``/dev/ttysNNN``), or ``""``."""
+    if not tty:
+        return ""
+    return (_osascript(_APPLESCRIPT_GHOSTTY_TTY, args=(tty, "id")) or "").strip()
+
+
+def focus_ghostty_tty(tty: str) -> bool:
+    """Bring the Ghostty terminal on *tty* to the front (its tab selected, its window
+    activated); False when no Ghostty terminal has that tty."""
+    if not tty:
+        return False
+    out = _osascript(_APPLESCRIPT_GHOSTTY_TTY, args=(tty, "focus"))
+    return out is not None and out.strip().lower() == "true"
+
+
+def close_ghostty_terminal(terminal_id: str) -> bool:
+    """Close the Ghostty terminal *terminal_id* only — never its tab (sibling splits stay).
+
+    Its tab disappears only when this was its last terminal. Ghostty's default
+    ``confirm-close-surface = true`` closes an idle shell surface without a prompt (B1
+    spike); a surface running a foreground process may prompt. True when it was found and
+    the close was sent.
+    """
+    if not terminal_id:
+        return False
+    out = _osascript(_APPLESCRIPT_GHOSTTY_CLOSE, args=(terminal_id,))
+    return out is not None and out.strip().lower() == "true"
+
+
+def ghostty_probe_pane(timeout: float | None = None) -> tuple[str, str, bool]:
+    """Prove a Ghostty tab opens — Ghostty only, never tmux — and close exactly that terminal.
+
+    The tab's ``initial input`` prints ``CCC-TERMINAL-PROBE <nonce>`` into the login shell,
+    which keeps the surface alive until :func:`_ghostty` has read its ids back; then only
+    that terminal is closed (:func:`close_ghostty_terminal`). Returns ``(launcher,
+    terminal_id, closed)``: *launcher* is :data:`LAUNCHER_GHOSTTY` (flagged
+    :func:`launch_uncertain` when unconfirmed) or ``""`` when Ghostty refused.
+    """
+    import uuid  # pylint: disable=import-outside-toplevel
+
+    marker = f"{PROBE_MARKER_PREFIX} {uuid.uuid4().hex[:12]}"
+    result = _ghostty(f"printf '%s\\n' {shlex.quote(marker)}", timeout=timeout)
+    if result.outcome == TAB_REFUSED:
+        return "", "", False
+    closed = close_ghostty_terminal(result.terminal_id)
+    launcher = LaunchOutcome(
+        LAUNCHER_GHOSTTY,
+        uncertain=result.outcome != TAB_CONFIRMED,
+        terminal_id=result.terminal_id,
+    )
+    return launcher, result.terminal_id, closed
 
 
 # Standing rule (2026-09-01): a launch never falls back to Terminal.app. On

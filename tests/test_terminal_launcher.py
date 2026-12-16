@@ -164,7 +164,7 @@ def test_open_tab_reports_the_rung_that_landed(monkeypatch: pytest.MonkeyPatch) 
     assert terminal._open_tab("x", tmux_fallback=False) == terminal.LAUNCHER_ITERM_API
     monkeypatch.setattr(terminal, "_iterm", lambda _c: True)
     assert terminal._open_tab("x", tmux_fallback=False) == terminal.LAUNCHER_ITERM_APPLESCRIPT
-    assert terminal.TAB_LAUNCHERS == {"iterm_applescript", "iterm_api"}
+    assert terminal.TAB_LAUNCHERS == {"iterm_applescript", "iterm_api", "ghostty"}
     assert terminal.LAUNCHERS == terminal.TAB_LAUNCHERS | {"tmux"}
 
 
@@ -429,3 +429,203 @@ def test_tmux_launch_rung_keeps_its_bounded_calls(
     assert terminal.start_job_launch("deadbeef") == terminal.LAUNCHER_TMUX
     assert terminal.TMUX_LAUNCH_TIMEOUT_S == 5
     assert [timeout for _argv, timeout in kw_run.calls] == [5, 5]  # has-session, new-window
+
+
+# ------------------------- Ghostty runner (tp#3396 B1) ------------------------- #
+_DENIED = "0:42: execution error: Not authorized to send Apple events to Ghostty. (-1743)"
+
+
+class _OsaRecorder:
+    """Stand-in for ``_osascript_detailed``: records each call, replays scripted results."""
+
+    def __init__(self, *results: tuple[int | None, str, str]) -> None:
+        self.calls: list[tuple[str, float, tuple[str, ...]]] = []
+        self.results = list(results)
+
+    def __call__(
+        self, script: str, timeout: float = 10, args: Any = ()
+    ) -> tuple[int | None, str, str]:
+        self.calls.append((script, timeout, tuple(args)))
+        return self.results.pop(0) if self.results else (0, "", "")
+
+
+def _readback(tab: str = "tab-1", term: str = "T-1", selected: str = "true") -> str:
+    return f"created:{tab}\x1f{term}\x1f{selected}\n"
+
+
+@pytest.fixture(name="ghostty_cfg")
+def _ghostty_cfg(monkeypatch: pytest.MonkeyPatch, no_applescript: None) -> list[str]:
+    """Config ``launcher = "ghostty"``; iTerm rungs forbidden; tmux calls recorded."""
+    del no_applescript
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    tmux_calls: list[str] = []
+
+    def tmux(command: str, cwd: str | None = None) -> bool:
+        del cwd
+        tmux_calls.append(command)
+        return True
+
+    monkeypatch.setattr(terminal, "_tmux_window", tmux)
+    return tmux_calls
+
+
+def test_ghostty_confirmed(monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str]) -> None:
+    osa = _OsaRecorder((0, _readback(), ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    launcher = terminal._open_tab("x", tmux_fallback=True)
+    assert launcher == terminal.LAUNCHER_GHOSTTY
+    assert not terminal.launch_uncertain(launcher)
+    assert getattr(launcher, "terminal_id", "") == "T-1"
+    assert ghostty_cfg == []
+    assert terminal.describe_launcher(launcher) == "in a new Ghostty tab"
+    assert osa.calls[0][0] == terminal._APPLESCRIPT_GHOSTTY_TAB
+
+
+def test_ghostty_refused_falls_to_tmux_only_when_permitted(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str]
+) -> None:
+    osa = _OsaRecorder((1, "", _DENIED), (1, "", _DENIED))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    result = terminal._ghostty("x")
+    assert result.outcome == terminal.TAB_REFUSED and "-1743" in result.detail
+    assert terminal._open_tab("x", tmux_fallback=True) == terminal.LAUNCHER_TMUX
+    assert ghostty_cfg == ["x"]
+    # tab-only (no tmux permitted): nothing launched.
+    monkeypatch.setattr(terminal, "_osascript_detailed", _OsaRecorder((1, "", _DENIED)))
+    assert terminal._open_tab("x", tmux_fallback=False) == ""
+    assert ghostty_cfg == ["x"]
+
+
+def test_ghostty_missing_osascript_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(terminal.shutil, "which", _which({"osascript": None}))
+    assert terminal._ghostty("x").outcome == terminal.TAB_REFUSED
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        (None, "", "osascript timed out after 30 s"),  # timeout: the event may still land
+        (1, "", "0:9: execution error: created:Can't get tab. (-1728)"),  # post-create error
+        (1, "", "0:9: execution error: Ghostty got an error: AppleEvent timed out. (-1712)"),
+        (0, _readback(selected="false"), ""),  # readback: not selected
+        (0, _readback(term=""), ""),  # readback: no terminal id
+        (0, "garbage\n", ""),
+    ],
+)
+def test_ghostty_uncertain_never_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    ghostty_cfg: list[str],
+    result: tuple[int | None, str, str],
+) -> None:
+    monkeypatch.setattr(terminal, "_osascript_detailed", _OsaRecorder(result))
+    assert terminal._ghostty("x").outcome == terminal.TAB_UNCERTAIN
+    monkeypatch.setattr(terminal, "_osascript_detailed", _OsaRecorder(result))
+    launcher = terminal._open_tab("x", tmux_fallback=True)
+    assert launcher == terminal.LAUNCHER_GHOSTTY
+    assert terminal.launch_uncertain(launcher)
+    assert "not confirmed" in terminal.describe_launcher(launcher)
+    assert ghostty_cfg == []  # tmux NOT called: the tab may exist
+
+
+def test_ghostty_script_has_the_zero_windows_branch() -> None:
+    script = terminal._APPLESCRIPT_GHOSTTY_TAB
+    branch = script.index("if (count of windows) > 0 then")
+    in_front = script.index("new tab in targetWindow with configuration cfg")
+    new_window = script.index("set targetWindow to new window with configuration cfg")
+    selected = script.index("set newTab to selected tab of targetWindow")
+    assert branch < in_front < new_window < selected < script.index("select tab newTab")
+    assert script.index("select tab newTab") < script.index("activate window targetWindow")
+    assert f'tell application id "{terminal.GHOSTTY_BUNDLE_ID}"' in script
+
+
+def test_ghostty_passes_command_cwd_env_as_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+    osa = _OsaRecorder((0, _readback(), ""), (0, _readback(), ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    command = """ccc start-job 'it'"'"'s' "a b" ; echo $HOME"""
+    cwd = "/tmp/dir with 'q' \"space\""
+    env = ("CCC_HOME=/tmp/x y", 'PATH=/a "b":/c')
+    assert terminal._ghostty(command, cwd=cwd, env=env).outcome == terminal.TAB_CONFIRMED
+    script, _timeout, args = osa.calls[0]
+    assert args == (command, cwd, *env)  # verbatim, quotes and spaces intact
+    assert script == terminal._APPLESCRIPT_GHOSTTY_TAB
+    for text in (command, cwd, *env, "start-job", "CCC_HOME"):
+        assert text not in script
+    # No cwd/env: the cwd item is still present (empty) so argv positions never shift.
+    terminal._ghostty("x")
+    assert osa.calls[1][2] == ("x", "")
+
+
+def test_ghostty_timeout_is_threaded(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str]
+) -> None:
+    del ghostty_cfg
+    osa = _OsaRecorder(*[(0, _readback(), "")] * 4)
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    monkeypatch.setenv(terminal.LAUNCH_TIMEOUT_ENV, "45")
+    terminal._open_tab("x", tmux_fallback=False)
+    terminal._open_tab("x", tmux_fallback=False, tab_timeout=7)
+    terminal._open_tab("x", tmux_fallback=False, iterm_timeout=9)  # legacy alias
+    terminal._ghostty("x", timeout=3)
+    assert [timeout for _s, timeout, _a in osa.calls] == [45, 7, 9, 3]
+
+
+def test_open_tab_backend_override_keeps_iterm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    monkeypatch.setattr(terminal, "_iterm", lambda _c: True)
+    monkeypatch.setattr(
+        terminal, "_osascript_detailed", lambda *_a, **_k: pytest.fail("Ghostty must not run")
+    )
+    assert terminal._open_tab("x", tmux_fallback=False, backend="iterm") == (
+        terminal.LAUNCHER_ITERM_APPLESCRIPT
+    )
+
+
+def test_ghostty_launcher_membership_and_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert terminal.LAUNCHER_GHOSTTY == "ghostty"
+    assert terminal.LAUNCHER_GHOSTTY in terminal.LAUNCHERS
+    assert terminal.LAUNCHER_GHOSTTY in terminal.TAB_LAUNCHERS
+    assert terminal.GHOSTTY_BUNDLE_ID == "com.mitchellh.ghostty"
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    monkeypatch.setattr(terminal.sys, "platform", "darwin")
+    warning = terminal.degraded_launch_warning(terminal.LAUNCHER_TMUX)
+    assert "Ghostty" in warning and "ccc terminal-probe -j" in warning
+    assert terminal.degraded_launch_warning(terminal.LAUNCHER_GHOSTTY) == ""
+
+
+def test_ghostty_helpers_pass_ids_as_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+    osa = _OsaRecorder((0, "T-9\n", ""), (0, "true\n", ""), (0, "true\n", ""), (0, "\n", ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    assert terminal.ghostty_terminal_for_tty("/dev/ttys007") == "T-9"
+    assert terminal.focus_ghostty_tty("/dev/ttys007") is True
+    assert terminal.close_ghostty_terminal("T-9") is True
+    assert terminal.close_ghostty_terminal("T-gone") is False
+    assert [args for _s, _t, args in osa.calls] == [
+        ("/dev/ttys007", "id"),
+        ("/dev/ttys007", "focus"),
+        ("T-9",),
+        ("T-gone",),
+    ]
+    assert "close tab" not in terminal._APPLESCRIPT_GHOSTTY_CLOSE
+    assert terminal.close_ghostty_terminal("") is False
+    assert terminal.focus_ghostty_tty("") is False
+    assert len(osa.calls) == 4
+
+
+def test_ghostty_probe_pane_closes_only_its_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    osa = _OsaRecorder((0, _readback(term="T-probe"), ""), (0, "true\n", ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    launcher, terminal_id, closed = terminal.ghostty_probe_pane(timeout=4)
+    assert (launcher, terminal_id, closed) == ("ghostty", "T-probe", True)
+    assert not terminal.launch_uncertain(launcher)
+    assert len(osa.calls) == 2
+    tab_script, timeout, tab_args = osa.calls[0]
+    close_script, _t, close_args = osa.calls[1]
+    assert tab_script == terminal._APPLESCRIPT_GHOSTTY_TAB and timeout == 4
+    assert tab_args[0].startswith("printf '%s\\n' ") and terminal.PROBE_MARKER_PREFIX in tab_args[0]
+    assert close_script == terminal._APPLESCRIPT_GHOSTTY_CLOSE and close_args == ("T-probe",)
+    # Refused: nothing opened, nothing closed.
+    osa = _OsaRecorder((1, "", _DENIED))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    assert terminal.ghostty_probe_pane() == ("", "", False)
+    assert len(osa.calls) == 1
