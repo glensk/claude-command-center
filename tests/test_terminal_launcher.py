@@ -619,6 +619,57 @@ def test_ghostty_helpers_pass_ids_as_argv(monkeypatch: pytest.MonkeyPatch) -> No
     assert len(osa.calls) == 4
 
 
+def test_ghostty_terminals_on_tty_tells_none_ambiguous_and_failed_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """tp#3396 B9: every id on a tty; ``()`` for none or Ghostty not running (never
+    launched: the ``is running`` check precedes the ``tell``); ``None`` when it failed."""
+    osa = _OsaRecorder(
+        (0, "ok\nT-1\n", ""),
+        (0, "ok\nT-1\nT-2\n", ""),
+        (0, "ok\n", ""),
+        (0, "not-running\n", ""),
+        (1, "", "execution error: Not authorized to send Apple events (-1743)"),
+        (0, "garbage\n", ""),
+    )
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    assert terminal.ghostty_terminals_on_tty("/dev/ttys007") == ("T-1",)
+    assert terminal.ghostty_terminals_on_tty("/dev/ttys007") == ("T-1", "T-2")
+    assert terminal.ghostty_terminals_on_tty("/dev/ttys007") == ()
+    assert terminal.ghostty_terminals_on_tty("/dev/ttys007") == ()
+    assert terminal.ghostty_terminals_on_tty("/dev/ttys007") is None
+    assert terminal.ghostty_terminals_on_tty("/dev/ttys007") is None
+    assert terminal.ghostty_terminals_on_tty("") == ()
+    assert [args for _s, _t, args in osa.calls] == [("/dev/ttys007",)] * 6
+    script = terminal._APPLESCRIPT_GHOSTTY_TTY_IDS
+    assert script.index("is not running") < script.index("tell application")
+
+
+def test_close_terminal_tries_pane_then_iterm_then_ghostty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """tp#3396 B9: ``cli._close_terminal`` closes the Ghostty terminal only without a
+    tmux pane or iTerm id, and only that one terminal."""
+    from command_center import cli
+
+    calls: list[tuple[str, str]] = []
+
+    def _iterm(target: str) -> str:
+        calls.append(("iterm", target))
+        return "tab"
+
+    def _ghostty(terminal_id: str) -> bool:
+        calls.append(("ghostty", terminal_id))
+        return True
+
+    monkeypatch.setattr(terminal, "close_iterm_session", _iterm)
+    monkeypatch.setattr(terminal, "close_ghostty_terminal", _ghostty)
+    assert cli._close_terminal("", "w0t0p0:X", ghostty="G-1") is True
+    assert cli._close_terminal("", "", ghostty="G-1") is True
+    assert cli._close_terminal("", "") is False
+    assert calls == [("iterm", "w0t0p0:X"), ("ghostty", "G-1")]
+
+
 def test_ghostty_probe_pane_closes_only_its_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     osa = _OsaRecorder((0, _readback(term="T-probe"), ""), (0, "true\n", ""))
     monkeypatch.setattr(terminal, "_osascript_detailed", osa)

@@ -5,6 +5,8 @@ Every SIGTERM, ``os.kill``, tmux/iTerm close and ``spawn_ccc`` is stubbed; the r
 No live tab or process is touched.
 """
 
+# pylint: disable=too-many-lines  # one module covers the whole handoff closer
+
 from __future__ import annotations
 
 import argparse
@@ -76,6 +78,13 @@ class World:  # pylint: disable=too-many-instance-attributes
     exits_on_kill: bool = True
     notes: list[str] = field(default_factory=list)
     on_sleep: list[Any] = field(default_factory=list)
+    #: tp#3396 B9: the faked Ghostty terminals (id → tty), the tty queries, closed ids;
+    #: ``ghostty_denied`` = every query fails (Automation denied).
+    ghostty: dict[str, str] = field(default_factory=dict)
+    ghostty_queries: list[str] = field(default_factory=list)
+    ghostty_closed: list[str] = field(default_factory=list)
+    ghostty_close_ok: bool = True
+    ghostty_denied: bool = False
 
     def status(self) -> str:
         return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
@@ -151,6 +160,20 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
     def _pid_start(_pid: int) -> str:
         return world.starts.pop(0) if world.starts else START
 
+    def _ghostty_on_tty(tty: str) -> tuple[str, ...] | None:
+        world.ghostty_queries.append(tty)
+        if world.ghostty_denied:
+            return None
+        return tuple(tid for tid, on in world.ghostty.items() if on == tty)
+
+    def _close_ghostty(terminal_id: str) -> bool:
+        world.ghostty_closed.append(terminal_id)
+        if not world.ghostty_close_ok or terminal_id not in world.ghostty:
+            return False
+        if world.ghostty.pop(terminal_id) == f"/dev/{TTY}":
+            world.table.pop(SHELL, None)  # that terminal's shell held the source tty
+        return True
+
     def _sleep(_sec: float) -> None:
         if world.on_sleep:
             world.on_sleep.pop(0)()
@@ -168,6 +191,8 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
     monkeypatch.setattr(terminal, "stop_hook_tokens", lambda _cwd: set())
     monkeypatch.setattr(terminal, "tmux_pane_for_session", lambda _sid: None)
     monkeypatch.setattr(terminal, "close_iterm_session", _close)
+    monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", _ghostty_on_tty)
+    monkeypatch.setattr(terminal, "close_ghostty_terminal", _close_ghostty)
     monkeypatch.setattr("command_center.spawn.spawn_ccc", _no_spawn)
     monkeypatch.setattr(handoff_close, "STABLE_WINDOW_SEC", 0.0)
     monkeypatch.setattr(handoff_close, "EXIT_WAIT_SEC", 0.0)
@@ -983,3 +1008,172 @@ def test_a_source_close_without_a_transcript_stays_unobservable(
         store.insert_input(Input(input_id="launch-1", session_id=SRC, kind="start_job"))
     assert handoff_close.run(_args(orphan=orphan)) == 1
     _assert_refused_and_restored(world, token, tmp_path, "transcript unreadable")
+
+
+# --- tp#3396 B9: a Ghostty source (no tmux pane, no iTerm id) -------------------------------
+
+GHOSTTY_APP = 900
+GTERM = "G-SOURCE"
+GSPLIT = "G-SPLIT"  # a sibling split in the same tab, on its own tty
+SPLIT_TTY = "/dev/ttys010"
+#: The real (pure, table-only) ancestry walk; conftest stubs it to "" for every test.
+_GUI_APP_IN_ANCESTRY = terminal.gui_app_in_ancestry
+
+
+def _ghostty_source(world: World, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Seed the handoff with no iTerm id and the source shell under the Ghostty app."""
+    monkeypatch.setattr(terminal, "gui_app_in_ancestry", _GUI_APP_IN_ANCESTRY)
+    token = _seed()
+    with Store() as store:
+        store.update_fields(SRC, iterm_session_id="")
+    world.table[GHOSTTY_APP] = PsRow(1, "", "S", "/Applications/Ghostty.app/Contents/MacOS/ghostty")
+    world.table[SHELL] = PsRow(GHOSTTY_APP, TTY, "S", "-zsh")
+    world.ghostty = {GTERM: f"/dev/{TTY}", GSPLIT: SPLIT_TTY}
+    return token
+
+
+def test_a_legacy_debt_without_a_ghostty_key_decodes_to_no_terminal() -> None:
+    legacy = 'handoff:{"iterm": "w0", "pane": "", "pid": 7, "start": "s", "tty": "/dev/ttys1"}'
+    assert handoff_close.Debt.decode(legacy) == handoff_close.Debt(7, "s", "", "w0", "/dev/ttys1")
+    assert handoff_close.Debt.decode(legacy).ghostty == ""  # type: ignore[union-attr]
+    debt = handoff_close.Debt(7, "s", tty="/dev/ttys1", ghostty=GTERM)
+    assert handoff_close.Debt.decode(debt.encode()) == debt
+
+
+def test_a_ghostty_source_is_bound_before_the_signal_and_its_terminal_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bind the tty to ONE terminal, record it in the debt, SIGTERM, then close that id."""
+    world = _install(tmp_path, monkeypatch)
+    _ghostty_source(world, monkeypatch)
+    seen: list[Any] = []
+    real_sigterm = cli._sigterm  # pylint: disable=protected-access
+
+    def _sigterm(pid: int) -> bool:
+        seen.append((list(world.ghostty_queries), _row().close_bound))
+        return real_sigterm(pid)
+
+    monkeypatch.setattr(cli, "_sigterm", _sigterm)
+    assert handoff_close.run(_args()) == 0
+    queries, bound = seen[0]
+    assert queries == [f"/dev/{TTY}"]  # bound before the signal
+    assert handoff_close.Debt.decode(bound) == handoff_close.Debt(
+        PID, START, "", "", f"/dev/{TTY}", GTERM
+    )
+    assert world.killed == [(PID, signal.SIGTERM)]
+    assert world.ghostty_closed == [GTERM] and not world.closed
+    assert _row().close_token == "" and "reaped, closed" in _events(tmp_path)
+
+
+def test_closing_the_ghostty_source_keeps_its_sibling_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    _ghostty_source(world, monkeypatch)
+    assert handoff_close.run(_args()) == 0
+    assert world.ghostty_closed == [GTERM]
+    assert world.ghostty == {GSPLIT: SPLIT_TTY}  # the split survives
+
+
+def test_the_ghostty_terminal_is_not_closed_before_the_exit_is_proven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    world.exits_on_kill = False
+    token = _ghostty_source(world, monkeypatch)
+    assert handoff_close.run(_args()) == 1
+    assert world.killed == [(PID, signal.SIGTERM)] and not world.ghostty_closed
+    debt = handoff_close.Debt.decode(_row().close_bound)
+    assert debt is not None and debt.ghostty == GTERM and _row().close_token == token
+
+
+@pytest.mark.parametrize(
+    ("setup", "text"),
+    [
+        ("ambiguous", "2 Ghostty terminals on /dev/ttys009"),
+        ("denied", "Ghostty unreachable (Automation denied?)"),
+    ],
+)
+def test_an_unbindable_ghostty_source_is_a_manual_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup: str, text: str
+) -> None:
+    """No binding: the signal path runs as today, nothing is closed, the debt is kept."""
+    world = _install(tmp_path, monkeypatch)
+    token = _ghostty_source(world, monkeypatch)
+    if setup == "ambiguous":
+        world.ghostty["G-OTHER"] = f"/dev/{TTY}"
+    else:
+        world.ghostty_denied = True
+    assert handoff_close.run(_args()) == 1
+    assert world.killed == [(PID, signal.SIGTERM)]
+    assert not world.ghostty_closed and not world.closed
+    row = _row()
+    assert row.close_token == token
+    assert handoff_close.Debt.decode(row.close_bound) == handoff_close.Debt(
+        PID, START, "", "", f"/dev/{TTY}"
+    )
+    assert text in _events(tmp_path)
+    assert world.notes and "close the source tab by hand" in world.notes[0]
+
+
+def test_a_non_ghostty_source_never_queries_ghostty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No pane, no iTerm id and no Ghostty ancestor: Ghostty is never asked (or launched)."""
+    world = _install(tmp_path, monkeypatch)
+    _seed()
+    with Store() as store:
+        store.update_fields(SRC, iterm_session_id="")
+    assert handoff_close.run(_args()) == 1
+    assert not world.ghostty_queries and not world.ghostty_closed
+    assert "no tmux pane, iTerm id or Ghostty terminal bound" in _events(tmp_path)
+    assert world.notes and "close the source tab by hand" in world.notes[0]
+
+
+def test_a_ghostty_retry_closes_the_terminal_without_a_second_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    world.ghostty_close_ok = False
+    _ghostty_source(world, monkeypatch)
+    assert handoff_close.run(_args()) == 1
+    assert world.ghostty_closed == [GTERM]
+    world.ghostty_close_ok = True
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    assert handoff_close.run(_args()) == 0
+    assert world.killed == [(PID, signal.SIGTERM)]  # the retry never signals
+    assert world.ghostty_closed == [GTERM, GTERM]
+    assert world.ghostty == {GSPLIT: SPLIT_TTY}
+    assert _row().close_token == ""
+
+
+def test_a_ghostty_retry_never_closes_a_tty_a_claude_runs_on_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    world.ghostty_close_ok = False
+    _ghostty_source(world, monkeypatch)
+    assert handoff_close.run(_args()) == 1
+    world.table[6000] = PsRow(SHELL, TTY, "S+", "claude --resume y")
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    assert handoff_close.run(_args()) == 1
+    assert world.ghostty_closed == [GTERM]  # the retry closed nothing
+    assert len(world.killed) == 1 and _row().close_token == ""  # debt dropped
+
+
+def test_a_ghostty_retry_whose_terminal_moved_off_the_tty_is_a_manual_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    world.ghostty_close_ok = False
+    token = _ghostty_source(world, monkeypatch)
+    assert handoff_close.run(_args()) == 1
+    world.ghostty[GTERM] = "/dev/ttys099"  # that id no longer has the recorded tty
+    world.notes.clear()
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    assert handoff_close.run(_args()) == 1
+    assert world.ghostty_closed == [GTERM]  # not closed on the retry
+    assert len(world.killed) == 1
+    assert _row().close_token == token  # the debt is kept
+    assert f"Ghostty terminal {GTERM} no longer has /dev/{TTY}" in _events(tmp_path)
+    assert world.notes and "close the source tab by hand" in world.notes[0]

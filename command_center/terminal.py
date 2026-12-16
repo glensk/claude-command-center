@@ -3166,6 +3166,44 @@ def ghostty_terminal_for_tty(tty: str) -> str:
     return (_osascript(_APPLESCRIPT_GHOSTTY_TTY, args=(tty, "id")) or "").strip()
 
 
+#: Lists EVERY terminal id on a tty, one per line after an ``ok`` line (``not-running``
+#: when Ghostty is not running: the check comes first, so the query never launches it).
+_APPLESCRIPT_GHOSTTY_TTY_IDS = f"""
+on run argv
+    set wantTty to item 1 of argv
+    if application id "{GHOSTTY_BUNDLE_ID}" is not running then return "not-running"
+    set found to "ok" & linefeed
+    tell application id "{GHOSTTY_BUNDLE_ID}"
+        repeat with aTerm in terminals
+            set theTerm to contents of aTerm
+            if (tty of theTerm) is wantTty then set found to found & (id of theTerm) & linefeed
+        end repeat
+    end tell
+    return found
+end run
+"""
+
+
+def ghostty_terminals_on_tty(tty: str) -> tuple[str, ...] | None:
+    """Every Ghostty terminal id whose device is *tty* (tp#3396 B9).
+
+    ``()`` when none matches or Ghostty is not running (never launched by the query);
+    ``None`` when the query itself failed (Automation denied, timeout, no ``osascript``) —
+    a caller must not read that as "no such terminal". Several ids = ambiguous.
+    """
+    if not tty:
+        return ()
+    out = _osascript(_APPLESCRIPT_GHOSTTY_TTY_IDS, args=(tty,))
+    if out is None:
+        return None
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if lines[:1] == ["not-running"]:
+        return ()
+    if lines[:1] != ["ok"]:
+        return None
+    return tuple(lines[1:])
+
+
 def focus_ghostty_tty(tty: str) -> bool:
     """Bring the Ghostty terminal on *tty* to the front (its tab selected, its window
     activated); False when no Ghostty terminal has that tty."""

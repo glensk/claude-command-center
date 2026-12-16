@@ -3,8 +3,8 @@
 
 Closes the SOURCE of a ``finalized`` continue-session transfer (or, tp#2172 D13, the orphan
 successor of a ``failed`` one that refused its accept): SIGTERM its one live
-Claude process and close its tmux pane / iTerm tab, but only once that process is
-provably and stably idle. Token-scoped and process-bound:
+Claude process and close its tmux pane / iTerm tab / Ghostty terminal, but only once that
+process is provably and stably idle. Token-scoped and process-bound:
 
 1. Validate the transfer (``finalized``, not capped, recorded source = ``--session``) and
    the row's lineage (``handed_off_to`` = the transfer's target).
@@ -28,8 +28,15 @@ A refusal before the signal sends nothing, hands its own token back
 exits 1. The token is retired only when the SIGTERM succeeded AND the terminal close
 reported success, or the pane/tab is positively gone (the process is gone and no process
 holds its recorded tty). Otherwise the debt is kept: the token goes back pending with a
-``handoff:`` binding (:class:`Debt`: pid, start, tmux pane, iTerm id, tty), so a retry
-closes the pane WITHOUT signalling again.
+``handoff:`` binding (:class:`Debt`: pid, start, tmux pane, iTerm id, tty, Ghostty
+terminal id), so a retry closes the pane WITHOUT signalling again.
+
+A Ghostty source (tp#3396 B9: no tmux pane, no iTerm id, Ghostty in its ancestry) has its
+tty bound to exactly ONE Ghostty terminal before the signal (:func:`_bind_ghostty`); that
+terminal alone (never its tab: sibling splits survive) is closed only after the exit is
+proven and only while it still has the recorded tty (:func:`_ghostty_target`). An
+ambiguous tty, denied Automation or a terminal that moved means no close: the debt is
+kept with a manual-close diagnostic.
 """
 
 from __future__ import annotations
@@ -137,6 +144,7 @@ class Debt:
     pane: str = ""
     iterm: str = ""
     tty: str = ""
+    ghostty: str = ""  # tp#3396 B9: the ONE Ghostty terminal bound to *tty* ("" = none)
 
     def encode(self) -> str:
         """The ``close_bound`` value carrying this debt."""
@@ -155,6 +163,7 @@ class Debt:
                 pane=str(data.get("pane") or ""),
                 iterm=str(data.get("iterm") or ""),
                 tty=str(data.get("tty") or ""),
+                ghostty=str(data.get("ghostty") or ""),
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -528,8 +537,12 @@ def _refuse(claim: Claim | None, sid: str, tid: str, reason: str, *, keep: str =
     )
 
 
-def _finish(claim: Claim, debt: Debt, signalled: bool, closed: bool) -> int:
-    """Retire on a proven close; else keep the debt (pane-only retry) and notify."""
+def _finish(claim: Claim, debt: Debt, signalled: bool, closed: bool, why: str = "") -> int:
+    """Retire on a proven close; else keep the debt (pane-only retry) and notify.
+
+    *why* (or a debt with no terminal bound at all) makes it a manual close: no retry can
+    close that terminal, so the advice says to close the source tab by hand.
+    """
     from . import cli, hooks
 
     sid, tid = claim.session_id, claim.transfer_id
@@ -542,13 +555,71 @@ def _finish(claim: Claim, debt: Debt, signalled: bool, closed: bool) -> int:
         return 0
     restored = _restore(claim, debt.encode())
     what = "terminal close failed after SIGTERM" if signalled else "SIGTERM failed"
+    if signalled and not (why or debt.pane or debt.iterm or debt.ghostty):
+        why = "no tmux pane, iTerm id or Ghostty terminal bound"
+    if why:
+        what = f"{what} ({why})"
+        advice = "close debt kept: close the source tab by hand"
+    else:
+        advice = (
+            "close debt kept: a retry closes the pane without signalling, or close the tab yourself"
+        )
     return cli._close_now_abort(  # pylint: disable=protected-access
-        sid,
-        f"handoff {tid}: {what}",
-        claim.armed_at if restored else 0,
-        advice="close debt kept: a retry closes the pane without signalling, "
-        "or close the tab yourself",
+        sid, f"handoff {tid}: {what}", claim.armed_at if restored else 0, advice=advice
     )
+
+
+def _bind_ghostty(pid: int, table: dict[int, Any], tty: str) -> tuple[str, str]:
+    """``(terminal id, "")`` when *pid*'s *tty* is on exactly ONE Ghostty terminal, else
+    ``("", why not)`` (tp#3396 B9). Only a source with Ghostty in its ancestry is queried,
+    so a non-Ghostty source never touches (or launches) Ghostty. Never raises."""
+    from . import terminal
+
+    try:
+        if not tty or terminal.gui_app_in_ancestry(pid, table) != terminal.BACKEND_GHOSTTY:
+            return "", ""
+        ids = terminal.ghostty_terminals_on_tty(tty)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return "", f"Ghostty terminal lookup failed ({exc})"
+    if ids is None:
+        return "", "Ghostty unreachable (Automation denied?) — no terminal bound"
+    if len(ids) != 1:
+        return "", f"{len(ids)} Ghostty terminals on {tty} — no terminal bound"
+    return ids[0], ""
+
+
+def _ghostty_target(debt: Debt) -> tuple[str, str]:
+    """``(debt.ghostty, "")`` while that terminal still has the recorded tty, else
+    ``("", why not)`` — it is never closed then (the tty moved or Ghostty is unreachable)."""
+    from . import terminal
+
+    try:
+        ids = terminal.ghostty_terminals_on_tty(debt.tty)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return "", f"Ghostty terminal lookup failed ({exc})"
+    if ids is None:
+        return "", f"Ghostty unreachable (Automation denied?) — terminal {debt.ghostty} not closed"
+    if debt.ghostty not in ids:
+        return "", f"Ghostty terminal {debt.ghostty} no longer has {debt.tty} — not closed"
+    return debt.ghostty, ""
+
+
+def _close_debt_terminal(debt: Debt, *, exited: bool) -> tuple[bool, str]:
+    """Close the debt's pane, else iTerm id, else (only after a proven *exit* and a
+    revalidated tty) its Ghostty terminal: ``(closed, why not — a manual close)``."""
+    from . import cli
+
+    ghostty, why = "", ""
+    if not debt.pane and not debt.iterm and debt.ghostty:
+        if not exited:
+            return False, ""
+        ghostty, why = _ghostty_target(debt)
+        if not ghostty:
+            return False, why
+    closed = cli._close_terminal(  # pylint: disable=protected-access
+        debt.pane, "" if debt.pane else debt.iterm, ghostty=ghostty
+    )
+    return closed, why
 
 
 def _orphan_lineage(claim: Claim) -> bool:
@@ -590,39 +661,43 @@ def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> 
         stamp = await_stable(adapter, sid, bound)
         if cfg.stop_barrier_enabled:
             _drain(bound, cfg)
-        debt = Debt(
-            pid=bound.pid,
-            start=start,
-            pane=cli._tmux_pane_id(sid),  # pylint: disable=protected-access
-            iterm=(getattr(args, "iterm", "") or "").strip()
-            or ((row.iterm_session_id or "") if row else ""),
-            tty=terminal.pid_tty(bound.pid, terminal.ps_table()),
+        table = terminal.ps_table()
+        tty = terminal.pid_tty(bound.pid, table)
+        pane = cli._tmux_pane_id(sid)  # pylint: disable=protected-access
+        iterm = (getattr(args, "iterm", "") or "").strip() or (
+            (row.iterm_session_id or "") if row else ""
         )
+        # tp#3396 B9: no pane and no iTerm id — bind the tty to ONE Ghostty terminal now,
+        # before the signal (an ambiguous tty or denied Automation binds nothing).
+        ghostty, unbound = ("", "") if pane or iterm else _bind_ghostty(bound.pid, table, tty)
+        debt = Debt(pid=bound.pid, start=start, pane=pane, iterm=iterm, tty=tty, ghostty=ghostty)
         _revalidate(adapter, claim, bound, stamp)
         _bind_debt(claim, debt)
     except Refused as exc:
         return _refuse(claim, sid, claim.transfer_id, str(exc), keep=claim.bound)
     try:
         signalled = cli._sigterm(bound.pid)  # pylint: disable=protected-access
+        closed, why = False, unbound
         if signalled:
             from . import closelog
 
             closelog.log_close(
                 sid, bound.pid, "handoff-close", note=f"transfer={claim.transfer_id}"
             )
-            _wait_exit(bound.pid, start)
-        closed = signalled and cli._close_terminal(  # pylint: disable=protected-access
-            debt.pane, "" if debt.pane else debt.iterm
-        )
+            exited = _wait_exit(bound.pid, start)
+            closed, why = _close_debt_terminal(debt, exited=exited)
+            why = why or unbound
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         # The signal may have gone out: keep the debt, a retry never signals again.
         return _refuse(claim, sid, claim.transfer_id, f"internal error ({exc})", keep=debt.encode())
-    return _finish(claim, debt, signalled, closed)
+    return _finish(claim, debt, signalled, closed, why)
 
 
 def retry_terminal(claim: Claim, debt: Debt) -> int:
-    """A kept debt: close the recorded pane/tab only — NEVER signal again."""
-    from . import cli, terminal
+    """A kept debt: close the recorded pane/tab only — NEVER signal again.
+
+    A Ghostty debt is closed only while its terminal still has the recorded tty."""
+    from . import terminal
 
     sid, tid = claim.session_id, claim.transfer_id
     table = terminal.ps_table()
@@ -637,10 +712,8 @@ def retry_terminal(claim: Claim, debt: Debt) -> int:
     ):
         _retire(claim)  # the tab was reused (a claude runs there again): never close it
         return _refuse(None, sid, tid, f"a live claude holds {debt.tty} — close debt dropped")
-    closed = cli._close_terminal(  # pylint: disable=protected-access
-        debt.pane, "" if debt.pane else debt.iterm
-    )
-    return _finish(claim, debt, True, closed)
+    closed, why = _close_debt_terminal(debt, exited=True)
+    return _finish(claim, debt, True, closed, why)
 
 
 def run(args: argparse.Namespace) -> int:

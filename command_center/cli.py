@@ -1765,13 +1765,16 @@ def _tmux_pane_id(session_id: str) -> str:
     return located[1] if located is not None else ""
 
 
-def _close_terminal(pane_id: str, iterm: str) -> bool:
-    """Close the tmux pane *pane_id*, else the iTerm pane/tab *iterm* — ``True`` on a report
-    of success (``kill-pane`` exit 0, iTerm ``"tab"``/``"session"``).
+def _close_terminal(pane_id: str, iterm: str, *, ghostty: str = "") -> bool:
+    """Close the tmux pane *pane_id*, else the iTerm pane/tab *iterm*, else the ONE Ghostty
+    terminal *ghostty* (never its tab: sibling splits survive) — ``True`` on a report of
+    success (``kill-pane`` exit 0, iTerm ``"tab"``/``"session"``, Ghostty ``"true"``).
 
     The ``close-now`` terminal step, shared by the Stop-chain close (which ignores the
-    result) and the handoff closer (which keeps its close debt on ``False``). Never raises;
-    with neither target nothing is touched and the answer is ``False``.
+    result) and the handoff closer (which keeps its close debt on ``False``; it passes
+    *ghostty* only after the source's exit is proven and the terminal still has the
+    recorded tty, tp#3396 B9). Never raises; with no target nothing is touched and the
+    answer is ``False``.
     """
     import subprocess
 
@@ -1788,13 +1791,12 @@ def _close_terminal(pane_id: str, iterm: str) -> bool:
         except (OSError, subprocess.SubprocessError):
             return False
         return done.returncode == 0
-    if not iterm:
-        return False
     try:
-        result = terminal.close_iterm_session(iterm)
+        if iterm:
+            return terminal.close_iterm_session(iterm) in ("tab", "session")
+        return bool(ghostty) and terminal.close_ghostty_terminal(ghostty)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return False
-    return result in ("tab", "session")
 
 
 def _transcript_visible_to(config_dir: str, session_id: str, cwd: str) -> bool:
