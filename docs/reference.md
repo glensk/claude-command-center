@@ -1248,6 +1248,10 @@ set launcher ghostty`). Doctor never sends Apple events and never probes.
 is tab-only: the configured backend opens the successor or the launch is refused with the fix
 on the last line; the tmux window is never a silent substitute. A tmux landing prints a
 `tmux:` attach line before `opened:` and fires the push hook once, detached.
+`CCC_GHOSTTY_FORCE_REFUSE=1` is a **test-only seam**: the Ghostty runner then reports
+`refused` without sending any Apple event, so a canary can prove the refusal path (exit 1,
+source alive, transfer failed and withdrawn, no tmux window). Never set it in a config, a
+LaunchAgent or a shell profile.
 
 **Terminal guard — a job always starts in its own tab.** `ccc start-job` (and `ccc resume`)
 `execvp` claude *in place*, and Claude Code only runs an interactive session when it owns a

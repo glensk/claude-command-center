@@ -3003,6 +3003,11 @@ _GHOSTTY_FS = "\x1f"
 #: (-1712: the Apple event timed out) — never a refusal.
 _GHOSTTY_UNCERTAIN_CODES = frozenset({-1712})
 _AS_ERROR_CODE_RE = re.compile(r"\((-?\d+)\)\s*$")
+#: TEST-ONLY seam (tp#3396 B8): ``CCC_GHOSTTY_FORCE_REFUSE=1`` makes :func:`_ghostty` return
+#: ``refused`` WITHOUT sending any Apple event, so a live canary can prove the refusal path
+#: (relay exits 1, source alive, transfer failed/withdrawn, no tmux window) deterministically.
+#: Never set it in a config, a LaunchAgent or a shell profile.
+GHOSTTY_FORCE_REFUSE_ENV = "CCC_GHOSTTY_FORCE_REFUSE"
 
 #: The Ghostty tab-launch script (tp#3396 B1, spiked against Ghostty 1.4.0). Static: the
 #: command, cwd and ``KEY=VALUE`` env lines arrive as ``on run argv`` items, never spliced
@@ -3097,8 +3102,13 @@ def _ghostty(
     back); ``refused`` (osascript missing or a non-zero exit whose error was raised before
     the create event — e.g. -1743 not authorised, -600 / -10814 app missing); ``uncertain``
     (a timeout, an error after the create, -1712, or a readback mismatch). Only
-    ``refused`` may move a caller to another rung.
+    ``refused`` may move a caller to another rung. :data:`GHOSTTY_FORCE_REFUSE_ENV` = ``1``
+    (test-only seam) returns ``refused`` before any Apple event.
     """
+    if os.environ.get(GHOSTTY_FORCE_REFUSE_ENV, "").strip() == "1":
+        return TabResult(
+            TAB_REFUSED, detail=f"forced refusal ({GHOSTTY_FORCE_REFUSE_ENV}=1, test seam)"
+        )
     bound = launch_timeout() if timeout is None else timeout
     rc, out, err = _osascript_detailed(
         _APPLESCRIPT_GHOSTTY_TAB, bound, args=(command, cwd or "", *env)

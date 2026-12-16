@@ -503,6 +503,20 @@ def test_ghostty_refused_falls_to_tmux_only_when_permitted(
     assert ghostty_cfg == ["x"]
 
 
+def test_ghostty_force_refuse_seam_sends_no_apple_event(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str]
+) -> None:
+    osa = _OsaRecorder((0, _readback(), ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    monkeypatch.setenv(terminal.GHOSTTY_FORCE_REFUSE_ENV, "1")
+    result = terminal._ghostty("x")
+    assert result.outcome == terminal.TAB_REFUSED and "test seam" in result.detail
+    assert terminal._open_tab("x", tmux_fallback=False) == ""
+    assert not osa.calls and not ghostty_cfg
+    monkeypatch.setenv(terminal.GHOSTTY_FORCE_REFUSE_ENV, "0")  # only "1" arms it
+    assert terminal._ghostty("x").outcome == terminal.TAB_CONFIRMED
+
+
 def test_ghostty_missing_osascript_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(terminal.shutil, "which", _which({"osascript": None}))
     assert terminal._ghostty("x").outcome == terminal.TAB_REFUSED
