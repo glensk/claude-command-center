@@ -629,3 +629,200 @@ def test_ghostty_probe_pane_closes_only_its_terminal(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(terminal, "_osascript_detailed", osa)
     assert terminal.ghostty_probe_pane() == ("", "", False)
     assert len(osa.calls) == 1
+
+
+# ------------------- backend resolution + surface env (tp#3396 B2) ------------------- #
+def test_config_launcher_ghostty_round_trips() -> None:
+    assert config.DEFAULTS["launcher"] == "iterm"
+    assert config.set_config_key("launcher", "ghostty") == "ghostty"
+    config.invalidate_config_cache()
+    assert config.load_config().launcher == "ghostty"
+    assert config.unset_config_key("launcher") == "iterm"
+    config.invalidate_config_cache()
+    assert config.load_config().launcher == "iterm"
+
+
+_B = terminal.Backend
+_NO_OSA = terminal.REASON_NO_OSASCRIPT
+_TMUX_MODE = terminal.REASON_TMUX_MODE
+
+
+@pytest.mark.parametrize(
+    ("launcher", "osascript", "allow_tmux", "expected"),
+    [
+        ("iterm", True, True, _B("iterm")),
+        ("iterm", True, False, _B("iterm")),
+        ("ghostty", True, True, _B("ghostty")),
+        ("ghostty", True, False, _B("ghostty")),
+        (" Ghostty ", True, False, _B("ghostty")),  # normalized
+        ("tmux", True, True, _B("tmux")),
+        ("tmux", True, False, _B("tmux", available=False, reason=_TMUX_MODE)),
+        ("kitty", True, True, _B("iterm")),  # unknown → iterm
+        ("kitty", True, False, _B("iterm")),
+        ("iterm", False, True, _B("tmux", reason=_NO_OSA)),  # the Linux tmux route
+        ("iterm", False, False, _B("iterm", available=False, reason=_NO_OSA)),
+        ("ghostty", False, True, _B("tmux", reason=_NO_OSA)),
+        ("ghostty", False, False, _B("ghostty", available=False, reason=_NO_OSA)),
+        ("tmux", False, True, _B("tmux")),
+        ("tmux", False, False, _B("tmux", available=False, reason=_TMUX_MODE)),
+        ("kitty", False, True, _B("tmux", reason=_NO_OSA)),
+        ("kitty", False, False, _B("iterm", available=False, reason=_NO_OSA)),
+    ],
+)
+def test_resolve_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    launcher: str,
+    osascript: bool,
+    allow_tmux: bool,
+    expected: terminal.Backend,
+) -> None:
+    monkeypatch.setattr(config, "load_config", lambda: _cfg(launcher))
+    tools = {"tmux": "/usr/bin/tmux", "osascript": "/usr/bin/osascript" if osascript else None}
+    monkeypatch.setattr(terminal.shutil, "which", _which(tools))
+    monkeypatch.setattr(terminal, "_LAUNCHER_WARNED", set())
+    assert terminal.resolve_backend(allow_tmux=allow_tmux) == expected
+    # The compat wrapper is the tmux-permitting resolution's name.
+    assert terminal._launcher_mode() == terminal.resolve_backend(allow_tmux=True).name
+
+
+def test_unknown_launcher_warns_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("kitty"))
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    monkeypatch.setattr(terminal, "_LAUNCHER_WARNED", set())
+    assert terminal.resolve_backend(allow_tmux=True).name == "iterm"
+    assert terminal.resolve_backend(allow_tmux=False).name == "iterm"
+    err = capsys.readouterr().err
+    assert err.count("unknown launcher 'kitty'") == 1 and "using iterm" in err
+
+
+def test_pinned_backend_refuses_a_non_gui_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    assert terminal.pinned_backend("ghostty") == _B("ghostty")
+    with pytest.raises(ValueError):
+        terminal.pinned_backend("tmux")
+
+
+def test_surface_env_carries_the_store_root_and_the_entry_point_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    home = tmp_path / "other ccc home"
+    monkeypatch.setenv("CCC_HOME", str(home))  # a non-default CCC_HOME propagates
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(terminal.shutil, "which", _which({"ccc": "/opt/tools/bin/ccc"}))
+    env = terminal.surface_env()
+    assert env == (f"CCC_HOME={home}", "PATH=/opt/tools/bin:/usr/bin:/bin")
+    assert env[0] == f"CCC_HOME={config.ccc_home()}"
+    # No ccc on PATH: the running entry point's directory.
+    monkeypatch.setattr(terminal.shutil, "which", _which({}))
+    monkeypatch.setattr(terminal.sys, "argv", ["/venv/bin/ccc", "open-job"])
+    assert terminal.surface_env()[1] == "PATH=/venv/bin:/usr/bin:/bin"
+    # Default CCC_HOME (unset): the claude home.
+    monkeypatch.delenv("CCC_HOME")
+    assert terminal.surface_env()[0] == f"CCC_HOME={config.claude_home()}"
+
+
+def _record_open_tab(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    seen: list[dict[str, Any]] = []
+
+    def fake(command: str, **knobs: Any) -> str:
+        seen.append({"command": command, **knobs})
+        return terminal.LAUNCHER_GHOSTTY
+
+    monkeypatch.setattr(terminal, "_open_tab", fake)
+    return seen
+
+
+def test_every_named_surface_threads_the_surface_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    monkeypatch.setattr(terminal, "surface_env", lambda: ("CCC_HOME=/s", "PATH=/e:/p"))
+    seen = _record_open_tab(monkeypatch)
+    assert terminal.start_job_launch("j1")
+    assert terminal.resume_in_new_tab(str(tmp_path), "s1")
+    assert terminal.resume_halted_in_new_tab(str(tmp_path), "s2", "/x/continue.py")
+    assert terminal.fire_attached_in_new_tab("s3")
+    assert terminal.fire_await_in_new_tab(7, "tok")
+    assert terminal.probe_launch()[1] == terminal.LAUNCHER_GHOSTTY
+    assert terminal.launch_ccc_tab()
+    assert len(seen) == 7
+    assert all(call["env"] == ("CCC_HOME=/s", "PATH=/e:/p") for call in seen)
+    assert seen[0]["backend"] == "ghostty" and seen[0]["tmux_fallback"] is True
+
+
+def test_surface_env_reaches_the_ghostty_surface(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str], tmp_path: Any
+) -> None:
+    monkeypatch.setenv("CCC_HOME", str(tmp_path / "h"))
+    osa = _OsaRecorder((0, _readback(), ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    assert terminal.start_job_launch("j1", timeout=6) == terminal.LAUNCHER_GHOSTTY
+    _script, timeout, args = osa.calls[0]
+    assert timeout == 6 and args[0] == "ccc start-job j1"
+    assert f"CCC_HOME={tmp_path / 'h'}" in args[2:]
+    assert any(item.startswith("PATH=") for item in args[2:])
+    assert ghostty_cfg == []
+
+
+def test_start_job_launch_tab_only_never_lands_in_tmux(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str]
+) -> None:
+    # Ghostty refused: tab_only → "", tmux untouched.
+    monkeypatch.setattr(terminal, "_osascript_detailed", _OsaRecorder((1, "", _DENIED)))
+    assert terminal.start_job_launch("j1", tab_only=True) == ""
+    assert ghostty_cfg == []
+    # No osascript: nothing is tried, the "" carries the reason.
+    monkeypatch.setattr(terminal.shutil, "which", _which({"tmux": "/usr/bin/tmux"}))
+    monkeypatch.setattr(
+        terminal, "_osascript_detailed", lambda *_a, **_k: pytest.fail("nothing to try")
+    )
+    launcher = terminal.start_job_launch("j1", tab_only=True)
+    assert launcher == "" and terminal.launch_reason(launcher) == terminal.REASON_NO_OSASCRIPT
+    # launcher = "tmux": a tab-only caller gets "" and the reason, never a window.
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
+    launcher = terminal.start_job_launch("j1", tab_only=True)
+    assert launcher == "" and terminal.launch_reason(launcher) == terminal.REASON_TMUX_MODE
+    assert ghostty_cfg == []
+    # Without tab_only the same host keeps its tmux route.
+    assert terminal.start_job_launch("j1") == terminal.LAUNCHER_TMUX
+    assert ghostty_cfg == ["ccc start-job j1"]
+
+
+def test_start_job_launch_pinned_backend_overrides_the_config(
+    monkeypatch: pytest.MonkeyPatch, no_applescript: None
+) -> None:
+    del no_applescript
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("iterm"))
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    osa = _OsaRecorder((0, _readback(), ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    assert terminal.start_job_launch("j1", backend="ghostty", tab_only=True) == "ghostty"
+    assert osa.calls[0][0] == terminal._APPLESCRIPT_GHOSTTY_TAB
+
+
+def test_legacy_iterm_only_is_unchanged_under_ghostty(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str]
+) -> None:
+    """``iterm_only=True`` = backend iterm + tab_only: the iTerm rungs, never Ghostty or tmux."""
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    monkeypatch.setattr(
+        terminal, "_osascript_detailed", lambda *_a, **_k: pytest.fail("Ghostty must not run")
+    )
+    typed: list[tuple[str, Any]] = []
+
+    def fake_iterm(command: str, *timeout: Any) -> bool:
+        typed.append((command, timeout))
+        return True
+
+    monkeypatch.setattr(terminal, "_iterm", fake_iterm)
+    launcher = terminal.start_job_launch("j1", no_grant=True, timeout=5.0, iterm_only=True)
+    assert launcher == terminal.LAUNCHER_ITERM_APPLESCRIPT
+    assert typed == [("ccc start-job --no-grant j1", (5.0,))]
+    # Both iTerm rungs refused: "" and no tmux window.
+    monkeypatch.setattr(terminal, "_iterm", lambda _c, *_t: False)
+    monkeypatch.setattr(terminal, "_iterm_api_tab", lambda _c: False)
+    assert terminal.start_job_launch("j1", iterm_only=True) == ""
+    assert ghostty_cfg == []

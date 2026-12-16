@@ -1084,22 +1084,23 @@ def test_a_send_that_raises_is_never_resent(machine: Machine) -> None:
 
 def test_successor_route_is_iterm_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """``continue-session launch -I`` → ``start_job_launch(iterm_only=True)``: the iTerm
-    rungs only, never tmux, even with the tmux launcher mode configured."""
-    from command_center import automated, cli, continue_session, terminal
+    rungs only, never tmux, even with the tmux launcher mode configured (tp#3396 B2: the
+    legacy alias of ``backend="iterm", tab_only=True``)."""
+    from command_center import automated, cli, config, continue_session, terminal
 
-    seen: list[tuple[str, bool]] = []
+    seen: list[tuple[str, bool, Any, Any]] = []
 
-    def _open_tab(command: str, *, tmux_fallback: bool, iterm_timeout: Any = None) -> str:
-        del iterm_timeout
-        seen.append((command, tmux_fallback))
+    def _open_tab(command: str, *, tmux_fallback: bool, **knobs: Any) -> str:
+        seen.append((command, tmux_fallback, knobs.get("backend"), knobs.get("tab_timeout")))
         return ""
 
     monkeypatch.setattr(automated, "refuse_start", lambda *_a: False)
-    monkeypatch.setattr(terminal, "_launcher_mode", lambda: "tmux")
+    monkeypatch.setattr(config, "load_config", lambda: config.Config(launcher="tmux"))
+    monkeypatch.setattr(terminal.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(terminal, "_tmux_window", lambda _c: pytest.fail("tmux window"))
     monkeypatch.setattr(terminal, "_open_tab", _open_tab)
     assert continue_session._launch_iterm_only("abc", timeout=5.0) == ""  # pylint: disable=W0212
-    assert seen == [("ccc start-job --no-grant abc", False)]
+    assert seen == [("ccc start-job --no-grant abc", False, "iterm", 5.0)]
     args = cli.build_parser().parse_args(["continue-session", "launch", "t-1", "-I", "-j"])
     assert args.iterm_only is True
 

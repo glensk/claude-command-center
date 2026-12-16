@@ -76,7 +76,7 @@ def env_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
     typed: list[str] = []
     landed = {"rung": terminal.LAUNCHER_ITERM_APPLESCRIPT}
 
-    def fake_open_tab(command: str, *, tmux_fallback: bool) -> str:
+    def fake_open_tab(command: str, *, tmux_fallback: bool, **_knobs: Any) -> str:
         del tmux_fallback
         typed.append(command)
         return landed["rung"]
@@ -430,7 +430,7 @@ def test_prompt_file_is_ledgered_before_the_tab_opens(
     seen_at_open: list[int] = []
     recording = terminal._open_tab  # the env fixture's fake
 
-    def open_tab(command: str, *, tmux_fallback: bool) -> str:
+    def open_tab(command: str, *, tmux_fallback: bool, **_knobs: Any) -> str:
         seen_at_open.append(len(_ledger_rows()))
         return str(recording(command, tmux_fallback=tmux_fallback))
 

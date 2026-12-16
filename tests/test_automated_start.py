@@ -61,10 +61,8 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Record every command the launch ladder would type into a new tab (nothing opens)."""
     calls: list[str] = []
 
-    def fake_open_tab(
-        command: str, *, tmux_fallback: bool, iterm_timeout: float | None = None
-    ) -> str:
-        del tmux_fallback, iterm_timeout
+    def fake_open_tab(command: str, *, tmux_fallback: bool, **_knobs: object) -> str:
+        del tmux_fallback
         calls.append(command)
         return terminal.LAUNCHER_ITERM_APPLESCRIPT
 

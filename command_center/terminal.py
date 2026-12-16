@@ -398,20 +398,113 @@ def _tmux_session() -> str:
     return str(getattr(config.load_config(), "tmux_session", "ccc") or "ccc")
 
 
-def _launcher_mode() -> str:
-    """Effective launcher: the ``launcher`` config value, with a tmux auto-fallback.
+#: The GUI tab backends a launch can pin (config ``launcher`` or ``start_job_launch(backend=)``).
+BACKEND_ITERM = "iterm"
+BACKEND_GHOSTTY = LAUNCHER_GHOSTTY
+GUI_BACKENDS = frozenset({BACKEND_ITERM, BACKEND_GHOSTTY})
+#: Every valid config ``launcher`` value.
+LAUNCHER_MODES = frozenset({*GUI_BACKENDS, LAUNCHER_TMUX})
+#: The reason a GUI backend is unavailable on a host without ``osascript`` (Linux, Termux).
+REASON_NO_OSASCRIPT = "no osascript"
+#: The reason a tab-only launch has no backend under ``launcher = "tmux"``.
+REASON_TMUX_MODE = "launcher is tmux (no GUI tab backend configured)"
+#: Unknown config ``launcher`` values already warned about (one stderr warning per value).
+_LAUNCHER_WARNED: set[str] = set()
 
-    "iterm" (default) opens AppleScript tabs; "tmux" opens windows in the persistent
-    tmux session (``tmux_session``). When the config says "iterm" but there is no
-    ``osascript`` on PATH (Linux, Termux, an SSH-only box), the tmux path engages
-    automatically so resume/start still work.
+
+@dataclass(frozen=True)
+class Backend:
+    """A launch's resolved terminal backend (tp#3396 B2), built ONCE per launch.
+
+    ``name`` is ``"iterm"``, ``"ghostty"`` or ``"tmux"``; ``available`` is False when the
+    backend cannot run on this host (``reason`` says why, e.g. :data:`REASON_NO_OSASCRIPT`).
+    Availability is reported here, never folded into a tmux mode, except for a caller that
+    permits tmux (``resolve_backend(allow_tmux=True)``).
+    """
+
+    name: str
+    available: bool = True
+    reason: str = ""
+
+
+def _configured_launcher() -> str:
+    """The config ``launcher`` value, normalized; an unknown value is ``iterm`` (one warning)."""
+    from . import config  # local import: this module is used by lightweight CLI paths
+
+    raw = str(getattr(config.load_config(), "launcher", BACKEND_ITERM) or BACKEND_ITERM)
+    mode = raw.strip().lower()
+    if mode in LAUNCHER_MODES:
+        return mode
+    if mode not in _LAUNCHER_WARNED:
+        _LAUNCHER_WARNED.add(mode)
+        print(
+            f"warning: unknown launcher {raw!r} in config (expected iterm, ghostty or tmux); "
+            "using iterm",
+            file=sys.stderr,
+        )
+    return BACKEND_ITERM
+
+
+def pinned_backend(name: str) -> Backend:
+    """The GUI *name* backend (``iterm`` / ``ghostty``) with its availability on this host."""
+    if name not in GUI_BACKENDS:
+        raise ValueError(f"unknown GUI backend {name!r} (expected iterm or ghostty)")
+    if shutil.which("osascript") is None:
+        return Backend(name, available=False, reason=REASON_NO_OSASCRIPT)
+    return Backend(name)
+
+
+def resolve_backend(*, allow_tmux: bool) -> Backend:
+    """The backend this launch dispatches on: the config ``launcher`` (tp#3396 B2).
+
+    ``iterm`` (default) / ``ghostty`` open AppleScript tabs; ``tmux`` opens windows in the
+    persistent tmux session (``tmux_session``). An unknown value means ``iterm`` (one stderr
+    warning per value). There is no ``auto`` mode.
+
+    *allow_tmux* says whether the caller may land in tmux at all:
+
+    - True: a GUI backend without ``osascript`` (Linux, Termux, an SSH-only box) collapses
+      to ``Backend("tmux", reason="no osascript")`` so resume/start still work; ``tmux``
+      config is ``Backend("tmux")``.
+    - False (``tab_only``): a GUI backend without ``osascript`` is
+      ``Backend(name, available=False, reason="no osascript")``; ``tmux`` config is
+      ``Backend("tmux", available=False, reason=REASON_TMUX_MODE)``. The caller returns
+      ``""`` and the reason.
+    """
+    mode = _configured_launcher()
+    if mode == LAUNCHER_TMUX:
+        if allow_tmux:
+            return Backend(LAUNCHER_TMUX)
+        return Backend(LAUNCHER_TMUX, available=False, reason=REASON_TMUX_MODE)
+    backend = pinned_backend(mode)
+    if not backend.available and allow_tmux:
+        return Backend(LAUNCHER_TMUX, reason=backend.reason)
+    return backend
+
+
+def _launcher_mode() -> str:
+    """Effective launcher mode: ``resolve_backend(allow_tmux=True).name`` (compat wrapper).
+
+    ``"iterm"``, ``"ghostty"`` or ``"tmux"`` (the configured tmux mode, or the automatic
+    tmux route on a host without ``osascript``).
+    """
+    return resolve_backend(allow_tmux=True).name
+
+
+def surface_env() -> tuple[str, ...]:
+    """The ``KEY=VALUE`` lines a Ghostty surface gets (tp#3396 D4; never a secret).
+
+    ``CCC_HOME`` = :func:`command_center.config.ccc_home` so the child opens the same store,
+    and ``PATH`` = the directory of the ``ccc`` entry point (``shutil.which("ccc")``, else
+    ``sys.argv[0]``) ahead of this process's ``PATH`` — a Finder- or launchd-started Ghostty
+    does not inherit the caller's PATH.
     """
     from . import config  # local import: this module is used by lightweight CLI paths
 
-    mode = str(getattr(config.load_config(), "launcher", "iterm") or "iterm").lower()
-    if mode != "tmux" and shutil.which("osascript") is None:
-        return "tmux"
-    return mode
+    entry = shutil.which("ccc") or (sys.argv[0] if sys.argv and sys.argv[0] else "")
+    entry_dir = os.path.dirname(os.path.abspath(entry)) if entry else ""
+    parts = [part for part in (entry_dir, os.environ.get("PATH", "")) if part]
+    return (f"CCC_HOME={config.ccc_home()}", f"PATH={':'.join(parts)}")
 
 
 def _tmux_window(command: str, cwd: str | None = None) -> bool:
@@ -726,7 +819,7 @@ def resume_in_new_tab(
         )
     else:
         command = launch_argv.claude_command(target, argv, cwd=cwd, stdin_file=stdin_file)
-        opened = bool(_open_tab(command, tmux_fallback=False))
+        opened = bool(_open_tab(command, tmux_fallback=False, env=surface_env()))
     if not opened and stdin_file:
         Path(stdin_file).unlink(missing_ok=True)
     if not opened and input_id:
@@ -848,7 +941,7 @@ def resume_halted_in_new_tab(
     command = (
         f"{prefix}cd {shlex.quote(cwd)} && {shlex.quote(script_path)} {shlex.quote(session_id)} now"
     )
-    return bool(_open_tab(command, tmux_fallback=False))
+    return bool(_open_tab(command, tmux_fallback=False, env=surface_env()))
 
 
 def start_job_in_new_tab(
@@ -876,14 +969,19 @@ def start_job_launch(
     no_grant: bool = False,
     *,
     timeout: float | None = None,
+    tab_only: bool = False,
+    backend: str | None = None,
     iterm_only: bool = False,
 ) -> str:
     """Launch ``ccc start-job <id>`` in a new tab and report the rung that landed it.
 
     The rung-returning twin of :func:`start_job_in_new_tab` (same command, same
-    ladder), for callers that must tell a visible iTerm2 tab from a tmux window —
+    ladder), for callers that must tell a visible tab from a tmux window —
     ``ccc open-job`` prints it and its ``--json`` carries it as ``"launcher"``.
-    Returns one of :data:`LAUNCHERS` or ``""`` when nothing launched.
+    Returns one of :data:`LAUNCHERS` (a Ghostty launch may be unconfirmed:
+    :func:`launch_uncertain`) or ``""`` when nothing launched. The backend is resolved
+    ONCE here (:func:`resolve_backend`, or the pinned *backend*) and handed to
+    :func:`_open_tab`; a Ghostty surface gets :func:`surface_env`.
 
     Under launchd the AppleScript rung is gated by macOS Automation (TCC) for the
     launchd job's *real executable path* — a grant Homebrew silently invalidates with
@@ -900,23 +998,42 @@ def start_job_launch(
     *timeout* bounds the AppleScript rung (default :func:`launch_timeout`); ``continue-session``
     passes its clamp so the launch stays inside its accept deadline (tp#2449 B3a).
 
-    *iterm_only* (tp#3247 B11: a reboot transfer's successor): the iTerm rungs only —
-    never a tmux window, whatever the configured launcher mode; ``""`` when iTerm cannot
-    open the tab.
+    *tab_only* (tp#3396 B2): the GUI rungs of the resolved backend only — never a tmux
+    window, whatever the configured launcher mode. ``""`` when no tab opened; when the
+    backend is unavailable (no ``osascript``, or ``launcher = "tmux"`` with no pinned
+    *backend*) nothing is tried and the ``""`` carries the reason (:func:`launch_reason`).
+
+    *backend* (``"iterm"`` / ``"ghostty"``) pins the GUI backend instead of the config
+    ``launcher``; without *tab_only* a refused tab may still fall to tmux.
+
+    *iterm_only* (tp#3247 B11: a reboot transfer's successor) is the legacy alias for
+    ``backend="iterm", tab_only=True``: the iTerm rungs only, never a tmux window, whatever
+    the configured launcher mode; ``""`` when iTerm cannot open the tab.
     """
     from . import automated
 
     if automated.refuse_start(session_id, "start_job_launch"):
         return ""
+    if iterm_only:
+        tab_only, backend = True, BACKEND_ITERM
     flag = (
         (" --force" if force else "")
         + (" --auto" if auto else "")
         + (" --no-grant" if no_grant else "")
     )
     command = f"ccc start-job{flag} {shlex.quote(session_id)}"
-    if _launcher_mode() == "tmux" and not iterm_only:
+    resolved = pinned_backend(backend) if backend else resolve_backend(allow_tmux=not tab_only)
+    if not resolved.available:  # only reachable without tmux: never a silent tmux landing
+        return LaunchOutcome("", reason=resolved.reason)
+    if resolved.name == LAUNCHER_TMUX:
         return LAUNCHER_TMUX if _tmux_window(command) else ""
-    return _open_tab(command, tmux_fallback=not iterm_only, iterm_timeout=timeout)
+    return _open_tab(
+        command,
+        tmux_fallback=not tab_only,
+        tab_timeout=timeout,
+        backend=resolved.name,
+        env=surface_env(),
+    )
 
 
 def probe_launch() -> tuple[str, str]:
@@ -935,7 +1052,7 @@ def probe_launch() -> tuple[str, str]:
     command = f"printf '%s\\n' {shlex.quote(marker)}"
     if _launcher_mode() == "tmux":
         return marker, (LAUNCHER_TMUX if _tmux_window(command) else "")
-    return marker, _open_tab(command, tmux_fallback=True)
+    return marker, _open_tab(command, tmux_fallback=True, env=surface_env())
 
 
 #: The probe pane's AppleScript (tp#3247 B11): a NEW tab (or window) pinned by its session
@@ -1099,18 +1216,21 @@ class LaunchOutcome(str):
     Compares, hashes and serializes as the plain launcher string, so the public string API
     is unchanged; a caller that cares reads :func:`launch_uncertain`. Only a Ghostty launch
     can be uncertain (a timeout or failure after the create event, or a readback mismatch):
-    the tab may exist, so nothing falls back to another rung.
+    the tab may exist, so nothing falls back to another rung. An empty outcome may carry
+    the ``reason`` nothing was tried (:func:`launch_reason`, e.g. :data:`REASON_NO_OSASCRIPT`).
     """
 
     uncertain: bool
     terminal_id: str
+    reason: str
 
     def __new__(
-        cls, value: str, *, uncertain: bool = False, terminal_id: str = ""
+        cls, value: str, *, uncertain: bool = False, terminal_id: str = "", reason: str = ""
     ) -> LaunchOutcome:
         obj = super().__new__(cls, value)
         obj.uncertain = uncertain
         obj.terminal_id = terminal_id
+        obj.reason = reason
         return obj
 
 
@@ -1119,17 +1239,9 @@ def launch_uncertain(launcher: str) -> bool:
     return bool(getattr(launcher, "uncertain", False))
 
 
-def _tab_backend() -> str:
-    """The GUI backend :func:`_open_tab` dispatches on: ``"ghostty"`` or ``"iterm"``.
-
-    Minimal stand-in for B2's ``resolve_backend()`` (tp#3396): the config ``launcher``
-    value, every non-Ghostty value meaning iTerm2 (the ``tmux`` mode never reaches
-    :func:`_open_tab` — callers route it first).
-    """
-    from . import config  # local import: this module is used by lightweight CLI paths
-
-    mode = str(getattr(config.load_config(), "launcher", "iterm") or "iterm").strip().lower()
-    return LAUNCHER_GHOSTTY if mode == LAUNCHER_GHOSTTY else "iterm"
+def launch_reason(launcher: str) -> str:
+    """Why *launcher* (an empty outcome) tried nothing — ``""`` when it carries no reason."""
+    return str(getattr(launcher, "reason", "") or "")
 
 
 def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of one ladder
@@ -1145,7 +1257,8 @@ def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of on
     """Run *command* in a new terminal tab; return the rung that landed it (or ``""``).
 
     The ladder every launch path shares dispatches on the resolved GUI *backend* (``None``
-    = the configured one, :func:`_tab_backend`):
+    = the configured one, ``resolve_backend(allow_tmux=False).name``; every non-Ghostty
+    name, the ``tmux`` mode included, runs the iTerm rungs as before):
 
     - ``iterm``: AppleScript (``osascript``, bounded by :func:`_osascript`'s timeout) → the
       iTerm2 Python API, but ONLY when iTerm2's auth-disable switch makes that path
@@ -1162,7 +1275,7 @@ def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of on
     (``KEY=VALUE`` lines) reach the Ghostty surface configuration only.
     """
     timeout = tab_timeout if tab_timeout is not None else iterm_timeout
-    if (backend or _tab_backend()) == LAUNCHER_GHOSTTY:
+    if (backend or resolve_backend(allow_tmux=False).name) == LAUNCHER_GHOSTTY:
         result = _ghostty(command, timeout=timeout, cwd=cwd, env=env)
         if result.outcome == TAB_CONFIRMED:
             return LaunchOutcome(LAUNCHER_GHOSTTY, terminal_id=result.terminal_id)
@@ -1274,7 +1387,7 @@ def focus_session_name(needle: str) -> bool:
 
 def launch_ccc_tab() -> bool:
     """Open a new iTerm2 tab running the ``ccc`` TUI (iTerm2 only)."""
-    return bool(_open_tab("ccc", tmux_fallback=False))
+    return bool(_open_tab("ccc", tmux_fallback=False, env=surface_env()))
 
 
 def is_iterm_frontmost() -> bool:
@@ -2656,7 +2769,7 @@ def fire_attached_in_new_tab(session_id: str) -> bool:
     command = f"ccc fire-attached {shlex.quote(session_id)}"
     if _launcher_mode() == "tmux":
         return _tmux_window(command)
-    return bool(_open_tab(command, tmux_fallback=True))
+    return bool(_open_tab(command, tmux_fallback=True, env=surface_env()))
 
 
 def fire_await_in_new_tab(group_id: int, token: str) -> bool:
@@ -2671,7 +2784,7 @@ def fire_await_in_new_tab(group_id: int, token: str) -> bool:
     command = f"ccc fire-await {int(group_id)} {shlex.quote(token)}"
     if _launcher_mode() == "tmux":
         return _tmux_window(command)
-    return bool(_open_tab(command, tmux_fallback=True))
+    return bool(_open_tab(command, tmux_fallback=True, env=surface_env()))
 
 
 def _iterm(command: str, timeout: float | None = None) -> bool:
