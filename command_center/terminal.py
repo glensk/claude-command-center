@@ -398,6 +398,11 @@ def _tmux_session() -> str:
     return str(getattr(config.load_config(), "tmux_session", "ccc") or "ccc")
 
 
+def tmux_session_name() -> str:
+    """The configured persistent tmux session (``tmux_session``), for an attach hint."""
+    return _tmux_session()
+
+
 #: The GUI tab backends a launch can pin (config ``launcher`` or ``start_job_launch(backend=)``).
 BACKEND_ITERM = "iterm"
 BACKEND_GHOSTTY = LAUNCHER_GHOSTTY
@@ -507,16 +512,49 @@ def surface_env() -> tuple[str, ...]:
     return (f"CCC_HOME={config.ccc_home()}", f"PATH={':'.join(parts)}")
 
 
-def _tmux_window(command: str, cwd: str | None = None) -> bool:
+@dataclass(frozen=True)
+class TmuxLanding:
+    """Where :func:`_tmux_window` put a new window (tp#3396 B4), captured at creation.
+
+    ``session`` is the tmux session name; ``target`` is ``<session>:<window_index>`` and
+    ``pane`` the pane id (``%12``), both ``""`` when tmux did not print them. Always truthy,
+    so a caller that only asks "did it open" keeps working.
+    """
+
+    session: str
+    target: str = ""
+    pane: str = ""
+
+    @property
+    def attach(self) -> str:
+        """The ``tmux attach -t`` target: the window when known, else the session."""
+        return self.target or self.session
+
+
+#: The ``new-window -P -F`` format of :func:`_tmux_window`: ``<session>:<window> <pane>``.
+_TMUX_LANDING_FORMAT = "#{session_name}:#{window_index} #{pane_id}"
+
+
+def _tmux_landing_of(session: str, printed: str) -> TmuxLanding:
+    """The :class:`TmuxLanding` of a ``new-window -P -F`` *printed* line (ids ``""`` when odd)."""
+    target, _sep, pane = printed.strip().partition(" ")
+    name, colon, window = target.rpartition(":")
+    if not colon or not name or not window or not pane.startswith("%"):
+        return TmuxLanding(session)
+    return TmuxLanding(name, target, pane.strip())
+
+
+def _tmux_window(command: str, cwd: str | None = None) -> TmuxLanding | None:
     """Run *command* in a new window of the persistent tmux session (create if absent).
 
     The window runs via tmux's default ``sh -c``, so *command* must already be
-    shell-quoted by the caller. Returns False when tmux is missing or errors —
+    shell-quoted by the caller. Returns the window's :class:`TmuxLanding` (its ids printed
+    by ``new-window -P -F``, tp#3396 B4) or ``None`` when tmux is missing or errors —
     callers then fall back to their "run this manually" notify.
     """
     tmux = shutil.which("tmux")
     if tmux is None:
-        return False
+        return None
     session = _tmux_session()
     try:
         has = subprocess.run(
@@ -528,14 +566,16 @@ def _tmux_window(command: str, cwd: str | None = None) -> bool:
         if has.returncode != 0:
             create = [tmux, "new-session", "-d", "-s", session]
             subprocess.run(create, capture_output=True, timeout=TMUX_LAUNCH_TIMEOUT_S, check=True)
-        args = [tmux, "new-window", "-t", session]
+        args = [tmux, "new-window", "-P", "-F", _TMUX_LANDING_FORMAT, "-t", session]
         if cwd:
             args += ["-c", cwd]
         args.append(command)
-        subprocess.run(args, capture_output=True, timeout=TMUX_LAUNCH_TIMEOUT_S, check=True)
-        return True
+        made = subprocess.run(
+            args, capture_output=True, text=True, timeout=TMUX_LAUNCH_TIMEOUT_S, check=True
+        )
+        return _tmux_landing_of(session, str(made.stdout or ""))
     except (subprocess.SubprocessError, OSError):
-        return False
+        return None
 
 
 def _tmux_pane_for_session(
@@ -857,8 +897,8 @@ def resume_in_new_tab(
     input_id = _ledger_resume_prompt(session_id, config_dir, cwd, prompt)
     mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
     if mode == LAUNCHER_TMUX:
-        opened = _tmux_window(
-            launch_argv.claude_command(target, argv, stdin_file=stdin_file), cwd=cwd
+        opened = bool(
+            _tmux_window(launch_argv.claude_command(target, argv, stdin_file=stdin_file), cwd=cwd)
         )
     else:
         command = launch_argv.claude_command(target, argv, cwd=cwd, stdin_file=stdin_file)
@@ -979,8 +1019,10 @@ def resume_halted_in_new_tab(
     prefix = session_launch_env_prefix(LaunchTarget(config_dir, no_codex))
     mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
     if mode == LAUNCHER_TMUX:
-        return _tmux_window(
-            f"{prefix}{shlex.quote(script_path)} {shlex.quote(session_id)} now", cwd=cwd
+        return bool(
+            _tmux_window(
+                f"{prefix}{shlex.quote(script_path)} {shlex.quote(session_id)} now", cwd=cwd
+            )
         )
     command = (
         f"{prefix}cd {shlex.quote(cwd)} && {shlex.quote(script_path)} {shlex.quote(session_id)} now"
@@ -1070,7 +1112,7 @@ def start_job_launch(
     if not resolved.available:  # only reachable without tmux: never a silent tmux landing
         return LaunchOutcome("", reason=resolved.reason)
     if resolved.name == LAUNCHER_TMUX:
-        return LAUNCHER_TMUX if _tmux_window(command) else ""
+        return _tmux_outcome(_tmux_window(command))
     return _open_tab(
         command,
         tmux_fallback=not tab_only,
@@ -1268,20 +1310,41 @@ class LaunchOutcome(str):
     uncertain: bool
     terminal_id: str
     reason: str
+    tmux: TmuxLanding | None
 
-    def __new__(
-        cls, value: str, *, uncertain: bool = False, terminal_id: str = "", reason: str = ""
+    def __new__(  # pylint: disable=too-many-arguments  # keyword-only facts of one launch
+        cls,
+        value: str,
+        *,
+        uncertain: bool = False,
+        terminal_id: str = "",
+        reason: str = "",
+        tmux: TmuxLanding | None = None,
     ) -> LaunchOutcome:
         obj = super().__new__(cls, value)
         obj.uncertain = uncertain
         obj.terminal_id = terminal_id
         obj.reason = reason
+        obj.tmux = tmux
         return obj
 
 
 def launch_uncertain(launcher: str) -> bool:
     """True when *launcher* reports a launch that may or may not have opened its tab."""
     return bool(getattr(launcher, "uncertain", False))
+
+
+def launch_tmux(launcher: str) -> TmuxLanding | None:
+    """The :class:`TmuxLanding` a tmux *launcher* outcome carries (tp#3396 B4), else ``None``."""
+    landing = getattr(launcher, "tmux", None)
+    return landing if isinstance(landing, TmuxLanding) else None
+
+
+def _tmux_outcome(landing: object) -> str:
+    """:data:`LAUNCHER_TMUX` carrying *landing* (a :func:`_tmux_window` result), or ``""``."""
+    if not landing:
+        return ""
+    return LaunchOutcome(LAUNCHER_TMUX, tmux=landing if isinstance(landing, TmuxLanding) else None)
 
 
 def launch_reason(launcher: str) -> str:
@@ -1320,12 +1383,14 @@ def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of on
     (``KEY=VALUE`` lines) reach the Ghostty surface configuration only.
     """
     timeout = tab_timeout if tab_timeout is not None else iterm_timeout
+    refused = ""
     if (backend or resolve_backend(allow_tmux=False).name) == LAUNCHER_GHOSTTY:
         result = _ghostty(command, timeout=timeout, cwd=cwd, env=env)
         if result.outcome == TAB_CONFIRMED:
             return LaunchOutcome(LAUNCHER_GHOSTTY, terminal_id=result.terminal_id)
         if result.outcome == TAB_UNCERTAIN:
             return LaunchOutcome(LAUNCHER_GHOSTTY, uncertain=True, terminal_id=result.terminal_id)
+        refused = f"Ghostty refused the tab: {_one_line(result.detail)[:160]}"
     else:
         # The one-argument call stays the default, so `_iterm(command)` seams keep working.
         iterm_args = () if timeout is None else (timeout,)
@@ -1333,9 +1398,11 @@ def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of on
             return LAUNCHER_ITERM_APPLESCRIPT
         if _iterm_api_tab(command):
             return LAUNCHER_ITERM_API
-    if tmux_fallback and _tmux_window(command):
-        return LAUNCHER_TMUX
-    return ""
+    if tmux_fallback:
+        landed = _tmux_outcome(_tmux_window(command))
+        if landed:
+            return landed
+    return LaunchOutcome("", reason=refused) if refused else ""
 
 
 def focus_iterm_session(iterm_session_id: str) -> bool:
@@ -2522,6 +2589,52 @@ def pid_ancestry(pid: int, table: dict[int, Any]) -> frozenset[int]:
     return frozenset(chain)
 
 
+#: The GUI terminal app processes a source's ancestry may contain (tp#3396 D1): the
+#: executable path inside the app bundle (the command's first word), or iTerm2's job server
+#: (``~/Library/Application Support/iTerm2/iTermServer-<version>``; its path has a space).
+_GUI_APP_MARKERS = (
+    (BACKEND_GHOSTTY, "/Ghostty.app/Contents/MacOS/"),
+    (BACKEND_ITERM, "/iTerm.app/Contents/MacOS/"),
+)
+_ITERM_SERVER_MARKER = "/iTerm2/iTermServer-"
+
+
+def gui_app_in_ancestry(pid: int, table: dict[int, Any]) -> str:
+    """The GUI terminal (``ghostty`` / ``iterm``) among *pid*'s parents, else ``""``."""
+    for ancestor in sorted(pid_ancestry(pid, table)):
+        row = table.get(ancestor)
+        command = str(row.command if row is not None else "")
+        program = command.split(" ", 1)[0]
+        for name, marker in _GUI_APP_MARKERS:
+            if marker in program:
+                return name
+        if _ITERM_SERVER_MARKER in command.split(" -", 1)[0]:
+            return BACKEND_ITERM
+    return ""
+
+
+def tmux_pane_ttys() -> frozenset[str] | None:
+    """Every live tmux pane's tty (``list-panes -a -F '#{pane_tty}'``); ``frozenset()``
+    without tmux or a server, ``None`` when tmux exists but the listing failed."""
+    tmux = shutil.which("tmux")
+    if tmux is None:
+        return frozenset()
+    try:
+        listed = subprocess.run(
+            [tmux, "list-panes", "-a", "-F", "#{pane_tty}"],
+            capture_output=True,
+            text=True,
+            timeout=TMUX_LAUNCH_TIMEOUT_S,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if listed.returncode != 0:  # no server running: no pane can own a tty
+        stderr = str(listed.stderr or "")
+        return frozenset() if "no server" in stderr or "error connecting" in stderr else None
+    return frozenset(line.strip() for line in str(listed.stdout or "").splitlines() if line.strip())
+
+
 def pid_is_claude(pid: int, table: dict[int, Any]) -> bool:
     """True when *pid* is in *table* and its command line names a ``claude`` program."""
     row = table.get(pid) if pid > 0 else None
@@ -2814,7 +2927,7 @@ def fire_attached_in_new_tab(session_id: str) -> bool:
     command = f"ccc fire-attached {shlex.quote(session_id)}"
     mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
     if mode == LAUNCHER_TMUX:
-        return _tmux_window(command)
+        return bool(_tmux_window(command))
     return bool(_open_tab(command, tmux_fallback=True, backend=mode, env=surface_env()))
 
 
@@ -2830,7 +2943,7 @@ def fire_await_in_new_tab(group_id: int, token: str) -> bool:
     command = f"ccc fire-await {int(group_id)} {shlex.quote(token)}"
     mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
     if mode == LAUNCHER_TMUX:
-        return _tmux_window(command)
+        return bool(_tmux_window(command))
     return bool(_open_tab(command, tmux_fallback=True, backend=mode, env=surface_env()))
 
 

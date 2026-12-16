@@ -394,6 +394,21 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   launcher `unconfirmed` marks a late claim (the ladder reported failure, the draft was claimed
   anyway). A withdrawn draft is refused by `start-job` and never revived by `mark-done --undo`,
   `restore-job` or `archive -u`.
+- **A GUI-terminal source is tab-only, decided from the source; a tmux landing is always
+  announced and pushed** (tp#3396 B4). `cmd_start` builds ONE `LaunchPolicy`
+  (`launch_policy`: the validated source PID's tty is not a `tmux list-panes -a` pane tty,
+  and its ancestry holds the Ghostty/iTerm2 app or its row has an `iterm_session_id`) and
+  passes it to BOTH `_open_target` calls (first launch, relaunch); never from the invoking
+  shell, so also under `-X`. Tab-only opens the configured GUI backend's rungs only: a
+  refusal, a missing `osascript` or an unclaimed uncertain Ghostty launch goes through
+  `_late_launch` (withdraw, `failed`) and `TabRefused` makes the error line (backend, reason,
+  fix) `start`'s last; an uncertain launch is never trusted on any route (late claim →
+  `unconfirmed`). A still-allowed tmux landing (tmux-pane source, `launcher = "tmux"`, `-L`
+  launch) prints `tmux: successor … attach: tmux attach -t <s>:<w>` (ids from `new-window -P
+  -F` at creation; unknown → the session hint) right after the launch, outside the `opened:`
+  guard, and spawns the push hook once, detached and never awaited; `note_launcher` fills an
+  empty launcher on an already-finalized row (never `failure`: accept clears it). `-T` is
+  unchanged.
 - **Ownership moves only on `accept`**, from the recorded target session under the recorded
   account, after EVERY `handoff_hooks` entry succeeded (argv-only, bounded, JSON `"ok":
   true`); the source is retired only after `accepted` (`finalize`: idempotent session

@@ -563,6 +563,24 @@ def _isolate_session_title_writers(
 
 
 @pytest.fixture(autouse=True)
+def _isolate_relay_source_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``continue_session.launch_policy`` (tp#3396 B4) off the real machine.
+
+    It lists the real tmux panes and walks the real ``ps`` ancestry of the source PID; a
+    fixture PID (4242) may be a real process under a real GUI terminal. Every test sees no
+    tmux pane and no GUI app, so a relay keeps its pre-B4 route; tests of the policy patch
+    their own fakes over these (monkeypatch is last-wins). A tmux landing spawns the push
+    hook (``codex_login.push_hook()``): an ambient ``CCC_PUSH_HOOK`` is dropped, so only a
+    test's own hook ever runs (``$HOME`` is pinned, so the default hook is absent).
+    """
+    from command_center import codex_login, terminal  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.delenv(codex_login.PUSH_HOOK_ENV, raising=False)
+    monkeypatch.setattr(terminal, "tmux_pane_ttys", frozenset)
+    monkeypatch.setattr(terminal, "gui_app_in_ancestry", lambda *_a: "")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_bridge_from_iterm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the voice-bridge commands and the tab-title writer off the real iTerm.
 

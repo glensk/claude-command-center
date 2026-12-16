@@ -5851,3 +5851,312 @@ def test_start_help_lists_this_terminal(capsys: pytest.CaptureFixture[str]) -> N
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert "-T, --this-terminal" in out
+
+
+# ------------------------------------------------- tp#3396 B4: no silent tmux landing
+
+_REAL_LAUNCH = continue_session._launch  # pylint: disable=protected-access  # pre-harness
+
+
+def _source_terminal(
+    monkeypatch: pytest.MonkeyPatch, *, app: str = "ghostty", panes: frozenset[str] = frozenset()
+) -> None:
+    """The source PID (4242) on ``/dev/ttys004`` under *app*; *panes* = the tmux pane ttys."""
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+    from command_center.snapshot import PsRow  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(terminal, "ps_table", lambda: {4242: PsRow(1, "ttys004", "S", "claude")})
+    monkeypatch.setattr(terminal, "gui_app_in_ancestry", lambda *_a: app)
+    monkeypatch.setattr(terminal, "tmux_pane_ttys", lambda: panes)
+
+
+def _ghostty_relay(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """``launcher = "ghostty"`` with the real ``_launch`` → ``start_job_launch`` ladder; the
+    tmux windows it opens are recorded (none may open on a tab-only relay)."""
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(terminal, "_configured_launcher", lambda: "ghostty")
+    monkeypatch.setattr(terminal, "pinned_backend", terminal.Backend)  # osascript present
+    monkeypatch.setattr(continue_session, "_launch", _REAL_LAUNCH)
+    monkeypatch.setenv(continue_session.LATE_LAUNCH_ENV, "0")
+    tmux: list[str] = []
+
+    def _tmux_window(command: str, cwd: str | None = None) -> Any:
+        del cwd
+        tmux.append(command)
+        return terminal.TmuxLanding("ccc", "ccc:1", "%1")
+
+    monkeypatch.setattr(terminal, "_tmux_window", _tmux_window)
+    return tmux
+
+
+def _recorded_launches(
+    monkeypatch: pytest.MonkeyPatch, harness: _Harness, results: list[str]
+) -> list[dict[str, Any]]:
+    """``terminal.start_job_launch`` returning *results* in turn (the last repeats)."""
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    calls: list[dict[str, Any]] = []
+
+    def _start_job_launch(session_id: str, **kwargs: Any) -> str:
+        harness.launches.append(session_id)
+        calls.append(kwargs)
+        return results[min(len(calls), len(results)) - 1]
+
+    monkeypatch.setattr(terminal, "start_job_launch", _start_job_launch)
+    return calls
+
+
+def test_launch_policy_comes_from_the_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(terminal, "_configured_launcher", lambda: "ghostty")
+    src = continue_session.Source(session_id=SID, pid=4242)
+    with Store() as store:
+        store.ensure(SID, cwd="/repo")
+        _source_terminal(monkeypatch)
+        policy = continue_session.launch_policy(store, src)
+        assert policy.tab_only and policy.backend == "ghostty" and "Ghostty" in policy.reason
+        _source_terminal(monkeypatch, panes=frozenset({"/dev/ttys004"}))  # a tmux pane wins
+        assert not continue_session.launch_policy(store, src).tab_only
+        _source_terminal(monkeypatch, app="")  # no GUI app; an iTerm session id is proof
+        assert not continue_session.launch_policy(store, src).tab_only
+        store.update_fields(SID, iterm_session_id="w0t0p0:ABC")
+        assert continue_session.launch_policy(store, src).tab_only
+        _source_terminal(monkeypatch, app="", panes=None)  # type: ignore[arg-type]
+        assert not continue_session.launch_policy(store, src).tab_only  # panes unknown
+        assert not continue_session.launch_policy(
+            store, continue_session.Source(session_id=SID)
+        ).tab_only
+        monkeypatch.setattr(terminal, "_configured_launcher", lambda: "tmux")
+        _source_terminal(monkeypatch)
+        assert continue_session.launch_policy(store, src) == continue_session.LaunchPolicy(
+            "tmux", reason="launcher is tmux"
+        )
+
+
+def test_gui_source_refused_ghostty_fails_withdraws_and_never_tmux(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    _source_terminal(monkeypatch)
+    tmux = _ghostty_relay(monkeypatch)
+    denied = "execution error: Not authorized to send Apple events to Ghostty. (-1743)"
+    monkeypatch.setattr(
+        terminal,
+        "_ghostty",
+        lambda *_a, **_k: terminal.TabResult(terminal.TAB_REFUSED, detail=denied),
+    )
+    harness.accept_on_sleep = False
+    assert harness.start() == 1
+    transfer = _only_transfer()
+    assert transfer.state == "failed" and transfer.failure == "launch: no terminal tab"
+    assert _archived(transfer.target_session)  # the draft is withdrawn
+    assert not tmux
+    with Store() as store:
+        source = store.get(SID)
+        assert source is not None and not source.handed_off_to
+    last = capsys.readouterr().err.strip().splitlines()[-1]
+    assert last.startswith("error: no Ghostty tab opened for successor")
+    assert "launcher ghostty" in last and "-1743" in last and "Ghostty (/dev/ttys004)" in last
+    assert "ccc config set launcher ghostty" in last and "ccc terminal-probe -j" in last
+
+
+def test_outside_start_against_a_gui_source_is_tab_only(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
+    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    _source_terminal(monkeypatch)
+    _ghostty_relay(monkeypatch)
+    calls = _recorded_launches(monkeypatch, harness, ["ghostty"])
+    assert cli.main(_outside("-s", SID)) == 0
+    assert calls and all(c["tab_only"] and c["backend"] == "ghostty" for c in calls)
+
+
+def test_missing_osascript_with_a_gui_source_is_a_refusal(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    _source_terminal(monkeypatch)
+    tmux = _ghostty_relay(monkeypatch)
+    monkeypatch.setattr(
+        terminal,
+        "pinned_backend",
+        lambda name: terminal.Backend(name, available=False, reason=terminal.REASON_NO_OSASCRIPT),
+    )
+    harness.accept_on_sleep = False
+    assert harness.start() == 1
+    assert _only_transfer().state == "failed" and not tmux
+    last = capsys.readouterr().err.strip().splitlines()[-1]
+    assert "(launcher ghostty: no osascript)" in last
+
+
+def test_the_relaunch_after_a_dead_first_launch_stays_tab_only(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    _source_terminal(monkeypatch)
+    tmux = _ghostty_relay(monkeypatch)
+    calls = _recorded_launches(
+        monkeypatch, world.harness, ["ghostty", terminal.LaunchOutcome("", reason="x")]
+    )
+    assert world.harness.start() == 1  # first never starts; the relaunch opens no tab
+    assert len(calls) == 2 and all(c["tab_only"] for c in calls)
+    by_target = {t.target_session: t for t in _transfers()}
+    first, second = (by_target[target] for target in world.harness.launches)
+    assert first.failure == "aborted: successor dead: never-started"
+    assert second.state == "failed" and not tmux
+
+
+def test_an_uncertain_ghostty_launch_claimed_late_is_unconfirmed(
+    world: _World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    _source_terminal(monkeypatch)
+    tmux = _ghostty_relay(monkeypatch)
+    monkeypatch.delenv(continue_session.LATE_LAUNCH_ENV)  # the default grace
+    monkeypatch.setattr(
+        terminal,
+        "_ghostty",
+        lambda *_a, **_k: terminal.TabResult(terminal.TAB_UNCERTAIN, detail="timed out"),
+    )
+    targets: list[str] = []
+    real = terminal.start_job_launch
+
+    def _start_job_launch(session_id: str, **kwargs: Any) -> str:
+        targets.append(session_id)
+        world.harness.launches.append(session_id)
+        return real(session_id, **kwargs)
+
+    monkeypatch.setattr(terminal, "start_job_launch", _start_job_launch)
+
+    def script(w: _World) -> None:
+        active = w.active()
+        if active is not None and active.target_launched_at == 0:
+            w.claim()  # the tab existed after all: its start-job claims the draft
+        elif active is not None and active.state == "opened":
+            w.accept()
+
+    world.script = script
+    assert world.harness.start() == 0
+    transfer = _only_transfer()
+    assert transfer.state == "finalized" and transfer.launcher == "unconfirmed"
+    assert len(targets) == 1 and not tmux
+    assert "tab is unconfirmed" in capsys.readouterr().err
+
+
+def test_a_tmux_pane_source_lands_in_tmux_and_announces_it_before_a_fast_accept(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    _source_terminal(monkeypatch, panes=frozenset({"/dev/ttys004"}))
+    monkeypatch.setattr(terminal, "_configured_launcher", lambda: "ghostty")
+    pushes: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        continue_session, "_push_detached", lambda msg, cwd: pushes.append((msg, cwd))
+    )
+
+    def _launch(target: str, *, timeout: float) -> str:
+        del timeout
+        harness.launches.append(target)
+        with Store() as store:  # the successor claims AND accepts before the opened: check
+            assert store.claim_draft(target)
+            active = store.active_transfer(SID)
+            assert active is not None
+            assert store.accept_transfer(active.transfer_id, 1) is not None
+        return terminal.LaunchOutcome("tmux", tmux=terminal.TmuxLanding("ccc", "ccc:5", "%9"))
+
+    monkeypatch.setattr(continue_session, "_launch", _launch)
+    assert harness.start() == 0
+    transfer = _only_transfer()
+    out = capsys.readouterr().out
+    line = (
+        f"tmux: successor {transfer.target_session} runs in tmux ccc:5 — attach: "
+        "tmux attach -t ccc:5"
+    )
+    assert line in out and "opened:" not in out
+    assert pushes == [(line, transfer.cwd)]  # exactly once
+    assert transfer.launcher == "tmux"
+
+
+def test_a_tmux_landing_without_pane_details_gives_the_session_hint(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setattr(terminal, "tmux_session_name", lambda: "work")
+    pushes: list[str] = []
+    monkeypatch.setattr(continue_session, "_push_detached", lambda msg, _cwd: pushes.append(msg))
+    harness.launcher = "tmux"  # a plain string: no landing ids
+    assert harness.start() == 0
+    out = capsys.readouterr().out
+    assert "runs in tmux session work (window unknown) — attach: tmux attach -t work" in out
+    assert len(pushes) == 1
+
+
+def test_a_failing_push_hook_never_delays_or_fails_the_relay(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess  # pylint: disable=import-outside-toplevel
+
+    from command_center import codex_login  # pylint: disable=import-outside-toplevel
+
+    hook = tmp_path / "push.sh"
+    hook.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    hook.chmod(0o755)
+    monkeypatch.setenv(codex_login.PUSH_HOOK_ENV, str(hook))
+    spawned: list[dict[str, Any]] = []
+
+    class _Child:  # never awaited: wait/communicate would fail the test
+        def __init__(self, argv: list[str], **kwargs: Any) -> None:
+            spawned.append({"argv": argv, **kwargs})
+            self.stdin = self
+
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError("the hook exited at once")
+
+        def close(self) -> None:
+            raise AssertionError("unreachable after the failed write")
+
+        def wait(self, *_a: Any, **_k: Any) -> int:
+            raise AssertionError("the push is never awaited")
+
+        communicate = wait
+
+    harness.launcher = "tmux"
+    assert harness.start() == 0  # the real hook exits 3: the relay does not care
+    with monkeypatch.context() as patch:  # the spawn itself: detached, never awaited
+        patch.setattr(subprocess, "Popen", _Child)
+        continue_session._push_detached("m", "/repo")  # pylint: disable=protected-access
+    assert len(spawned) == 1 and spawned[0]["argv"] == [str(hook)]
+    assert spawned[0]["start_new_session"] is True
+    assert spawned[0]["stdout"] == spawned[0]["stderr"] == subprocess.DEVNULL
+
+    def _boom(*_a: Any, **_k: Any) -> Any:
+        raise OSError("exec format error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", _boom)
+        continue_session._push_detached("m", "/repo")  # pylint: disable=protected-access
+    monkeypatch.setenv(codex_login.PUSH_HOOK_ENV, "off")
+    continue_session._push_detached("m", "/repo")  # pylint: disable=protected-access
+
+
+def test_this_terminal_builds_no_launch_policy(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _here(harness, monkeypatch)
+    _source_terminal(monkeypatch)
+    monkeypatch.setattr(
+        continue_session,
+        "launch_policy",
+        lambda *_a: pytest.fail("-T runs the successor here: no tab policy"),
+    )
+    assert harness.start("-T") == 0
+    assert _only_transfer().launcher == "this_terminal"

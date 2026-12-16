@@ -67,9 +67,16 @@ def test_launcher_tmux_resume_builds_new_window(
 
     assert terminal.resume_in_new_tab("/tmp/repo", "abc-123") is True
     new_window = rec.calls[-1]
-    assert new_window[:3] == ["/usr/bin/tmux", "new-window", "-t"]
+    assert new_window[:6] == [
+        "/usr/bin/tmux",
+        "new-window",
+        "-P",
+        "-F",
+        "#{session_name}:#{window_index} #{pane_id}",
+        "-t",
+    ]
     assert terminal._tmux_session() in new_window
-    assert ["-c", "/tmp/repo"] == new_window[4:6]
+    assert ["-c", "/tmp/repo"] == new_window[7:9]
     assert new_window[-1] == f"{_CLAUDE_PIN}claude --resume abc-123"
 
 
@@ -150,7 +157,7 @@ def test_resume_halted_tmux_command(
         is True
     )
     assert rec.calls[-1][-1] == f"{_PIN}/x/claude-session-continue.py abc now"
-    assert ["-c", str(tmp_path)] == rec.calls[-1][4:6]
+    assert ["-c", str(tmp_path)] == rec.calls[-1][7:9]
 
 
 # --------------------------- rung reporting (tp#90) --------------------------- #
@@ -997,3 +1004,146 @@ def test_iterm_only_helpers_are_inert_without_an_iterm_session(
     assert terminal.read_session_pane("") is None
     assert terminal.iterm_session_tty("") == ""
     assert terminal.close_iterm_session("") == ""
+
+
+# --- tp#3396 B4: tmux landing ids, refusal reasons, relay source probes ---------------
+
+
+class _PrintingRun(_RunRecorder):
+    """A ``_RunRecorder`` whose ``new-window`` prints *printed* (``-P -F``)."""
+
+    def __init__(self, printed: str) -> None:
+        super().__init__(has_session_rc=0)
+        self.printed = printed
+
+    def __call__(self, args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        done = super().__call__(args, **_kwargs)
+        if args[1:2] == ["new-window"]:  # text=True: the real run returns str
+            printed: Any = self.printed
+            return subprocess.CompletedProcess(args, 0, stdout=printed)
+        return done
+
+
+def test_tmux_window_captures_the_window_and_pane_at_creation(
+    monkeypatch: pytest.MonkeyPatch, no_applescript: None
+) -> None:
+    del no_applescript
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    monkeypatch.setattr(terminal.subprocess, "run", _PrintingRun("ccc:4 %17\n"))
+    landing = terminal._tmux_window("x")
+    assert landing == terminal.TmuxLanding("ccc", "ccc:4", "%17")
+    assert landing.attach == "ccc:4"
+    launcher = terminal.start_job_launch("sid-1")
+    assert launcher == terminal.LAUNCHER_TMUX
+    assert terminal.launch_tmux(launcher) == terminal.TmuxLanding("ccc", "ccc:4", "%17")
+
+
+@pytest.mark.parametrize("printed", ["", "garbage", "ccc:4", "ccc:4 17"])
+def test_tmux_window_without_ids_keeps_the_session(
+    monkeypatch: pytest.MonkeyPatch, printed: str
+) -> None:
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    monkeypatch.setattr(terminal.subprocess, "run", _PrintingRun(printed))
+    landing = terminal._tmux_window("x")
+    assert landing == terminal.TmuxLanding("ccc") and landing  # opened: still truthy
+    assert landing.attach == "ccc"
+
+
+def test_tmux_fallback_of_the_tab_ladder_carries_its_landing(
+    monkeypatch: pytest.MonkeyPatch, no_applescript: None
+) -> None:
+    del no_applescript
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    monkeypatch.setattr(
+        terminal, "_ghostty", lambda *_a, **_k: terminal.TabResult(terminal.TAB_REFUSED)
+    )
+    monkeypatch.setattr(
+        terminal, "_tmux_window", lambda *_a, **_k: terminal.TmuxLanding("s", "s:2", "%3")
+    )
+    launcher = terminal._open_tab("x", tmux_fallback=True)
+    assert launcher == terminal.LAUNCHER_TMUX
+    assert terminal.launch_tmux(launcher) == terminal.TmuxLanding("s", "s:2", "%3")
+    assert terminal.launch_tmux("tmux") is None  # a plain string carries none
+
+
+def test_a_refused_ghostty_tab_names_its_reason(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str]
+) -> None:
+    monkeypatch.setattr(terminal, "_osascript_detailed", _OsaRecorder((1, "", _DENIED)))
+    launcher = terminal.start_job_launch("sid-1", tab_only=True, backend="ghostty")
+    assert launcher == ""
+    assert "Ghostty refused the tab" in terminal.launch_reason(launcher)
+    assert "-1743" in terminal.launch_reason(launcher)
+    assert ghostty_cfg == []  # tab-only: never tmux
+
+
+def test_tab_only_without_osascript_is_a_reasoned_refusal(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str]
+) -> None:
+    monkeypatch.setattr(terminal.shutil, "which", _which({"osascript": None}))
+    launcher = terminal.start_job_launch("sid-1", tab_only=True, backend="ghostty")
+    assert launcher == "" and terminal.launch_reason(launcher) == terminal.REASON_NO_OSASCRIPT
+    assert ghostty_cfg == []
+
+
+# The real probes: tests/conftest.py stubs both for every test (tp#3396 B4).
+_REAL_PANE_TTYS = terminal.tmux_pane_ttys
+_REAL_GUI_APP = terminal.gui_app_in_ancestry
+
+
+def _psrow(ppid: int, tty: str, command: str) -> Any:
+    from command_center.snapshot import PsRow  # pylint: disable=import-outside-toplevel
+
+    return PsRow(ppid, tty, "S", command)
+
+
+@pytest.mark.parametrize(
+    ("app_command", "expected"),
+    [
+        ("/Applications/Ghostty.app/Contents/MacOS/ghostty", "ghostty"),
+        ("/Applications/iTerm.app/Contents/MacOS/iTerm2", "iterm"),
+        ("/Users/u/Library/Application Support/iTerm2/iTermServer-3.6.0 x", "iterm"),
+        ("tmux new-session -d -s ccc", ""),
+        ("/usr/libexec/sshd-session", ""),
+    ],
+)
+def test_gui_app_in_ancestry(app_command: str, expected: str) -> None:
+    table = {
+        42: _psrow(41, "ttys004", "claude --session-id x"),
+        41: _psrow(40, "ttys004", "-zsh"),
+        40: _psrow(1, "??", app_command),
+    }
+    assert _REAL_GUI_APP(42, table) == expected
+
+
+@pytest.mark.parametrize(
+    ("which", "result", "expected"),
+    [
+        (None, None, frozenset()),
+        (
+            "/usr/bin/tmux",
+            (0, "/dev/ttys001\n/dev/ttys002\n", ""),
+            {"/dev/ttys001", "/dev/ttys002"},
+        ),
+        ("/usr/bin/tmux", (1, "", "no server running on /tmp/tmux-501/default"), frozenset()),
+        ("/usr/bin/tmux", (1, "", "error connecting to /tmp/tmux-501/default"), frozenset()),
+        ("/usr/bin/tmux", (1, "", "something else"), None),
+    ],
+)
+def test_tmux_pane_ttys(
+    monkeypatch: pytest.MonkeyPatch,
+    which: str | None,
+    result: tuple[int, str, str] | None,
+    expected: frozenset[str] | set[str] | None,
+) -> None:
+    monkeypatch.setattr(terminal.shutil, "which", _which({"tmux": which}))
+
+    def run(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert args == ["/usr/bin/tmux", "list-panes", "-a", "-F", "#{pane_tty}"]
+        assert result is not None
+        return subprocess.CompletedProcess(args, result[0], stdout=result[1], stderr=result[2])
+
+    monkeypatch.setattr(terminal.subprocess, "run", run)
+    assert _REAL_PANE_TTYS() == expected

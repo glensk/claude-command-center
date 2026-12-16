@@ -971,6 +971,20 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
         self.conn.commit()
         return cur.rowcount == 1
 
+    def note_launcher(self, transfer_id: str, launcher: str) -> bool:
+        """Fill an EMPTY ``launcher`` on *transfer_id* in any state (tp#3396 B4, debate D3).
+
+        For a launch whose :meth:`note_transfer` lost to a fast accept/finalize: the row
+        still learns where its successor runs. No state filter and no ``updated_at`` change
+        (not a lifecycle event); a launcher already recorded is never overwritten."""
+        cur = self.conn.execute(
+            "UPDATE transfers SET launcher = ? "
+            "WHERE transfer_id = ? AND (launcher IS NULL OR launcher = '')",
+            (launcher, transfer_id),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
     def heartbeat_transfer(self, transfer_id: str, pid: int, now: int) -> bool:
         """The driving ``start``'s heartbeat on an ACTIVE transfer (tp#2172 D5).
 

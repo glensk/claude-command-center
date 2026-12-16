@@ -35,6 +35,7 @@ import functools
 import hashlib
 import json
 import os
+import shlex
 import sys
 import time
 import uuid
@@ -438,14 +439,79 @@ def _drain_seconds(value: str) -> int:
     return seconds
 
 
-def _launch(target_session: str, *, timeout: float) -> str:
+@dataclass(frozen=True)
+class LaunchPolicy:
+    """How ``start`` may open its successor (tp#3396 B4, design decision 7, debate D1).
+
+    Built ONCE in ``cmd_start`` from the validated source PID/TTY and the configured
+    backend (:func:`launch_policy`), and passed to every ``_open_target`` of that run (the
+    first launch and the relaunch). ``tab_only``: the source runs in a GUI terminal surface,
+    so the successor opens as a *backend* tab or not at all — never a tmux window, also
+    under ``start -X`` and without ``osascript`` (then the refusal names that reason).
+    ``reason`` says what the source evidence was."""
+
+    backend: str
+    tab_only: bool = False
+    reason: str = ""
+
+
+class TabRefused(StartRefused):
+    """A tab-only relay opened no tab (tp#3396 B4): the transfer failed, its draft is
+    withdrawn, the source is unchanged; the message is ``start``'s last line (exit 1)."""
+
+
+def launch_policy(store: Store, src: Source) -> LaunchPolicy:  # pylint: disable=too-many-return-statements  # one exit per piece of evidence
+    """The :class:`LaunchPolicy` of a relay from *src* (tp#3396 D1): from the source, never
+    the invoking shell.
+
+    ``launcher = "tmux"`` keeps tmux. Otherwise the source is on a GUI terminal surface when
+    its live PID's tty is NOT a tmux pane tty (``tmux list-panes -a``) and either its process
+    ancestry contains the Ghostty or iTerm2 app, or its row carries an
+    ``iterm_session_id``. A source without a live PID or a readable tty, or whose tmux panes
+    cannot be listed (ancestry aside), is not proven GUI: tmux stays allowed and announced.
+    """
+    from . import terminal
+
+    backend = terminal.resolve_backend(allow_tmux=False).name
+    if backend == terminal.LAUNCHER_TMUX:
+        return LaunchPolicy(backend, reason="launcher is tmux")
+    if src.pid <= 0:
+        return LaunchPolicy(backend, reason="the source has no live process")
+    table = terminal.ps_table()
+    tty = terminal.pid_tty(src.pid, table)
+    if not tty:
+        return LaunchPolicy(backend, reason="the source's tty is unknown")
+    panes = terminal.tmux_pane_ttys()
+    if panes is not None and tty in panes:
+        return LaunchPolicy(backend, reason=f"the source runs in a tmux pane ({tty})")
+    app = terminal.gui_app_in_ancestry(src.pid, table)
+    if app:
+        return LaunchPolicy(backend, True, f"the source runs in {_app_name(app)} ({tty})")
+    row = store.get(src.session_id)
+    if panes is not None and row is not None and row.iterm_session_id:
+        return LaunchPolicy(backend, True, f"the source runs in an iTerm2 session ({tty})")
+    return LaunchPolicy(backend, reason=f"the source's terminal ({tty}) is not a GUI tab")
+
+
+def _app_name(backend: str) -> str:
+    """The app name of a GUI *backend* (``ghostty`` → Ghostty, else iTerm2)."""
+    return "Ghostty" if backend == "ghostty" else "iTerm2"
+
+
+def _launch(target_session: str, *, timeout: float, policy: LaunchPolicy | None = None) -> str:
     """Open the successor's tab (``ccc start-job --no-grant <id>``); the launcher rung or ``""``.
 
     The tab only CHECKS folder trust, never grants it (tp#1512: trust is granted at
     registration, by :func:`_preflight`). *timeout* bounds the AppleScript rung
-    (:func:`_launch_timeout`)."""
+    (:func:`_launch_timeout`). A tab-only *policy* (tp#3396 B4) opens the policy's GUI
+    backend rungs only, never tmux; ``""`` (with :func:`terminal.launch_reason`) when none
+    opened."""
     from . import terminal
 
+    if policy is not None and policy.tab_only:
+        return terminal.start_job_launch(
+            target_session, timeout=timeout, no_grant=True, tab_only=True, backend=policy.backend
+        )
     return terminal.start_job_launch(target_session, timeout=timeout, no_grant=True)
 
 
@@ -1471,9 +1537,18 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     iterm_only: bool = False,
     visible_tab: str = "",
     opener: Callable[..., str] | None = None,
+    policy: LaunchPolicy | None = None,
 ) -> int | None:
     """Write the handoff, create and (re)launch a still-draft successor: ``None`` = go on
     waiting, else the exit code of a refused or failed launch (already reported).
+
+    *policy* (``start``, tp#3396 B4): a tab-only policy opens the successor through
+    :func:`_launch` on its GUI backend only; when no tab opened (refused, unavailable, or an
+    uncertain Ghostty launch nobody claimed) the existing :func:`_late_launch` path withdraws
+    the draft and fails the transfer, and :class:`TabRefused` carries the error line. An
+    uncertain launch (any policy) is never trusted: it goes through :func:`_late_launch`, so
+    a late claim is ``unconfirmed``. A tmux landing is announced at once
+    (:func:`_announce_tmux`), before any accept can suppress the ``opened:`` line.
 
     *prompt* (``continue-session launch``, tp#3247 B5a): the deferred transfer's stored
     first prompt (:func:`_create_successor`). *visible_tab* (``launch -V iterm|ghostty``,
@@ -1519,14 +1594,15 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         refused = _reserve_before_launch(store, transfer)
         if refused is not None:
             return refused
-    if opener is None and visible_tab == "iterm":
-        opener = _launch_iterm_only  # the legacy `-I` seam, unchanged
-    elif opener is None and visible_tab:
-        opener = functools.partial(_launch_visible, backend=visible_tab)
-    opener = opener or _launch
-    launcher = opener(  # never started: (re)launch it
+    tab_policy = policy if policy is not None and opener is None and not visible_tab else None
+    launched = _pick_opener(opener, visible_tab, tab_policy)(  # never started: (re)launch it
         transfer.target_session, timeout=_launch_timeout(deadline)
-    ) or _late_launch(store, transfer, deadline, shared_on=shared_on, reauthorize=bool(visible_tab))
+    )
+    launcher = _trusted_launch(launched) or _late_launch(
+        store, transfer, deadline, shared_on=shared_on, reauthorize=bool(visible_tab)
+    )
+    if not launcher and tab_policy is not None and tab_policy.tab_only:
+        raise TabRefused(_tab_refusal(transfer, tab_policy, launched))
     if not launcher:
         print(
             "error: could not open a terminal tab for the successor — the source "
@@ -1535,7 +1611,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         )
         return 1
     watch.launched_ms = _now_ms()
-    store.note_transfer(transfer.transfer_id, watch.launched_ms, launcher=launcher)
+    _record_launch(store, transfer, launcher, watch.launched_ms)
     store.transition_transfer(transfer.transfer_id, OPENED, watch.launched_ms)
     current = store.get_transfer(transfer.transfer_id)
     if current is not None and current.state in (PREPARED, OPENED):  # not accepted meanwhile
@@ -1544,6 +1620,122 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
             f"({launcher}); waiting for it to accept transfer {transfer.transfer_id}"
         )
     return None
+
+
+def _record_launch(store: Store, transfer: Any, launcher: str, launched_ms: int) -> None:
+    """Announce a tmux landing at once (:func:`_announce_tmux`, tp#3396 D3), then store the
+    *launcher*: on the active row, else — finalized by a fast accept — into its still empty
+    ``launcher`` field (``note_launcher``: no state or timestamp change)."""
+    from .terminal import LAUNCHER_TMUX
+
+    if launcher == LAUNCHER_TMUX:
+        _announce_tmux(transfer, launcher)
+    if not store.note_transfer(transfer.transfer_id, launched_ms, launcher=launcher):
+        store.note_launcher(transfer.transfer_id, launcher)
+
+
+def _pick_opener(
+    opener: Callable[..., str] | None, visible_tab: str, policy: LaunchPolicy | None
+) -> Callable[..., str]:
+    """The launcher ``_open_target`` calls: *opener* (``-T``), else the pinned *visible_tab*
+    backend (``launch -V``/``-I``), else :func:`_launch` under a tab-only *policy*, else
+    :func:`_launch`."""
+    if opener is not None:
+        return opener
+    if visible_tab == "iterm":
+        return _launch_iterm_only  # the legacy `-I` seam, unchanged
+    if visible_tab:
+        return functools.partial(_launch_visible, backend=visible_tab)
+    if policy is not None and policy.tab_only:
+        return functools.partial(_launch, policy=policy)
+    return _launch
+
+
+def _trusted_launch(launched: str) -> str:
+    """*launched*, or ``""`` for an uncertain launch (tp#3396 D2): a Ghostty tab that may or
+    may not exist is never a launch — the draft claim decides (:func:`_late_launch`)."""
+    from . import terminal
+
+    if not terminal.launch_uncertain(launched):
+        return launched
+    print(
+        f"note: the {launched} tab is unconfirmed; the successor's draft claim decides",
+        file=sys.stderr,
+    )
+    return ""
+
+
+def _tab_refusal(transfer: Any, policy: LaunchPolicy, launched: str) -> str:
+    """The error line of a tab-only relay that opened no tab (tp#3396 B4): the backend, the
+    reason and the fix."""
+    from . import terminal
+
+    why = terminal.launch_reason(launched) or (
+        "the tab was not confirmed and the successor never claimed its draft"
+        if terminal.launch_uncertain(launched)
+        else "no tab opened"
+    )
+    return (
+        f"no {_app_name(policy.backend)} tab opened for successor {transfer.target_session} "
+        f"(launcher {policy.backend}: {why}); {policy.reason}, so a relay never falls back to "
+        f"tmux — transfer {transfer.transfer_id} did not open and THIS session stays "
+        "authoritative; keep working here. Fix: `ccc config set launcher ghostty` when this "
+        "session runs in Ghostty, prove the tab with `ccc terminal-probe -j`, then run start "
+        "again"
+    )
+
+
+def _announce_tmux(transfer: Any, launcher: str) -> None:
+    """A relay landed in tmux (tp#3396 D3): one ``tmux:`` line with the attach command, at
+    once (never behind the ``opened:`` guard), and one detached push (:func:`_push_detached`).
+    The window comes from the creation readback; unknown → the session-level hint."""
+    from . import terminal
+
+    landing = terminal.launch_tmux(launcher)
+    session = landing.session if landing is not None else terminal.tmux_session_name()
+    target = landing.target if landing is not None else ""
+    if target:
+        line = (
+            f"tmux: successor {transfer.target_session} runs in tmux {target} — attach: "
+            f"tmux attach -t {shlex.quote(target)}"
+        )
+    else:
+        line = (
+            f"tmux: successor {transfer.target_session} runs in tmux session {session} "
+            f"(window unknown) — attach: tmux attach -t {shlex.quote(session)}"
+        )
+    print(line, flush=True)
+    _push_detached(line, transfer.cwd)
+
+
+def _push_detached(message: str, cwd: str) -> None:
+    """Hand *message* to the push hook (``codex_login.push_hook()``, JSON ``{"message",
+    "cwd"}`` on stdin) in its own session, stdio to ``/dev/null``: never awaited, every
+    failure ignored, so a slow or broken hook never delays or fails the relay (Q5)."""
+    import subprocess  # pylint: disable=import-outside-toplevel  # startup cost
+
+    from . import codex_login
+
+    try:
+        hook = codex_login.push_hook()
+        if hook is None:
+            return
+        proc = subprocess.Popen(  # noqa: S603  # pylint: disable=consider-using-with  # detached
+            [str(hook)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            text=True,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(json.dumps({"message": message, "cwd": cwd}))
+            proc.stdin.close()
+    except (OSError, ValueError):
+        pass
 
 
 def _untrusted_folder(transfer: Any) -> str:
@@ -1741,8 +1933,12 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     sidecars: Sidecars = NO_SIDECARS,
     deferred: DeferredLaunch | None = None,
     here: ForegroundChild | None = None,
+    policy: LaunchPolicy | None = None,
 ) -> int:
     """Launch (or re-launch) the successor, wait for ``accepted``, finalize.
+
+    *policy* (``start``, tp#3396 B4) goes to BOTH ``_open_target`` calls, the first launch
+    and the relaunch, so a tab-only relay stays tab-only (:class:`TabRefused`).
 
     *here* (``start -T``): the successor runs in this terminal (its child); never relaunched
     (a terminal holds one successor, so a death raises :class:`SuccessorDied`). Its wait
@@ -1778,6 +1974,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
         prompt=deferred.prompt if deferred is not None else None,
         visible_tab=deferred.visible_tab if deferred is not None else "",
         opener=here.launch if here is not None else None,
+        policy=policy,
     )
     if code is not None:
         return code
@@ -1829,6 +2026,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
             deadline=deadline,
             rewrite=not chosen.ignored,
             sidecars=sidecars,
+            policy=policy,
         )
         if code is not None:
             return code
@@ -2477,6 +2675,8 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
         except StartRefused as exc:
             return _fail(args, src.session_id, str(exc))
         transfer = chosen.transfer
+        # tp#3396 B4: from the source, ONCE; -T runs the successor here and needs none
+        policy = launch_policy(store, src) if here is None else None
         try:
             code = _drive(
                 store,
@@ -2487,8 +2687,11 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
                 rewrite=not chosen.ignored,
                 sidecars=composed.sidecars,
                 here=here,
+                policy=policy,
             )
         except SuccessorDied as exc:  # both successors died: two failed rows, nothing moved
+            return _fail(args, src.session_id, str(exc))
+        except TabRefused as exc:  # a tab-only relay opened no tab: its line comes last
             return _fail(args, src.session_id, str(exc))
         if code not in (0, EXIT_WAITING):
             return _fail(args, src.session_id, f"transfer {transfer.transfer_id} did not open")

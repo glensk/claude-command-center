@@ -122,6 +122,27 @@ def test_happy_path_stamps_each_state(tmp_path: Path) -> None:
         assert store.active_transfer("src-1") is None
 
 
+def test_note_launcher_fills_an_empty_launcher_on_a_finalized_row(tmp_path: Path) -> None:
+    """tp#3396 B4 (debate D3): a launch that lost ``note_transfer`` to a fast finalize still
+    records where it landed; state and ``updated_at`` stay, a set launcher is kept."""
+    with Store(tmp_path / "db") as store:
+        tid = store.create_transfer(_transfer(), NOW).transfer_id
+        assert store.transition_transfer(tid, OPENED, NOW)
+        assert store.transition_transfer(tid, ACCEPTED, NOW + 1)
+        assert store.transition_transfer(tid, FINALIZED, NOW + 2)
+        assert not store.note_transfer(tid, NOW + 3, launcher="tmux")  # finalized: refused
+        before = store.get_transfer(tid)
+        assert before is not None and before.launcher == ""
+        assert store.note_launcher(tid, "tmux")
+        after = store.get_transfer(tid)
+        assert after is not None and after.launcher == "tmux"
+        assert (after.state, after.updated_at) == (FINALIZED, before.updated_at)
+        assert not store.note_launcher(tid, "ghostty")  # never overwrites
+        again = store.get_transfer(tid)
+        assert again is not None and again.launcher == "tmux"
+        assert not store.note_launcher("t-missing", "tmux")
+
+
 def test_one_active_transfer_per_source(tmp_path: Path) -> None:
     with Store(tmp_path / "db") as store:
         first = store.create_transfer(_transfer(), NOW)
