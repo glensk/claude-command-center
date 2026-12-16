@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Run a successor's ``ccc start-job`` in THIS terminal (``continue-session start -T``).
 
 The relay's launch ladder (iTerm2 tab, then tmux) opens the successor somewhere else. A person
