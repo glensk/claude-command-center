@@ -1196,14 +1196,19 @@ the `execvp("claude")` ENOENT that a bare AppleScript window (no login shell) us
 takes exactly one of the id or `--file` and validates the id is a real, un-archived draft (errors
 otherwise; `ccc start-job` remains the in-tab exec that actually replaces the process).
 
-**Where did it land? (tp#90, 2026-09-02).** The launch ladder is iTerm2 via AppleScript →
+**Where did it land? (tp#90, 2026-09-02).** The `launcher` config key picks the backend:
+`iterm` (default; an unknown value means `iterm` with a one-time warning) | `ghostty` | `tmux`.
+The ladder per backend: `iterm` = iTerm2 via AppleScript →
 iTerm2 via the Python API (only when iTerm2's root-owned `disable-automation-auth` switch makes
 that path free of Apple events — otherwise the `iterm2` package would re-run the very
 `osascript` that just failed, with no timeout) → a window in the persistent tmux session
-(`tmux_session`). `open-job` never hides the rung: the human line says where the job runs,
+(`tmux_session`); `ghostty` = a Ghostty tab via AppleScript → the same tmux window, and only
+after a *definite* refusal (no `osascript`, Ghostty missing, Automation denied) — an uncertain
+create (a timeout or an error after the create event) never starts a second backend; `tmux` =
+the tmux window alone. `open-job` never hides the rung: the human line says where the job runs,
 `-j/--json` prints exactly one line `{"version": 1, "session_id": "<uuid>", "launcher":
-"iterm_applescript" | "iterm_api" | "tmux"}`, and a tmux landing on an iTerm2-configured Mac adds
-a `warning:` on stderr. **Exit 0 iff something launched** — tmux included, the job IS running —
+"iterm_applescript" | "iterm_api" | "ghostty" | "tmux"}` (an open enum), and a tmux landing on a
+GUI-configured Mac adds a `warning:` on stderr. **Exit 0 iff something launched** — tmux included, the job IS running —
 and 1 iff nothing did; consumers (gitlab-ci-watch) read `launcher` to tell a visible tab from a
 tmux window, and never retry a launch that returned 0.
 
@@ -1211,7 +1216,10 @@ Under launchd the AppleScript rung is gated by macOS **Automation (TCC)** for th
 *real executable path* (the process launchd started — for a job launched by another program,
 that program's interpreter, not ccc's). Every Homebrew/uv python patch release is a new path
 and therefore a new prompt; an unattended job hits ccc's tab-launch `osascript` timeout and
-falls through to tmux until Allow is clicked once.
+falls through to tmux until Allow is clicked once. The same holds for Ghostty
+(`com.mitchellh.ghostty`) under its own Automation row. A session already running inside
+Ghostty needs no grant to open Ghostty tabs; launchd callers do. Asking Ghostty anything
+while it is not running starts it (focus lookups check first).
 
 **Tab-launch timeout (tp#2449).** The AppleScript tab-open call waits up to 30 s
 (`CCC_LAUNCH_TIMEOUT_S`, a whole number ≥ 1; any other value keeps 30 s and warns once on
@@ -1226,11 +1234,20 @@ fit even the 120 s `-w` floor. Two tools make this visible without dispatching
 anything real: **`ccc terminal-probe [-j]`** runs the exact `open-job` ladder with one harmless
 command that prints `CCC-TERMINAL-PROBE <nonce>` into the tab it opens (JSON `{"version": 1,
 "launcher", "marker"}`; exit 0 iff something launched; a tmux landing closes itself) — run it
-from the LaunchAgent in question and look for the marker in a NEW iTerm2 session
+from the LaunchAgent (or shell) in question, with `-j` showing the backend it reached, and look for the marker in a NEW terminal tab
 (gitlab-ci-watch's `tests/acceptance/launchd_tab_probe.sh` automates that); and **`ccc doctor`**'s
 *Terminal* section reads the Automation verdict for ccc's own interpreter (❌ only on an explicit
 denial; a never-asked path or an unreadable store is −), plus the Python-API server and
-auth-disable switches.
+auth-disable switches. With `launcher = "ghostty"` it adds the Ghostty rows (app installed,
+`osascript`, the Automation grant for ccc's interpreter → Ghostty, and a pointer at
+`ccc terminal-probe -j` as the proof; the iTerm rows turn informational), and a mismatch
+row warns when the shell runs in Ghostty while `launcher` is not `ghostty` (fix: `ccc config
+set launcher ghostty`). Doctor never sends Apple events and never probes.
+
+**Relays from a GUI tab.** A relay source that runs in a Ghostty/iTerm2 tab (not a tmux pane)
+is tab-only: the configured backend opens the successor or the launch is refused with the fix
+on the last line; the tmux window is never a silent substitute. A tmux landing prints a
+`tmux:` attach line before `opened:` and fires the push hook once, detached.
 
 **Terminal guard — a job always starts in its own tab.** `ccc start-job` (and `ccc resume`)
 `execvp` claude *in place*, and Claude Code only runs an interactive session when it owns a
@@ -2902,8 +2919,8 @@ compare-and-set (`authorize_transfer`) moves it to `authorized` only with its pa
 generation and the source's clean-exit receipt (`generation`, `source_session`, `pid`,
 `process_start`, `payload_digest` = the transfer's `prompt_sha256`); the launch grace and the
 daemon's timeout start at the authorization / launch, never at `created_at`. `ccc
-continue-session launch <transfer> [-w S] [-I] [-n] [-j]` (`-I/--iterm-only`: the target
-opens in an iTerm tab only, never a tmux window) refuses anything not `authorized` (a
+continue-session launch <transfer> [-w S] [-V {iterm,ghostty}] [-I] [-n] [-j]` (`-V/--visible-tab`: the
+target opens in a tab of that backend only, never a tmux window; `-I/--iterm-only` = `-V iterm`) refuses anything not `authorized` (a
 retry of a launch already under way goes on waiting), revalidates the route (the label
 still names the same account directory and only it, enabled and logged in, the launch
 profile resolves) and the folder trust, refuses while the source is live and when the fixed

@@ -97,7 +97,7 @@ just run `claude` directly.
 ## What you get
 
 Core tracking and the TUI work anywhere Python does. The richer features are opt-in
-and some are macOS-first (they drive iTerm2 / Karabiner). Honest table:
+and some are macOS-first (they drive iTerm2 (some also Ghostty) / Karabiner). Honest table:
 
 | Feature                       | What it gives you                                                                            | Requires                                                           | Enable                               |
 | :---------------------------- | :------------------------------------------------------------------------------------------- | :----------------------------------------------------------------- | :----------------------------------- |
@@ -166,11 +166,11 @@ A few features that don't fit in a one-liner but are the reason people keep it r
   DM arrives, or a shell predicate turns true. A 60 s poller checks with zero tokens;
   the first source wins, a deadline expires the wait with a notification, and the event
   reaches the model as bounded, explicitly untrusted JSON.
-- **Snapshot the whole desk before a reboot.** `ccc snapshot` saves every iTerm window,
+- **Snapshot the whole desk before a reboot.** `ccc snapshot` (iTerm2 only) saves every iTerm window,
   tab and split — which Claude session ran where (and on which account), and the exact
   `argv` of the other panes. After the update, `ccc restore-snapshot` rebuilds the layout:
   each session resumed on its own seat, each allowlisted program re-run at its cwd, the
-  rest a shell with a note of what used to be there. macOS + iTerm2.
+  rest a shell with a note of what used to be there. macOS + iTerm2 only.
 - **Survive the automatic macOS update restart.** With the opt-in tick agent
   (`ccc install-update-window`; `-u` removes it), `ccc update-window` notices a pending
   restart-required update in the night window, holds tp's dispatcher, and asks every
@@ -259,9 +259,11 @@ account switch, or any toggle — walking back up to 20 steps per run. See
 
 ## Platform support
 
-- **macOS is the first-class target**, with **iTerm2** recommended — resume-in-new-tab,
-  tab badges, the peek panel and the jump chord all drive iTerm2 (and Karabiner for the
-  global chords).
+- **macOS is the first-class target**, with **iTerm2** or **Ghostty** ≥ 1.4
+  (`launcher = "ghostty"`). In Ghostty these work: job launch, resume, `ccc terminal-probe`,
+  relay successors, focusing a live session, and `ccc jump` focusing or opening the TUI tab.
+  These stay iTerm2-only: tab badges and titles, the peek panel, the jump toggle-back, send
+  and answer, `ccc snapshot`, and switch-now. (Karabiner drives the global chords.)
 - **Terminal.app / other terminals**: core tracking, `ccc ls`, the TUI and the daemon
   all work; `ccc install-shell` adds cross-terminal OSC tab badges; the iTerm-specific
   launch/peek/jump niceties do not.

@@ -47,7 +47,8 @@ its code at launch, so restart it after a change (`ccc restart-tui`). Secrets li
   travels on stdin; resume only via the journal. The seat switch never types values into a
   shell.
 - **Launching jobs**: agents never run `ccc start-job` from a background/piped shell; use
-  `ccc open-job <id>`. Never add a Terminal.app rung back; never relax `prune_headless`.
+  `ccc open-job <id>`. Never add a Terminal.app rung back; GUI backends are iTerm2 and Ghostty only; never relax
+  `prune_headless`.
 - **Flags that fail closed**: `no_codex` and `launch_profile` are propagated by every
   ccc-owned launch surface or the surface refuses before any state change (never a bare
   `claude`); labels stay opaque.

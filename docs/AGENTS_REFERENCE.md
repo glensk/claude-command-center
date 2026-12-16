@@ -459,11 +459,14 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
 - **The handoff closer is the only thing that closes a handed-off source**
   (`handoff_close.py`): it claims the source's close token, binds ONE live process (PID +
   start time), requires 10 s of stable idle (one transcript identity throughout), drains the
-  Stop chain, revalidates, SIGTERMs and closes the terminal; any refusal hands the token
+  Stop chain, revalidates, SIGTERMs and closes the terminal (a Ghostty source: the ONE bound
+  Ghostty terminal, never its tab, closed only after a proven exit and a revalidated tty); any
+  refusal hands the token
   back. `handoff_sweep.py` runs in EVERY `ccc daemon` pass, independent of reaping: it
   finalizes stranded `accepted` transfers and retries pending close tokens of finalized
   ones (one closer spawn per source per 10 min); a kept `handoff:` close debt (signal sent,
-  pane still open) is retried by closing the pane only. It never closes a tab by age and
+  pane still open) is retried by closing the pane only (the Ghostty terminal id for a Ghostty
+  source; a source that cannot be bound means a manual close). It never closes a tab by age and
   never re-arms a completed close, so a tab the user reopened stays open. `ccc daemon
   --dry-run -v` shows `handoff_finalized=` / `handoff_closers=` / `handoff_reclaimed=`.
 - **A dead closer's in-flight token is reclaimed, a live one's never** (tp#1595). Every
@@ -725,7 +728,7 @@ then opens with a `queue-operation` record — the exact signature `is_oneshot_h
 tab and no error anywhere. That is how job `42fc3505` was lost on 2026-08-28.
 
 **A tab is never assumed, it is reported (tp#90).** `open-job` exits 0 whenever the job
-launched — in an iTerm2 tab (`iterm_applescript` / `iterm_api`) OR a tmux window (`tmux`) —
+launched — in a terminal tab (iTerm2 `iterm_applescript` / `iterm_api`, or Ghostty `ghostty`) OR a tmux window (`tmux`) —
 and says which (`-j/--json` → `{"version": 2, "session_id", "launcher"}`); it exits 1 only when
 nothing launched. A tmux landing's JSON adds `"tmux": {"session", "window", "pane",
 "attach_argv"}` (e.g. `{"session": "ccc", "window": 7, "pane": "%12", "attach_argv": ["tmux",
@@ -738,9 +741,12 @@ the launchd job's *executable path* (a new python build = a new prompt), and the
 rung is NOT an escape from that gate (the `iterm2` package fetches its cookie via AppleScript,
 with no timeout — so it runs only behind iTerm2's `disable-automation-auth` switch). To prove
 a context can reach a tab, run `ccc terminal-probe -j` from it (no job, no Claude session) and
-look for its marker in a NEW iTerm2 session; `ccc doctor` (Terminal) shows the grant for ccc's
+look for its marker in a NEW terminal tab; `ccc doctor` (Terminal) shows the grant for ccc's
 own interpreter. Never add a Terminal.app rung back, and never bound the API rung with a
-thread — a blocked `osascript` keeps running and can open a tab after ccc moved on.
+thread — a blocked `osascript` keeps running and can open a tab after ccc moved on. The
+`launcher` key is `iterm | ghostty | tmux`. The Ghostty runner passes untrusted text only as
+`on run argv` arguments, pins the tab by the returned object and reads its selection back;
+only a definite refusal may fall through to another rung.
 
 `cli.has_terminal()` now gates both commands *before any state mutation*: no TTY → open a real
 tab and return 0; no tab available → exit 1 without exec-ing (an `--auto` dispatch also disarms
