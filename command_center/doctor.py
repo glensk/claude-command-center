@@ -13,7 +13,7 @@ it and returns the exit code.
 # `_section_fast_path` reads `cli._HOT_SUBCOMMANDS` through a LAZY import, exactly as
 # `cli.cmd_doctor` imports this module — two deliberate function-local edges, never an
 # import-time cycle (pylint only sees the pair).
-# pylint: disable=cyclic-import
+# pylint: disable=cyclic-import,too-many-lines  # one module per report: every section lives here
 
 from __future__ import annotations
 
@@ -100,13 +100,22 @@ def _claude_version() -> str:
     return text.splitlines()[0] if text else ""
 
 
-def _iterm2_present() -> bool:
+def _app_present(bundle: str) -> bool:
+    """*bundle* (``iTerm.app``) under /Applications or ~/Applications (macOS only; a file
+    check, never an Apple event)."""
     if sys.platform != "darwin":
         return False
     return any(
-        (base / "iTerm.app").exists()
-        for base in (Path("/Applications"), Path.home() / "Applications")
+        (base / bundle).exists() for base in (Path("/Applications"), Path.home() / "Applications")
     )
+
+
+def _iterm2_present() -> bool:
+    return _app_present("iTerm.app")
+
+
+def _ghostty_present() -> bool:
+    return _app_present("Ghostty.app")
 
 
 def _section_core() -> Section:
@@ -451,10 +460,16 @@ def _panel_server_check() -> Check:
 #: macOS's Automation (TCC) store; the Apple-events grant that gates every AppleScript to iTerm2.
 _TCC_DB = Path.home() / "Library" / "Application Support" / "com.apple.TCC" / "TCC.db"
 _ITERM_BUNDLE_ID = "com.googlecode.iterm2"
+#: Ghostty's bundle id; mirrors ``terminal.GHOSTTY_BUNDLE_ID`` (pinned by a test) so this
+#: module keeps importing ``terminal`` lazily.
+_GHOSTTY_BUNDLE_ID = "com.mitchellh.ghostty"
 
 
-def _tcc_apple_events_grant(client: str, db: Path | None = None) -> str:
-    """macOS's Automation verdict for executable *client* (a real path) → iTerm2.
+def _tcc_apple_events_grant(
+    client: str, db: Path | None = None, *, bundle_id: str = _ITERM_BUNDLE_ID
+) -> str:
+    """macOS's Automation verdict for executable *client* (a real path) → *bundle_id*
+    (iTerm2 by default; keyword-only, so positional *db* callers keep working).
 
     ``"allowed"`` / ``"denied"`` / ``"unknown"`` (no row — never asked, so the first
     launch will prompt) / ``"unreadable"`` (db absent or protected, or a schema this
@@ -473,7 +488,7 @@ def _tcc_apple_events_grant(client: str, db: Path | None = None) -> str:
             rows = conn.execute(
                 "SELECT auth_value FROM access WHERE service = 'kTCCServiceAppleEvents' "
                 "AND client = ? AND indirect_object_identifier = ?",
-                (client, _ITERM_BUNDLE_ID),
+                (client, bundle_id),
             ).fetchall()
         finally:
             conn.close()
@@ -519,23 +534,27 @@ def _delivery_channels_check(now: float | None = None) -> Check:
 
     ❌ when BOTH the Python API and AppleScript are down (live-tab delivery impossible),
     ⚠️ when only the Python API is down (the AppleScript fallback carries it), ✅ otherwise.
-    Uses the poller's record when it is younger than :data:`CHANNEL_HEALTH_FRESH_SEC`
-    (that is the process that delivers), else probes once from here.
+    Reads the poller's record only (that is the process that delivers); without one
+    younger than :data:`CHANNEL_HEALTH_FRESH_SEC` the row is − — doctor never probes,
+    because a probe is an Apple event to iTerm2 (tp#3396 D8: doctor is passive).
     """
     import time  # pylint: disable=import-outside-toplevel
 
-    from . import await_view, terminal  # pylint: disable=import-outside-toplevel
+    from . import await_view  # pylint: disable=import-outside-toplevel
 
     label = "await live-tab delivery channels"
     now = time.time() if now is None else now
     health = _recorded_channel_health()
-    source = "poller record"
     if health is None or not 0 <= now - int(health.get("checked_at") or 0) < (
         CHANNEL_HEALTH_FRESH_SEC
     ):
-        health = terminal.delivery_channel_health()
-        source = "probed by doctor"
-    detail = f"{await_view.channel_detail_text(health, now)} [{source}]"
+        return Check(
+            NA,
+            label,
+            "no poller record from the last hour — not probed (doctor sends no Apple events); "
+            "the `ccc await` poller records it while a group is active",
+        )
+    detail = f"{await_view.channel_detail_text(health, now)} [poller record]"
     if not health.get("python_api") and not health.get("applescript"):
         return Check(FAIL, label, f"{detail} — live-tab delivery impossible")
     if not health.get("python_api"):
@@ -543,69 +562,87 @@ def _delivery_channels_check(now: float | None = None) -> Check:
     return Check(OK, label, detail)
 
 
-def _section_terminal() -> Section:
-    """The iTerm2 launch path (tp#90): can a launchd-started ccc still reach a tab?
+#: The Terminal section's title per configured backend.
+_TERMINAL_TITLES = {
+    "iterm": "Terminal (iTerm2 launch path)",
+    "ghostty": "Terminal (Ghostty launch path)",
+    "tmux": "Terminal (tmux launcher)",
+}
+_GRANT_REMEDY = "re-allow under System Settings › Privacy & Security › Automation"
 
-    Reports the Automation grant for **ccc's own interpreter** — the responsible
-    executable of ccc's own LaunchAgents (``~/.local/bin/ccc`` resolves to it), and
-    therefore what decides whether ``ccc sync-future``'s launches land in an iTerm2
-    tab or fall through to tmux. A job launched by ANOTHER program (gitlab-ci-watch's
-    poller) is judged on THAT program's executable, which this section cannot know:
-    prove it dynamically (``ccc terminal-probe`` from its LaunchAgent). ❌ only for an
-    explicit denial; a never-asked path or an unreadable store is − (informational).
-    """
-    import os  # pylint: disable=import-outside-toplevel
 
+def _configured_backend(cfg: config.Config) -> str:
+    """*cfg*'s ``launcher`` normalized like ``terminal.resolve_backend`` (unknown → iterm),
+    silently: the Features section reports an unknown value."""
     from . import terminal  # pylint: disable=import-outside-toplevel
 
-    section = Section("Terminal (iTerm2 launch path)")
-    if sys.platform != "darwin":
-        section.checks.append(Check(NA, "iTerm2 launcher", "not macOS — tmux launcher"))
-        return section
-    if not _iterm2_present():
-        section.checks.append(
-            Check(NA, "iTerm2 launcher", "iTerm2 not detected — launches fall through to tmux")
-        )
-        return section
+    mode = str(cfg.launcher or terminal.BACKEND_ITERM).strip().lower()
+    return mode if mode in terminal.LAUNCHER_MODES else terminal.BACKEND_ITERM
 
-    exe = os.path.realpath(sys.executable)
+
+def _caller_in_ghostty(env: dict[str, str] | None = None) -> str:
+    """Positive evidence that THIS shell runs in Ghostty (the variable that says so), or
+    ``""``. Used only by the doctor mismatch row (tp#3396 D7), never to pick a backend."""
+    import os  # pylint: disable=import-outside-toplevel
+
+    env = dict(os.environ) if env is None else env
+    if env.get("TERM_PROGRAM", "").strip().lower() == "ghostty":
+        return "TERM_PROGRAM=ghostty"
+    if env.get("GHOSTTY_RESOURCES_DIR", "").strip():
+        return "GHOSTTY_RESOURCES_DIR"
+    return ""
+
+
+def _launcher_mismatch_check(backend: str) -> Check | None:
+    """WARN when this shell runs in Ghostty while ``launcher`` is not ``ghostty`` (the
+    incident: a relay from a Ghostty session under ``launcher = "iterm"``); else ``None``."""
+    if backend == "ghostty" or not _caller_in_ghostty():
+        return None
+    return Check(
+        WARN,
+        "this shell's terminal",
+        f'this shell runs in Ghostty but launcher = "{backend}" — tabs from here may be '
+        "refused; run `ccc config set launcher ghostty`",
+    )
+
+
+def _iterm_grant_check(exe: str) -> Check:
+    """The Automation grant of *exe* → iTerm2 (the tp#90 row, wording unchanged)."""
     grant = _tcc_apple_events_grant(exe)
     label = "Automation grant → iTerm2 (ccc's interpreter)"
     if grant == "allowed":
-        section.checks.append(Check(OK, label, exe))
-    elif grant == "denied":
-        section.checks.append(
-            Check(
-                FAIL,
-                label,
-                f"DENIED for {exe} — every launchd launch of ccc's own agents falls through "
-                "to tmux; re-allow under System Settings › Privacy & Security › Automation",
-            )
+        return Check(OK, label, exe)
+    if grant == "denied":
+        return Check(
+            FAIL,
+            label,
+            f"DENIED for {exe} — every launchd launch of ccc's own agents falls through "
+            f"to tmux; {_GRANT_REMEDY}",
         )
-    elif grant == "unknown":
-        section.checks.append(
-            Check(
-                NA,
-                label,
-                f"not yet asked for {exe} — the first launchd launch prompts (10 s), then "
-                "falls through to tmux until Allow is clicked; the grant is per executable "
-                "path, so a Homebrew/uv python upgrade asks again",
-            )
+    if grant == "unknown":
+        return Check(
+            NA,
+            label,
+            f"not yet asked for {exe} — the first launchd launch prompts (10 s), then "
+            "falls through to tmux until Allow is clicked; the grant is per executable "
+            "path, so a Homebrew/uv python upgrade asks again",
         )
-    else:
-        section.checks.append(
-            Check(
-                NA,
-                label,
-                "TCC.db unreadable — check System Settings › Privacy & Security › Automation",
-            )
-        )
+    return Check(
+        NA,
+        label,
+        "TCC.db unreadable — check System Settings › Privacy & Security › Automation",
+    )
 
-    api = _iterm_api_server_enabled()
-    if api:
-        section.checks.append(Check(OK, "iTerm2 Python API server", "enabled"))
+
+def _iterm_checks(exe: str) -> list[Check]:
+    """The iTerm2 rows (tp#90): grant, Python API server, TCC-free rung, delivery, others."""
+    from . import terminal  # pylint: disable=import-outside-toplevel
+
+    checks = [_iterm_grant_check(exe)]
+    if _iterm_api_server_enabled():
+        checks.append(Check(OK, "iTerm2 Python API server", "enabled"))
     else:
-        section.checks.append(
+        checks.append(
             Check(
                 NA,
                 "iTerm2 Python API server",
@@ -613,11 +650,15 @@ def _section_terminal() -> Section:
             )
         )
     if terminal.is_iterm_api_auth_tcc_free():
-        section.checks.append(
-            Check(OK, "Python-API rung TCC-free", "iTerm2's disable-automation-auth switch is set")
+        checks.append(
+            Check(
+                OK,
+                "Python-API rung TCC-free",
+                "iTerm2's disable-automation-auth switch is set",
+            )
         )
     else:
-        section.checks.append(
+        checks.append(
             Check(
                 NA,
                 "Python-API rung TCC-free",
@@ -625,7 +666,130 @@ def _section_terminal() -> Section:
                 "(it fetches its cookie via AppleScript), so it is skipped once AppleScript failed",
             )
         )
-    section.checks.append(_delivery_channels_check())
+    checks.append(_delivery_channels_check())
+    return checks
+
+
+def _ghostty_checks(exe: str) -> list[Check]:
+    """The Ghostty rows (tp#3396 B5): app + osascript, ccc's interpreter's grant, the proof."""
+    checks: list[Check] = []
+    present = _ghostty_present()
+    if present:
+        checks.append(Check(OK, "Ghostty app", "installed"))
+    else:
+        checks.append(
+            Check(
+                FAIL,
+                "Ghostty app",
+                "Ghostty.app not found under /Applications or ~/Applications — "
+                'launcher = "ghostty" cannot open tabs',
+            )
+        )
+    if shutil.which("osascript"):
+        checks.append(Check(OK, "osascript", "present"))
+    else:
+        checks.append(Check(FAIL, "osascript", "not found — no Ghostty tabs"))
+    if present:
+        label = "Automation grant → Ghostty (ccc's interpreter)"
+        grant = _tcc_apple_events_grant(exe, bundle_id=_GHOSTTY_BUNDLE_ID)
+        if grant == "allowed":
+            checks.append(
+                Check(OK, label, f"allowed for {exe} — evidence for this executable only")
+            )
+        elif grant == "denied":
+            checks.append(
+                Check(
+                    FAIL,
+                    label,
+                    f"DENIED for {exe} — launches by ccc's own agents cannot reach Ghostty; "
+                    f"{_GRANT_REMEDY}",
+                )
+            )
+        elif grant == "unknown":
+            checks.append(
+                Check(
+                    NA,
+                    label,
+                    f"unknown for {exe} — no TCC row (never asked, or granted to another path)",
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    NA,
+                    label,
+                    f"unknown for {exe} — TCC.db unreadable (no evidence either way)",
+                )
+            )
+    checks.append(
+        Check(
+            NA,
+            "proof",
+            "prove it from the failing context: `ccc terminal-probe -j` from the Bash or "
+            "LaunchAgent that launches; it must report `ghostty`",
+        )
+    )
+    return checks
+
+
+def _informational(checks: list[Check]) -> list[Check]:
+    """*checks* as − rows (an installed but unselected backend never fails or warns)."""
+    return [Check(NA, c.label, f"(not selected) {c.detail}".rstrip()) for c in checks]
+
+
+def _section_terminal(cfg: config.Config | None = None) -> Section:
+    """The configured backend's launch path (tp#90, tp#3396 B5): can a launch reach a tab?
+
+    Passive (tp#3396 D8): file checks, the read-only TCC store and ``defaults read`` only —
+    never an Apple event, so reading the report opens no app and triggers no prompt.
+
+    Reports the Automation grant for **ccc's own interpreter** — the responsible
+    executable of ccc's own LaunchAgents (``~/.local/bin/ccc`` resolves to it), and
+    therefore what decides whether ``ccc sync-future``'s launches land in a tab. That is
+    evidence for THAT executable only: a job launched by ANOTHER program (gitlab-ci-watch's
+    poller) is judged on its own executable, which this section cannot know — prove it
+    dynamically (``ccc terminal-probe -j`` from its LaunchAgent). ❌ only for an explicit
+    denial or a missing app/osascript under ``ghostty``; a never-asked path or an
+    unreadable store is − (unknown). The iTerm2 rows are informational (−) when iTerm2 is
+    installed but not selected. A ⚠️ mismatch row fires when this shell runs in Ghostty
+    while ``launcher`` is not ``ghostty``.
+    """
+    import os  # pylint: disable=import-outside-toplevel
+
+    cfg = cfg if cfg is not None else config.load_config()
+    backend = _configured_backend(cfg)
+    section = Section(_TERMINAL_TITLES[backend])
+    if sys.platform != "darwin":
+        name = "Ghostty" if backend == "ghostty" else "iTerm2"
+        detail = "not macOS — tmux launcher" if backend != "tmux" else "not macOS"
+        section.checks.append(Check(NA, f"{name} launcher", detail))
+        return section
+    mismatch = _launcher_mismatch_check(backend)
+    if mismatch is not None:
+        section.checks.append(mismatch)
+    exe = os.path.realpath(sys.executable)
+
+    if backend == "ghostty":
+        section.checks.extend(_ghostty_checks(exe))
+    elif backend == "tmux":
+        section.checks.append(
+            Check(NA, "tmux launcher", 'launcher = "tmux" — jobs open in the tmux session')
+        )
+    if backend != "iterm":
+        if _iterm2_present():
+            section.checks.extend(_informational(_iterm_checks(exe)))
+        return section
+
+    if not _iterm2_present():
+        section.checks.append(
+            Check(
+                NA,
+                "iTerm2 launcher",
+                "iTerm2 not detected — launches fall through to tmux",
+            )
+        )
+        return section
+    section.checks.extend(_iterm_checks(exe))
     section.checks.append(
         Check(
             NA,
@@ -747,6 +911,13 @@ def _section_features(  # pylint: disable=too-many-branches,too-many-statements
         else:
             section.checks.append(
                 Check(FAIL, "launcher=iterm → osascript", "not found (tmux fallback engages)")
+            )
+    elif cfg.launcher == "ghostty":
+        if shutil.which("osascript"):
+            section.checks.append(Check(OK, "launcher=ghostty → osascript", "present"))
+        else:
+            section.checks.append(
+                Check(FAIL, "launcher=ghostty → osascript", "not found (no Ghostty tabs)")
             )
     elif cfg.launcher == "tmux":
         if shutil.which("tmux"):
@@ -924,7 +1095,7 @@ def build_report(cfg: config.Config | None = None) -> Report:
             _section_wiring(),
             _section_fast_path(),
             _section_daemon(),
-            _section_terminal(),
+            _section_terminal(cfg),
             _section_features(cfg),
         ]
     )

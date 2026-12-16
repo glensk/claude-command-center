@@ -1769,7 +1769,8 @@ written only while a group is active (an idle poller tick exits before any work)
 `ccc doctor` (Terminal section, "await live-tab delivery channels") reports ❌ when both
 channels are down (live-tab delivery impossible), ⚠️ when only the Python API is down
 (the AppleScript fallback carries delivery), ✅ otherwise — from the poller's record
-when it is younger than 1 h, else from one probe of its own.
+when it is younger than 1 h, else − (doctor is passive: it never probes, never sends an
+Apple event).
 
 ### Delegate a task to Codex (`/codex-implement-task-and-claude-review`)
 

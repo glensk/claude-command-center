@@ -406,9 +406,11 @@ def test_doctor_verdicts(home: Path, python_api: bool, applescript: bool, status
     assert "[poller record]" in check.detail
 
 
-def test_doctor_probes_once_when_the_record_is_stale(
+def test_doctor_never_probes_when_the_record_is_stale(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Doctor is passive (tp#3396 D8): a stale or missing record is −, never a probe (an
+    Apple event to iTerm2)."""
     probes: list[int] = []
 
     def probe() -> dict[str, Any]:
@@ -416,11 +418,13 @@ def test_doctor_probes_once_when_the_record_is_stale(
         return _health(True, True, int(time.time()))
 
     monkeypatch.setattr(terminal, "delivery_channel_health", probe)
+    check = doctor._delivery_channels_check()  # no record at all
+    assert check.status == doctor.NA and "not probed" in check.detail
     with Store() as store:
         store.put_channel_health(_health(False, False, int(time.time()) - 2 * 3600))
     check = doctor._delivery_channels_check()
-    assert check.status == doctor.OK and "[probed by doctor]" in check.detail
-    assert probes == [1]
+    assert check.status == doctor.NA and "not probed" in check.detail
+    assert not probes
 
 
 def test_one_line_turns_every_line_break_into_one_space() -> None:

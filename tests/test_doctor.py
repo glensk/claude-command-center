@@ -48,6 +48,9 @@ def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         external_deps, "await_dep_path", lambda _name: external_deps.DepPath(None, "not found")
     )
     monkeypatch.setattr(config, "db_path", lambda: tmp_path / "doctor-state.db")
+    # The pytest shell's own terminal must not raise the Ghostty mismatch row.
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    monkeypatch.delenv("GHOSTTY_RESOURCES_DIR", raising=False)
 
 
 def _statuses(section: doctor.Section) -> dict[str, str]:
@@ -156,6 +159,12 @@ def test_launcher_dependency_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(doctor.shutil, "which", _which_factory({"tmux"}))
     tmux = _statuses(doctor._section_features(config.Config(launcher="tmux")))
     assert tmux["launcher=tmux → tmux"] == doctor.OK
+    ghostty = _statuses(doctor._section_features(config.Config(launcher="ghostty")))
+    assert ghostty["launcher=ghostty → osascript"] == doctor.FAIL
+    assert "launcher=ghostty" not in ghostty  # no "unknown launcher" row
+    monkeypatch.setattr(doctor.shutil, "which", _which_factory({"osascript"}))
+    ghostty = _statuses(doctor._section_features(config.Config(launcher="ghostty")))
+    assert ghostty["launcher=ghostty → osascript"] == doctor.OK
 
 
 # ------------------------------ daemon section: platform-aware ------------------------------ #
@@ -432,6 +441,185 @@ def test_terminal_section_fails_only_on_an_explicit_denial(
 def test_report_includes_the_terminal_section(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(doctor.shutil, "which", _which_factory({"claude"}))
     assert "Terminal (iTerm2 launch path)" in doctor.render(doctor.build_report(config.Config()))
+
+
+# ------------------------- Terminal section: Ghostty (tp#3396 B5) ------------------------- #
+_GHOSTTY = "com.mitchellh.ghostty"
+_G_GRANT = "Automation grant → Ghostty (ccc's interpreter)"
+_MISMATCH = "this shell's terminal"
+
+
+@pytest.fixture
+def _mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A macOS host with both apps and osascript, the iTerm2 probes stubbed (no Apple events)."""
+    from command_center import terminal
+
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor, "_iterm2_present", lambda: True)
+    monkeypatch.setattr(doctor, "_ghostty_present", lambda: True)
+    monkeypatch.setattr(doctor, "_iterm_api_server_enabled", lambda: True)
+    monkeypatch.setattr(terminal, "is_iterm_api_auth_tcc_free", lambda: False)
+    monkeypatch.setattr(doctor.shutil, "which", _which_factory({"osascript"}))
+
+
+def _ghostty_section() -> doctor.Section:
+    return doctor._section_terminal(config.Config(launcher="ghostty"))
+
+
+def test_ghostty_bundle_id_mirrors_terminal() -> None:
+    from command_center import terminal
+
+    assert doctor._GHOSTTY_BUNDLE_ID == terminal.GHOSTTY_BUNDLE_ID == _GHOSTTY
+
+
+def test_tcc_grant_reads_the_named_bundle_only(tmp_path: Path) -> None:
+    db = _tcc_db(
+        tmp_path / "TCC.db",
+        [
+            (_AE, "/py/g", 1, 2, _GHOSTTY),
+            (_AE, "/py/i", 1, 2, _ITERM),
+            (_AE, "/py/d", 1, 0, _GHOSTTY),
+        ],
+    )
+    grant = doctor._tcc_apple_events_grant
+    assert grant("/py/g", db, bundle_id=_GHOSTTY) == "allowed"
+    assert grant("/py/g", db) == "unknown"  # default bundle stays iTerm2
+    assert grant("/py/i", db, bundle_id=_GHOSTTY) == "unknown"  # an iTerm2 grant is not Ghostty's
+    assert grant("/py/d", db, bundle_id=_GHOSTTY) == "denied"
+
+
+def test_ghostty_section_grant_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _mac: None
+) -> None:
+    import os
+    import sys
+
+    exe = os.path.realpath(sys.executable)
+    section = _ghostty_section()
+    assert section.title == "Terminal (Ghostty launch path)"
+    rows = {c.label: c for c in section.checks}
+    assert rows["Ghostty app"].status == doctor.OK and rows["osascript"].status == doctor.OK
+    # No TCC.db (the _isolate default): unknown, informational.
+    assert rows[_G_GRANT].status == doctor.NA and "unknown" in rows[_G_GRANT].detail
+    assert "`ccc terminal-probe -j`" in rows["proof"].detail
+    assert "it must report `ghostty`" in rows["proof"].detail
+    assert rows["proof"].status == doctor.NA
+    # The iTerm2 rows are informational when iTerm2 is installed but not selected.
+    assert rows["Automation grant → iTerm2 (ccc's interpreter)"].status == doctor.NA
+    assert rows["iTerm2 Python API server"].status == doctor.NA
+    assert _MISMATCH not in rows
+
+    cases = [
+        ("allowed.db", 2, doctor.OK, "for this executable only"),
+        ("denied.db", 0, doctor.FAIL, "DENIED"),
+    ]
+    for name, auth, status, words in cases:
+        db = _tcc_db(tmp_path / name, [(_AE, exe, 1, auth, _GHOSTTY)])
+        monkeypatch.setattr(doctor, "_TCC_DB", db)
+        check = {c.label: c for c in _ghostty_section().checks}[_G_GRANT]
+        assert check.status == status and words in check.detail and exe in check.detail
+
+    # A row for another client (or only for iTerm2) is no evidence: unknown.
+    db = _tcc_db(
+        tmp_path / "other.db", [(_AE, "/other/python", 1, 2, _GHOSTTY), (_AE, exe, 1, 2, _ITERM)]
+    )
+    monkeypatch.setattr(doctor, "_TCC_DB", db)
+    assert _statuses(_ghostty_section())[_G_GRANT] == doctor.NA
+    # An iTerm2 denial does not fail a ghostty-configured report.
+    db = _tcc_db(tmp_path / "itd.db", [(_AE, exe, 1, 0, _ITERM)])
+    monkeypatch.setattr(doctor, "_TCC_DB", db)
+    assert doctor.FAIL not in {c.status for c in _ghostty_section().checks}
+    # Unreadable store: unknown, informational.
+    junk = tmp_path / "junk.db"
+    junk.write_text("not a database", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_TCC_DB", junk)
+    check = {c.label: c for c in _ghostty_section().checks}[_G_GRANT]
+    assert check.status == doctor.NA and "unreadable" in check.detail
+
+
+def test_ghostty_section_missing_app_or_osascript_fails(
+    monkeypatch: pytest.MonkeyPatch, _mac: None
+) -> None:
+    monkeypatch.setattr(doctor, "_ghostty_present", lambda: False)
+    monkeypatch.setattr(doctor, "_iterm2_present", lambda: False)
+    rows = _statuses(_ghostty_section())
+    assert rows["Ghostty app"] == doctor.FAIL
+    assert _G_GRANT not in rows and "proof" in rows
+    assert not any("iTerm2" in label for label in rows)  # iTerm2 absent: no iTerm2 rows
+    monkeypatch.setattr(doctor.shutil, "which", _which_factory(set()))
+    assert _statuses(_ghostty_section())["osascript"] == doctor.FAIL
+
+
+@pytest.mark.parametrize(
+    ("env", "launcher", "warns"),
+    [
+        ({"TERM_PROGRAM": "ghostty"}, "iterm", True),
+        ({"GHOSTTY_RESOURCES_DIR": "/x/ghostty"}, "iterm", True),  # e.g. tmux inside Ghostty
+        ({"TERM_PROGRAM": "ghostty"}, "tmux", True),
+        ({"TERM_PROGRAM": "ghostty"}, "ghostty", False),
+        ({"TERM_PROGRAM": "iTerm.app"}, "iterm", False),
+        ({}, "iterm", False),
+    ],
+)
+def test_mismatch_row(
+    monkeypatch: pytest.MonkeyPatch, _mac: None, env: dict[str, str], launcher: str, warns: bool
+) -> None:
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    checks = {c.label: c for c in doctor._section_terminal(config.Config(launcher=launcher)).checks}
+    if not warns:
+        assert _MISMATCH not in checks
+        return
+    check = checks[_MISMATCH]
+    assert check.status == doctor.WARN
+    assert check.detail == (
+        f'this shell runs in Ghostty but launcher = "{launcher}" — tabs from here may be '
+        "refused; run `ccc config set launcher ghostty`"
+    )
+    assert "-1743" not in check.detail
+
+
+def test_iterm_backend_rows_unchanged_beside_the_mismatch(
+    monkeypatch: pytest.MonkeyPatch, _mac: None
+) -> None:
+    before = [c.label for c in doctor._section_terminal(config.Config(launcher="iterm")).checks]
+    monkeypatch.setenv("TERM_PROGRAM", "ghostty")
+    after = [c.label for c in doctor._section_terminal(config.Config(launcher="iterm")).checks]
+    assert after == [_MISMATCH, *before]
+    assert "Ghostty app" not in after and "other launchd launchers" in after
+
+
+def test_build_report_passes_the_config_to_the_terminal_section(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(doctor.shutil, "which", _which_factory({"claude"}))
+    text = doctor.render(doctor.build_report(config.Config(launcher="ghostty")))
+    assert "Terminal (Ghostty launch path)" in text and "unknown launcher" not in text
+
+
+@pytest.mark.parametrize("launcher", ["iterm", "ghostty", "tmux"])
+def test_doctor_sends_no_apple_events(
+    monkeypatch: pytest.MonkeyPatch, _mac: None, launcher: str
+) -> None:
+    """Doctor is passive (tp#3396 D8): building the report never runs an AppleScript."""
+    from command_center import peek, terminal
+
+    calls: list[str] = []
+
+    def record(name: str):
+        def fake(*_args: object, **_kwargs: object) -> None:
+            calls.append(name)
+            raise AssertionError(f"doctor called {name}")
+
+        return fake
+
+    monkeypatch.setattr(terminal, "_osascript", record("_osascript"))
+    monkeypatch.setattr(terminal, "_osascript_detailed", record("_osascript_detailed"))
+    monkeypatch.setattr(peek, "_osascript", record("peek._osascript"))
+    monkeypatch.setattr(terminal, "delivery_channel_health", record("delivery_channel_health"))
+    monkeypatch.setenv("TERM_PROGRAM", "ghostty")
+    doctor.render(doctor.build_report(config.Config(launcher=launcher)))
+    assert not calls
 
 
 # ------------------------- Spawn fast path (tp#115) ------------------------- #
