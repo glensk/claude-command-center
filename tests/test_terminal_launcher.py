@@ -826,3 +826,174 @@ def test_legacy_iterm_only_is_unchanged_under_ghostty(
     monkeypatch.setattr(terminal, "_iterm_api_tab", lambda _c: False)
     assert terminal.start_job_launch("j1", iterm_only=True) == ""
     assert ghostty_cfg == []
+
+
+# ------------------------- Ghostty callers (tp#3396 B3) ------------------------- #
+def _ghostty_surfaces(tmp_path: Any) -> dict[str, Any]:
+    """Every generic-ladder caller, as a zero-argument launch (truthy = something landed)."""
+    return {
+        "start_job_launch": lambda: terminal.start_job_launch("j1"),
+        "probe_launch": lambda: terminal.probe_launch()[1],
+        "resume_in_new_tab": lambda: terminal.resume_in_new_tab(str(tmp_path), "s1"),
+        "resume_halted_in_new_tab": lambda: terminal.resume_halted_in_new_tab(
+            str(tmp_path), "s2", "/x/continue.py"
+        ),
+        "fire_attached_in_new_tab": lambda: terminal.fire_attached_in_new_tab("s3"),
+        "fire_await_in_new_tab": lambda: terminal.fire_await_in_new_tab(7, "tok"),
+        "launch_ccc_tab": terminal.launch_ccc_tab,
+    }
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [
+        "start_job_launch",
+        "probe_launch",
+        "resume_in_new_tab",
+        "resume_halted_in_new_tab",
+        "fire_attached_in_new_tab",
+        "fire_await_in_new_tab",
+        "launch_ccc_tab",
+    ],
+)
+def test_every_generic_caller_lands_in_ghostty(
+    monkeypatch: pytest.MonkeyPatch, ghostty_cfg: list[str], tmp_path: Any, surface: str
+) -> None:
+    """Under ``launcher = "ghostty"`` each caller runs the Ghostty tab script, never an
+    iTerm rung (the fixture forbids them) and never tmux, and resolves the backend once."""
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    resolved: list[bool] = []
+    real_resolve = terminal.resolve_backend
+
+    def counting_resolve(*, allow_tmux: bool) -> terminal.Backend:
+        resolved.append(allow_tmux)
+        return real_resolve(allow_tmux=allow_tmux)
+
+    monkeypatch.setattr(terminal, "resolve_backend", counting_resolve)
+    osa = _OsaRecorder((0, _readback(), ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    assert _ghostty_surfaces(tmp_path)[surface]()
+    assert [call[0] for call in osa.calls] == [terminal._APPLESCRIPT_GHOSTTY_TAB]
+    assert ghostty_cfg == []
+    assert len(resolved) == 1
+
+
+def test_focus_tmux_window_uses_the_ghostty_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Attached client: Ghostty is activated (not iTerm2); none: a Ghostty tab attaches."""
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    monkeypatch.setattr(terminal, "_tmux_process_tree", lambda: ([], {}, {}))
+    monkeypatch.setattr(terminal, "_tmux_pane_for_session", lambda *_a: ("ccc:3", "%7"))
+    clients = {"out": "client-1\n"}
+
+    def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        out = clients["out"] if argv[1] == "list-clients" else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(terminal.subprocess, "run", fake_run)
+    scripts: list[str] = []
+
+    def fake_osascript(script: str, *_a: Any, **_k: Any) -> str:
+        scripts.append(script)
+        return ""
+
+    monkeypatch.setattr(terminal, "_osascript", fake_osascript)
+    tabs: list[tuple[str, Any]] = []
+
+    def fake_open_tab(command: str, **knobs: Any) -> str:
+        tabs.append((command, knobs.get("backend")))
+        return terminal.LAUNCHER_GHOSTTY
+
+    monkeypatch.setattr(terminal, "_open_tab", fake_open_tab)
+    assert terminal.focus_tmux_window("sid-1")
+    assert scripts == [f'tell application id "{terminal.GHOSTTY_BUNDLE_ID}" to activate']
+    assert not tabs
+    clients["out"] = ""
+    assert terminal.focus_tmux_window("sid-1")
+    assert tabs == [("tmux attach -t ccc", "ghostty")]
+    # Under the iTerm (and tmux) mode the old iTerm2 steps are unchanged.
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
+    clients["out"] = "client-1\n"
+    assert terminal.focus_tmux_window("sid-1")
+    assert scripts[-1] == 'tell application "iTerm2" to activate'
+
+
+class _Row:
+    def __init__(self, tty: str, command: str) -> None:
+        self.ppid, self.tty, self.stat, self.command = 1, tty, "S", command
+
+
+def test_focus_live_session_ladder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """iTerm tab → (ghostty mode) the Ghostty terminal on the live claude's tty → tmux."""
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
+    table = {41: _Row("ttys041", "claude --resume x"), 42: _Row("ttys042", "vim notes")}
+    monkeypatch.setattr(terminal, "ps_table", lambda: table)
+    focused: list[str] = []
+
+    def fake_focus(tty: str) -> bool:
+        focused.append(tty)
+        return True
+
+    monkeypatch.setattr(terminal, "focus_ghostty_tty", fake_focus)
+    monkeypatch.setattr(terminal, "focus_iterm_session", lambda _i: False)
+    monkeypatch.setattr(terminal, "focus_tmux_window", lambda _s: True)
+    assert terminal.focus_live_session("s", "", 41) == "ghostty"
+    assert focused == ["/dev/ttys041"]
+    # A recycled pid (not claude any more) never focuses a stranger's terminal.
+    assert terminal.focus_live_session("s", "", 42) == "tmux"
+    assert terminal.focus_live_session("s", "", 0) == "tmux"
+    assert focused == ["/dev/ttys041"]
+    # The iTerm tab still wins first; under the iTerm mode Ghostty is never asked.
+    monkeypatch.setattr(terminal, "focus_iterm_session", lambda _i: True)
+    assert terminal.focus_live_session("s", "w0t0p0:U", 41) == "iterm"
+    monkeypatch.setattr(terminal, "focus_iterm_session", lambda _i: False)
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("iterm"))
+    assert terminal.focus_live_session("s", "w0t0p0:U", 41) == "tmux"
+    monkeypatch.setattr(terminal, "focus_tmux_window", lambda _s: False)
+    assert terminal.focus_live_session("s", "", 41) == ""
+    assert focused == ["/dev/ttys041"]
+
+
+@pytest.mark.parametrize(
+    ("out", "expected"), [("true\n", True), ("none\n", False), (None, None), ("odd", None)]
+)
+def test_focus_ghostty_match_tells_failure_from_no_match(
+    monkeypatch: pytest.MonkeyPatch, out: str | None, expected: bool | None
+) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def fake(script: str, timeout: float = 10, args: Any = ()) -> str | None:
+        del timeout
+        assert script == terminal._APPLESCRIPT_GHOSTTY_FIND
+        seen.append(tuple(args))
+        return out
+
+    monkeypatch.setattr(terminal, "_osascript", fake)
+    assert terminal.focus_ghostty_match("/dev/ttys001", 'ccc "TUI"') is expected
+    assert seen == [("/dev/ttys001", 'ccc "TUI"')]  # argv items, never spliced
+
+
+def test_iterm_only_helpers_are_inert_without_an_iterm_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under Ghostty a session has no ``ITERM_SESSION_ID``: every iTerm-only helper returns
+    its "nothing" value at once — no osascript, no iTerm2 API connection, no exception."""
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    monkeypatch.delenv("ITERM_SESSION_ID", raising=False)
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("must not reach iTerm2")
+
+    for name in ("_osascript_detailed", "_iterm_api_auth_is_tcc_free"):
+        monkeypatch.setattr(terminal, name, boom)
+    monkeypatch.setattr(terminal.subprocess, "run", boom)
+    assert terminal.send_text_via("", "hi") == ""
+    assert terminal.send_text_detailed("", "hi")[0] == ""
+    assert terminal.send_keys_via("", ["enter"]) == "none"
+    assert terminal.type_into_iterm_session("", "hi") is False
+    assert terminal.iterm_screen_tail("") is None
+    assert terminal.iterm_session_vars("") is None
+    assert terminal.read_session_pane("") is None
+    assert terminal.iterm_session_tty("") == ""
+    assert terminal.close_iterm_session("") == ""

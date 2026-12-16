@@ -8,15 +8,17 @@ recovery lock (``<root>/.resume.lock``; a concurrent run is refused), RELOADS ev
 under it before any side effect, and walks every manifest that is not ``done`` (``-m PATH``:
 just that one). Two modes per manifest:
 
-* **post-reboot** — the boot id differs from the manifest's (or ``-f``). When an entry
-  still needs an interactive successor (a headless-only generation never does), iTerm is
+* **post-reboot** — the boot id differs from the manifest's (or ``-f``). The terminal
+  backend (config ``launcher``: ``ghostty``, else ``iterm``) is resolved ONCE per tick
+  (tp#3396 B3) and pins the app start, the probe and every child launch. When an entry
+  still needs an interactive successor (a headless-only generation never does), that app is
   made ready first (tp#3247 B11): not running → started ONCE with
-  ``/usr/bin/open -g -b com.googlecode.iterm2`` (argv, no shell; a failed start backs off,
-  :data:`ITERM_STATE`), then the launch path is proven on the iTerm rungs only with
-  :func:`terminal.iterm_probe_pane`, whose pane is closed by its session id (never a tmux
-  window, never a stray shell tab). Not ready inside the tick → exit
-  :data:`EXIT_NOT_READY`, nothing touched. Every entry's successor is launched, unless its
-  old UUID is live again (``live_found``).
+  ``/usr/bin/open -g -b <bundle id>`` (argv, no shell; a failed start backs off, per
+  backend: :data:`START_STATE`), then the launch path is proven on that backend's rungs only
+  (:func:`terminal.iterm_probe_pane` / :func:`terminal.ghostty_probe_pane`), whose pane is
+  closed by its own id after the readback (never a tmux window, never a stray shell tab).
+  Not ready inside the tick → exit :data:`EXIT_NOT_READY`, nothing touched. Every entry's
+  successor is launched, unless its old UUID is live again (``live_found``).
 * **same boot** — no restart happened (B5 calls it after the window; only a manifest whose
   park finished, ``phase = parked``). Successors of sources with a clean-exit receipt are
   launched; the requests and deferred transfers of sources still alive are aborted
@@ -25,8 +27,9 @@ just that one). Two modes per manifest:
 Per entry (``entry["resume"]``), each state written durably before the next side effect:
 
 * ``pending`` — not launched yet (``reason`` says what it waits for).
-* ``launch_intent`` — recorded BEFORE ``ccc continue-session launch -I <transfer>`` runs
-  (``-I``: the successor opens in an iTerm tab only, never tmux; tp#3247 B11). A
+* ``launch_intent`` — recorded BEFORE ``ccc continue-session launch -V <backend> <transfer>``
+  runs (``-V``: the successor opens in a tab of the tick's backend only, never tmux;
+  tp#3247 B11, tp#3396 B3). A
   retry reconciles the transfer's fixed target and its draft claim: only a PROVEN unclaimed
   launch (still ``authorized``, or ``prepared`` with no successor row) is launched again; a
   draft that may have been opened but is not claimed stays put (``reason``
@@ -83,7 +86,7 @@ saved; a transfer that can still accept keeps its protection, an accepted one is
 Every non-dry run then drains the release queue (bounded), with or without an open
 manifest; the drain never holds up an outcome, ``done`` or the hold release.
 
-**One tick, one budget** (tp#3247 B11): starting iTerm, the probe, opening successors and
+**One tick, one budget** (tp#3247 B11): starting the terminal app, the probe, opening successors and
 awaiting their accepts all share :data:`TICK_SEC`. Opening a target is separate from
 awaiting its accept: one ``launch`` waits at most :data:`OPEN_WAIT_SEC` (clamped to what is
 left; under :data:`MIN_OPEN_SEC` left, the entry waits for the next tick), and later passes
@@ -148,8 +151,22 @@ MIN_OPEN_SEC = 15
 #: iTerm2's bundle id and the argv that starts it in the background (no shell).
 ITERM_BUNDLE = "com.googlecode.iterm2"
 ITERM_START_ARGV = ("/usr/bin/open", "-g", "-b", ITERM_BUNDLE)
-#: The iTerm start back-off file under the manifest root (not ``*.json``: never a manifest).
+#: Ghostty's (``terminal.GHOSTTY_BUNDLE_ID``), the same way (tp#3396 B3).
+GHOSTTY_BUNDLE = "com.mitchellh.ghostty"
+GHOSTTY_START_ARGV = ("/usr/bin/open", "-g", "-b", GHOSTTY_BUNDLE)
+#: The GUI backends a tick can pin (``terminal.BACKEND_ITERM`` / ``BACKEND_GHOSTTY``).
+BACKEND_ITERM = "iterm"
+BACKEND_GHOSTTY = "ghostty"
+#: Per backend: the start argv, the process name ``pgrep -x`` looks for, the report field.
+START_ARGV = {BACKEND_ITERM: ITERM_START_ARGV, BACKEND_GHOSTTY: GHOSTTY_START_ARGV}
+PROCESS_NAME = {BACKEND_ITERM: "iTerm2", BACKEND_GHOSTTY: "ghostty"}
+STARTED_FIELD = {BACKEND_ITERM: "iterm_started", BACKEND_GHOSTTY: "ghostty_started"}
+APP_NAME = {BACKEND_ITERM: "iTerm", BACKEND_GHOSTTY: "Ghostty"}
+#: The start back-off files under the manifest root, one per backend (not ``*.json``: never
+#: a manifest). The iTerm name is unchanged from tp#3247 B11.
 ITERM_STATE = ".iterm-start.state"
+GHOSTTY_STATE = ".ghostty-start.state"
+START_STATE = {BACKEND_ITERM: ITERM_STATE, BACKEND_GHOSTTY: GHOSTTY_STATE}
 #: A failed start waits this long before the next try, doubling up to the cap.
 ITERM_BACKOFF_SEC = 60.0
 ITERM_BACKOFF_MAX_SEC = 1800.0
@@ -193,8 +210,6 @@ LEGACY_EXITED = frozenset({rp.ST_EXITED, rp.ST_PANE_CLOSED})
 _UNDER_WAY = frozenset({"prepared", "opened", "accepted", "finalized"})
 #: ``continue-session launch`` refusals that waiting does not fix (``launch_refusal``).
 _FATAL_LAUNCH = ("route drift", "launch: folder", "collision", "the stored first prompt")
-#: The iTerm landings that prove a successor tab can open (tmux / nothing do not).
-_ITERM_LAUNCHERS = frozenset({"iterm_applescript", "iterm_api"})  # terminal.LAUNCHER_ITERM_*
 #: tp's terminal hold-release refusals (``tp_dispatch_hold._released``): the hold is gone.
 _RELEASE_TERMINAL = ("no dispatcher hold", "wrong token", "stale token")
 #: The failure note of a transfer whose tab opened nothing (``transfer_store.NO_TAB_FAILURE``;
@@ -205,22 +220,37 @@ _NO_TAB = "launch: no terminal tab"
 # --------------------------------------------------------------------------- #
 # Seams
 # --------------------------------------------------------------------------- #
-def _default_probe() -> str:
-    """One iTerm-only probe pane, closed by its session id; the iTerm rung that opened it
-    (``""``: none — tmux is never tried)."""
+def _default_backend() -> str:
+    """The tick's GUI backend: ``ghostty`` under ``launcher = "ghostty"``, else ``iterm``
+    (the ``tmux`` mode included: a reboot successor never opens in tmux)."""
     from . import terminal
 
-    launcher, pane, closed = terminal.iterm_probe_pane()
-    if launcher and not closed:
+    name = terminal.resolve_backend(allow_tmux=False).name
+    return BACKEND_GHOSTTY if name == terminal.BACKEND_GHOSTTY else BACKEND_ITERM
+
+
+def _default_probe(backend: str) -> str:
+    """One probe pane on *backend*'s rungs only, closed by its own id after the readback;
+    the rung that opened it (``""``: none — tmux is never tried). An unconfirmed Ghostty
+    probe comes back flagged :func:`terminal.launch_uncertain` (not proof)."""
+    from . import terminal
+
+    if backend == BACKEND_GHOSTTY:
+        launcher, pane, closed = terminal.ghostty_probe_pane()
+        if launcher and not closed:
+            print(f"warning: Ghostty probe terminal {pane or '?'} was not closed", file=sys.stderr)
+        return launcher
+    launcher, pane, closed_how = terminal.iterm_probe_pane()
+    if launcher and not closed_how:
         print(f"warning: iTerm probe pane {pane} could not be closed", file=sys.stderr)
     return launcher
 
 
-def _default_iterm_running() -> bool:
-    """Is iTerm2 running for this user (``pgrep -x iTerm2``)?"""
+def _default_app_running(backend: str) -> bool:
+    """Is *backend*'s app running for this user (``pgrep -x iTerm2`` / ``ghostty``)?"""
     try:
         proc = subprocess.run(  # noqa: S603  # fixed argv
-            ["/usr/bin/pgrep", "-x", "-U", str(os.getuid()), "iTerm2"],
+            ["/usr/bin/pgrep", "-x", "-U", str(os.getuid()), PROCESS_NAME[backend]],
             capture_output=True,
             timeout=10,
             check=False,
@@ -230,11 +260,11 @@ def _default_iterm_running() -> bool:
     return proc.returncode == 0
 
 
-def _default_start_iterm() -> str:
-    """``/usr/bin/open -g -b com.googlecode.iterm2`` (argv, no shell); ``""`` or why not."""
+def _default_start_app(backend: str) -> str:
+    """``/usr/bin/open -g -b <bundle id>`` of *backend* (argv, no shell); ``""`` or why not."""
     try:
         proc = subprocess.run(  # noqa: S603  # fixed argv
-            list(ITERM_START_ARGV), capture_output=True, text=True, timeout=30, check=False
+            list(START_ARGV[backend]), capture_output=True, text=True, timeout=30, check=False
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return f"open failed: {type(exc).__name__}"
@@ -336,9 +366,10 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
     """Every side effect of ``ccc reboot-resume`` (replaced wholesale in tests)."""
 
     bridge: Callable[[], BridgeDeps] = rp._default_bridge  # pylint: disable=protected-access
-    probe: Callable[[], str] = _default_probe
-    iterm_running: Callable[[], bool] = _default_iterm_running
-    start_iterm: Callable[[], str] = _default_start_iterm
+    backend: Callable[[], str] = _default_backend
+    probe: Callable[[str], str] = _default_probe
+    app_running: Callable[[str], bool] = _default_app_running
+    start_app: Callable[[str], str] = _default_start_app
     ccc: Callable[[list[str]], tuple[int, str, str]] = rp._default_ccc  # pylint: disable=protected-access
     transfer: Callable[[str], dict[str, Any] | None] = _default_transfer
     authorize: Callable[[str, str, dict[str, Any]], str] = _default_authorize
@@ -357,7 +388,8 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
 
 
 class NotReady(RuntimeError):
-    """iTerm cannot open a tab yet — exit :data:`EXIT_NOT_READY`, the next tick retries."""
+    """The terminal app cannot open a tab yet — exit :data:`EXIT_NOT_READY`, the next tick
+    retries."""
 
 
 # --------------------------------------------------------------------------- #
@@ -423,8 +455,12 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         path: Path,
         data: dict[str, Any],
         mode: str,
+        *,
+        backend: str = BACKEND_ITERM,
     ):
         self.deps = deps
+        #: The tick's GUI backend (resolved once by :func:`resume`): every child launch's ``-V``.
+        self.backend = backend
         self.bridge = bridge
         self.path = path
         self.data = data
@@ -925,7 +961,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         return ""
 
     def _launch(self, entry: dict[str, Any], tid: str) -> None:
-        """``launch_intent`` durably, THEN ``continue-session launch -I``, then reconcile.
+        """``launch_intent`` durably, THEN ``continue-session launch -V <backend>``, then
+        reconcile.
 
         The call only OPENS the target (at most :data:`OPEN_WAIT_SEC`, clamped to the tick's
         budget); its accept is reconciled by later passes. Under :data:`MIN_OPEN_SEC` left,
@@ -937,7 +974,7 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         rec = self.rec(entry)
         rec["launch_calls"] = int(rec.get("launch_calls") or 0) + 1
         self.set_state(entry, RS_LAUNCH_INTENT, "")
-        code, out, err = self.deps.ccc(["launch", tid, "-w", str(wait), "-I", "-j"])
+        code, out, err = self.deps.ccc(["launch", tid, "-w", str(wait), "-V", self.backend, "-j"])
         rec["last_launch"] = {
             "code": code,
             "message": _tail(err) or _tail(out),
@@ -1185,7 +1222,7 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
-def needs_iterm(data: dict[str, Any], mode: str | None) -> bool:
+def needs_terminal(data: dict[str, Any], mode: str | None) -> bool:
     """A post-reboot manifest with an unresolved entry that needs an interactive
     successor (a headless or idle-skipped entry never does)."""
     if mode != MODE_POST_REBOOT:
@@ -1198,11 +1235,12 @@ def needs_iterm(data: dict[str, Any], mode: str | None) -> bool:
     )
 
 
-def _start_iterm(deps: ResumeDeps, root: Path) -> None:
-    """Start the absent iTerm ONCE (:data:`ITERM_START_ARGV`); a failure backs off
-    (:data:`ITERM_STATE`, doubling from :data:`ITERM_BACKOFF_SEC`). :class:`NotReady`
-    while backing off or after a failed start."""
-    path = root / ITERM_STATE
+def _start_app(deps: ResumeDeps, root: Path, backend: str) -> None:
+    """Start the absent *backend* app ONCE (:data:`START_ARGV`); a failure backs off
+    (its own :data:`START_STATE` file, doubling from :data:`ITERM_BACKOFF_SEC`).
+    :class:`NotReady` while backing off or after a failed start."""
+    app = APP_NAME[backend]
+    path = root / START_STATE[backend]
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1216,10 +1254,10 @@ def _start_iterm(deps: ResumeDeps, root: Path) -> None:
         retry_after = None
     if retry_after is not None and now < retry_after:
         raise NotReady(
-            f"iTerm is not running; its start is backing off until {state['retry_after']} "
+            f"{app} is not running; its start is backing off until {state['retry_after']} "
             f"({state.get('last_error') or '-'}) — the next tick retries"
         )
-    error = deps.start_iterm()
+    error = deps.start_app(backend)
     state["last_attempt_at"] = now.isoformat(timespec="seconds")
     if error:
         failures = int(state.get("failures") or 0) + 1
@@ -1230,28 +1268,35 @@ def _start_iterm(deps: ResumeDeps, root: Path) -> None:
             retry_after=(now + timedelta(seconds=delay)).isoformat(timespec="seconds"),
         )
         rp.write_manifest(path, state)
-        raise NotReady(f"iTerm is not running and could not be started ({error}) — backing off")
+        raise NotReady(f"{app} is not running and could not be started ({error}) — backing off")
     state.update(failures=0, last_error="", started_at=state["last_attempt_at"])
     state.pop("retry_after", None)
     rp.write_manifest(path, state)
 
 
-def _wait_for_iterm(deps: ResumeDeps, root: Path, deadline: float) -> dict[str, Any]:
-    """iTerm ready inside the tick's *deadline*: started once when absent, then the
-    iTerm-only probe retried; ``{"launcher": …, "iterm_started": …}`` or :class:`NotReady`."""
-    got: dict[str, Any] = {"iterm_started": False}
-    if not deps.iterm_running():
-        _start_iterm(deps, root)
-        got["iterm_started"] = True
+def _wait_for_app(deps: ResumeDeps, root: Path, deadline: float, backend: str) -> dict[str, Any]:
+    """The *backend* app ready inside the tick's *deadline*: started once when absent, then
+    the backend-only probe retried until a CONFIRMED tab (:data:`terminal.TAB_LAUNCHERS`,
+    never an unconfirmed Ghostty one); ``{"launcher": …, "iterm_started": …,
+    "ghostty_started": …}`` or :class:`NotReady`."""
+    from . import terminal
+
+    got: dict[str, Any] = {"iterm_started": False, "ghostty_started": False}
+    if not deps.app_running(backend):
+        _start_app(deps, root, backend)
+        got[STARTED_FIELD[backend]] = True
     while True:
-        launcher = deps.probe()
-        if launcher in _ITERM_LAUNCHERS:
-            got["launcher"] = launcher
+        launcher = deps.probe(backend)
+        if launcher in terminal.TAB_LAUNCHERS and not terminal.launch_uncertain(launcher):
+            got["launcher"] = str(launcher)
             return got
         left = deadline - deps.monotonic()
         if left <= 0:
+            landed = launcher or "nowhere"
+            if terminal.launch_uncertain(launcher):
+                landed = f"{launcher}, unconfirmed"
             raise NotReady(
-                f"iTerm cannot open a tab yet (probe landed {launcher or 'nowhere'}) — "
+                f"{APP_NAME[backend]} cannot open a tab yet (probe landed {landed}) — "
                 "the next tick retries"
             )
         deps.sleep(min(PROBE_RETRY_SEC, left))
@@ -1309,12 +1354,18 @@ def resume(
     with resume_lock(lock_root):
         # Reloaded UNDER the lock: a run that waited out another sees its writes.
         work = [(p, d, mode_for(d, boot, force)) for p, d in _picked(root, manifest)]
-        if any(needs_iterm(d, m) for _, d, m in work):
-            result.update(_wait_for_iterm(deps, lock_root, until))
+        backend = ""
+        if any(m for _, _, m in work):
+            # ONCE per tick (tp#3396 B3): the start, the probe and every child's `-V` agree,
+            # even when the config changes mid-tick.
+            backend = deps.backend()
+            result["backend"] = backend
+        if any(needs_terminal(d, m) for _, d, m in work):
+            result.update(_wait_for_app(deps, lock_root, until, backend))
         bridge = deps.bridge() if any(m for _, _, m in work) else None
         for path, data, mode in work:
             if mode is not None and bridge is not None:
-                Resumer(deps, bridge, path, data, mode).run(until)
+                Resumer(deps, bridge, path, data, mode, backend=backend).run(until)
             result["manifests"].append(_summary(path, data, mode))
     result["reservation_cleanup"] = drain_reservations(deps.reservations)
     return result

@@ -66,6 +66,13 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     notes: list[str] = dataclasses.field(default_factory=list)
     probes: list[str] = dataclasses.field(default_factory=list)
     probe_result: str = "iterm_applescript"
+    #: tp#3396 B3: what the backend seam answers, call by call (then the last one again),
+    #: and the backend each probe / start / opening launch was pinned to.
+    backends: list[str] = dataclasses.field(default_factory=lambda: ["iterm"])
+    backend_calls: int = 0
+    probe_backends: list[str] = dataclasses.field(default_factory=list)
+    start_backends: list[str] = dataclasses.field(default_factory=list)
+    launch_backends: list[str] = dataclasses.field(default_factory=list)
     #: iTerm2 (tp#3247 B11): running?, the starts asked for, their results, and how many
     #: probes still miss right after a start (iTerm is still coming up).
     iterm_up: bool = True
@@ -165,7 +172,10 @@ class Machine:  # pylint: disable=too-many-instance-attributes
             return 0, json.dumps(doc), ""
         assert verb == "launch", argv
         wait = int(argv[argv.index("-w") + 1])
-        assert wait == 0 or "-I" in argv, argv  # an opening launch is iTerm-only
+        assert "-I" not in argv, argv  # tp#3396 B3: the pinned backend travels as -V
+        assert wait == 0 or "-V" in argv, argv  # an opening launch is tab-only
+        if "-V" in argv:
+            self.launch_backends.append(argv[argv.index("-V") + 1])
         return self._launch(argv[1], wait)
 
     def _launch(  # pylint: disable=too-many-return-statements  # one per behaviour
@@ -213,7 +223,12 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         self.released.append(token)
         return self.release_results.pop(0) if self.release_results else "released"
 
-    def probe(self) -> str:
+    def backend(self) -> str:
+        self.backend_calls += 1
+        return self.backends.pop(0) if len(self.backends) > 1 else self.backends[0]
+
+    def probe(self, backend: str) -> str:
+        self.probe_backends.append(backend)
         got = self.probe_result if self.iterm_up else ""
         if self.iterm_up and self.probe_misses > 0:
             self.probe_misses -= 1
@@ -221,8 +236,9 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         self.probes.append(got)
         return got
 
-    def start_iterm(self) -> str:
-        self.starts.append(" ".join(rr.ITERM_START_ARGV))
+    def start_app(self, backend: str) -> str:
+        self.start_backends.append(backend)
+        self.starts.append(" ".join(rr.START_ARGV[backend]))
         error = self.start_results.pop(0) if self.start_results else ""
         if not error:
             self.iterm_up = True
@@ -235,9 +251,10 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     def deps(self) -> rr.ResumeDeps:
         return rr.ResumeDeps(
             bridge=self.bridge,
+            backend=self.backend,
             probe=self.probe,
-            iterm_running=lambda: self.iterm_up,
-            start_iterm=self.start_iterm,
+            app_running=lambda _backend: self.iterm_up,
+            start_app=self.start_app,
             ccc=self.ccc,
             transfer=self.transfer,
             authorize=self.authorize,
@@ -949,7 +966,7 @@ def test_iterm_absent_is_started_once_and_one_tick_resumes(machine: Machine) -> 
     assert _states(path) == {SID_A: rr.RS_ACCEPTED, SID_B: rr.RS_ACCEPTED}
     assert _load(path)["phase"] == "done" and len(machine.notes) == 1
     for argv in machine.calls:
-        assert "-I" in argv  # the successor opens in an iTerm tab only, never tmux
+        assert argv[argv.index("-V") + 1] == "iterm"  # an iTerm tab only, never tmux
     rr.resume(machine.deps())  # nothing open any more: no second start
     assert len(machine.starts) == 1
 
@@ -1274,3 +1291,125 @@ def test_b10b_failed_salvage_prepare_at_resume_is_an_incident(machine: Machine) 
     assert rec["reason"].startswith("salvage prepare at resume failed:")
     assert "transcript is unreadable" in rec["reason"]
     assert machine.launches() == [] and machine.transfers["t-aaaa"]["state"] == "failed"
+
+
+# --------------------------------------------------------------------------- #
+# tp#3396 B3: the backend is resolved ONCE per tick and pins start, probe and launch
+# --------------------------------------------------------------------------- #
+def test_b3_backend_change_between_probe_and_launch_keeps_the_pinned_backend(
+    machine: Machine,
+) -> None:
+    """The config flips to iTerm after the Ghostty probe: the child still gets ``-V ghostty``."""
+    path = _manifest(machine.root, [_clean(machine, SID_A), _clean(machine, SID_B)])
+    machine.backends = ["ghostty", "iterm"]
+    machine.probe_result = "ghostty"
+    result = rr.resume(machine.deps())
+    assert machine.backend_calls == 1
+    assert result["backend"] == "ghostty" and result["launcher"] == "ghostty"
+    assert machine.probe_backends == ["ghostty"]
+    assert machine.launch_backends == ["ghostty", "ghostty"]
+    assert _states(path) == {SID_A: rr.RS_ACCEPTED, SID_B: rr.RS_ACCEPTED}
+
+
+def test_b3_ghostty_absent_is_started_with_its_own_bundle_and_backoff(machine: Machine) -> None:
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.backends = ["ghostty"]
+    machine.probe_result = "ghostty"
+    machine.iterm_up = False
+    machine.start_results = ["open exit 1: unable to find application"]
+    with pytest.raises(rr.NotReady, match="Ghostty is not running and could not be started"):
+        rr.resume(machine.deps())
+    assert (machine.root / rr.GHOSTTY_STATE).exists()
+    assert not (machine.root / rr.ITERM_STATE).exists()  # the iTerm back-off is untouched
+    machine.wall += timedelta(seconds=rr.ITERM_BACKOFF_SEC + 1)
+    result = rr.resume(machine.deps())
+    assert machine.starts == ["/usr/bin/open -g -b com.mitchellh.ghostty"] * 2
+    assert machine.start_backends == ["ghostty", "ghostty"]
+    assert result["ghostty_started"] is True and result["iterm_started"] is False
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
+
+
+def test_b3_unconfirmed_ghostty_probe_is_not_proof(machine: Machine) -> None:
+    from command_center import terminal
+
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.backends = ["ghostty"]
+    machine.probe_result = terminal.LaunchOutcome("ghostty", uncertain=True)
+    with pytest.raises(rr.NotReady, match="ghostty, unconfirmed"):
+        rr.resume(machine.deps())
+    assert machine.calls == [] and _states(path)[SID_A] == rr.RS_PENDING
+
+
+def test_b3_won_withdrawal_returns_the_same_transfer_to_authorized(machine: Machine) -> None:
+    """Under Ghostty a tab that provably opened nothing (withdraw won) puts the SAME transfer
+    back to ``authorized``; the relaunch keeps its fixed target and the pinned backend."""
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.backends = ["ghostty"]
+    machine.probe_result = "ghostty"
+    machine.scripts["t-aaaa"] = ["tab_lost"]
+    rr.resume(machine.deps())
+    assert machine.launches() == ["t-aaaa", "t-aaaa"]
+    assert machine.launch_backends == ["ghostty", "ghostty"]
+    assert machine.claims == {"t-aaaa": 1}
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_ACCEPTED and rec["target"] == "target-t-aaaa"
+
+
+def test_b3_ghostty_probe_surface_is_closed_by_id_only_after_readback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from command_center import terminal
+
+    closed: list[str] = []
+
+    def _close(terminal_id: str) -> bool:
+        closed.append(terminal_id)
+        return bool(terminal_id)
+
+    monkeypatch.setattr(terminal, "close_ghostty_terminal", _close)
+    readback = "created:tab-9\x1fTERM-9\x1ftrue\n"
+    monkeypatch.setattr(terminal, "_osascript_detailed", lambda *_a, **_k: (0, readback, ""))
+    assert rr._default_probe("ghostty") == "ghostty"  # pylint: disable=W0212
+    assert closed == ["TERM-9"]
+    # A timeout: no readback, no id — nothing is closed by guesswork.
+    monkeypatch.setattr(terminal, "_osascript_detailed", lambda *_a, **_k: (None, "", "timeout"))
+    launcher = rr._default_probe("ghostty")  # pylint: disable=W0212
+    assert launcher == "ghostty" and terminal.launch_uncertain(launcher)
+    assert closed == ["TERM-9", ""]  # the empty id closes nothing (no osascript)
+    assert "was not closed" in capsys.readouterr().err
+    # A refusal opened nothing: no close at all.
+    denied = (1, "", "execution error: Not authorized to send Apple events to Ghostty. (-1743)")
+    monkeypatch.setattr(terminal, "_osascript_detailed", lambda *_a, **_k: denied)
+    assert rr._default_probe("ghostty") == ""  # pylint: disable=W0212
+    assert closed == ["TERM-9", ""]
+
+
+def test_b3_legacy_iterm_only_caller_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``launch -I`` still means ``-V iterm``; ``-V ghostty`` pins Ghostty, tab-only."""
+    from command_center import automated, cli, config, continue_session, terminal
+
+    parser = cli.build_parser()
+    legacy = parser.parse_args(["continue-session", "launch", "t-1", "-I", "-j"])
+    assert continue_session._visible_tab(legacy) == "iterm"  # pylint: disable=W0212
+    pinned = parser.parse_args(["continue-session", "launch", "t-1", "-V", "ghostty"])
+    assert continue_session._visible_tab(pinned) == "ghostty"  # pylint: disable=W0212
+    plain = parser.parse_args(["continue-session", "launch", "t-1"])
+    assert continue_session._visible_tab(plain) == ""  # pylint: disable=W0212
+    with pytest.raises(SystemExit):
+        parser.parse_args(["continue-session", "launch", "t-1", "-I", "-V", "ghostty"])
+    seen: list[tuple[bool, Any]] = []
+
+    def _open_tab(_command: str, *, tmux_fallback: bool, **knobs: Any) -> str:
+        seen.append((tmux_fallback, knobs.get("backend")))
+        return ""
+
+    monkeypatch.setattr(automated, "refuse_start", lambda *_a: False)
+    monkeypatch.setattr(config, "load_config", lambda: config.Config(launcher="iterm"))
+    monkeypatch.setattr(terminal.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(terminal, "_open_tab", _open_tab)
+    assert continue_session._launch_iterm_only("abc", timeout=5.0) == ""  # pylint: disable=W0212
+    launched = continue_session._launch_visible(  # pylint: disable=W0212
+        "abc", timeout=5.0, backend="ghostty"
+    )
+    assert launched == ""
+    assert seen == [(False, "iterm"), (False, "ghostty")]

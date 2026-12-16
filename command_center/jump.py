@@ -24,6 +24,11 @@ Two paths do this:
 - **Slow path** (no TUI, or ``--no-toggle``) — this process does the whole toggle
   itself: ``ps`` to find the ccc tty, then AppleScript to read the focused session and
   focus the target tab (~1 s). It must keep working with no TUI at all.
+
+Under ``launcher = "ghostty"`` (tp#3396 B3) the context-aware toggle stays iTerm-only
+(:func:`terminal.is_iterm_frontmost`, the TUI's in-process toggle): the chord brings the
+ccc TUI's Ghostty terminal forward, and opens a TUI tab only when Ghostty answered and
+none was found.
 """
 
 from __future__ import annotations
@@ -119,7 +124,11 @@ def _resume_selected() -> int:
         session = store.get(sid)
     if session is None or not session.cwd:
         return 1
-    if session.iterm_session_id and terminal.focus_iterm_session(session.iterm_session_id):
+    # Its iTerm tab; under launcher = "ghostty" (tp#3396 B3) its Ghostty terminal, then its
+    # tmux window. The iTerm mode keeps its old single step.
+    ghostty = terminal.gui_backend() == terminal.BACKEND_GHOSTTY
+    pid = int(session.last_seen_pid or 0)
+    if terminal.focus_live_session(sid, session.iterm_session_id or "", pid, tmux=ghostty):
         return 0
     # Fail closed like cmd_resume / cmd_resume_job (D8/R1): past this point a NEW
     # process is launched, so an unattributed row or a D9 conflict must refuse rather
@@ -145,7 +154,15 @@ def _resume_selected() -> int:
 
 
 def _focus_ccc(ccc_tty: str | None, no_launch: bool) -> int:
-    """Bring the ccc TUI tab to the front (by tty, then title), else launch one."""
+    """Bring the ccc TUI tab to the front (by tty, then title), else launch one.
+
+    Under ``launcher = "ghostty"`` (tp#3396 B3) the Ghostty terminal on *ccc_tty*, else
+    the one whose title contains ``tab_title``; a new TUI tab opens only when Ghostty
+    ANSWERED and nothing matched — a failed query (Automation denied, timeout) exits 1
+    rather than risk a second TUI.
+    """
+    if terminal.resolve_backend(allow_tmux=False).name == terminal.BACKEND_GHOSTTY:
+        return _focus_ccc_ghostty(ccc_tty, no_launch)
     if ccc_tty and terminal.focus_tty(ccc_tty):
         return 0
     title = (config.load_config().tab_title or "").strip()
@@ -153,6 +170,21 @@ def _focus_ccc(ccc_tty: str | None, no_launch: bool) -> int:
         return 0
     if no_launch:
         print("ccc TUI not found in any iTerm tab", file=sys.stderr)
+        return 1
+    return 0 if terminal.launch_ccc_tab() else 1
+
+
+def _focus_ccc_ghostty(ccc_tty: str | None, no_launch: bool) -> int:
+    """:func:`_focus_ccc` for Ghostty: tty, then title, then a new TUI tab (see there)."""
+    title = (config.load_config().tab_title or "").strip()
+    found = terminal.focus_ghostty_match(ccc_tty or "", title)
+    if found:
+        return 0
+    if found is None:
+        print("could not query Ghostty — not opening a second TUI", file=sys.stderr)
+        return 1
+    if no_launch:
+        print("ccc TUI not found in any Ghostty tab", file=sys.stderr)
         return 1
     return 0 if terminal.launch_ccc_tab() else 1
 

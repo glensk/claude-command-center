@@ -4853,11 +4853,14 @@ def cmd_open_job(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
     Validates the id is a real, un-archived draft; a clear error + exit 1 otherwise (including
     an unreadable/unparseable ``--file`` or one whose frontmatter has no ``session_id``).
 
-    The launch ladder is iTerm2 (AppleScript) → iTerm2 (Python API, only when TCC-free) →
-    tmux, and the rung that landed it is REPORTED, never hidden (tp#90): the human line says
-    where the job runs, ``-j/--json`` prints exactly one line ``{"version": 2, "session_id",
-    "launcher"}`` with ``launcher`` ∈ ``iterm_applescript | iterm_api | tmux``, and a tmux
-    landing on an iTerm2-configured Mac adds a ``warning:`` on stderr. A tmux landing's JSON
+    The launch ladder is the configured backend's: iTerm2 (AppleScript) → iTerm2 (Python
+    API, only when TCC-free) → tmux, or Ghostty → tmux (only after a definite refusal), and
+    the rung that landed it is REPORTED, never hidden (tp#90): the human line says where the
+    job runs, ``-j/--json`` prints exactly one line ``{"version": 2, "session_id",
+    "launcher"}`` with ``launcher`` ∈ ``iterm_applescript | iterm_api | ghostty | tmux`` (an
+    open enum: consumers map an unknown value to "unknown"), and a tmux landing on a Mac set
+    to a GUI backend adds a ``warning:`` on stderr. An unconfirmed Ghostty launch keeps
+    ``"ghostty"``; its human line says "probably". A tmux landing's JSON
     also carries ``"tmux": {"session", "window", "pane", "attach_argv"}`` (see
     :func:`terminal.tmux_landing`), or ``"tmux": null`` when the pane is not found right after
     the launch; other launchers have no ``tmux`` key. Exit 0 iff something launched (tmux
@@ -6129,16 +6132,19 @@ def cmd_sync_future(args: argparse.Namespace) -> int:
 
 
 def cmd_focus_job(args: argparse.Namespace) -> int:
-    """Bring a LIVE session's iTerm tab to the front (decision 11).
+    """Bring a LIVE session's terminal tab to the front (decision 11).
 
     Verifies the session is in the live registry first — fresh adapter info, mirroring the
-    TUI's live branch, NOT the stored iterm id alone — then focuses its tab. A dead / parked
-    / auto-closed session gets a clear error + exit 1 (resume it from ccc instead).
+    TUI's live branch, NOT the stored iterm id alone — then focuses its tab: iTerm, else
+    (``launcher = "ghostty"``) its Ghostty terminal by the live pid's tty, else its tmux
+    window (:func:`terminal.focus_live_session`). A dead / parked / auto-closed session
+    gets a clear error + exit 1 (resume it from ccc instead).
     """
     from . import terminal
 
     adapter = _adapter()
-    live_ids = {ls.session_id for ls in adapter.discover() if ls.alive}
+    live_pids = {ls.session_id: ls.pid for ls in adapter.discover() if ls.alive}
+    live_ids = set(live_pids)
     with Store() as store:
         session = store.get(args.session_id)
     if session is None:
@@ -6150,14 +6156,17 @@ def cmd_focus_job(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    if session.iterm_session_id and terminal.focus_iterm_session(session.iterm_session_id):
-        print(f"focused live tab: {args.session_id}")
-        return 0
-    if terminal.focus_tmux_window(args.session_id):
+    where = terminal.focus_live_session(
+        args.session_id, session.iterm_session_id or "", live_pids[args.session_id]
+    )
+    if where == terminal.LAUNCHER_TMUX:
         print(f"focused tmux window: {args.session_id}")
         return 0
+    if where:
+        print(f"focused live tab: {args.session_id}")
+        return 0
     print(
-        f"error: {args.session_id} is live but its iTerm tab / tmux window can't be "
+        f"error: {args.session_id} is live but its terminal tab / tmux window can't be "
         "located — switch to it manually",
         file=sys.stderr,
     )
@@ -6252,7 +6261,8 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
         if disabled:
             raise BridgeError("disabled_account", disabled)
     adapter = _adapter()
-    live_ids = {ls.session_id for ls in adapter.discover() if ls.alive}
+    live_pids = {ls.session_id: ls.pid for ls in adapter.discover() if ls.alive}
+    live_ids = set(live_pids)
     with Store() as store:
         session = store.get(sid)
     if session is None:
@@ -6270,13 +6280,14 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
             )
         # Live: don't open a second REPL on the same transcript — focus the existing tab.
         source_label = accounts.account_label(session.config_dir or "")
-        if session.iterm_session_id and terminal.focus_iterm_session(session.iterm_session_id):
-            return _resumed(sid, "focused", source_label, "focused live tab")
-        if terminal.focus_tmux_window(sid):
+        where = terminal.focus_live_session(sid, session.iterm_session_id or "", live_pids[sid])
+        if where == terminal.LAUNCHER_TMUX:
             return _resumed(sid, "focused", source_label, "focused tmux window")
+        if where:
+            return _resumed(sid, "focused", source_label, "focused live tab")
         raise BridgeError(
             "no_tab",
-            f"{sid} is live but its iTerm tab / tmux window can't be located — "
+            f"{sid} is live but its terminal tab / tmux window can't be located — "
             "switch to it manually",
         )
     refused = _automated_start_refused(session, "resume-job")  # focusing starts nothing
@@ -8439,9 +8450,9 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="print one JSON line {version, session_id, launcher[, tmux]} instead of the human "
-        "line; launcher is iterm_applescript | iterm_api | tmux (tmux = the job runs, but not in "
-        "a tab; then tmux = {session, window, pane, attach_argv}, or null if the pane was not "
-        "found)",
+        "line; launcher is iterm_applescript | iterm_api | ghostty | tmux (an open enum; tmux "
+        "= the job runs, but not in a tab; then tmux = {session, window, pane, attach_argv}, "
+        "or null if the pane was not found)",
     )
     p_openjob.set_defaults(func=cmd_open_job)
 

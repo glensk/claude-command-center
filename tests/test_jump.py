@@ -272,3 +272,93 @@ def test_iterm_link_ops_degrade_when_unready(monkeypatch: pytest.MonkeyPatch) ->
     link = iterm_api.ItermLink()
     assert asyncio.run(link.current_session_uuid()) is None
     assert asyncio.run(link.focus_session("w0t0p0:UUID")) is False
+
+
+# --------------------------------------------------------------------------- #
+# Ghostty (tp#3396 B3): the existing-TUI path and the live-session focus
+# --------------------------------------------------------------------------- #
+def _ghostty_jump(monkeypatch: pytest.MonkeyPatch, found: bool | None, title: str = "ccc") -> dict:
+    from command_center import config, terminal
+
+    calls: dict = {"match": [], "launched": 0}
+    monkeypatch.setattr(
+        config, "load_config", lambda: config.Config(launcher="ghostty", tab_title=title)
+    )
+    monkeypatch.setattr(terminal.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _match(tty: str, name: str) -> bool | None:
+        calls["match"].append((tty, name))
+        return found
+
+    def _launch() -> bool:
+        calls["launched"] += 1
+        return True
+
+    def _iterm_boom(*_a: object) -> bool:
+        raise AssertionError("no iTerm walk under Ghostty")
+
+    monkeypatch.setattr(terminal, "focus_ghostty_match", _match)
+    monkeypatch.setattr(terminal, "launch_ccc_tab", _launch)
+    monkeypatch.setattr(terminal, "focus_tty", _iterm_boom)
+    monkeypatch.setattr(terminal, "focus_session_name", _iterm_boom)
+    return calls
+
+
+def test_ghostty_existing_tui_is_focused_not_relaunched(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _ghostty_jump(monkeypatch, True, title="  ccc  ")
+    assert jump._focus_ccc("/dev/ttys001", no_launch=False) == 0
+    assert calls == {"match": [("/dev/ttys001", "ccc")], "launched": 0}
+
+
+def test_ghostty_failed_query_never_opens_a_second_tui(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _ghostty_jump(monkeypatch, None)
+    assert jump._focus_ccc("/dev/ttys001", no_launch=False) == 1
+    assert calls["launched"] == 0
+    assert "could not query Ghostty — not opening a second TUI" in capsys.readouterr().err
+
+
+def test_ghostty_answered_no_match_launches_a_tui_tab(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _ghostty_jump(monkeypatch, False)
+    assert jump._focus_ccc(None, no_launch=False) == 0
+    assert calls == {"match": [("", "ccc")], "launched": 1}
+    assert jump._focus_ccc(None, no_launch=True) == 1  # -n: report, launch nothing
+    assert calls["launched"] == 1
+    assert "not found in any Ghostty tab" in capsys.readouterr().err
+
+
+def test_resume_selected_focuses_the_live_ghostty_terminal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``r`` from the ccc tab: a live row's terminal is focused through the shared ladder
+    (iTerm → Ghostty by the row's pid → tmux) — never a second REPL."""
+    from command_center import terminal
+    from command_center.store import Store
+
+    db = tmp_path / "state.db"
+    with Store(db) as store:
+        store.ensure("live", cwd="/Users/x/repo")
+        store.update_fields("live", last_seen_pid=4242)
+    monkeypatch.setattr(jump, "Store", lambda: Store(db))
+    monkeypatch.setattr(jump.jumpstate, "get_selected", lambda: "live")
+    monkeypatch.setattr(terminal, "gui_backend", lambda: "ghostty")
+    seen: list[tuple[str, str, int, bool]] = []
+
+    def _focus(sid: str, iterm_id: str = "", pid: int = 0, *, tmux: bool = True) -> str:
+        seen.append((sid, iterm_id, pid, tmux))
+        return "ghostty"
+
+    def _no_resume(*_a: object, **_k: object) -> bool:
+        raise AssertionError("a live terminal was found: nothing is resumed")
+
+    monkeypatch.setattr(terminal, "focus_live_session", _focus)
+    monkeypatch.setattr(terminal, "resume_session_in_new_tab", _no_resume)
+    assert jump._resume_selected() == 0
+    assert seen == [("live", "", 4242, True)]
+    # The iTerm mode keeps its single step: no tmux walk before a resume.
+    monkeypatch.setattr(terminal, "gui_backend", lambda: "iterm")
+    assert jump._resume_selected() == 0
+    assert seen[-1] == ("live", "", 4242, False)

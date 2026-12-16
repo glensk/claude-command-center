@@ -708,6 +708,45 @@ def tmux_landing(session_id: str, wait_s: float | None = None) -> dict[str, Any]
     }
 
 
+def gui_backend() -> str:
+    """The GUI backend a focus or attach step uses: ``ghostty`` under ``launcher =
+    "ghostty"``, else ``iterm`` (the ``tmux`` mode's attach tab stays iTerm2, as before)."""
+    name = resolve_backend(allow_tmux=False).name
+    return BACKEND_GHOSTTY if name == BACKEND_GHOSTTY else BACKEND_ITERM
+
+
+def _activate_gui(backend: str) -> None:
+    """Bring the *backend* app (``iterm`` / ``ghostty``) to the front; failures are ignored."""
+    if backend == BACKEND_GHOSTTY:
+        _osascript(f'tell application id "{GHOSTTY_BUNDLE_ID}" to activate')
+    else:
+        _osascript('tell application "iTerm2" to activate')
+
+
+def focus_live_session(
+    session_id: str, iterm_session_id: str = "", pid: int = 0, *, tmux: bool = True
+) -> str:
+    """Bring a LIVE session's terminal to the front; where it was found, or ``""``.
+
+    The ladder of ``ccc focus-job``, ``resume-job`` on a live row and ``ccc jump``
+    (tp#3396 B3): its iTerm tab (:func:`focus_iterm_session`, by *iterm_session_id*) →
+    under ``launcher = "ghostty"`` its Ghostty terminal, located by the controlling tty of
+    *pid* (only while *pid* is still a ``claude`` process, so a recycled pid never focuses
+    a stranger's tab) → its tmux window (:func:`focus_tmux_window`; skipped with
+    ``tmux=False``). Returns ``"iterm"``, ``"ghostty"``, ``"tmux"`` or ``""``.
+    """
+    if iterm_session_id and focus_iterm_session(iterm_session_id):
+        return BACKEND_ITERM
+    if pid > 0 and gui_backend() == BACKEND_GHOSTTY:
+        table = ps_table()
+        tty = pid_tty(pid, table) if pid_is_claude(pid, table) else ""
+        if tty and focus_ghostty_tty(tty):
+            return BACKEND_GHOSTTY
+    if tmux and focus_tmux_window(session_id):
+        return LAUNCHER_TMUX
+    return ""
+
+
 def focus_tmux_window(session_id: str) -> bool:  # pylint: disable=too-many-return-statements  # one exit per probe
     """Select + surface the tmux window hosting *session_id* (launchd-spawned jobs).
 
@@ -719,7 +758,9 @@ def focus_tmux_window(session_id: str) -> bool:  # pylint: disable=too-many-retu
     pane's process tree for the claude carrying ``--session-id <session_id>`` (``ccc start-job``
     execs claude in place, so it is the pane_pid itself), selects that window, and brings it on
     screen: if a client is already attached to the session, the selected window is now visible
-    and we just raise iTerm; otherwise a fresh iTerm tab attaches to the session.
+    and we just raise the terminal app; otherwise a fresh tab attaches to the session. Both
+    steps use the resolved GUI backend (tp#3396 B3): Ghostty under ``launcher = "ghostty"``,
+    else iTerm2.
 
     Returns False when tmux is absent, no pane's process tree contains the session's claude, or
     every surfacing attempt fails.
@@ -735,6 +776,7 @@ def focus_tmux_window(session_id: str) -> bool:  # pylint: disable=too-many-retu
     if located is None:
         return False
     target, _pane_id = located
+    gui = gui_backend()
     try:
         if (
             subprocess.run(
@@ -757,13 +799,13 @@ def focus_tmux_window(session_id: str) -> bool:  # pylint: disable=too-many-retu
         )
         if clients.returncode == 0 and clients.stdout.strip():
             # A terminal is already attached and now shows the selected window — just raise
-            # iTerm. osascript failure is still success: the window IS already selected.
-            _osascript('tell application "iTerm2" to activate')
+            # the app. osascript failure is still success: the window IS already selected.
+            _activate_gui(gui)
             return True
-        # No client attached: open a fresh iTerm tab that attaches to the session. No
+        # No client attached: open a fresh tab that attaches to the session. No
         # _tmux_window fallback here — attaching from inside tmux is nonsense.
         command = f"tmux attach -t {shlex.quote(tmux_session)}"
-        return bool(_open_tab(command, tmux_fallback=False))
+        return bool(_open_tab(command, tmux_fallback=False, backend=gui, env=surface_env()))
     except (subprocess.SubprocessError, OSError):
         return False
 
@@ -813,13 +855,14 @@ def resume_in_new_tab(
     ensure_trusted(config_dir, cwd)  # the tab's claude must not park on the trust dialog
     stdin_file = _write_prompt_file(prompt) if prompt is not None else ""
     input_id = _ledger_resume_prompt(session_id, config_dir, cwd, prompt)
-    if _launcher_mode() == "tmux":
+    mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
+    if mode == LAUNCHER_TMUX:
         opened = _tmux_window(
             launch_argv.claude_command(target, argv, stdin_file=stdin_file), cwd=cwd
         )
     else:
         command = launch_argv.claude_command(target, argv, cwd=cwd, stdin_file=stdin_file)
-        opened = bool(_open_tab(command, tmux_fallback=False, env=surface_env()))
+        opened = bool(_open_tab(command, tmux_fallback=False, backend=mode, env=surface_env()))
     if not opened and stdin_file:
         Path(stdin_file).unlink(missing_ok=True)
     if not opened and input_id:
@@ -934,14 +977,15 @@ def resume_halted_in_new_tab(
     else:
         ensure_trusted(config_dir, cwd)
     prefix = session_launch_env_prefix(LaunchTarget(config_dir, no_codex))
-    if _launcher_mode() == "tmux":
+    mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
+    if mode == LAUNCHER_TMUX:
         return _tmux_window(
             f"{prefix}{shlex.quote(script_path)} {shlex.quote(session_id)} now", cwd=cwd
         )
     command = (
         f"{prefix}cd {shlex.quote(cwd)} && {shlex.quote(script_path)} {shlex.quote(session_id)} now"
     )
-    return bool(_open_tab(command, tmux_fallback=False, env=surface_env()))
+    return bool(_open_tab(command, tmux_fallback=False, backend=mode, env=surface_env()))
 
 
 def start_job_in_new_tab(
@@ -1050,9 +1094,10 @@ def probe_launch() -> tuple[str, str]:
 
     marker = f"{PROBE_MARKER_PREFIX} {uuid.uuid4().hex[:12]}"
     command = f"printf '%s\\n' {shlex.quote(marker)}"
-    if _launcher_mode() == "tmux":
+    mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
+    if mode == LAUNCHER_TMUX:
         return marker, (LAUNCHER_TMUX if _tmux_window(command) else "")
-    return marker, _open_tab(command, tmux_fallback=True, env=surface_env())
+    return marker, _open_tab(command, tmux_fallback=True, backend=mode, env=surface_env())
 
 
 #: The probe pane's AppleScript (tp#3247 B11): a NEW tab (or window) pinned by its session
@@ -1386,7 +1431,7 @@ def focus_session_name(needle: str) -> bool:
 
 
 def launch_ccc_tab() -> bool:
-    """Open a new iTerm2 tab running the ``ccc`` TUI (iTerm2 only)."""
+    """Open a new tab of the configured GUI backend (iTerm2 / Ghostty) running the TUI."""
     return bool(_open_tab("ccc", tmux_fallback=False, env=surface_env()))
 
 
@@ -2767,9 +2812,10 @@ def fire_attached_in_new_tab(session_id: str) -> bool:
     never has to survive shell/AppleScript quoting.
     """
     command = f"ccc fire-attached {shlex.quote(session_id)}"
-    if _launcher_mode() == "tmux":
+    mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
+    if mode == LAUNCHER_TMUX:
         return _tmux_window(command)
-    return bool(_open_tab(command, tmux_fallback=True, env=surface_env()))
+    return bool(_open_tab(command, tmux_fallback=True, backend=mode, env=surface_env()))
 
 
 def fire_await_in_new_tab(group_id: int, token: str) -> bool:
@@ -2782,9 +2828,10 @@ def fire_await_in_new_tab(group_id: int, token: str) -> bool:
     AppleScript — ``fire-await`` reads it from the store.
     """
     command = f"ccc fire-await {int(group_id)} {shlex.quote(token)}"
-    if _launcher_mode() == "tmux":
+    mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
+    if mode == LAUNCHER_TMUX:
         return _tmux_window(command)
-    return bool(_open_tab(command, tmux_fallback=True, env=surface_env()))
+    return bool(_open_tab(command, tmux_fallback=True, backend=mode, env=surface_env()))
 
 
 def _iterm(command: str, timeout: float | None = None) -> bool:
@@ -3013,6 +3060,64 @@ def focus_ghostty_tty(tty: str) -> bool:
         return False
     out = _osascript(_APPLESCRIPT_GHOSTTY_TTY, args=(tty, "focus"))
     return out is not None and out.strip().lower() == "true"
+
+
+#: Finds a terminal by tty (first) or by a substring of its ``name`` (title), and focuses
+#: it. Returns ``"true"`` (focused) or ``"none"`` (the walk ran and nothing matched), so a
+#: failed query (``osascript`` error / timeout) is told apart from "no such terminal".
+_APPLESCRIPT_GHOSTTY_FIND = """
+on run argv
+    set wantTty to item 1 of argv
+    set wantName to item 2 of argv
+    tell application id "com.mitchellh.ghostty"
+        repeat with pass from 1 to 2
+            repeat with aWindow in windows
+                set theWindow to contents of aWindow
+                repeat with aTab in tabs of theWindow
+                    set theTab to contents of aTab
+                    repeat with aTerm in terminals of theTab
+                        set theTerm to contents of aTerm
+                        set hit to false
+                        if pass is 1 then
+                            if wantTty is not "" then
+                                if (tty of theTerm) is wantTty then set hit to true
+                            end if
+                        else if wantName is not "" then
+                            if (name of theTerm) contains wantName then set hit to true
+                        end if
+                        if hit then
+                            select tab theTab
+                            focus theTerm
+                            activate window theWindow
+                            return "true"
+                        end if
+                    end repeat
+                end repeat
+            end repeat
+        end repeat
+    end tell
+    return "none"
+end run
+"""
+
+
+def focus_ghostty_match(tty: str, name: str) -> bool | None:
+    """Focus the Ghostty terminal on *tty*, else the first whose title contains *name*.
+
+    ``True`` = found and focused; ``False`` = Ghostty answered and nothing matched;
+    ``None`` = the query itself failed (Automation denied, timeout, Ghostty missing) — a
+    caller must not treat that as "no such terminal" (``ccc jump`` then opens no second
+    TUI). Both needles travel as ``on run argv`` items.
+    """
+    out = _osascript(_APPLESCRIPT_GHOSTTY_FIND, args=(tty or "", name or ""))
+    if out is None:
+        return None
+    answer = out.strip().lower()
+    if answer == "true":
+        return True
+    if answer == "none":
+        return False
+    return None
 
 
 def close_ghostty_terminal(terminal_id: str) -> bool:

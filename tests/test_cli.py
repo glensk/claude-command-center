@@ -2573,6 +2573,42 @@ def test_open_job_json_is_one_line_naming_the_launcher(
     assert "tmux" not in reply  # only a tmux landing carries the tmux object
 
 
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_open_job_json_ghostty_landing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    uncertain: bool,
+) -> None:
+    """tp#3396 B3 (D9): a Ghostty landing is ``"launcher": "ghostty"`` under the SAME JSON
+    version (an open enum), confirmed or not; only the human line says "probably"."""
+    import json
+
+    from command_center import terminal
+    from command_center.cli import cmd_open_job
+
+    _draft(tmp_path, monkeypatch, "job-ghostty")
+    landed = terminal.LaunchOutcome("ghostty", uncertain=uncertain, terminal_id="T-1")
+    _stub_open_tab(monkeypatch, launcher=landed)
+    assert cmd_open_job(argparse.Namespace(session_id="job-ghostty", json=True)) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "version": 2,
+        "session_id": "job-ghostty",
+        "launcher": "ghostty",
+    }
+    assert captured.err == ""  # a Ghostty tab is no degraded landing
+    assert cmd_open_job(argparse.Namespace(session_id="job-ghostty", json=False)) == 0
+    line = capsys.readouterr().out
+    assert "Ghostty tab" in line and ("probably" in line) is uncertain
+
+
+def test_open_job_help_lists_ghostty(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["open-job", "-h"])
+    assert "iterm_api | ghostty | tmux" in " ".join(capsys.readouterr().out.split())
+
+
 def test_open_job_json_tmux_landing_carries_attach_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

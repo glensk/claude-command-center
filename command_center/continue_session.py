@@ -31,6 +31,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 import argparse
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -448,14 +449,20 @@ def _launch(target_session: str, *, timeout: float) -> str:
     return terminal.start_job_launch(target_session, timeout=timeout, no_grant=True)
 
 
-def _launch_iterm_only(target_session: str, *, timeout: float) -> str:
-    """:func:`_launch` on the iTerm rungs only, never tmux (``continue-session launch -I``,
-    tp#3247 B11: a reboot transfer's successor); ``""`` when iTerm opened nothing."""
+def _launch_visible(target_session: str, *, timeout: float, backend: str) -> str:
+    """:func:`_launch` on the pinned GUI *backend*'s rungs only, never tmux
+    (``continue-session launch -V iterm|ghostty``, tp#3396 B3; ``-I`` = ``-V iterm``, tp#3247
+    B11: a reboot transfer's successor); ``""`` when that backend opened nothing."""
     from . import terminal
 
     return terminal.start_job_launch(
-        target_session, timeout=timeout, no_grant=True, iterm_only=True
+        target_session, timeout=timeout, no_grant=True, tab_only=True, backend=backend
     )
+
+
+def _launch_iterm_only(target_session: str, *, timeout: float) -> str:
+    """:func:`_launch_visible` on iTerm (``continue-session launch -I``, tp#3247 B11)."""
+    return _launch_visible(target_session, timeout=timeout, backend="iterm")
 
 
 def _launch_timeout(deadline: float) -> float:
@@ -1462,14 +1469,16 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     sidecars: Sidecars = NO_SIDECARS,
     prompt: str | None = None,
     iterm_only: bool = False,
+    visible_tab: str = "",
     opener: Callable[..., str] | None = None,
 ) -> int | None:
     """Write the handoff, create and (re)launch a still-draft successor: ``None`` = go on
     waiting, else the exit code of a refused or failed launch (already reported).
 
     *prompt* (``continue-session launch``, tp#3247 B5a): the deferred transfer's stored
-    first prompt (:func:`_create_successor`). *iterm_only* (``launch -I``, tp#3247 B11):
-    the successor opens on the iTerm rungs only (:func:`_launch_iterm_only`), never tmux;
+    first prompt (:func:`_create_successor`). *visible_tab* (``launch -V iterm|ghostty``,
+    tp#3396 B3; *iterm_only* / ``launch -I`` = ``"iterm"``, tp#3247 B11): the successor opens
+    on that GUI backend's rungs only (:func:`_launch_visible`), never tmux;
     when that tab provably opened nothing the transfer goes back to ``authorized`` for a
     retry (:func:`_late_launch`, tp#3247 B11b), and the retry's launch restores the
     withdrawn draft here, after its ``authorized → prepared`` CAS. *opener*
@@ -1488,6 +1497,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
 
     if transfer.state not in (PREPARED, OPENED):
         return None
+    visible_tab = visible_tab or ("iterm" if iterm_only else "")
     if rewrite:
         _write_handoff(Path(transfer.handoff_path), text)
         _write_sidecars(transfer, sidecars)
@@ -1495,7 +1505,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         _checked_profile(transfer.launch_profile)
     except StartRefused as exc:
         return _profile_refused(store, transfer, exc)
-    if iterm_only and transfer.state == PREPARED and transfer.failure == REAUTHORIZED_NOTE:
+    if visible_tab and transfer.state == PREPARED and transfer.failure == REAUTHORIZED_NOTE:
         store.restore_withdrawn_draft(transfer.target_session)  # B11b: the retry's draft
     _create_successor(store, transfer, src, text, prompt=prompt)
     target_row = store.get(transfer.target_session)
@@ -1509,10 +1519,14 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         refused = _reserve_before_launch(store, transfer)
         if refused is not None:
             return refused
-    opener = opener or (_launch_iterm_only if iterm_only else _launch)
+    if opener is None and visible_tab == "iterm":
+        opener = _launch_iterm_only  # the legacy `-I` seam, unchanged
+    elif opener is None and visible_tab:
+        opener = functools.partial(_launch_visible, backend=visible_tab)
+    opener = opener or _launch
     launcher = opener(  # never started: (re)launch it
         transfer.target_session, timeout=_launch_timeout(deadline)
-    ) or _late_launch(store, transfer, deadline, shared_on=shared_on, reauthorize=iterm_only)
+    ) or _late_launch(store, transfer, deadline, shared_on=shared_on, reauthorize=bool(visible_tab))
     if not launcher:
         print(
             "error: could not open a terminal tab for the successor — the source "
@@ -1762,7 +1776,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
         rewrite=rewrite,
         sidecars=sidecars,
         prompt=deferred.prompt if deferred is not None else None,
-        iterm_only=deferred is not None and deferred.iterm_only,
+        visible_tab=deferred.visible_tab if deferred is not None else "",
         opener=here.launch if here is not None else None,
     )
     if code is not None:
@@ -2522,10 +2536,22 @@ def persisted_degraded_note(transfer: Any) -> str:
 @dataclass(frozen=True)
 class DeferredLaunch:
     """What :func:`_drive` needs for a deferred transfer's launch: its stored prompt, and
-    whether the target opens on the iTerm rungs only (``launch -I``, tp#3247 B11)."""
+    the GUI backend whose rungs alone open the target (``launch -V iterm|ghostty``, tp#3396
+    B3; ``launch -I`` = ``iterm``, tp#3247 B11; ``""`` = the normal ladder)."""
 
     prompt: str
-    iterm_only: bool = False
+    visible_tab: str = ""
+
+    @property
+    def iterm_only(self) -> bool:
+        """The legacy ``launch -I`` reading: the target opens on the iTerm rungs only."""
+        return self.visible_tab == "iterm"
+
+
+def _visible_tab(args: argparse.Namespace) -> str:
+    """``launch -V BACKEND`` (tp#3396 B3), else ``iterm`` for the legacy ``-I``, else ``""``."""
+    pinned = str(getattr(args, "visible_tab", "") or "")
+    return pinned or ("iterm" if getattr(args, "iterm_only", False) else "")
 
 
 def key_generation(key: str) -> str:
@@ -2835,7 +2861,7 @@ def cmd_launch(args: argparse.Namespace) -> int:  # pylint: disable=too-many-ret
             config_dir=current.source_config_dir,
         )
         try:
-            deferred = DeferredLaunch(prompt, iterm_only=bool(getattr(args, "iterm_only", False)))
+            deferred = DeferredLaunch(prompt, visible_tab=_visible_tab(args))
             return _drive(store, current, src, text, args, rewrite=False, deferred=deferred)
         except SuccessorDied as exc:
             return _launch_out(args, current, 1, str(exc))
@@ -4420,11 +4446,20 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
         default=ACCEPT_WAIT_DEFAULT_SEC,
         help=f"seconds to wait for the successor's accept (default {ACCEPT_WAIT_DEFAULT_SEC})",
     )
-    p_launch.add_argument(
+    pin = p_launch.add_mutually_exclusive_group()
+    pin.add_argument(
+        "-V",
+        "--visible-tab",
+        choices=("iterm", "ghostty"),
+        default="",
+        help="open the target in a tab of this terminal app only, never a tmux window "
+        "(reboot-resume pins the backend it probed)",
+    )
+    pin.add_argument(
         "-I",
         "--iterm-only",
         action="store_true",
-        help="open the target in an iTerm tab only, never a tmux window (reboot-resume)",
+        help="the same as -V iterm (kept for older callers)",
     )
     p_launch.add_argument(
         "-n", "--dry-run", action="store_true", help="check and report; launch nothing"
