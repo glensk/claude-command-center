@@ -407,47 +407,68 @@ def _write_and_load(path: Path, content: str) -> subprocess.CompletedProcess[str
     )
 
 
+def is_external(agent_label: str, cfg: config.Config | None = None) -> bool:
+    """True when *agent_label* is in ``launchd_external_labels`` (another manager owns it).
+
+    ccc then never writes, loads, unloads or removes that agent's plist."""
+    owned = (cfg or config.load_config()).launchd_external_labels
+    return isinstance(owned, list) and agent_label in owned
+
+
+def _skip_external(agent_label: str, cfg: config.Config) -> bool:
+    """Print the skip notice and return True when *agent_label* is externally owned."""
+    if not is_external(agent_label, cfg):
+        return False
+    print(f"skipped launchd agent {agent_label}: listed in launchd_external_labels")
+    return True
+
+
 def install() -> int:
     cfg = config.load_config()
     app = config.app_home()
     app.mkdir(parents=True, exist_ok=True)
-    path = _plist_path()
-    result = _write_and_load(path, plist_content(_ccc_path(), cfg.daemon_interval_sec, app))
-    if result.returncode == 0:
-        print(f"installed and loaded launchd agent: {path}")
-        print(f"  runs `ccc daemon` every {cfg.daemon_interval_sec}s; logs in {app}")
-    else:
-        print(f"wrote {path} but `launchctl load` failed:\n{result.stderr.strip()}")
-        return 1
+    path = _plist_path(label(cfg))
+    if not _skip_external(label(cfg), cfg):
+        result = _write_and_load(path, plist_content(_ccc_path(), cfg.daemon_interval_sec, app))
+        if result.returncode == 0:
+            print(f"installed and loaded launchd agent: {path}")
+            print(f"  runs `ccc daemon` every {cfg.daemon_interval_sec}s; logs in {app}")
+        else:
+            print(f"wrote {path} but `launchctl load` failed:\n{result.stderr.strip()}")
+            return 1
     probe_path = quota_probe_plist_path(cfg)
-    result = _write_and_load(probe_path, quota_probe_plist(cfg))
-    if result.returncode != 0:
-        print(f"wrote {probe_path} but `launchctl load` failed:\n{result.stderr.strip()}")
-        return 1
-    print(f"installed and loaded launchd agent: {probe_path}")
-    print(f"  runs `ccc quota -P` every {QUOTA_PROBE_INTERVAL_SEC}s (not at load)")
+    if not _skip_external(quota_probe_label(cfg), cfg):
+        result = _write_and_load(probe_path, quota_probe_plist(cfg))
+        if result.returncode != 0:
+            print(f"wrote {probe_path} but `launchctl load` failed:\n{result.stderr.strip()}")
+            return 1
+        print(f"installed and loaded launchd agent: {probe_path}")
+        print(f"  runs `ccc quota -P` every {QUOTA_PROBE_INTERVAL_SEC}s (not at load)")
     poller_path = await_poller_plist_path(cfg)
-    result = _write_and_load(poller_path, await_poller_plist(cfg))
-    if result.returncode != 0:
-        print(f"wrote {poller_path} but `launchctl load` failed:\n{result.stderr.strip()}")
-        print("  `ccc await` still works: the daemon's pass probes as a slower backstop")
-        return 1
-    print(f"installed and loaded launchd agent: {poller_path}")
-    print(f"  runs `ccc await -r` every {AWAIT_POLLER_INTERVAL_SEC}s (idle unless armed)")
+    if not _skip_external(await_poller_label(cfg), cfg):
+        result = _write_and_load(poller_path, await_poller_plist(cfg))
+        if result.returncode != 0:
+            print(f"wrote {poller_path} but `launchctl load` failed:\n{result.stderr.strip()}")
+            print("  `ccc await` still works: the daemon's pass probes as a slower backstop")
+            return 1
+        print(f"installed and loaded launchd agent: {poller_path}")
+        print(f"  runs `ccc await -r` every {AWAIT_POLLER_INTERVAL_SEC}s (idle unless armed)")
     sync_path = future_sync_plist_path(cfg)
-    result = _write_and_load(sync_path, future_sync_plist(cfg))
-    if result.returncode != 0:
-        print(f"wrote {sync_path} but `launchctl load` failed:\n{result.stderr.strip()}")
-        return 1
-    print(f"installed and loaded launchd agent: {sync_path}")
-    print("  runs `ccc sync-future` whenever the vault's task files change")
+    if not _skip_external(future_sync_label(cfg), cfg):
+        result = _write_and_load(sync_path, future_sync_plist(cfg))
+        if result.returncode != 0:
+            print(f"wrote {sync_path} but `launchctl load` failed:\n{result.stderr.strip()}")
+            return 1
+        print(f"installed and loaded launchd agent: {sync_path}")
+        print("  runs `ccc sync-future` whenever the vault's task files change")
     watch_path = tab_watch_plist_path(cfg)
-    result = _write_and_load(watch_path, tab_watch_plist(cfg))
-    if result.returncode != 0:
-        print(f"wrote {watch_path} but `launchctl load` failed:\n{result.stderr.strip()}")
-        return 1
-    print(f"installed and loaded launchd agent: {watch_path}")
-    print("  runs `ccc tab-symbol --watch` (keeps the badge on renamed iTerm tabs)")
+    if not _skip_external(tab_watch_label(cfg), cfg):
+        result = _write_and_load(watch_path, tab_watch_plist(cfg))
+        if result.returncode != 0:
+            print(f"wrote {watch_path} but `launchctl load` failed:\n{result.stderr.strip()}")
+            return 1
+        print(f"installed and loaded launchd agent: {watch_path}")
+        print("  runs `ccc tab-symbol --watch` (keeps the badge on renamed iTerm tabs)")
     return 0
 
 
@@ -482,14 +503,18 @@ def print_plist(agent_label: str) -> int:
 
 
 def uninstall() -> int:
+    cfg = config.load_config()
     removed = False
-    for path in (
-        _plist_path(),
-        quota_probe_plist_path(),
-        await_poller_plist_path(),
-        future_sync_plist_path(),
-        tab_watch_plist_path(),
+    for agent_label in (
+        label(cfg),
+        quota_probe_label(cfg),
+        await_poller_label(cfg),
+        future_sync_label(cfg),
+        tab_watch_label(cfg),
     ):
+        path = _plist_path(agent_label)
+        if _skip_external(agent_label, cfg):
+            continue
         if path.exists():
             subprocess.run(["launchctl", "unload", str(path)], capture_output=True, check=False)
             path.unlink()
@@ -564,6 +589,12 @@ def update_window_install(
     cfg = cfg or config.load_config()
     path = update_window_plist_path(cfg)
     agent = update_window_label(cfg)
+    if is_external(agent, cfg) and not (dry_run and not remove):
+        print(
+            f"refusing: {agent} is listed in launchd_external_labels (another manager owns it)",
+            file=sys.stderr,
+        )
+        return 2
     if remove:
         if dry_run:
             print(f"would boot out {_gui_domain()}/{agent} and remove {path}")

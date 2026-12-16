@@ -364,6 +364,47 @@ def test_install_and_uninstall_cover_the_future_sync_agent(
     assert not list(agents.glob("*.plist"))
 
 
+def test_external_labels_are_never_written_or_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`launchd_external_labels`: install/uninstall skip them, install-update-window refuses."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "home"))
+    cfg = _real_cfg(tmp_path)
+    cfg.launchd_external_labels = [
+        launchd.label(cfg),
+        launchd.await_poller_label(cfg),
+        launchd.quota_probe_label(cfg),
+        launchd.future_sync_label(cfg),
+        launchd.update_window_label(cfg),
+    ]
+    agents = tmp_path / "LaunchAgents"
+    agents.mkdir()
+    owned = agents / f"{launchd.label(cfg)}.plist"
+    owned.write_text("<plist/>", encoding="utf-8")
+    monkeypatch.setattr(launchd.config, "load_config", lambda: cfg)
+    monkeypatch.setattr(
+        launchd, "_plist_path", lambda name=None: agents / f"{name or cfg.launchd_label}.plist"
+    )
+    calls: list[list[str]] = []
+
+    def run(*a, **_k):  # noqa: ANN002, ANN003, ANN202
+        calls.append(a[0])
+        return subprocess.CompletedProcess(a[0], 0, "", "")
+
+    monkeypatch.setattr(launchd.subprocess, "run", run)
+    assert launchd.install() == 0
+    assert sorted(p.name for p in agents.glob("*.plist")) == sorted(
+        [owned.name, f"{launchd.tab_watch_label(cfg)}.plist"]
+    )
+    assert owned.read_text(encoding="utf-8") == "<plist/>"  # untouched
+    assert launchd.uninstall() == 0
+    assert [p.name for p in agents.glob("*.plist")] == [owned.name]
+    assert not any(str(owned) in call for call in calls)
+    assert launchd.update_window_install(cfg) == 2
+    assert launchd.update_window_install(cfg, remove=True) == 2
+    assert not launchd.update_window_plist_path(cfg).exists()
+
+
 def test_tab_watch_plist_runs_resident_watcher(tmp_path: Path) -> None:
     cfg = _real_cfg(tmp_path)
     plist = plistlib.loads(launchd.tab_watch_plist(cfg).encode("utf-8"))

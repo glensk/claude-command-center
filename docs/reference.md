@@ -2299,6 +2299,11 @@ agents (`<launchd_label>`, `<launchd_label>.await`, `<prefix>.ccc-quota-probe`,
 exits 2 for any other label. `mac-regular-running-tasks/regular-tasks.py` uses it to check
 and restore these agents.
 
+A label listed in `launchd_external_labels` (config, default `[]`) belongs to another manager,
+such as a Home Manager module: `--install` and `--uninstall` skip it (its plist is never
+written, loaded, unloaded or removed) and `ccc install-update-window` refuses it (exit 2).
+`--print` still renders it.
+
 Reaping is **off by default** (`reap = false` — fresh-install inert; enable it to
 auto-close). When on it is conservative: only `interactive`, only `idle` past
 `idle_timeout_min` (default 60), never `keep`/`done`, never while a child process (tool) runs.

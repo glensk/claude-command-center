@@ -551,6 +551,9 @@ DEFAULTS: dict[str, object] = {
     # WatchPaths future-sync agent derives "<prefix>.ccc-future-sync" (the label minus its
     # last dot-segment), like the quota-probe agent.
     "launchd_label": "com.claude-command-center",
+    # launchd labels another manager owns (e.g. a Home Manager module): `ccc daemon
+    # --install/--uninstall` skip them and `ccc install-update-window` refuses them.
+    "launchd_external_labels": [],
     # Persistent tmux session hosting launcher="tmux" windows (resume/start-job).
     "tmux_session": "ccc",
     # Local night window ("HH:MM-HH:MM", may wrap midnight) in which `ccc update-window`
@@ -1539,6 +1542,7 @@ class Config:
     category_colors: dict[str, str] = field(default_factory=dict)
     create_repo_command: str = ""
     launchd_label: str = "com.claude-command-center"
+    launchd_external_labels: list[str] = field(default_factory=list)  # skipped by installers
     tmux_session: str = "ccc"
     update_window: str = "01:00-06:00"
     folder_order: list[str] = field(default_factory=lambda: ["home", "infra", "llms", "sdsc"])
