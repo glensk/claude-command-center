@@ -18,6 +18,8 @@ the same code (:func:`command_center.entrypoint.aim_output` and
 * :func:`run_effects` — those side effects alone (no store read, no text).
 * :func:`display` — the rows and the seat row alone, writing nothing.
 * :func:`print_glyph` — ``ccc statusline --print-glyph``.
+* :func:`change_stamp_dir`, :func:`change_stamp_scopes`, :func:`change_stamps` — when to
+  recompute: the change stamps (:mod:`command_center.changestamp`) a publication bumps.
 
 Where the command line answers through the full CLI (an old or missing ``state.db``, a
 session live under two accounts, an unreadable config.toml) these raise :class:`Unsupported`
@@ -244,6 +246,57 @@ def capture_effort(caller: Caller, payload: dict, now: int) -> bool:
         return False
 
 
+#: The scope names of the change stamp (:mod:`command_center.changestamp`).
+CHANGE_STAMP_ALL = "all"
+CHANGE_STAMP_SID_PREFIX = "sid-"
+CHANGE_STAMP_SEAT_PREFIX = "seat-"
+
+
+def change_stamp_dir(caller: Caller) -> Path:
+    """The change-stamp directory of *caller*'s app home (it may not exist yet).
+
+    Every publication that changes what :func:`statusline` / :func:`display` /
+    :func:`aim_text` return for some tab replaces one file in it (``sid-<session id>``,
+    ``seat-<account label>`` or ``all``; :mod:`command_center.changestamp`). A caller
+    watching it recomputes only the tabs of the bumped scopes; without it, keep a TTL.
+    """
+    from . import changestamp
+
+    return changestamp.stamp_dir(caller.app_home())
+
+
+def change_stamp_scopes(caller: Caller, session_id: str) -> tuple[str, ...]:
+    """The scopes whose bump changes *session_id*'s text under *caller*.
+
+    ``all``, ``sid-<session_id>`` and ``seat-<own account>`` (the seat scope only when the
+    caller's account is a configured one and config.toml is readable). Never raises.
+    """
+    from . import changestamp, usagecache
+    from .entrypoint import statusline_config
+
+    scopes = [changestamp.SCOPE_ALL]
+    sid = changestamp.sid_scope(session_id)
+    if sid is not None:
+        scopes.append(sid)
+    try:
+        cfg = statusline_config(caller.app_home())
+        dirs = usagecache.parse_claude_accounts(cfg["claude_accounts"], caller.default_home())
+        own = usagecache.account_from_env(dirs, caller.config_dir)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught  # never raises
+        own = None
+    seat = changestamp.seat_scope(own)
+    if seat is not None:
+        scopes.append(seat)
+    return tuple(scopes)
+
+
+def change_stamps(caller: Caller) -> dict[str, tuple[int, int]]:
+    """``{scope: (counter, publication ns)}`` of *caller*'s stamps (``{}``: none yet)."""
+    from . import changestamp
+
+    return changestamp.read(change_stamp_dir(caller))
+
+
 def _config_lists(app_home: str) -> tuple[list[str], list[str]]:
     """``(claude_accounts, claude_account_emails)`` as ``load_config`` reads them.
 
@@ -289,11 +342,17 @@ def print_glyph(caller: Caller) -> str:
 
 __all__ = [
     "CALLER_VARS",
+    "CHANGE_STAMP_ALL",
+    "CHANGE_STAMP_SEAT_PREFIX",
+    "CHANGE_STAMP_SID_PREFIX",
     "Caller",
     "Unsupported",
     "aim_text",
     "caller_from_env",
     "capture_effort",
+    "change_stamp_dir",
+    "change_stamp_scopes",
+    "change_stamps",
     "display",
     "make_caller",
     "print_glyph",

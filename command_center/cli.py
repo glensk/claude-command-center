@@ -6652,7 +6652,7 @@ def cmd_statusline(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         return 0
     import time
 
-    from . import rolemark, slrender, staffrole  # lazy
+    from . import changestamp, rolemark, slrender, staffrole  # lazy
     from .models import derive_status
 
     sid = args.session
@@ -6676,7 +6676,9 @@ def cmd_statusline(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         session = store.get(sid)
         role_marker = staffrole.role_marker(sid)
         staff_name = (staffrole.session_tab_name(sid) or "") if role_marker else ""
-        rolemark.sync_role_mark(sid)  # tp#1288: the shell status line's leading badge
+        rolemark.sync_role_mark(  # tp#1288: the shell status line's leading badge
+            sid, stamp_dir=changestamp.stamp_dir(config.app_home())
+        )
         if session is not None:
             checked, total = store.progress(sid)
             # Running index of the current AIM (1 = first ever defined). A set-but-unrecorded

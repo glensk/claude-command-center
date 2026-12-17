@@ -208,13 +208,30 @@ def keep_file(app_home: Path, doc: dict[str, Any], now: int) -> bool:
 def refresh(
     app_home: Path, dirs: dict[str, Path], raw_pct: object, raw_windows: object, now: int
 ) -> dict[str, Any] | None:
-    """Judge every account, keep the file current; the document, ``None`` on any error."""
+    """Judge every account, keep the file current; the document, ``None`` on any error.
+
+    Then each account's seat row is stamped (``changestamp.seat_rows``): ``seat-<label>``
+    is bumped only when that row's text changed, so a capture that moves no row bumps none.
+    """
     try:
         doc = judge(app_home, dirs, raw_pct, raw_windows, now)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught  # never breaks
         return None
     keep_file(app_home, doc, now)
+    stamp_rows(app_home, doc)
     return doc
+
+
+def stamp_rows(app_home: Path, doc: dict[str, Any]) -> int:
+    """Bump ``seat-<label>`` for every account of *doc* whose seat row changed. Never raises."""
+    from . import changestamp  # pylint: disable=import-outside-toplevel  # only a capture
+
+    try:
+        accounts = doc.get("accounts")
+        labels = list(accounts) if isinstance(accounts, dict) else []
+        return changestamp.seat_rows(app_home, {label: row_text(doc, label) for label in labels})
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught  # never breaks
+        return 0
 
 
 def seat_name(label: str) -> str:

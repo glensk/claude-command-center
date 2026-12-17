@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from . import aimtext, automated, config
+from . import aimtext, automated, changestamp, config
 from .aimprov import HandAim, stamp_row
 from .aimscore import score_aim_lexical
 from .await_store import AWAIT_SCHEMA, AwaitStoreMixin
@@ -595,7 +595,11 @@ class Store(  # pylint: disable=too-many-public-methods
     def __init__(self, path: Path | None = None, *, check_same_thread: bool = True) -> None:
         self.path = Path(path) if path is not None else config.db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, check_same_thread=check_same_thread)
+        self.conn = sqlite3.connect(
+            self.path,
+            check_same_thread=check_same_thread,
+            factory=changestamp.StampConnection,
+        )
         self.conn.row_factory = sqlite3.Row
         # Concurrent sessions/daemon/TUI all write; wait out a peer's write lock
         # instead of erroring (matters for the atomic BEGIN IMMEDIATE in acquire_file_lock).
@@ -607,6 +611,10 @@ class Store(  # pylint: disable=too-many-public-methods
         )
         self.conn.commit()
         self._ensure_columns()
+        if str(self.path) != ":memory:":
+            # The display change stamp: every commit that changes what the status line
+            # shows bumps its scope (changestamp's module docstring lists the write sites).
+            changestamp.install(self.conn, changestamp.stamp_dir(self.path.parent))
 
     def _enable_wal(self) -> None:
         """Put the DB in WAL mode, retrying briefly — the one pragma the busy timeout misses.

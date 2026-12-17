@@ -868,7 +868,7 @@ class StatuslinePlan:  # pylint: disable=too-many-instance-attributes  # one fie
         """The deferred writes; the seat-full document judged by them (``None``: none)."""
         from pathlib import Path  # pylint: disable=redefined-outer-name
 
-        from . import rolemark, seatfull, usagecache
+        from . import changestamp, rolemark, seatfull, usagecache
 
         if self.usage_write is not None:
             rate_limits, account, account_dir = self.usage_write
@@ -905,7 +905,11 @@ class StatuslinePlan:  # pylint: disable=too-many-instance-attributes  # one fie
         if self.effort is not None and self.payload is not None:
             self.effort(self.payload)
         if self.sid:
-            rolemark.sync_role_mark(self.sid, self.caller.mark_dir())  # tp#1288
+            rolemark.sync_role_mark(  # tp#1288
+                self.sid,
+                self.caller.mark_dir(),
+                stamp_dir=Path(self.app_home) / changestamp.DIR_NAME,
+            )
             if self.beat_path:  # tp#2372 Design 7
                 now_ms = self.now * 1000 if self.explicit else None
                 _statusline_beat(self.app_home, self.beat_path, self.sid, now_ms)

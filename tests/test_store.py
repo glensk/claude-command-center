@@ -1128,12 +1128,13 @@ def _flaky_wal(monkeypatch: pytest.MonkeyPatch, failures: int) -> list[str]:
     ``sqlite3.Connection`` is a C type, so the raise is injected through a subclass
     handed to ``sqlite3.connect`` as its ``factory``, not by patching a method.
     """
+    from command_center import changestamp
     from command_center import store as store_mod
 
     tries: list[str] = []
     real_connect = sqlite3.connect
 
-    class _Flaky(sqlite3.Connection):
+    class _Flaky(changestamp.StampConnection):  # the Store's own factory, made flaky
         def execute(self, sql, *args):
             if sql == "PRAGMA journal_mode=WAL":
                 tries.append(sql)
@@ -1144,7 +1145,7 @@ def _flaky_wal(monkeypatch: pytest.MonkeyPatch, failures: int) -> list[str]:
     monkeypatch.setattr(
         store_mod.sqlite3,
         "connect",
-        lambda *args, **kwargs: real_connect(*args, factory=_Flaky, **kwargs),
+        lambda *args, **kwargs: real_connect(*args, **{**kwargs, "factory": _Flaky}),
     )
     return tries
 

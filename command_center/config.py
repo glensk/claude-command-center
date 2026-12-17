@@ -1798,6 +1798,7 @@ def save_config(cfg: Config) -> None:  # pylint: disable=too-many-branches
     text = "\n".join(lines) + "\n"
 
     # One-deep backup: preserve the prior content before an overwrite that changes it.
+    current = b""
     if path.exists():
         try:
             current = path.read_bytes()
@@ -1822,6 +1823,11 @@ def save_config(cfg: Config) -> None:  # pylint: disable=too-many-branches
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
     invalidate_config_cache()  # mtime granularity: never serve the pre-save Config again
+    if current != text.encode("utf-8"):
+        # The status line reads config keys (thresholds, accounts): a store-wide change.
+        from . import changestamp  # pylint: disable=import-outside-toplevel
+
+        changestamp.bump(changestamp.stamp_dir(path.parent), [changestamp.SCOPE_ALL])
 
 
 class ConfigKeyError(ValueError):

@@ -75,7 +75,9 @@ def role_mark_dir() -> Path:
     return Path(env) if env else Path.home() / ".cache" / "ccc-role-mark"
 
 
-def sync_role_mark(session_id: str | None, mark_dir: Path | None = None) -> str | None:
+def sync_role_mark(
+    session_id: str | None, mark_dir: Path | None = None, *, stamp_dir: Path | None = None
+) -> str | None:
     """Keep ``role_mark_dir()/<session_id>`` = the adopted agent's terminal-font mark (tp#1288).
 
     The mark is the agent's Nerd Font ``glyph:``, else its ``symbol:`` (never a palette
@@ -83,7 +85,9 @@ def sync_role_mark(session_id: str | None, mark_dir: Path | None = None) -> str 
     file (``statusline-command.sh``), so it needs no agent.yaml parsing of its own; ``ccc
     statusline`` refreshes it on every render. Not adopted → the file is removed. Writes
     only on a change (temp file + rename). Returns the mark; never raises. *mark_dir*
-    replaces :func:`role_mark_dir` for an in-process caller serving another process.
+    replaces :func:`role_mark_dir` for an in-process caller serving another process. With
+    *stamp_dir* (``changestamp.stamp_dir`` of the app home) a change of the file bumps the
+    session's ``sid-`` stamp after it.
     """
     from . import staffrole  # lazy
 
@@ -95,7 +99,11 @@ def sync_role_mark(session_id: str | None, mark_dir: Path | None = None) -> str 
     path = (mark_dir or role_mark_dir()) / session_id
     try:
         if not mark:
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return None
+            _stamp(stamp_dir, session_id)
             return None
         try:
             if path.read_text(encoding="utf-8").strip() == mark:
@@ -108,4 +116,16 @@ def sync_role_mark(session_id: str | None, mark_dir: Path | None = None) -> str 
         os.replace(tmp, path)
     except OSError:
         return mark
+    _stamp(stamp_dir, session_id)
     return mark
+
+
+def _stamp(stamp_dir: Path | None, session_id: str) -> None:
+    """Bump ``sid-<session_id>`` in *stamp_dir* (``None``: no stamp). Never raises."""
+    if stamp_dir is None:
+        return
+    from . import changestamp  # lazy: only a changed mark needs it
+
+    scope = changestamp.sid_scope(session_id)
+    if scope is not None:
+        changestamp.bump(stamp_dir, [scope])
