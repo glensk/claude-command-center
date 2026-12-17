@@ -8,9 +8,7 @@
 # <relative-path> (relative to the repo root, forward slashes). Lines starting
 # with '#' and blank lines are ignored. This file itself is never scanned.
 #
-# Forbidden patterns (case-sensitive) enforced by the checker:
-#   /Users/albert  com.albert  EPFL  pixel9a  42-Git  mydotfiles
-#   .claude-code-sessions  CSCS  albert.glensk  Albert  epfl.ch
+# Forbidden patterns: see FORBIDDEN_PATTERNS in tools/check_public_tree.py
 #
 # Entries are added deliberately during de-personalization when a hit is a
 # legitimate, unavoidable reference (e.g. a documented example path). Until a
