@@ -10,10 +10,12 @@ the publication intact.
 from __future__ import annotations
 
 # pylint: disable=redefined-outer-name,unused-import  # pytest fixtures (``seats``)
+import gc
 import os
 import sqlite3
 import stat
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -303,6 +305,17 @@ def test_install_needs_the_stamp_connection(tmp_path: Path) -> None:
     with Store(tmp_path / "state.db") as built:
         assert isinstance(built.conn, changestamp.StampConnection)
         assert built.conn.stamp_dir == tmp_path / changestamp.DIR_NAME
+
+
+def test_dropped_store_releases_its_connection(tmp_path: Path) -> None:
+    """The installed SQL function must not keep the connection alive: a Store dropped
+    without ``close()`` frees its connection (and its file descriptors) like a plain one."""
+    built = Store(tmp_path / "state.db")
+    built.ensure(SID, cwd="/repo/stamp")
+    conn_ref = weakref.ref(built.conn)
+    del built
+    gc.collect()
+    assert conn_ref() is None
 
 
 def test_slapi_exposes_the_directory_and_scopes(seats: Seats) -> None:  # noqa: F811

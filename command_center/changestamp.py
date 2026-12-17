@@ -78,7 +78,8 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Mapping
+import weakref
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -399,6 +400,23 @@ def trigger_sql(name: str, table: str, event: str, when: str, body: str) -> str:
     )
 
 
+def _weak_note(conn: StampConnection) -> Callable[[object, object], None]:
+    """The SQL function for *conn*, holding it only weakly.
+
+    ``sqlite3`` keeps a strong reference to a registered function that its garbage
+    collector never traverses, so the bound ``conn.stamp_note`` would make *conn*
+    uncollectable: a Store dropped without ``close()`` would keep its database file
+    descriptors open for the life of the process."""
+    ref = weakref.ref(conn)
+
+    def note(kind: object, value: object) -> None:
+        target = ref()
+        if target is not None:
+            target.stamp_note(kind, value)
+
+    return note
+
+
 def install(conn: sqlite3.Connection, directory: str | os.PathLike[str]) -> bool:
     """Point *conn* (a :class:`StampConnection`) at *directory* and add its temp triggers.
 
@@ -409,7 +427,7 @@ def install(conn: sqlite3.Connection, directory: str | os.PathLike[str]) -> bool
     if not isinstance(conn, StampConnection):
         return False
     try:
-        conn.create_function(SQL_FUNCTION, 2, conn.stamp_note)
+        conn.create_function(SQL_FUNCTION, 2, _weak_note(conn))
         conn.stamp_dir = path
         for entry in TRIGGERS:
             conn.execute(trigger_sql(*entry))
