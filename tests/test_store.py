@@ -2387,8 +2387,17 @@ def test_retry_locked_wraps_only_store_methods() -> None:
     )
     assert wrapped == [
         "accept_transfer",
+        "authorize_transfer",
         "create_transfer",
+        "enqueue_terminal_release",
         "get_transfer",
+        "pending_reservation_releases",
+        "reauthorize_unopened",
+        "reboot_reservation",
+        "record_reservation_intent",
+        "set_reservation_release",
+        "set_reservation_result",
+        "transfer_by_key",
         "transfers_of",
         "transition_transfer",
     ]
