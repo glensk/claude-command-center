@@ -650,11 +650,41 @@ def _retry(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_outcome(report: Any, active: int) -> tuple[str, str]:
+    """``(outcome, summary)`` of one ``-r`` pass (an ``await_eval.PassReport``) for the job
+    wrapper (:mod:`.job_outcome`); *active* = the groups still active after the pass.
+
+    A group or source newly blocked is ``error`` (a delivery or a probe failed for good);
+    a fire, delivery, launch, expiry, disarm or release is ``acted``; else ``noop``.
+    """
+    fired = len(report.fired)
+    if report.blocked_groups or report.blocked_sources:
+        return "error", (
+            f"blocked {len(report.blocked_groups)} await group(s), "
+            f"{len(report.blocked_sources)} source(s); fired {fired}"
+        )
+    moved = (
+        ("delivered", report.delivered),
+        ("launched", report.launched),
+        ("expired", report.expired),
+        ("disarmed", report.disarmed),
+        ("released", report.released),
+    )
+    extra = ", ".join(f"{word} {len(ids)}" for word, ids in moved if ids)
+    if fired or extra:
+        head = f"fired {fired} await job(s)"
+        return "acted", f"{head}, {extra}" if extra else head
+    return "noop", f"no condition met ({active} waiting)"
+
+
 def _run(args: argparse.Namespace, runner: Any) -> int:
+    from . import job_outcome
+    from .await_store import ACTIVE_GROUP_STATES
     from .store import Store
 
     with Store() as store:
         if not store.has_active_awaits():
+            job_outcome.report("noop", "no active await")
             _emit(args, {"idle": True}, "")
             return 0
         from . import await_eval
@@ -665,6 +695,9 @@ def _run(args: argparse.Namespace, runner: Any) -> int:
             runner=runner,
             notifier=None if args.dry_run else await_eval.config_notifier(),
         )
+        if not args.dry_run:
+            active = len(store.await_groups_in(*ACTIVE_GROUP_STATES))
+            job_outcome.report(*run_outcome(report, active))
     payload = dataclasses.asdict(report)
     text = (
         ""

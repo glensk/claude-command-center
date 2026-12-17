@@ -5555,7 +5555,7 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
         return 0
 
     if args.probe:
-        from . import quota_probe
+        from . import job_outcome, quota_probe
 
         # The target is the ladder registry's first opencode-free rung (`ai ladders -j`),
         # config.toml's `opencode_free_model` only without ai.py; every probe is a ledger
@@ -5563,6 +5563,7 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
         # verdict with "we could not tell" would turn a slow network into a blocked rung.
         probed = quota_probe.run(now)
         ok, detail = probed.ok, probed.detail
+        job_outcome.report(*probed.job_outcome())
         print(f"quota: probing opencode/{probed.model} (target from {probed.source})")
         if ok is None:
             print(f"quota: opencode-free inconclusive — {detail}")
@@ -6101,7 +6102,7 @@ def cmd_sync_future(args: argparse.Namespace) -> int:
     """
     from pathlib import Path
 
-    from . import futuresync
+    from . import futuresync, job_outcome
 
     cfg = config.load_config()
     if getattr(args, "detach", False):
@@ -6121,7 +6122,9 @@ def cmd_sync_future(args: argparse.Namespace) -> int:
             report = futuresync.run_sync(store, cfg, only_file=only_file)
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         print(f"error: sync-future failed: {exc}", file=sys.stderr)
+        job_outcome.report("error", f"sync failed: {type(exc).__name__}: {exc}")
         return 2
+    job_outcome.report(*report.outcome())
     print(
         f"sync-future: exported={len(report.exported)} imported={len(report.imported)} "
         f"registered={len(report.registered)} errors={len(report.errors)} "
@@ -6757,13 +6760,21 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         interval = args.interval or config.load_config().daemon_interval_sec
         daemon.run_loop(interval)
         return 0
-    report = daemon.run_once(
-        dry_run=args.dry_run,
-        do_reap=not args.no_reap,
-        do_summary=not args.no_summary,
-        do_progress=not args.no_progress,
-        do_alerts=not args.no_alerts,
-    )
+    from . import job_outcome
+
+    try:
+        report = daemon.run_once(
+            dry_run=args.dry_run,
+            do_reap=not args.no_reap,
+            do_summary=not args.no_summary,
+            do_progress=not args.no_progress,
+            do_alerts=not args.no_alerts,
+        )
+    except Exception as exc:
+        job_outcome.report("error", f"pass failed: {type(exc).__name__}: {exc}")
+        raise
+    if not args.dry_run:  # a preview changed nothing: no outcome to report
+        job_outcome.report(*report.outcome())
     prefix = "[dry-run] " if args.dry_run else ""
     print(
         f"{prefix}reaped={len(report.reaped)} done={len(report.done)} "

@@ -98,7 +98,7 @@ _CN_BODY = (
 # report
 # ---------------------------------------------------------------------------
 @dataclass
-class SyncReport:
+class SyncReport:  # pylint: disable=too-many-instance-attributes  # a flat per-pass tally
     """What one :func:`run_sync` pass did (counts via ``len`` + a free-text detail log)."""
 
     exported: list[str] = field(default_factory=list)  # DB→file writes (bootstrap / DB change)
@@ -110,6 +110,8 @@ class SyncReport:
     # ``total()`` — the flip itself already counts as imported/registered.
     launched: list[str] = field(default_factory=list)
     details: list[str] = field(default_factory=list)  # conflicts, relocations, duplicates …
+    # Why the pass did not run at all ("" = it ran): the feature gate or the flock singleton.
+    skipped: str = ""
 
     def total(self) -> int:
         """Number of sessions/files touched this pass (0 = a no-op pass)."""
@@ -117,6 +119,28 @@ class SyncReport:
             len(x)
             for x in (self.exported, self.imported, self.registered, self.errors, self.archived)
         )
+
+    def outcome(self) -> tuple[str, str]:
+        """``(outcome, summary)`` of this pass for the job wrapper (:mod:`.job_outcome`).
+
+        A file flipped to ``status: error`` is the sync flagging a bad job file, not the
+        sync failing, so it is counted in the summary, never an ``error`` outcome.
+        """
+        if self.skipped:
+            return "skipped", self.skipped
+        flagged = f", {len(self.errors)} file(s) in status error" if self.errors else ""
+        synced = len(self.exported) + len(self.imported) + len(self.registered)
+        synced += len(self.archived)
+        if not synced:
+            return "noop", f"no change{flagged}"
+        parts = (
+            ("exported", self.exported),
+            ("imported", self.imported),
+            ("registered", self.registered),
+            ("archived", self.archived),
+        )
+        detail = ", ".join(f"{word} {len(rows)}" for word, rows in parts if rows)
+        return "acted", f"synced {synced} future job(s): {detail}{flagged}"
 
 
 # ---------------------------------------------------------------------------
@@ -1500,9 +1524,11 @@ def run_sync(store: Store, cfg: config.Config, only_file: Path | None = None) ->
     """
     report = SyncReport()
     if not cfg.future_files and not pad_on(cfg):
+        report.skipped = "future_files and the pad are off"
         return report
     lock = _acquire_lock()
     if lock is None:  # another sync run holds the singleton — leave it to that one
+        report.skipped = "another sync holds the lock"
         return report
     try:
         return _run_locked(store, cfg, only_file, report, import_only=False)

@@ -63,6 +63,19 @@ class ProbeOutcome:
     ms: int
     recorded: bool  # the ledger row was written
 
+    def job_outcome(self) -> tuple[str, str]:
+        """``(outcome, summary)`` for the job wrapper (:mod:`.job_outcome`).
+
+        A served probe is ``acted``. A refused or inconclusive one exits non-zero
+        (``quota.EXIT_BLOCKED`` / ``EXIT_UNKNOWN``), which the wrapper reads as ``error``
+        whatever is written, so it reports ``error`` with the verdict and its detail.
+        """
+        status = {True: "served", False: "refused", None: "inconclusive"}[self.ok]
+        head = f"probe sent: opencode/{self.model} {status}"
+        if self.ok:
+            return "acted", head
+        return "error", f"{head}: {self.detail}" if self.detail else head
+
 
 def _cheap_ladder(payload: Any) -> Any:
     """The ``cheap`` ladder out of ``ai ladders -j``.

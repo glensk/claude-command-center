@@ -66,6 +66,13 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_job_outcome_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop an inherited ``JOB_OUTCOME_FILE``: a suite run by a job wrapper must not let the
+    tests' ``ccc daemon`` / ``sync-future`` calls overwrite the wrapper's own outcome."""
+    monkeypatch.delenv("JOB_OUTCOME_FILE", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_home(
     request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

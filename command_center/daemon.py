@@ -127,6 +127,41 @@ class DaemonReport:  # pylint: disable=too-many-instance-attributes  # pure per-
             or self.tabs_released
         )
 
+    def outcome(self) -> tuple[str, str]:
+        """``(outcome, summary)`` of this pass for the job wrapper (:mod:`.job_outcome`).
+
+        ``acted`` when :meth:`is_empty` is false (the routine usage refreshes and ledger
+        bookkeeping never count), led by the due jobs it launched; a handoff sweep failure
+        is ``error`` (the pass still exits 0).
+        """
+        if self.handoff_errors:
+            first = self.handoff_errors[0]
+            return "error", f"handoff sweep: {len(self.handoff_errors)} error(s), first {first}"
+        if self.is_empty():
+            return "noop", "nothing due"
+        counts = (
+            ("launched {} due job(s)", self.reset_fired),
+            ("{} AIM done mark(s)", self.done),
+            ("fired {} await group(s)", self.awaited),
+            ("reaped {}", self.reaped),
+            ("alerted {}", self.alerted),
+            ("summarized {}", self.summarized),
+            ("progressed {}", self.progressed),
+            ("assessed {}", self.assessed),
+            ("scored {}", self.scored),
+            ("short-aimed {}", self.short_aimed),
+            ("pruned {}", self.pruned),
+            ("seat-switched {}", self.limit_switched),
+            ("postponed {}", self.reset_postponed),
+            ("held {}", self.attached_held),
+            ("handoff finalized {}", self.handoff_finalized),
+            ("handoff closers {}", self.handoff_closers),
+            ("handoff reclaimed {}", self.handoff_reclaimed),
+            ("handoff aborted {}", self.handoff_aborted),
+            ("tabs released {}", self.tabs_released),
+        )
+        return "acted", ", ".join(text.format(len(ids)) for text, ids in counts if ids)
+
 
 def _label(session: Session) -> str:
     if session.name:

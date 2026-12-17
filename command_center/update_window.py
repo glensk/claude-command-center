@@ -99,6 +99,7 @@ from datetime import UTC, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
+from . import job_outcome
 from . import reboot_headless as rh
 from . import reboot_park as rp
 from . import reboot_resume as rr
@@ -975,6 +976,39 @@ def _human(record: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def outcome(rc: int, record: dict[str, Any]) -> tuple[str, str]:
+    """``(outcome, summary)`` of one real tick for the job wrapper (:mod:`.job_outcome`).
+
+    A non-zero rc is ``error``; a new park is ``acted`` (the window opened); open manifests
+    are ``acted`` when a step resumed or parked, else ``noop`` (window already open); the
+    idle paths are ``noop`` (outside the window, gate closed). Coverage failures ride along.
+    """
+    action = str(record.get("action") or "")
+    failures = record.get("coverage_failures") or []
+    tail = f", {len(failures)} coverage failure(s)" if failures else ""
+    if rc:
+        result = record.get("result")
+        text = result if isinstance(result, str) else f"rc {rc}"
+        if action == "reconcile":
+            bad = [m for m in record.get("manifests", []) if m.get("rc")]
+            text = "; ".join(f"{m.get('generation')} {m.get('action')}" for m in bad) or text
+        return "error", f"{action or 'tick'}: {text}{tail}"
+    if action == "park":
+        counts = (record.get("result") or {}).get("counts")
+        parked = f", counts {counts}" if counts else ""
+        return "acted", f"update window opened: parked {record.get('generation')}{parked}{tail}"
+    if action == "reconcile":
+        steps = record.get("manifests", [])
+        moved = [m for m in steps if m.get("action") not in (None, "wait")]
+        if moved:
+            done = ", ".join(f"{m.get('action')} {m.get('generation')}" for m in moved)
+            return "acted", f"{done}{tail}"
+        return "noop", f"window already open ({len(steps)} parked generation(s)){tail}"
+    if record.get("result") == "gate closed":
+        return "noop", f"window not due: gate closed ({record.get('gate')}){tail}"
+    return "noop", f"window not due ({record.get('window')}, outside){tail}"
+
+
 def run(args: argparse.Namespace, deps: TickDeps | None = None) -> int:
     """``ccc update-window`` entry point (``-D`` = the read-only iTerm diagnose, tp#3247 B10a)."""
     if getattr(args, "diagnose", False) or getattr(args, "plist", False):
@@ -985,6 +1019,7 @@ def run(args: argparse.Namespace, deps: TickDeps | None = None) -> int:
     rc, record = tick(deps, force=args.force, dry_run=args.dry_run)
     record["rc"] = rc
     if not args.dry_run:
+        job_outcome.report(*outcome(rc, record))
         try:
             append_log(deps.log_path(), record)
         except OSError as exc:
