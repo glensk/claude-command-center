@@ -763,25 +763,109 @@ def _activate_gui(backend: str) -> None:
         _osascript('tell application "iTerm2" to activate')
 
 
+#: The GUI terminal apps a session can run in, by macOS bundle id (tp#3470).
+TERMINAL_APP_BUNDLES = {
+    "com.googlecode.iterm2": BACKEND_ITERM,
+    GHOSTTY_BUNDLE_ID: BACKEND_GHOSTTY,
+}
+
+
+def terminal_app_of_bundle(bundle_id: str) -> str:
+    """``"iterm"`` / ``"ghostty"`` for a terminal app's bundle id, ``""`` for any other app."""
+    return TERMINAL_APP_BUNDLES.get(bundle_id.strip(), "")
+
+
+def session_terminal(pid: int, table: dict[int, Any] | None = None) -> tuple[str, str]:
+    """``(app, tty)`` hosting the live claude process *pid*; ``("", "")`` when unknown.
+
+    *app* is the GUI terminal among *pid*'s parents (:func:`gui_app_in_ancestry`:
+    ``"iterm"`` / ``"ghostty"``, ``""`` for a tmux pane or a launchd job), *tty* its
+    controlling ``/dev/ttysNNN``. A pid that is no ``claude`` process any more (recycled)
+    answers ``("", "")``, so it never names a stranger's tab.
+    """
+    if pid <= 0:
+        return "", ""
+    rows = ps_table() if table is None else table
+    if not pid_is_claude(pid, rows):
+        return "", ""
+    return gui_app_in_ancestry(pid, rows), pid_tty(pid, rows)
+
+
+def focus_session(tty: str, app: str) -> str:
+    """Bring the terminal tab on *tty* in *app* (``iterm`` / ``ghostty``) to the front.
+
+    The terminal-agnostic focus step (tp#3470): the tty is the key every terminal shares
+    (iTerm's ``tty of session``, Ghostty's ``tty of terminal``). Returns the app focused,
+    or ``""`` (unknown app, no tab on that tty, query failed). Only *app* is asked, so a
+    terminal that is not hosting the session is never launched or raised.
+    """
+    if not tty:
+        return ""
+    if app == BACKEND_GHOSTTY:
+        return BACKEND_GHOSTTY if focus_ghostty_tty(tty) else ""
+    if app == BACKEND_ITERM:
+        return BACKEND_ITERM if focus_tty(tty) else ""
+    return ""
+
+
+#: The tty of the focused terminal of Ghostty's front window (``""`` without a window;
+#: ``not-running`` first, so the query never launches Ghostty).
+_APPLESCRIPT_GHOSTTY_FOCUSED_TTY = f"""
+if application id "{GHOSTTY_BUNDLE_ID}" is not running then return "not-running"
+tell application id "{GHOSTTY_BUNDLE_ID}"
+    if (count of windows) is 0 then return ""
+    return tty of focused terminal of selected tab of front window
+end tell
+"""
+
+
+def focused_tty(app: str) -> str:
+    """The tty of the focused terminal of *app* (``iterm`` / ``ghostty``), or ``""``."""
+    if app == BACKEND_GHOSTTY:
+        out = (_osascript(_APPLESCRIPT_GHOSTTY_FOCUSED_TTY) or "").strip()
+        return out if _TTY_DEVICE_RE.match(out) else ""
+    if app == BACKEND_ITERM:
+        current = current_iterm_session()
+        tty = current[1].strip() if current else ""
+        return tty if _TTY_DEVICE_RE.match(tty) else ""
+    return ""
+
+
+def claude_pids_on_tty(tty: str, table: dict[int, Any]) -> list[int]:
+    """Every ``claude`` pid whose controlling tty is *tty*, outermost first (tp#3470).
+
+    A child that merely names ``claude`` (a hook helper, a nested ``claude -p``) shares
+    the tty; ordering by ancestry depth puts the interactive session first.
+    """
+    if not tty:
+        return []
+    pids = [pid for pid in table if pid_is_claude(pid, table) and pid_tty(pid, table) == tty]
+    return sorted(pids, key=lambda pid: (len(pid_ancestry(pid, table)), pid))
+
+
 def focus_live_session(
     session_id: str, iterm_session_id: str = "", pid: int = 0, *, tmux: bool = True
 ) -> str:
     """Bring a LIVE session's terminal to the front; where it was found, or ``""``.
 
-    The ladder of ``ccc focus-job``, ``resume-job`` on a live row and ``ccc jump``
-    (tp#3396 B3): its iTerm tab (:func:`focus_iterm_session`, by *iterm_session_id*) →
-    under ``launcher = "ghostty"`` its Ghostty terminal, located by the controlling tty of
-    *pid* (only while *pid* is still a ``claude`` process, so a recycled pid never focuses
-    a stranger's tab) → its tmux window (:func:`focus_tmux_window`; skipped with
+    The ladder of ``ccc focus-job``, ``resume-job`` on a live row, ``ccc jump`` and
+    decide-jump (tp#3396 B3, tp#3470): its iTerm tab (:func:`focus_iterm_session`, by
+    *iterm_session_id*) → the terminal hosting *pid* (:func:`session_terminal`: the app
+    among its parents, found by its tty via :func:`focus_session`; only while *pid* is
+    still a ``claude`` process, so a recycled pid never focuses a stranger's tab; with no
+    app among the parents, the Ghostty terminal on that tty under ``launcher =
+    "ghostty"``) → its tmux window (:func:`focus_tmux_window`; skipped with
     ``tmux=False``). Returns ``"iterm"``, ``"ghostty"``, ``"tmux"`` or ``""``.
     """
     if iterm_session_id and focus_iterm_session(iterm_session_id):
         return BACKEND_ITERM
-    if pid > 0 and gui_backend() == BACKEND_GHOSTTY:
-        table = ps_table()
-        tty = pid_tty(pid, table) if pid_is_claude(pid, table) else ""
-        if tty and focus_ghostty_tty(tty):
-            return BACKEND_GHOSTTY
+    if pid > 0:
+        app, tty = session_terminal(pid)
+        if not app and tty and gui_backend() == BACKEND_GHOSTTY:
+            app = BACKEND_GHOSTTY
+        focused = focus_session(tty, app)
+        if focused:
+            return focused
     if tmux and focus_tmux_window(session_id):
         return LAUNCHER_TMUX
     return ""

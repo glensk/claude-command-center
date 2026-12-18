@@ -10,6 +10,9 @@ import pytest
 from command_center import config, terminal
 from command_center.mem_token import TYPED_SNIPPET
 
+# The real ancestry walk, captured before the autouse conftest fixture blanks it.
+_GUI_APP_IN_ANCESTRY = terminal.gui_app_in_ancestry
+
 _BOTH_TOOLS: dict[str, str | None] = {
     "tmux": "/usr/bin/tmux",
     "osascript": "/usr/bin/osascript",
@@ -1025,6 +1028,33 @@ def test_focus_live_session_ladder(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(terminal, "focus_tmux_window", lambda _s: False)
     assert terminal.focus_live_session("s", "", 41) == ""
     assert focused == ["/dev/ttys041"]
+    # Whichever terminal hosts the claude (its parents) is asked by tty, in any mode
+    # (tp#3470): Ghostty under the iTerm mode, iTerm under the Ghostty mode.
+    table[60] = _Row("??", "/Applications/Ghostty.app/Contents/MacOS/ghostty")
+    table[70] = _Row("??", "/Applications/iTerm.app/Contents/MacOS/iTerm2")
+    table[43] = _Row("ttys043", "claude")
+    table[44] = _Row("ttys044", "claude --resume y")
+    table[45] = _Row("ttys043", "python3 /x/.cache/claude-browser/helper.py")
+    table[43].ppid, table[44].ppid, table[45].ppid = 60, 70, 43
+    iterm_ttys: list[str] = []
+
+    def fake_focus_tty(tty: str) -> bool:
+        iterm_ttys.append(tty)
+        return True
+
+    monkeypatch.setattr(terminal, "focus_tty", fake_focus_tty)
+    monkeypatch.setattr(terminal, "gui_app_in_ancestry", _GUI_APP_IN_ANCESTRY)
+    assert terminal.session_terminal(43, table) == ("ghostty", "/dev/ttys043")
+    assert terminal.session_terminal(42, table) == ("", "")
+    assert terminal.focus_live_session("s", "", 43) == "ghostty"
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("ghostty"))
+    assert terminal.focus_live_session("s", "", 44) == "iterm"
+    assert (focused, iterm_ttys) == (["/dev/ttys041", "/dev/ttys043"], ["/dev/ttys044"])
+    assert terminal.focus_session("/dev/ttys043", "") == ""
+    # The tty's claude processes, outermost first (a helper naming claude sorts after).
+    assert terminal.claude_pids_on_tty("/dev/ttys043", table) == [43, 45]
+    assert terminal.terminal_app_of_bundle("com.mitchellh.ghostty") == "ghostty"
+    assert terminal.terminal_app_of_bundle("com.apple.Safari") == ""
 
 
 @pytest.mark.parametrize(

@@ -28,7 +28,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1078,6 +1078,37 @@ class Store(  # pylint: disable=too-many-public-methods
         matches.sort(
             key=lambda s: (
                 not pid_alive(s.last_seen_pid),
+                s.done,
+                s.archived,
+                -s.last_response_at,
+                -s.updated_at,
+            )
+        )
+        return matches[0]
+
+    def session_for_pids(self, pids: Sequence[int]) -> Session | None:
+        """The session a live ``claude`` process of *pids* runs, or None (tp#3470).
+
+        The terminal-agnostic owner lookup behind a tty (``terminal.claude_pids_on_tty``,
+        outermost first): rows whose ``last_seen_pid`` is one of *pids*. The earliest pid
+        in *pids* wins (the interactive session over a nested child on the same tty); among
+        rows of one pid (a ``/clear`` or handoff keeps the process) a not-done row beats a
+        done one, then the most recently active wins, as in :meth:`session_for_tab_uuid`.
+        """
+        order = {pid: index for index, pid in enumerate(dict.fromkeys(p for p in pids if p > 0))}
+        if not order:
+            return None
+        rows = self.conn.execute(
+            _SESSION_SELECT + f" WHERE s.last_seen_pid IN ({', '.join('?' * len(order))})",
+            tuple(order),
+        ).fetchall()
+        if not rows:
+            return None
+        columns = _session_columns(rows[0])
+        matches = [_row_to_session(r, columns) for r in rows]
+        matches.sort(
+            key=lambda s: (
+                order.get(s.last_seen_pid or 0, len(order)),
                 s.done,
                 s.archived,
                 -s.last_response_at,

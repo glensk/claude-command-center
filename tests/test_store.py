@@ -139,6 +139,18 @@ def test_session_for_tab_uuid_live_row_beats_done_row(tmp_path: Path) -> None:
     assert store.session_for_tab_uuid("w9t9p9:tab-1") is not None  # tail + case-insensitive
     assert store.session_for_tab_uuid("TAB-NOPE") is None
     assert store.session_for_tab_uuid("") is None
+    # The terminal-agnostic twin keyed by the claude pids on a tty (a Ghostty tab has no
+    # iTerm id): same ranking per pid, and the earlier (outermost) pid wins.
+    store.update_fields("dead", last_seen_pid=41)
+    store.update_fields("fresh", last_seen_pid=41)
+    store.ensure("nested", cwd="/Users/x/repo")
+    store.update_fields("nested", last_seen_pid=42, last_response_at=990)
+    by_pid = store.session_for_pids([41, 42])
+    assert by_pid is not None and by_pid.session_id == "fresh"
+    by_pid = store.session_for_pids([42, 41])
+    assert by_pid is not None and by_pid.session_id == "nested"
+    assert store.session_for_pids([7]) is None
+    assert store.session_for_pids([]) is None
 
 
 def test_session_for_tab_uuid_most_recent_live_wins(tmp_path: Path) -> None:
