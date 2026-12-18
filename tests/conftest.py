@@ -650,8 +650,14 @@ def _isolate_peek_focus(monkeypatch: pytest.MonkeyPatch) -> None:
     tests that exercise the fallback re-patch ``peek._focused_tty`` themselves.
     """
     from command_center import peek as _peek  # pylint: disable=import-outside-toplevel
+    from command_center import termfocus as _termfocus  # pylint: disable=import-outside-toplevel
 
     monkeypatch.setattr(_peek, "_focused_tty", lambda: None)
+    # The frontmost terminal is iTerm2 unless a test says otherwise (the uuid rung the
+    # older peek/park tests drive), and the TUI's own tab is unknown: no test reads the
+    # real `lsappinfo` or focuses the developer's real terminal tab (tp#3467 B7).
+    monkeypatch.setattr(_peek, "frontmost_app", lambda: "iterm")
+    monkeypatch.setattr(_termfocus, "own_terminal", lambda: ("", ""))
 
 
 @pytest.fixture(autouse=True)

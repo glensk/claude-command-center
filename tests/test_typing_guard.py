@@ -223,6 +223,14 @@ def test_iterm_frontmost_state_is_tri_state(monkeypatch: pytest.MonkeyPatch) -> 
     assert terminal.iterm_frontmost_state() is False
     outputs[:] = [""]
     assert terminal.iterm_frontmost_state() is None
+    # Today's multi-line `lsappinfo info` output; any supported terminal names its app.
+    ghostty = (
+        '[ NULL ]  ASN:0x0-0x3: (in front) \n    bundleID="com.mitchellh.ghostty"\n    x=[ NULL ]'
+    )
+    outputs[:] = ["ASN:0x0-0x3:", ghostty]
+    assert terminal.frontmost_terminal_app() == "ghostty"
+    outputs[:] = ["ASN:0x0-0x4:", 'bundleID="com.apple.Terminal"']
+    assert terminal.is_terminal_frontmost() is True
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="CoreGraphics is macOS-only")

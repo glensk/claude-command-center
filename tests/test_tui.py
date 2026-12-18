@@ -4022,15 +4022,16 @@ def test_tui_poll_consumes_toggle_and_focuses(
 ) -> None:
     """A seeded toggle is consumed by the poll and runs _handle_jump_toggle.
 
-    With no ITERM_SESSION_ID (unset by conftest) and iTerm not frontmost, the handler
-    must degrade to the title focus without ever touching the warm link or the current-
-    session osascript probe. Terminal focus is stubbed to record-and-return-True.
+    With no ITERM_SESSION_ID (unset by conftest), no terminal frontmost and the TUI's own
+    tab unknown (conftest), the handler must degrade to the title focus without ever
+    touching the warm link or the current-session osascript probe. Terminal focus is
+    stubbed to record-and-return-True.
     """
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
     from command_center import jumpstate, terminal
 
     records: dict = {"name": [], "iterm": []}
-    monkeypatch.setattr(terminal, "is_iterm_frontmost", lambda: False)
+    monkeypatch.setattr(terminal, "frontmost_terminal_app", lambda: "")
     monkeypatch.setattr(
         terminal, "focus_session_name", lambda needle: (records["name"].append(needle), True)[1]
     )

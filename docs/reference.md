@@ -250,10 +250,14 @@ across tabs), **⌫** edits the query, **⎋** leaves search (a second **⎋** c
 not searching, **Space**, **Return** or **Escape** close the panel — and it also
 **closes on click-away** (the moment you click the terminal or any other window), so it
 never lingers in the foreground; clicking inside the panel keeps it open. The **✕** button
-in the top-right corner closes it by mouse when neither of those works. The mapping reuses
-the `iterm_session_id` (the `$ITERM_SESSION_ID` tab UUID) ccc already records per
-session — found via `$ITERM_SESSION_ID` when run inside the tab's shell, or via
-AppleScript (the focused iTerm session) when triggered by a global hotkey. The AIM
+in the top-right corner closes it by mouse when neither of those works. The frontmost
+terminal (iTerm2, Ghostty or Terminal.app) comes from `lsappinfo` (no Automation grant);
+only THAT terminal is asked for its focused tab. The mapping tries the `iterm_session_id`
+(the `$ITERM_SESSION_ID` tab UUID) ccc records per iTerm session, then the claude
+processes on the focused tab's **tty** (any terminal), checked against the terminal
+registry: a tracked session is shown only while the claude process ccc recorded for it
+(pid + start time) still runs on that tty. A tty reused by another process makes the panel
+say `not shown — …` instead of guessing. The AIM
 history (and the badge/colour) come from ccc's store, so they are only populated for a
 tab ccc tracks (the cwd fallback for an untracked tab shows prompts only, coloured by
 the repo). The AppKit panel (PyObjC, macOS-only dependency) is imported lazily, so no
@@ -261,7 +265,7 @@ other `ccc` command pays its cost. `--print` prints the prompts to stdout instea
 showing the panel.
 
 It is wired to a **Karabiner** chord — **hold `s`, then tap `p` while `s` is still
-down**, only while iTerm2 is frontmost. This mirrors the existing movement-layer
+down**, only while a terminal (iTerm2, Ghostty, Terminal.app) is frontmost. This mirrors the existing movement-layer
 idiom (`simultaneous [s, …]`, strict key-down order, 500 ms threshold); the rule
 runs `ccc peek` and lives in your `karabiner.json`. Typing `sp` normally is unaffected unless `s` is held down.
 
@@ -279,16 +283,20 @@ the command center and the tab you came from:
   is running it opens one (`--no-launch` suppresses that and exits non-zero).
 
 So from a session you go to ccc-with-that-row-selected, and from ccc you go straight
-back — `f+j` · `f+j` round-trips. The TUI tab is located by the bare `ccc` process's
-controlling **tty** (`ps` → iTerm's `tty of session`) — title-independent, so
-renamed/badged tabs still match; it falls back to the `tab_title` (e.g. `!!!`).
+back — `f+j` · `f+j` round-trips, in iTerm2, Ghostty and Terminal.app. The TUI tab is
+located by the bare `ccc` process's controlling **tty** (`ps` → the terminal's tty of the
+tab) — title-independent, so renamed/badged tabs still match; it falls back to the
+`tab_title` (e.g. `!!!`). Every focus re-checks the terminal registry first (the
+session's recorded claude pid, its start time and tty): a tty that now belongs to another
+process is never selected or focused.
 
 **Fast path (a live TUI is running).** `ccc jump` hands the *whole* toggle to the
 resident TUI — the out-of-process chord run only writes a one-byte request verb and
 returns (~80 ms), skipping its own `ps` scan and the AppleScript window walk (~1 s over
-many tabs). The TUI does the toggle in-process over **iTerm2's Python API**: a warm,
-long-lived websocket makes focus-refresh, session-by-id lookup, and activation
-sub-millisecond, so the whole f+j lands in ~0.2 s. This path needs the bundled
+many tabs). The TUI does the toggle in-process; under iTerm2 over **iTerm2's Python API**:
+a warm, long-lived websocket makes focus-refresh, session-by-id lookup, and activation
+sub-millisecond, so the whole f+j lands in ~0.2 s (Ghostty and Terminal.app answer one
+AppleScript query for the focused tab's tty instead). The iTerm2 speed-up needs the bundled
 `iterm2` package **and** iTerm's *Settings → General → Magic → Enable Python API*
 turned on. When no TUI is running, the API is off/unavailable, or you pass
 `--no-toggle`, `ccc jump` falls back to the original AppleScript path described above —
@@ -1493,9 +1501,11 @@ it (`fire_window`):
   Enter fires early; Ctrl-C keeps the job but disarms auto-fire; `-n/--no-auto` rings
   instead of launching; `-N/--now` skips the wait. Shell alias: `alias qp="ccc park"`.
 - **`ccc park -g/--grab`** — the **global q+p chord** (Karabiner: hold `q`, tap `p`
-  while iTerm2 is frontmost, mirroring the s+p peek chord): the park panel pops over
-  whatever tab you are looking at (resolution as in peek: tracked session first,
-  tab cwd fallback). Two targets, chosen automatically and named in the panel
+  while a terminal is frontmost, mirroring the s+p peek chord): the park panel pops over
+  whatever tab you are looking at (resolution as in peek: tracked session first, with the
+  same terminal-registry check — a tab whose recorded claude process no longer owns it is
+  never attached to, the header says why — then the tab cwd fallback). Attaching needs a
+  session in iTerm2 (delivery types into its tab); other terminals park a new job. Two targets, chosen automatically and named in the panel
   header:
   - **Over a live Claude session tab (default: ATTACH)** — the prompt is parked
     ON that session (`prompt` + fire time on its row, no new job): the "open the
@@ -1559,8 +1569,10 @@ a restored job never silently auto-launches.
 
 A cold `ccc park -g` / `ccc peek` pays Python start-up, ~210 ms of AppKit framework load
 and ~280 ms per AppleScript focus query before its panel appears (0.35–1.1 s). The
-optional **resident panel server** keeps one process up with AppKit loaded, the park/peek
-code imported and a warm iTerm2 Python-API link, so both chord panels open in ≤ 0.2 s.
+optional **resident panel server** keeps one process up with AppKit loaded and the
+park/peek code imported, so both chord panels open in ≤ 0.2 s. It reads the focused tab
+per chord exactly like the cold path (`lsappinfo` + one AppleScript query of the
+frontmost terminal); the warm iTerm2 Python-API link it once kept is retired.
 Nothing changes until you opt in:
 
 ```commands
@@ -1582,9 +1594,8 @@ ccc panel-server -U [-P]   # --uninstall; -P/--purge also removes the poker
 - **Only the bare chord verbs are served.** Every flagged or env-controlled invocation
   (`-N`, `-j`, `-c`, `--session`, `--timeout`, `CCC_PARK_PANEL_TIMEOUT`,
   `CCC_PANEL_COLD=1`) runs cold in its own process, exactly as before.
-- **Same behaviour, same look.** Both paths run the same park/peek code; only the focus
-  source (warm iTerm link vs AppleScript) and the run loop (modal session vs
-  `NSApp.run`) differ. The account rule is unchanged: a tracked tab parks under that
+- **Same behaviour, same look.** Both paths run the same park/peek code and the same
+  focus source; only the run loop (modal session vs `NSApp.run`) differs. The account rule is unchanged: a tracked tab parks under that
   session's account, an untracked tab under the default account.
 - **Latency target.** `shown_ms` p95 + 17 ms ≤ 200 ms for park and for peek on a
   transcript-cache hit or append. The first peek of a transcript the server has not read
@@ -1597,12 +1608,6 @@ ccc panel-server -U [-P]   # --uninstall; -P/--purge also removes the poker
   the daemon pass asks a stale live server to re-exec itself (pid-targeted; deferred while
   a panel is open). `ccc doctor` → *Daemon* → *panel server*: − not installed, ✅ running
   current code, ❌ installed but dead / degraded / stale.
-- **iTerm2 access.** The server fetches the iTerm2 API cookie itself through a bounded
-  `osascript` call (the same Automation grant as the AppleScript path; run `--install` at
-  the keyboard in case macOS asks once). The cookie lives in the environment only for the
-  websocket handshake and never reaches a child process. When iTerm is not running or
-  the link drops, the server reports `degraded` (chords run cold) and re-probes with
-  backoff (5 s → 60 s).
 - **Logs.** `<app_home>/panel-server.log` / `.err`, wedge reports in
   `panel-server-watchdog.log`. `ccc panel-server -k` (`--smoke`) runs 50 invisible
   park + peek cycles in-process and checks that windows, threads and fds return to

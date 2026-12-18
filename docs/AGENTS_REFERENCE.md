@@ -946,8 +946,15 @@ runs it in CI. `tools/seed_from_private.py`, `tools/SEED_STATE.json` and any
   modal panels, guarded focus hand-back). Chord side: `assets/panel-poke.sh`, installed by
   `panelpoke.py`. Seams it relies on: `peek.Frontmost`/`build_panel`/`PanelLoop`,
   `park.grab`/`GrabOptions`, `parkpanel.capture_prompt(on_shown=…)`,
-  `iterm_api.CookieItermLink`/`LinkThread` (the `iterm2` package never authenticates by
-  itself there), `transcript_cache.TranscriptCache`. Plist + install in `launchd.py`
+  `transcript_cache.TranscriptCache`. Focus is read per request through
+  `peek.TerminalFrontmost` (no iTerm2 API link since tp#3467 B7).
+- **Focus, peek and park identity** — `termfocus.py` (tp#3467 B7): every focus (`focus-job`,
+  live `resume-job`, `ccc jump`, the TUI's `r` and f+j) and every focused-tab lookup (peek,
+  park, the toggle) goes through `focus_tracked` / `resolve_focused`, which re-check the
+  terminal registry (`term_pid` + `term_pid_start` + `term_tty`) with
+  `check_incarnation` and refuse a tty the recorded claude process no longer owns. Never
+  focus or act on a tty without it; `terminal.focus_live_session` stays only for external
+  callers. Plist + install in `launchd.py`
   (`panel_server_*`), doctor row `_panel_server_check`, daemon self-heal
   `_restart_stale_panel_server`.
 - **Codex run log** — `codex_runlog.py`: one directory per physical `codex exec` attempt

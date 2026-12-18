@@ -73,13 +73,14 @@ class FakeFrontmost:
 def _install_frontmost(monkeypatch: pytest.MonkeyPatch, fake: FakeFrontmost) -> None:
     """Make the DEFAULT (cold) ``Frontmost`` answer out of *fake*.
 
-    ``OsascriptFrontmost`` dispatches through the module-level functions rather than
+    ``TerminalFrontmost`` dispatches through the module-level functions rather than
     capturing them, so patching those is exactly "the cold path with the same fake" —
     and it proves the default implementation is a faithful adapter over them.
     """
     monkeypatch.setattr(peek, "frontmost_iterm_uuid", fake.uuid)
     monkeypatch.setattr(peek, "frontmost_iterm_cwd", fake.cwd)
     monkeypatch.setattr(peek, "_focused_tty", fake.tty)
+    monkeypatch.setattr("command_center.terminal.ps_table", dict)  # no claude on any tty
     ccc_tty = fake.tty_value if fake.ccc_tui else None
     monkeypatch.setattr("command_center.jump.find_ccc_tty", lambda: ccc_tty)
 
@@ -402,6 +403,7 @@ class PeekCase:
     selected: str | None = None
     expect_session: str | None = None
     expect_label_has: str = ""
+    tty: str | None = "/dev/ttys007"
 
 
 PEEK_CASES = [
@@ -419,7 +421,7 @@ PEEK_CASES = [
         cwd="/Users/x/untracked",
         expect_session="loose",
     ),
-    PeekCase(name="no-focus", uuid=None, expect_label_has="no focused"),
+    PeekCase(name="no-focus", uuid=None, tty=None, expect_label_has="no focused"),
     PeekCase(
         name="no-session",
         uuid="NO-MATCH",
@@ -452,7 +454,7 @@ def _run_peek(
     fake = FakeFrontmost(
         uuid_value=case.uuid,
         cwd_value=case.cwd,
-        tty_value="/dev/ttys007",
+        tty_value=case.tty,
         ccc_tui=case.ccc_tui,
     )
     _install_frontmost(monkeypatch, fake)

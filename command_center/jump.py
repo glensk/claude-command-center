@@ -4,8 +4,9 @@
 Bound to a global Karabiner chord (hold ``f``, tap ``j``). What it does depends on
 where you are when you fire it:
 
-- **In a Claude session tab** (iTerm frontmost, not the ccc tab) — ask the live TUI
-  to move its cursor to *that* session's row, then bring the ccc tab forward.
+- **In a Claude session tab** (a supported terminal frontmost — iTerm2, Ghostty,
+  Terminal.app — not the ccc tab) — ask the live TUI to move its cursor to *that*
+  session's row, then bring the ccc tab forward.
 - **In the ccc tab** — act like the TUI's ``r``: bring the currently-selected
   session's tab forward (or resume it in a new tab if its tab is gone).
 - **In another app** (or with ``--no-toggle``) — just bring the ccc tab forward;
@@ -18,17 +19,18 @@ from. The TUI itself is located by the bare ``ccc`` process's controlling tty
 Two paths do this:
 
 - **Fast path** (a live TUI is running) — ``ccc jump`` only writes the toggle *verb*
-  (:func:`jumpstate.request_toggle`) and returns (~80 ms). The resident TUI, which
-  holds a warm iTerm2 API link (see :mod:`iterm_api`), decides context and focuses
-  in-process — no ps scan, no osascript walk here.
+  (:func:`jumpstate.request_toggle`) and returns (~80 ms). The resident TUI decides
+  context and focuses in-process (under iTerm2 over its warm iTerm2 API link, see
+  :mod:`iterm_api`) — no ps scan here.
 - **Slow path** (no TUI, or ``--no-toggle``) — this process does the whole toggle
-  itself: ``ps`` to find the ccc tty, then AppleScript to read the focused session and
-  focus the target tab (~1 s). It must keep working with no TUI at all.
+  itself: ``ps`` to find the ccc tty, ``lsappinfo`` for the frontmost terminal, one
+  AppleScript query for its focused tab's tty, then focus the target tab (~1 s). It
+  must keep working with no TUI at all.
 
-Under ``launcher = "ghostty"`` (tp#3396 B3) the context-aware toggle stays iTerm-only
-(:func:`terminal.is_iterm_frontmost`, the TUI's in-process toggle): the chord brings the
-ccc TUI's Ghostty terminal forward, and opens a TUI tab only when Ghostty answered and
-none was found.
+The focused tab maps to its session through :func:`termfocus.resolve_focused` (the
+iTerm UUID map, then the claude processes on the tty), and every focus re-checks the
+terminal registry identity first (tp#3467 B7, O7): a tty that no longer belongs to the
+recorded claude process is never selected or focused.
 """
 
 from __future__ import annotations
@@ -43,12 +45,13 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import argparse
 import os
 import subprocess
 import sys
 
-from . import accounts, config, jumpstate, terminal
+from . import accounts, config, jumpstate, termfocus, terminal
 from .store import Store
 
 
@@ -101,18 +104,19 @@ def find_ccc_tty() -> str | None:
     return None
 
 
-def _session_for_uuid(uuid: str) -> str | None:
-    """The tracked session id that owns iTerm tab *uuid*, or None.
+def _session_for_tab(uuid: str, tty: str) -> str | None:
+    """The tracked session id behind the focused tab (iTerm *uuid*, else *tty*), or None.
 
-    Several rows can share a tab (a relaunch in the same tab); the live/most recent
-    one wins — see :meth:`Store.session_for_tab_uuid`.
+    Several rows can share a tab (a relaunch in the same tab); the live/most recent one
+    wins. A candidate whose recorded claude process no longer owns that tty is refused
+    (:func:`termfocus.resolve_focused`) — the TUI cursor is then left alone.
     """
     try:
         with Store() as store:
-            session = store.session_for_tab_uuid(uuid)
+            found = termfocus.resolve_focused(store, uuid=uuid or None, tty=tty or None)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return None
-    return session.session_id if session else None
+    return found.session.session_id if found.session else None
 
 
 def _resume_selected() -> int:
@@ -124,11 +128,10 @@ def _resume_selected() -> int:
         session = store.get(sid)
     if session is None or not session.cwd:
         return 1
-    # Its iTerm tab; under launcher = "ghostty" (tp#3396 B3) its Ghostty terminal, then its
-    # tmux window. The iTerm mode keeps its old single step.
+    # Its iTerm tab, the terminal on its verified tty (never a tty whose recorded claude
+    # process is gone, tp#3467 B7), then (non-iTerm launchers) its tmux window.
     ghostty = terminal.gui_backend() == terminal.BACKEND_GHOSTTY
-    pid = int(session.last_seen_pid or 0)
-    if terminal.focus_live_session(sid, session.iterm_session_id or "", pid, tmux=ghostty):
+    if termfocus.focus_tracked(session, tmux=ghostty).where:
         return 0
     # Fail closed like cmd_resume / cmd_resume_job (D8/R1): past this point a NEW
     # process is launched, so an unattributed row or a D9 conflict must refuse rather
@@ -201,16 +204,15 @@ def run(args: argparse.Namespace) -> int:
             jumpstate.request_toggle()
             return 0
     ccc_tty = find_ccc_tty()
-    # Context-aware toggle only when the user is actually looking at iTerm.
-    if not getattr(args, "no_toggle", False) and terminal.is_iterm_frontmost():
-        current = terminal.current_iterm_session()
-        if current:
-            uuid, tty = current
+    # Context-aware toggle only when the user is actually looking at a terminal.
+    if not getattr(args, "no_toggle", False):
+        app, tty, uuid = termfocus.focused_terminal()
+        if app and (tty or uuid):
             if ccc_tty and tty == ccc_tty:
                 # We're in the ccc tab → jump to the selected session's tab (like `r`).
                 return _resume_selected()
             # We're in a session tab → ask the TUI to select it, then focus ccc.
-            sid = _session_for_uuid(uuid)
+            sid = _session_for_tab(uuid, tty)
             if sid:
                 jumpstate.request_select(sid)
     return _focus_ccc(ccc_tty, getattr(args, "no_launch", False))

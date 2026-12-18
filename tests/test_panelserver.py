@@ -7,7 +7,6 @@ tokens, fault points and metrics are pinned exactly as the poker relies on them.
 
 from __future__ import annotations
 
-import asyncio
 import multiprocessing
 import os
 import subprocess
@@ -312,7 +311,7 @@ def test_busy_while_modal(tmp_path: Path) -> None:
 
 def test_not_ready_state_hands_back_cold(tmp_path: Path) -> None:
     core, main, seen = _core(tmp_path)
-    core.link_ready = lambda: False  # the iTerm link is down → settle() keeps degraded
+    core.link_ready = lambda: False  # a host reporting not-ready → settle() keeps degraded
     core.set_state("degraded")
     _poke(core.p, "peek", "n1")
     core.tick_default()
@@ -487,47 +486,34 @@ def test_status_line(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# ItermFrontmost over a fake link thread
+# the per-request focus seam (the warm iTerm link is retired, tp#3467 B7)
 # --------------------------------------------------------------------------- #
-class _FakeLink:
-    def __init__(self, uuid: str | None, variables: dict[str, str]) -> None:
-        self._uuid = uuid
-        self._vars = variables
-
-    async def current_session_uuid(self) -> str | None:
-        return self._uuid
-
-    async def session_variable(self, uuid: str, name: str) -> str | None:
-        del uuid
-        return self._vars.get(name)
-
-
-class _FakeLinkThread:
-    def __init__(self, uuid: str | None, variables: dict[str, str]) -> None:
-        self.calls = 0
-        self._link = _FakeLink(uuid, variables)
-
-    def call(self, factory: Any, timeout: float) -> Any:
-        del timeout
-        self.calls += 1
-        return asyncio.run(factory(self._link))
-
-
-def test_iterm_frontmost_memoises_uuid_and_reads_variables(
-    monkeypatch: pytest.MonkeyPatch,
+def test_host_frontmost_is_a_fresh_memoising_terminal_seam(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from command_center import jumpstate
+    """Each request gets its own ``peek.TerminalFrontmost``: one consistent tab per
+    request (app, uuid and tty read once), and a later request reads focus afresh."""
+    from command_center import peek
 
-    link = _FakeLinkThread("ABC-1", {"path": "/tmp/x", "tty": "/dev/ttys001"})
-    front = ps.ItermFrontmost(link)
-    assert front.uuid() == "ABC-1" and front.uuid() == "ABC-1"
-    assert link.calls == 1
-    assert front.cwd() == "/tmp/x" and front.tty() == "/dev/ttys001"
-    monkeypatch.setattr(jumpstate, "get_tui", lambda: (os.getpid(), "w0t1p0:abc-1"))
-    assert front.is_ccc_tui() is True
-    monkeypatch.setattr(jumpstate, "get_tui", lambda: (os.getpid(), "w0t1p0:OTHER"))
-    assert ps.ItermFrontmost(link).is_ccc_tui() is False
-    monkeypatch.setattr(jumpstate, "get_tui", lambda: None)
-    assert ps.ItermFrontmost(link).is_ccc_tui() is False
-    none = ps.ItermFrontmost(_FakeLinkThread(None, {}))
-    assert none.cwd() is None and none.is_ccc_tui() is False
+    reads: dict[str, int] = {"app": 0, "tty": 0}
+
+    def _app() -> str:
+        reads["app"] += 1
+        return "ghostty"
+
+    def _tty() -> str:
+        reads["tty"] += 1
+        return "/dev/ttys004"
+
+    monkeypatch.delenv("ITERM_SESSION_ID", raising=False)
+    monkeypatch.setattr(peek, "frontmost_app", _app)
+    monkeypatch.setattr(peek, "_focused_tty", _tty)
+    host = ps.AppKitHost(ps.Paths(tmp_path))
+    first = host._frontmost()  # pylint: disable=protected-access
+    assert isinstance(first, peek.TerminalFrontmost)
+    assert first.uuid() is None  # Ghostty in front: iTerm is never asked
+    assert first.tty() == first.tty() == "/dev/ttys004"
+    assert reads == {"app": 1, "tty": 1}
+    second = host._frontmost()  # pylint: disable=protected-access
+    assert second is not first
+    assert second.tty() == "/dev/ttys004" and reads["tty"] == 2

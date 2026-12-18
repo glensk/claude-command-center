@@ -6353,12 +6353,14 @@ def cmd_focus_job(args: argparse.Namespace) -> int:
     """Bring a LIVE session's terminal tab to the front (decision 11).
 
     Verifies the session is in the live registry first — fresh adapter info, mirroring the
-    TUI's live branch, NOT the stored iterm id alone — then focuses its tab: iTerm, else
-    (``launcher = "ghostty"``) its Ghostty terminal by the live pid's tty, else its tmux
-    window (:func:`terminal.focus_live_session`). A dead / parked / auto-closed session
-    gets a clear error + exit 1 (resume it from ccc instead).
+    TUI's live branch, NOT the stored iterm id alone — then focuses its tab through
+    :func:`termfocus.focus_tracked`: the terminal registry identity is re-checked first (a
+    tty that no longer belongs to the recorded claude process refuses, tp#3467 O7), then
+    its iTerm tab, the terminal on its verified tty (iTerm2 / Ghostty / Terminal.app), its
+    tmux window. A dead / parked / auto-closed session gets a clear error + exit 1 (resume
+    it from ccc instead).
     """
-    from . import terminal
+    from . import termfocus, terminal
 
     adapter = _adapter()
     live_pids = {ls.session_id: ls.pid for ls in adapter.discover() if ls.alive}
@@ -6374,18 +6376,16 @@ def cmd_focus_job(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    where = terminal.focus_live_session(
-        args.session_id, session.iterm_session_id or "", live_pids[args.session_id]
-    )
-    if where == terminal.LAUNCHER_TMUX:
+    focused = termfocus.focus_tracked(session, live_pids[args.session_id])
+    if focused.where == terminal.LAUNCHER_TMUX:
         print(f"focused tmux window: {args.session_id}")
         return 0
-    if where:
+    if focused.where:
         print(f"focused live tab: {args.session_id}")
         return 0
     print(
-        f"error: {args.session_id} is live but its terminal tab / tmux window can't be "
-        "located — switch to it manually",
+        f"error: {args.session_id} is live but not focused ({focused.reason}) — switch to "
+        "it manually",
         file=sys.stderr,
     )
     return 1
@@ -6461,7 +6461,7 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
     args: argparse.Namespace, prompt: str | None
 ) -> dict[str, Any]:
     """The checks and the launch of :func:`cmd_resume_job`; refusals raise ``BridgeError``."""
-    from . import accounts, terminal
+    from . import accounts, termfocus, terminal
     from .bridge_json import BridgeError
 
     sid = args.session_id
@@ -6498,15 +6498,14 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
             )
         # Live: don't open a second REPL on the same transcript — focus the existing tab.
         source_label = accounts.account_label(session.config_dir or "")
-        where = terminal.focus_live_session(sid, session.iterm_session_id or "", live_pids[sid])
-        if where == terminal.LAUNCHER_TMUX:
+        focused = termfocus.focus_tracked(session, live_pids[sid])
+        if focused.where == terminal.LAUNCHER_TMUX:
             return _resumed(sid, "focused", source_label, "focused tmux window")
-        if where:
+        if focused.where:
             return _resumed(sid, "focused", source_label, "focused live tab")
         raise BridgeError(
             "no_tab",
-            f"{sid} is live but its terminal tab / tmux window can't be located — "
-            "switch to it manually",
+            f"{sid} is live but not focused ({focused.reason}) — switch to it manually",
         )
     refused = _automated_start_refused(session, "resume-job")  # focusing starts nothing
     if refused is not None:

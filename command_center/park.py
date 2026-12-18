@@ -590,9 +590,13 @@ def grab(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
     with the prompt when the tab died). This is the "open the session with its AIM
     first, define the real prompt with qp" workflow; ``-N`` delivers immediately
     (:func:`_park_now`, through the paste guard; *deps* is its seam),
-    ``-j/--new-job`` forces the detached-job behaviour instead.
+    ``-j/--new-job`` forces the detached-job behaviour instead. The focused tab maps to
+    its session in any terminal (:func:`peek.focused_session`); a tracked tab whose
+    recorded claude process no longer owns it (tp#3467 O7) is never attached to — the
+    header says why and the prompt takes the detached path. Attaching needs an iTerm
+    session row (delivery types into the tab; other terminals follow with the send port).
 
-    **Detached (any other tab, or ``-j``):** an ARMED future job for the tab's repo
+    **Detached (any other tab, a refused tab, or ``-j``):** an ARMED future job for the tab's repo
     and account; the daemon launches it as a NEW session in a new tab at the reset
     (``-N`` launches it immediately). Feedback goes through notify — Karabiner
     gives this process no terminal.
@@ -622,11 +626,10 @@ def grab(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
     resolved: dict[str, object] = {}  # worker-thread output; read only after "ready"
 
     def _resolve_target() -> None:  # pylint: disable=too-many-locals  # one linear resolution pass
-        session = None
-        tab_uuid = front.uuid()
-        if tab_uuid:
-            with Store() as store:
-                session = peek._session_for_uuid(store, tab_uuid)  # pylint: disable=protected-access
+        # The focused tab's session, identity-checked (tp#3467 B7, O7): a tracked tab
+        # whose recorded claude process no longer owns it is never attached to.
+        with Store() as store:
+            session, refused = peek.focused_session(store, front)
         attach = None
         live = None
         if session is not None and not session.draft and not opts.new_job:
@@ -638,11 +641,14 @@ def grab(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
                 (ls for ls in ClaudeAdapter().discover() if ls.session_id == session.session_id),
                 None,
             )
+            # Delivery into a session types into its tab, which is iTerm-only until the
+            # send port: a row recorded in another terminal keeps the detached path.
             if (
                 live is not None
                 and live.alive
                 and live.kind == "interactive"
                 and session.iterm_session_id
+                and (session.term_backend or "") in ("", "iterm")
             ):
                 attach = session
         cwd = session.cwd if session is not None and os.path.isdir(session.cwd or "") else ""
@@ -677,6 +683,8 @@ def grab(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
             tail = "arms a ~15 min retry" if attach is not None else "saves UNARMED"
         else:
             timing = format_fire(fire_at, now) if fire_at else "immediately"
+        if refused:
+            tail = f"{tail}  ·  ⚠ tab not attached: {refused}"
         resolved.update(
             attach=attach,
             live=live if attach is not None else None,

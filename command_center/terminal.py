@@ -420,6 +420,11 @@ BACKEND_GHOSTTY = LAUNCHER_GHOSTTY
 #: The external launcher (:mod:`command_center.termopen`): the terminal is ITS config.
 BACKEND_TERM_OPEN = LAUNCHER_TERM_OPEN
 GUI_BACKENDS = frozenset({BACKEND_ITERM, BACKEND_GHOSTTY, BACKEND_TERM_OPEN})
+#: Terminal.app: never a launch backend of ccc's own, only a surface an external launcher
+#: may fall back to (registry ``term_backend``, :func:`hosting_backend`) and that focus
+#: and the focused-tab query reach (tp#3467 B7).
+BACKEND_TERMINAL_APP = "terminal"
+TERMINAL_APP_BUNDLE_ID = "com.apple.Terminal"
 #: Every valid config ``launcher`` value.
 LAUNCHER_MODES = frozenset({*GUI_BACKENDS, LAUNCHER_TMUX})
 #: The reason a GUI backend is unavailable on a host without ``osascript`` (Linux, Termux).
@@ -790,23 +795,26 @@ def _activate_gui(backend: str) -> None:
         _osascript('tell application "iTerm2" to activate')
 
 
-#: The GUI terminal apps a session can run in, by macOS bundle id (tp#3470).
+#: The terminal apps a session can run in, by macOS bundle id (tp#3470; Terminal.app,
+#: a launcher's fallback surface, since tp#3467 B7).
 TERMINAL_APP_BUNDLES = {
     "com.googlecode.iterm2": BACKEND_ITERM,
     GHOSTTY_BUNDLE_ID: BACKEND_GHOSTTY,
+    TERMINAL_APP_BUNDLE_ID: BACKEND_TERMINAL_APP,
 }
 
 
 def terminal_app_of_bundle(bundle_id: str) -> str:
-    """``"iterm"`` / ``"ghostty"`` for a terminal app's bundle id, ``""`` for any other app."""
+    """``"iterm"`` / ``"ghostty"`` / ``"terminal"`` for a terminal app's bundle id, ``""``
+    for any other app."""
     return TERMINAL_APP_BUNDLES.get(bundle_id.strip(), "")
 
 
 def session_terminal(pid: int, table: dict[int, Any] | None = None) -> tuple[str, str]:
     """``(app, tty)`` hosting the live claude process *pid*; ``("", "")`` when unknown.
 
-    *app* is the GUI terminal among *pid*'s parents (:func:`gui_app_in_ancestry`:
-    ``"iterm"`` / ``"ghostty"``, ``""`` for a tmux pane or a launchd job), *tty* its
+    *app* is the terminal app among *pid*'s parents (:func:`hosting_backend`: ``"iterm"`` /
+    ``"ghostty"`` / ``"terminal"``; ``""`` for a tmux pane or a launchd job), *tty* its
     controlling ``/dev/ttysNNN``. A pid that is no ``claude`` process any more (recycled)
     answers ``("", "")``, so it never names a stranger's tab.
     """
@@ -815,16 +823,20 @@ def session_terminal(pid: int, table: dict[int, Any] | None = None) -> tuple[str
     rows = ps_table() if table is None else table
     if not pid_is_claude(pid, rows):
         return "", ""
-    return gui_app_in_ancestry(pid, rows), pid_tty(pid, rows)
+    app = hosting_backend(pid, rows)
+    return ("" if app == LAUNCHER_TMUX else app), pid_tty(pid, rows)
 
 
 def focus_session(tty: str, app: str) -> str:
-    """Bring the terminal tab on *tty* in *app* (``iterm`` / ``ghostty``) to the front.
+    """Bring the terminal tab on *tty* in *app* (``iterm`` / ``ghostty`` / ``terminal``)
+    to the front.
 
     The terminal-agnostic focus step (tp#3470): the tty is the key every terminal shares
-    (iTerm's ``tty of session``, Ghostty's ``tty of terminal``). Returns the app focused,
-    or ``""`` (unknown app, no tab on that tty, query failed). Only *app* is asked, so a
-    terminal that is not hosting the session is never launched or raised.
+    (iTerm's ``tty of session``, Ghostty's ``tty of terminal``, Terminal.app's ``tty of
+    tab``). Returns the app focused, or ``""`` (unknown app, no tab on that tty, query
+    failed). Only *app* is asked, so a terminal that is not hosting the session is never
+    launched or raised. The caller proves the tty still belongs to the session first
+    (:func:`command_center.termfocus.check_incarnation`, tp#3467 O7).
     """
     if not tty:
         return ""
@@ -832,6 +844,8 @@ def focus_session(tty: str, app: str) -> str:
         return BACKEND_GHOSTTY if focus_ghostty_tty(tty) else ""
     if app == BACKEND_ITERM:
         return BACKEND_ITERM if focus_tty(tty) else ""
+    if app == BACKEND_TERMINAL_APP:
+        return BACKEND_TERMINAL_APP if focus_terminal_app_tty(tty) else ""
     return ""
 
 
@@ -845,16 +859,95 @@ tell application id "{GHOSTTY_BUNDLE_ID}"
 end tell
 """
 
+#: The tty of the selected tab of Terminal.app's front window (``not-running`` first, so
+#: the query never launches Terminal.app).
+_APPLESCRIPT_TERMINAL_APP_FOCUSED_TTY = f"""
+if application id "{TERMINAL_APP_BUNDLE_ID}" is not running then return "not-running"
+tell application id "{TERMINAL_APP_BUNDLE_ID}"
+    if (count of windows) is 0 then return ""
+    return tty of selected tab of front window
+end tell
+"""
+
+#: Selects the Terminal.app tab whose ``tty`` is ``item 1 of argv``, raises its window and
+#: activates the app; ``"true"`` when found, ``"none"`` when the walk found nothing.
+_APPLESCRIPT_TERMINAL_APP_FOCUS = f"""
+on run argv
+    set wantTty to item 1 of argv
+    if application id "{TERMINAL_APP_BUNDLE_ID}" is not running then return "none"
+    tell application id "{TERMINAL_APP_BUNDLE_ID}"
+        repeat with aWindow in windows
+            set theWindow to contents of aWindow
+            repeat with aTab in tabs of theWindow
+                set theTab to contents of aTab
+                if (tty of theTab) is wantTty then
+                    set selected tab of theWindow to theTab
+                    set index of theWindow to 1
+                    activate
+                    return "true"
+                end if
+            end repeat
+        end repeat
+    end tell
+    return "none"
+end run
+"""
+
+
+def focus_terminal_app_tty(tty: str) -> bool:
+    """Bring the Terminal.app tab on *tty* to the front (tab selected, window raised, app
+    activated); False when Terminal.app is not running or no tab has that tty."""
+    if not tty:
+        return False
+    out = _osascript(_APPLESCRIPT_TERMINAL_APP_FOCUS, args=(tty,))
+    return out is not None and out.strip().lower() == "true"
+
 
 def focused_tty(app: str) -> str:
-    """The tty of the focused terminal of *app* (``iterm`` / ``ghostty``), or ``""``."""
+    """The tty of the focused terminal of *app* (``iterm`` / ``ghostty`` / ``terminal``),
+    or ``""``."""
     if app == BACKEND_GHOSTTY:
         out = (_osascript(_APPLESCRIPT_GHOSTTY_FOCUSED_TTY) or "").strip()
+        return out if _TTY_DEVICE_RE.match(out) else ""
+    if app == BACKEND_TERMINAL_APP:
+        out = (_osascript(_APPLESCRIPT_TERMINAL_APP_FOCUSED_TTY) or "").strip()
         return out if _TTY_DEVICE_RE.match(out) else ""
     if app == BACKEND_ITERM:
         current = current_iterm_session()
         tty = current[1].strip() if current else ""
         return tty if _TTY_DEVICE_RE.match(tty) else ""
+    return ""
+
+
+def tty_cwd(tty: str, table: dict[int, Any] | None = None) -> str:
+    """The working directory of the outermost process on *tty* (its shell), or ``""``.
+
+    The terminal-agnostic stand-in for iTerm's ``path`` session variable (the peek/park
+    cwd fallback of an untracked tab, tp#3467 B7): one ``lsof`` of that process's cwd.
+    """
+    if not _TTY_DEVICE_RE.match(tty or ""):
+        return ""
+    rows = ps_table() if table is None else table
+    on_tty = [pid for pid in rows if pid_tty(pid, rows) == tty]
+    if not on_tty:
+        return ""
+    leader = min(on_tty, key=lambda pid: (len(pid_ancestry(pid, rows)), pid))
+    lsof = shutil.which("lsof")
+    if lsof is None:
+        return ""
+    try:
+        out = subprocess.run(
+            [lsof, "-a", "-p", str(leader), "-d", "cwd", "-Fn"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        if line.startswith("n/"):
+            return line[1:]
     return ""
 
 
@@ -1715,21 +1808,26 @@ def launch_ccc_tab() -> bool:
     return bool(_open_tab("ccc", tmux_fallback=False, env=surface_env()))
 
 
-def is_iterm_frontmost() -> bool:
-    """True if iTerm2 is the frontmost (active) macOS application.
+#: The bundle id in ``lsappinfo info -only bundleID`` output (``bundleID="…"``; older
+#: releases print ``"CFBundleIdentifier"="…"``).
+_LSAPPINFO_BUNDLE_RE = re.compile(r'(?:bundleID|CFBundleIdentifier)"?\s*=\s*"([^"]+)"')
 
-    Uses ``lsappinfo`` (no Accessibility/Automation permission, unlike a System
-    Events query). Lets ``ccc jump`` tell "I'm looking at iTerm" (toggle) apart from
-    "I'm in another app" (just bring ccc forward).
+
+def frontmost_bundle_id() -> str | None:
+    """The bundle id of the frontmost macOS app; ``""`` when none, ``None`` when that
+    cannot be told.
+
+    Uses ``lsappinfo`` (no Accessibility/Automation permission, unlike a System Events
+    query), so asking "which app is in front" never raises a TCC prompt.
     """
     if not shutil.which("lsappinfo"):
-        return False
+        return None
     try:
         asn = subprocess.run(
             ["lsappinfo", "front"], capture_output=True, text=True, timeout=3, check=False
         ).stdout.strip()
         if not asn:
-            return False
+            return None
         info = subprocess.run(
             ["lsappinfo", "info", "-only", "bundleID", asn],
             capture_output=True,
@@ -1738,8 +1836,31 @@ def is_iterm_frontmost() -> bool:
             check=False,
         ).stdout
     except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-    return "com.googlecode.iterm2" in info
+        return None
+    if "=" not in info:
+        return None
+    found = _LSAPPINFO_BUNDLE_RE.search(info)
+    return found.group(1) if found else ""
+
+
+def frontmost_terminal_app() -> str:
+    """The supported terminal that is the frontmost app (``iterm`` / ``ghostty`` /
+    ``terminal``), ``""`` for any other app or when that cannot be told (tp#3467 B7)."""
+    return terminal_app_of_bundle(frontmost_bundle_id() or "")
+
+
+def is_terminal_frontmost() -> bool:
+    """True when a supported terminal app (:data:`TERMINAL_APP_BUNDLES`) is frontmost.
+
+    Lets ``ccc jump`` tell "I'm looking at a terminal" (toggle) apart from "I'm in another
+    app" (just bring ccc forward).
+    """
+    return bool(frontmost_terminal_app())
+
+
+def is_iterm_frontmost() -> bool:
+    """True if iTerm2 is the frontmost (active) macOS application (``lsappinfo``)."""
+    return frontmost_terminal_app() == BACKEND_ITERM
 
 
 def current_iterm_session() -> tuple[str, str] | None:
@@ -2338,29 +2459,13 @@ def seconds_since_keystroke() -> float | None:
 def iterm_frontmost_state() -> bool | None:
     """Whether iTerm2 is the frontmost macOS app; ``None`` when that cannot be told.
 
-    The same ``lsappinfo`` read as :func:`is_iterm_frontmost` (no Apple event, no
+    The same ``lsappinfo`` read as :func:`frontmost_bundle_id` (no Apple event, no
     Automation grant), but tri-state so a failed probe is not mistaken for "not front".
     """
-    if not shutil.which("lsappinfo"):
+    bundle = frontmost_bundle_id()
+    if bundle is None:
         return None
-    try:
-        asn = subprocess.run(
-            ["lsappinfo", "front"], capture_output=True, text=True, timeout=3, check=False
-        ).stdout.strip()
-        if not asn:
-            return None
-        info = subprocess.run(
-            ["lsappinfo", "info", "-only", "bundleID", asn],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        ).stdout
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    if "=" not in info:
-        return None
-    return "com.googlecode.iterm2" in info
+    return bundle == "com.googlecode.iterm2"
 
 
 def iterm_focused_session() -> str | None:
@@ -2836,8 +2941,6 @@ def gui_app_pid(pid: int, table: dict[int, Any]) -> tuple[str, int]:
 
 #: Terminal.app's executable inside its bundle: a launcher's fallback surface (tp#3467).
 _TERMINAL_APP_MARKER = "/Terminal.app/Contents/MacOS/"
-#: :func:`hosting_backend`'s answer for Terminal.app.
-BACKEND_TERMINAL_APP = "terminal"
 
 
 def hosting_backend(pid: int, table: dict[int, Any]) -> str:

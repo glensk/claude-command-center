@@ -11,6 +11,7 @@ import builtins
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -103,7 +104,9 @@ def _wire(monkeypatch: pytest.MonkeyPatch, *, frontmost: bool, current: object) 
     """Stub every OS boundary `run()` touches; return a dict recording calls."""
     calls: dict = {"request": None, "focus_tty": None, "resume": 0}
     monkeypatch.setattr(jump, "find_ccc_tty", lambda: "/dev/ttys001")
-    monkeypatch.setattr(jump.terminal, "is_iterm_frontmost", lambda: frontmost)
+    monkeypatch.setattr(
+        jump.terminal, "frontmost_terminal_app", lambda: "iterm" if frontmost else ""
+    )
     monkeypatch.setattr(jump.terminal, "current_iterm_session", lambda: current)
     monkeypatch.setattr(
         jump.jumpstate, "request_select", lambda sid: calls.__setitem__("request", sid)
@@ -144,7 +147,7 @@ def test_run_in_session_tab_requests_then_focuses(monkeypatch: pytest.MonkeyPatc
     """In a session tab → request its row be selected, then focus ccc."""
     calls = _wire(monkeypatch, frontmost=True, current=("UUID-S", "/dev/ttys042"))
     monkeypatch.setattr(
-        jump, "_session_for_uuid", lambda uuid: "sess-S" if uuid == "UUID-S" else None
+        jump, "_session_for_tab", lambda uuid, _tty: "sess-S" if uuid == "UUID-S" else None
     )
     assert jump.run(_args()) == 0
     assert calls["request"] == "sess-S"
@@ -333,9 +336,9 @@ def test_ghostty_answered_no_match_launches_a_tui_tab(
 def test_resume_selected_focuses_the_live_ghostty_terminal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """``r`` from the ccc tab: a live row's terminal is focused through the shared ladder
-    (iTerm → Ghostty by the row's pid → tmux) — never a second REPL."""
-    from command_center import terminal
+    """``r`` from the ccc tab: a live row's terminal is focused through the identity-checked
+    ladder (:func:`termfocus.focus_tracked`) — never a second REPL."""
+    from command_center import termfocus, terminal
     from command_center.store import Store
 
     db = tmp_path / "state.db"
@@ -345,20 +348,21 @@ def test_resume_selected_focuses_the_live_ghostty_terminal(
     monkeypatch.setattr(jump, "Store", lambda: Store(db))
     monkeypatch.setattr(jump.jumpstate, "get_selected", lambda: "live")
     monkeypatch.setattr(terminal, "gui_backend", lambda: "ghostty")
-    seen: list[tuple[str, str, int, bool]] = []
+    seen: list[tuple[str, bool]] = []
 
-    def _focus(sid: str, iterm_id: str = "", pid: int = 0, *, tmux: bool = True) -> str:
-        seen.append((sid, iterm_id, pid, tmux))
-        return "ghostty"
+    def _focus(session: Any, live_pid: int = 0, *, tmux: bool = True) -> Any:
+        del live_pid
+        seen.append((session.session_id, tmux))
+        return termfocus.FocusResult("ghostty")
 
     def _no_resume(*_a: object, **_k: object) -> bool:
         raise AssertionError("a live terminal was found: nothing is resumed")
 
-    monkeypatch.setattr(terminal, "focus_live_session", _focus)
+    monkeypatch.setattr(termfocus, "focus_tracked", _focus)
     monkeypatch.setattr(terminal, "resume_session_in_new_tab", _no_resume)
     assert jump._resume_selected() == 0
-    assert seen == [("live", "", 4242, True)]
+    assert seen == [("live", True)]
     # The iTerm mode keeps its single step: no tmux walk before a resume.
     monkeypatch.setattr(terminal, "gui_backend", lambda: "iterm")
     assert jump._resume_selected() == 0
-    assert seen[-1] == ("live", "", 4242, False)
+    assert seen[-1] == ("live", False)

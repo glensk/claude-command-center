@@ -86,6 +86,7 @@ from .. import (
     tabcolor,
     tabsymbol,
     tags,
+    termfocus,
     terminal,
     usage,
     watchdog,
@@ -3647,43 +3648,44 @@ class CommandCenterApp(App[None]):
             pass
         jumpstate.clear_request()
 
-    def _session_for_uuid(self, uuid: str) -> str | None:
-        """The tracked session id that owns iTerm tab *uuid*, or None (from the store).
-
-        Several rows can share a tab (a relaunch in the same tab); the live/most recent
-        one wins — see :meth:`Store.session_for_tab_uuid`.
-        """
-        if (store := self.store) is None:
-            return None
-        try:
-            session = store.session_for_tab_uuid(uuid)
-        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            return None
-        return session.session_id if session else None
-
-    async def _handle_jump_toggle(self) -> None:
+    async def _handle_jump_toggle(self) -> None:  # pylint: disable=too-many-branches
         """Run the whole f+j toggle in-process (the fast path — see jump / iterm_api).
 
-        Runs on the UI loop (async worker), so widget/state access is safe; the only
-        blocking calls (lsappinfo / any osascript fallback) are pushed to a thread. The
-        warm iTerm2 API link does the focus; :mod:`terminal`'s AppleScript helpers are
-        the fallback when the API is unavailable or the session can't be located.
+        Runs on the UI loop (async worker), so widget/state access is safe; the blocking
+        calls (lsappinfo, ps, osascript) are pushed to a thread. The frontmost terminal
+        comes from ``lsappinfo``; under iTerm2 the warm iTerm2 API link answers the
+        focused session (AppleScript fallback), under Ghostty / Terminal.app one
+        AppleScript query answers the focused tab's tty (tp#3467 B7). The focused tab maps
+        to its row through :func:`termfocus.resolve_focused` (identity-checked); the ccc
+        tab is brought forward by its iTerm session id, else by its own tty in the
+        terminal hosting it, else by title.
         """
-        front = await asyncio.to_thread(terminal.is_iterm_frontmost)  # lsappinfo, ~14 ms
+        front = await asyncio.to_thread(terminal.frontmost_terminal_app)  # lsappinfo, ~14 ms
         own = (os.environ.get("ITERM_SESSION_ID", "").split(":")[-1]).strip()
-        cur = await self._iterm_link.current_session_uuid() if front else None
-        if cur is None and front:
-            cur = await asyncio.to_thread(_current_session_uuid_fallback)  # osascript fallback
-        if front and cur and own and cur == own:
+        own_tty, own_app = ("", "")
+        if front or not own:
+            own_tty, own_app = await asyncio.to_thread(termfocus.own_terminal)
+        cur: str | None = None
+        cur_tty = ""
+        if front == terminal.BACKEND_ITERM:
+            cur = await self._iterm_link.current_session_uuid()
+            if cur is None:
+                cur = await asyncio.to_thread(_current_session_uuid_fallback)  # osascript
+        if front and not cur:
+            cur_tty = await asyncio.to_thread(terminal.focused_tty, front)
+        in_ccc = bool(own and cur and cur == own) or bool(own_tty and cur_tty == own_tty)
+        if front and in_ccc:
             # f+j in the ccc tab → same as pressing r on the selected row.
             self.action_resume()
             return
-        if front and cur:
+        if front and (cur or cur_tty):
             # f+j in a session tab → land the cursor on that row before focusing ccc.
-            if (sid := self._session_for_uuid(cur)) is not None:
+            sid = await asyncio.to_thread(self._session_for_tab, cur or "", cur_tty)
+            if sid is not None:
                 jumpstate.request_select(sid)
                 self._poll_jump_request()  # consume immediately when the row is present
-        # Bring the ccc tab forward (own session): warm link first, AppleScript fallback.
+        # Bring the ccc tab forward: own iTerm session (warm link, AppleScript fallback),
+        # else own tty in the terminal hosting the TUI, else the tab title.
         focused = False
         if own:
             focused = await self._iterm_link.focus_session(own)
@@ -3691,12 +3693,28 @@ class CommandCenterApp(App[None]):
                 focused = await asyncio.to_thread(
                     terminal.focus_iterm_session, os.environ.get("ITERM_SESSION_ID", "")
                 )
+        if not focused and own_tty and own_app:
+            focused = bool(await asyncio.to_thread(terminal.focus_session, own_tty, own_app))
         if not focused and not own:
-            # No $ITERM_SESSION_ID (unusual for a live TUI) — fall back to the tab title,
-            # like jump._focus_ccc does.
             title = (self.cfg.tab_title or "").strip()
-            if title:
+            if title and own_app == terminal.BACKEND_GHOSTTY:
+                await asyncio.to_thread(terminal.focus_ghostty_match, own_tty, title)
+            elif title:
                 await asyncio.to_thread(terminal.focus_session_name, title)
+
+    def _session_for_tab(self, tab_uuid: str, tty: str) -> str | None:
+        """The tracked session id behind the focused tab, identity-checked, or None.
+
+        Runs on a worker thread with its own store connection (``ps`` + SQLite there).
+        """
+        if (store := self.store) is None:
+            return None
+        try:
+            with Store(store.path) as own:
+                found = termfocus.resolve_focused(own, uuid=tab_uuid or None, tty=tty or None)
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            return None
+        return found.session.session_id if found.session else None
 
     def _head_text(
         self, session: Session, status: Status, checked: int, total_subs: int, *, editing: bool
@@ -3969,36 +3987,23 @@ class CommandCenterApp(App[None]):
         row = self._rows.get(sid)
         live = row.live if row else None
         if live is not None and live.alive:
-            if session.iterm_session_id:
-                # Focus off-loop: the AppleScript window walk is the ~620 ms UI-freeze
-                # class we removed from d/close — the worker tries the warm iTerm2 link
-                # first, then that fallback (see _focus_session_task).
-                self.run_worker(
-                    self._focus_session_task(
-                        session.iterm_session_id, sid, colors.short_folder(session.cwd)
-                    ),
-                    group="jump-toggle",
-                    description="focus session tab",
-                )
-                return
-            if live.kind == "bg":
+            if live.kind == "bg" and not (session.iterm_session_id or session.term_tty):
                 self.notify(
                     "Live background agent — attach with `claude agents` (can't open a tab).",
                     severity="warning",
                     timeout=10,
                 )
-            elif terminal.focus_tmux_window(sid):
-                # A launchd-launched job (future-sync, gitlab-ci-watch) lands in a tmux
-                # window — no iterm_session_id — when its executable lacks the Automation
-                # grant for iTerm2 (tp#90); locate + surface it rather than dead-ending on
-                # "switch to it manually".
-                self.notify("Focused tmux window (attached in iTerm).")
-            else:
-                self.notify(
-                    "Session is live but its tab can't be located — switch to it manually.",
-                    severity="warning",
-                    timeout=10,
-                )
+                return
+            # Focus off-loop: the AppleScript window walk is the ~620 ms UI-freeze class
+            # we removed from d/close — the worker re-checks the terminal identity, tries
+            # the warm iTerm2 link, then the terminal-agnostic ladder (_focus_session_task).
+            self.run_worker(
+                self._focus_session_task(
+                    session, int(live.pid or 0), colors.short_folder(session.cwd)
+                ),
+                group="jump-toggle",
+                description="focus session tab",
+            )
             return
         # Parked: the process is gone, so resuming in a fresh tab is safe — but only
         # if Claude Code actually has a conversation on disk for it. A session that
@@ -4018,25 +4023,35 @@ class CommandCenterApp(App[None]):
             )
             self.notify(hint, severity="warning", timeout=10)
 
-    async def _focus_session_task(self, iterm_session_id: str, session_id: str, label: str) -> None:
-        """Bring a live session's iTerm tab forward off the UI loop.
+    async def _focus_session_task(self, session: Session, live_pid: int, label: str) -> None:
+        """Bring a live session's terminal tab forward off the UI loop (tp#3467 B7).
 
-        Warm iTerm2 link first (sub-ms), then the AppleScript walk as fallback (slow —
-        why it runs in a worker, not inline in action_resume). If the iTerm tab can't be
-        located at all (a launchd future-sync job whose ``iterm_session_id`` is stale, or
-        one that only ever lived in a tmux window), fall back to locating + surfacing the
-        tmux window hosting *session_id* — also off the UI loop, same worker pattern.
+        The terminal registry identity is re-checked first (a tty whose recorded claude
+        process is gone or replaced is refused, O7); then the warm iTerm2 link for a row
+        still on iTerm (sub-ms), then :func:`termfocus.focus_tracked` — its iTerm tab by
+        AppleScript, the terminal on its verified tty (iTerm2 / Ghostty / Terminal.app),
+        its tmux window (a launchd future-sync job that only ever lived in tmux).
         """
-        focused = await self._iterm_link.focus_session(iterm_session_id)
-        if not focused:
-            focused = await asyncio.to_thread(terminal.focus_iterm_session, iterm_session_id)
-        if focused:
+        if termfocus.iterm_uuid_applies(session):
+            check = await asyncio.to_thread(termfocus.check_live, session, live_pid)
+            if check.kind in (termfocus.INCARNATION_MISMATCH, termfocus.INCARNATION_UNREADABLE):
+                self.notify(
+                    f"Not focused — terminal identity check failed: {check.reason}",
+                    severity="warning",
+                    timeout=10,
+                )
+                return
+            if await self._iterm_link.focus_session(session.iterm_session_id or ""):
+                self.notify(f"Focused live tab: {label}")
+                return
+        result = await asyncio.to_thread(termfocus.focus_tracked, session, live_pid)
+        if result.where == terminal.LAUNCHER_TMUX:
+            self.notify("Focused tmux window.")
+        elif result.where:
             self.notify(f"Focused live tab: {label}")
-        elif await asyncio.to_thread(terminal.focus_tmux_window, session_id):
-            self.notify("Focused tmux window (attached in iTerm).")
         else:
             self.notify(
-                "Session is live but its tab can't be located — switch to it manually.",
+                f"Session is live but not focused ({result.reason}) — switch to it manually.",
                 severity="warning",
                 timeout=10,
             )

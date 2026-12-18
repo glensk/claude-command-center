@@ -1055,6 +1055,25 @@ def test_focus_live_session_ladder(monkeypatch: pytest.MonkeyPatch) -> None:
     assert terminal.claude_pids_on_tty("/dev/ttys043", table) == [43, 45]
     assert terminal.terminal_app_of_bundle("com.mitchellh.ghostty") == "ghostty"
     assert terminal.terminal_app_of_bundle("com.apple.Safari") == ""
+    # Terminal.app, a launcher's fallback surface (tp#3467 B7): named by bundle id and by
+    # ancestry, focused and queried by tty through its own AppleScript (``tty of tab``).
+    assert terminal.terminal_app_of_bundle("com.apple.Terminal") == "terminal"
+    table[80] = _Row("??", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")
+    table[46] = _Row("ttys046", "claude")
+    table[46].ppid = 80
+    assert terminal.session_terminal(46, table) == ("terminal", "/dev/ttys046")
+    asked: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_osascript(script: str, timeout: float = 10, args: Any = ()) -> str:
+        del timeout
+        asked.append((script, tuple(args)))
+        return "true" if args else "/dev/ttys046"
+
+    monkeypatch.setattr(terminal, "_osascript", fake_osascript)
+    assert terminal.focus_session("/dev/ttys046", "terminal") == "terminal"
+    assert terminal.focused_tty("terminal") == "/dev/ttys046"
+    assert [args for _script, args in asked] == [("/dev/ttys046",), ()]
+    assert all('"com.apple.Terminal"' in script for script, _args in asked)
 
 
 @pytest.mark.parametrize(

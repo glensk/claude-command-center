@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """``ccc peek`` — show this Claude session's prompts (and AIM history) for the focused tab.
 
-Bound to a Karabiner chord (hold ``s``, tap ``p`` while iTerm2 is frontmost), this
-answers "what have I asked in *this* tab?": it maps the focused iTerm session to the
-Claude Code session running there and shows a small floating panel. A header mirrors
+Bound to a Karabiner chord (hold ``s``, tap ``p`` while a terminal — iTerm2, Ghostty,
+Terminal.app — is frontmost), this answers "what have I asked in *this* tab?": it maps
+the focused terminal tab to the Claude Code session running there and shows a small
+floating panel. A header mirrors
 the Claude Code status line — the tab's coloured emoji badge, the session id on its
 tab-colour background, and the working dir — above three tabs —
 
@@ -27,12 +28,16 @@ switch tabs; ``⌘C`` copies the visible tab (selection, else the whole body); `
 close the panel when not searching. It also closes on click-away — the moment it stops
 being the key window (the user clicked the terminal or another window).
 
-The mapping reuses the ``iterm_session_id`` ccc already records per session (the
-``$ITERM_SESSION_ID`` value, ``w0t1p0:UUID``); the focused tab's UUID comes from
-iTerm via AppleScript — or from ``$ITERM_SESSION_ID`` directly when ``ccc peek`` is
-run inside the tab's own shell. The AIM history comes from the store, so it is only
-available for a tab ccc tracks (the cwd fallback for an untracked tab shows prompts
-only).
+The mapping (:func:`termfocus.resolve_focused`, tp#3467 B7) tries the ``iterm_session_id``
+ccc records per iTerm session (the focused iTerm session's UUID, or
+``$ITERM_SESSION_ID`` directly when ``ccc peek`` runs inside the tab's own shell), then
+the claude processes on the focused tab's tty (any terminal) against the terminal
+registry: a tracked session is shown only while its recorded claude process (pid + start
+time) still runs on that tty — otherwise the panel refuses with the reason (Codex r1 O7)
+instead of guessing. The frontmost terminal comes from ``lsappinfo`` (no Automation
+grant), its focused tab from one AppleScript query. The AIM history comes from the
+store, so it is only available for a tab ccc tracks (the cwd fallback for an untracked
+tab shows prompts only).
 
 The AppKit panel is imported lazily inside ``show_panel`` so importing this module
 (and every other ``ccc`` command) stays free of the PyObjC / GUI cost, and so the
@@ -72,8 +77,6 @@ from .store import Store
 if TYPE_CHECKING:  # annotations only
     from .transcript_cache import TranscriptCache, TranscriptView
 
-# iTerm2's CFBundleIdentifier — the Karabiner condition and this module agree on it.
-_ITERM_BUNDLE_ID = "com.googlecode.iterm2"
 # macOS virtual key codes that dismiss the panel when NOT searching: space, return,
 # keypad-enter, escape. In search mode these are re-purposed (space types a space,
 # return jumps to the next match, escape leaves search) — see ``_on_key``.
@@ -144,12 +147,25 @@ def _osascript(script: str) -> str | None:
     return out or None
 
 
+def frontmost_app() -> str:
+    """The supported terminal in front (``iterm`` / ``ghostty`` / ``terminal``), or ``""``.
+
+    ``lsappinfo`` (:func:`terminal.frontmost_terminal_app`): no Apple event, no
+    Automation grant. Every other focus query below is asked of THIS app only, so a
+    Ghostty tab in front never resolves through iTerm's current session.
+    """
+    from . import terminal  # lazy: keep module import cheap
+
+    return terminal.frontmost_terminal_app()
+
+
 def frontmost_iterm_uuid() -> str | None:
     """UUID of the iTerm session the user is looking at, or ``None``.
 
     Prefers ``$ITERM_SESSION_ID`` (set when ``ccc peek`` runs inside the tab's own
     shell); otherwise asks iTerm for the current session of its current window — the
-    path the Karabiner chord takes, where no such env exists.
+    path the Karabiner chord takes, where no such env exists. Only consulted while iTerm2
+    is the frontmost terminal (:class:`TerminalFrontmost`).
     """
     env = _uuid(os.environ.get("ITERM_SESSION_ID"))
     if env:
@@ -169,60 +185,95 @@ def frontmost_iterm_cwd() -> str | None:
 
 
 def _focused_tty() -> str | None:
-    """The tty of the focused iTerm session, or ``None``.
+    """The tty of the focused tab of the frontmost terminal, or ``None``.
 
-    ``None`` when ``ccc peek`` runs inside a session tab's own shell
-    (``$ITERM_SESSION_ID`` set — that tab is a session tab, never the ccc TUI), so
-    the AppleScript round-trip is skipped on that path.
+    ``None`` when ``ccc peek`` runs inside an iTerm session tab's own shell
+    (``$ITERM_SESSION_ID`` set — that tab is a session tab, never the ccc TUI, and its
+    uuid already names it), so the AppleScript round-trip is skipped on that path.
     """
     if os.environ.get("ITERM_SESSION_ID"):
         return None
     from . import terminal  # lazy: keep module import cheap
 
-    current = terminal.current_iterm_session()
-    return current[1] if current else None
+    return terminal.focused_tty(frontmost_app()) or None
+
+
+def frontmost_tty_cwd(tty: str | None) -> str | None:
+    """Working directory of the shell on *tty* (the cwd fallback off iTerm), or ``None``."""
+    if not tty:
+        return None
+    from . import terminal  # lazy: keep module import cheap
+
+    return terminal.tty_cwd(tty) or None
 
 
 class Frontmost(Protocol):
     """Which tab the user is looking at — the one seam over focus detection (tp#70 D4).
 
-    The resolution logic below never asks iTerm anything directly; it asks a
-    ``Frontmost``. The cold ``ccc peek`` / ``ccc park -g`` process answers with today's
-    AppleScript round-trips (:class:`OsascriptFrontmost`, ~280 ms per query); the
-    resident panel server answers from a warm iTerm2 Python-API link (~1 ms), and tests
-    answer from a table. Nothing else about the resolution changes — that is the point
-    of the seam: warm and cold must resolve identically.
+    The resolution logic below never asks a terminal anything directly; it asks a
+    ``Frontmost``. Both the cold ``ccc peek`` / ``ccc park -g`` process and the resident
+    panel server answer with :class:`TerminalFrontmost` (``lsappinfo`` + one AppleScript
+    query of the frontmost terminal, tp#3467 B7); tests answer from a table. Nothing else
+    about the resolution changes — that is the point of the seam: warm and cold must
+    resolve identically.
     """
 
     def uuid(self) -> str | None:
-        """UUID of the focused iTerm session, or ``None`` when nothing is focused."""
+        """UUID of the focused iTerm session, or ``None`` (nothing focused, not iTerm)."""
 
     def cwd(self) -> str | None:
-        """Working directory of the focused iTerm session (the cwd fallback's input)."""
+        """Working directory of the focused tab (the cwd fallback's input)."""
 
     def tty(self) -> str | None:
-        """Controlling tty of the focused iTerm session, or ``None``."""
+        """Controlling tty of the focused tab of the frontmost terminal, or ``None``."""
 
     def is_ccc_tui(self) -> bool:
         """True when the focused tab is the ccc TUI's own tab (→ use its selected row)."""
 
 
-class OsascriptFrontmost:
-    """The default :class:`Frontmost`: today's AppleScript / ``ps`` answers, unchanged.
+class TerminalFrontmost:
+    """The default :class:`Frontmost`: ``lsappinfo`` for the app, AppleScript for its tab.
 
-    Every method dispatches through the module-level function rather than capturing it,
-    so monkeypatching ``peek.frontmost_iterm_uuid`` (and friends) still takes effect —
-    the cold path and the existing tests keep behaving exactly as before.
+    One instance answers ONE resolution: the frontmost app, uuid and tty are read once
+    and memoised, so the resolution sees one consistent tab even if focus moves
+    mid-request. Every first read dispatches through the module-level function rather
+    than capturing it, so monkeypatching ``peek.frontmost_iterm_uuid`` (and friends)
+    still takes effect.
     """
 
+    _UNSET: Any = object()
+
+    def __init__(self) -> None:
+        self._app: Any = self._UNSET
+        self._uuid: Any = self._UNSET
+        self._tty: Any = self._UNSET
+
+    def app(self) -> str:
+        """The frontmost supported terminal (:func:`frontmost_app`), memoised."""
+        if self._app is self._UNSET:
+            self._app = frontmost_app()
+        return str(self._app)
+
     def uuid(self) -> str | None:
-        return frontmost_iterm_uuid()
+        if self._uuid is self._UNSET:
+            iterm_shell = bool(os.environ.get("ITERM_SESSION_ID"))
+            from . import terminal  # lazy: keep module import cheap
+
+            in_iterm = iterm_shell or self.app() == terminal.BACKEND_ITERM
+            self._uuid = frontmost_iterm_uuid() if in_iterm else None
+        return self._uuid
 
     def cwd(self) -> str | None:
-        return frontmost_iterm_cwd()
+        from . import terminal  # lazy: keep module import cheap
+
+        if os.environ.get("ITERM_SESSION_ID") or self.app() == terminal.BACKEND_ITERM:
+            return frontmost_iterm_cwd()
+        return frontmost_tty_cwd(self.tty())
 
     def tty(self) -> str | None:
-        return _focused_tty()
+        if self._tty is self._UNSET:
+            self._tty = _focused_tty()
+        return self._tty
 
     def is_ccc_tui(self) -> bool:
         """The TUI's controlling tty (cheap ``ps`` scan) vs the focused tab's tty.
@@ -237,12 +288,9 @@ class OsascriptFrontmost:
         return ccc_tty is not None and self.tty() == ccc_tty
 
 
-_DEFAULT_FRONTMOST = OsascriptFrontmost()
-
-
 def default_frontmost() -> Frontmost:
-    """The process-wide default :class:`Frontmost` (AppleScript). Stateless, reusable."""
-    return _DEFAULT_FRONTMOST
+    """A fresh default :class:`Frontmost` for one resolution (it memoises its answers)."""
+    return TerminalFrontmost()
 
 
 def _ccc_selected_session(store: Store, frontmost: Frontmost) -> Session | None:
@@ -283,6 +331,29 @@ def session_prompts(adapter: ClaudeAdapter, session: Session) -> list[str]:
 def _session_for_uuid(store: Store, uuid: str) -> Session | None:
     """The tracked session whose tab UUID matches (see :meth:`Store.session_for_tab_uuid`)."""
     return store.session_for_tab_uuid(uuid)
+
+
+def focused_session(store: Store, frontmost: Frontmost) -> tuple[Session | None, str]:
+    """``(session, refused)`` behind the focused tab of *frontmost* (peek and park).
+
+    :func:`termfocus.resolve_focused` over the focused iTerm uuid (asked first: the
+    cheap rung, and no tty query when it resolves) and then the focused tty. *refused*
+    is the reason when a tracked candidate failed the terminal identity check (its
+    recorded claude process no longer owns that tab, tp#3467 O7); ``(None, "")`` = the
+    tab is not tracked.
+    """
+    from . import termfocus  # lazy: keep module import cheap
+
+    uuid = frontmost.uuid()
+    if uuid:
+        found = termfocus.resolve_focused(store, uuid=uuid)
+        if found.session is not None or found.refused:
+            return found.session, found.refused
+    tty = frontmost.tty()
+    if not tty:
+        return None, ""
+    found = termfocus.resolve_focused(store, tty=tty)
+    return found.session, found.refused
 
 
 def _leaf(cwd: str) -> str:
@@ -402,7 +473,7 @@ def resolve_peek(  # pylint: disable=too-many-return-statements  # one early exi
     frontmost: Frontmost | None = None,
     cache: TranscriptCache | None = None,
 ) -> PeekData:
-    """Resolve the focused iTerm tab to its prompts + AIM history + full session.
+    """Resolve the focused terminal tab to its prompts + AIM history + full session.
 
     When *session_id* is given, all focus detection is skipped and that specific
     tracked session is shown directly — this is how the TUI's ``sp`` chord peeks the
@@ -411,10 +482,12 @@ def resolve_peek(  # pylint: disable=too-many-return-statements  # one early exi
 
     Otherwise the resolution order is: (1) the focused tab IS the ccc TUI → the
     TUI-selected row (:func:`_ccc_selected_session` — how parked/done sessions are
-    reached); (2) the tab-UUID → tracked-session map (which also yields the AIM
-    history); (3) the newest transcript in the focused tab's project directory
-    (prompts + session only — an untracked tab has no AIM history). When nothing
-    resolves, ``resolved`` is ``False`` and ``label`` says why.
+    reached); (2) the focused tab → tracked session (:func:`focused_session`: the iTerm
+    UUID map, then the claude processes on its tty; it also yields the AIM history) — a
+    tracked candidate whose recorded claude process no longer owns the tab REFUSES
+    (``label`` says why, no fallback); (3) the newest transcript in the focused tab's
+    project directory (prompts + session only — an untracked tab has no AIM history).
+    When nothing resolves, ``resolved`` is ``False`` and ``label`` says why.
 
     *frontmost* is the focus seam (:class:`Frontmost`) — the AppleScript default unless
     a caller (the resident panel server, a test) supplies a cheaper or fake one. It is
@@ -438,12 +511,13 @@ def resolve_peek(  # pylint: disable=too-many-return-statements  # one early exi
         if session is not None:
             return _peek_for_session(adapter, store, session, cache=cache)
 
-        uuid = front.uuid()
-        if uuid is None:
-            return PeekData(label="no focused iTerm session")
-        session = _session_for_uuid(store, uuid)
+        session, refused = focused_session(store, front)
         if session is not None:
             return _peek_for_session(adapter, store, session, cache=cache)
+        if refused:
+            return PeekData(label=f"not shown — {refused}")
+        if front.uuid() is None and front.tty() is None:
+            return PeekData(label="no focused terminal tab")
 
         # Fallback: the focused tab is not tracked by ccc (yet) — read the newest
         # transcript in its project directory directly (no AIM history for it). We can

@@ -261,8 +261,10 @@ account switch, or any toggle — walking back up to 20 steps per run. See
 
 - **macOS is the first-class target**, with **iTerm2** or **Ghostty** ≥ 1.4
   (`launcher = "ghostty"`). In Ghostty these work: job launch, resume, `ccc terminal-probe`,
-  relay successors, focusing a live session, and `ccc jump` focusing or opening the TUI tab.
-  These stay iTerm2-only: tab badges and titles, the peek panel, the jump toggle-back, send
+  relay successors, focusing a live session, the peek panel, the q+p park panel (a new job;
+  attaching a prompt to a live session stays iTerm2-only), and the `ccc jump` toggle both
+  ways. Focus, peek and park re-check that the tab's tty still belongs to the claude process
+  ccc recorded and refuse otherwise. These stay iTerm2-only: tab badges and titles, send
   and answer, `ccc snapshot`, and switch-now. (Karabiner drives the global chords.)
 - **Any terminal through a launcher command** (`launcher = "term-open"`): ccc runs
   `term_open_cmd` (default `term-open`) to open job and resume tabs and reads one JSON line

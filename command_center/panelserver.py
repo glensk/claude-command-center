@@ -4,8 +4,11 @@
 A cold ``ccc park -g`` / ``ccc peek`` pays Python start-up, ccc's imports, the ~210 ms
 AppKit framework load and ~280 ms per AppleScript focus query before a pixel shows. This
 module keeps ONE process resident (opt-in LaunchAgent, ``ccc panel-server --install``)
-with AppKit loaded, the park/peek modules imported and a warm iTerm2 Python-API link;
-the Karabiner chord runs the POSIX poker (``assets/panel-poke.sh``) instead of ccc.
+with AppKit loaded and the park/peek modules imported; the focused tab is read per
+request through :class:`peek.TerminalFrontmost` (``lsappinfo`` + one AppleScript query of
+the frontmost terminal — iTerm2, Ghostty or Terminal.app; the warm iTerm2 Python-API link
+it once kept was retired with tp#3467 B7). The Karabiner chord runs the POSIX poker
+(``assets/panel-poke.sh``) instead of ccc.
 
 **Protocol (D1).** One file per request under :func:`config.app_home`: the poker writes
 ``panel_request.<nonce>`` (``<verb> <nonce> <epoch_s>``) atomically; the server CLAIMS it
@@ -76,18 +79,13 @@ PURGE_SEC = 10.0
 #: Bound on a peek resolution; past it the request is answered ``failed`` (→ cold)
 #: while the poker is still in its second ack window (~1 s after the chord).
 PEEK_RESOLVE_BOUND_SEC = 0.8
-#: Bound on one iTerm-link query from a resolver thread.
-LINK_CALL_SEC = 1.0
-#: Degraded re-probe: first retry, then doubling up to the cap.
-PROBE_MIN_SEC = 5.0
-PROBE_MAX_SEC = 60.0
 #: Grace the watchdog heal gives a busy server before re-exec'ing anyway.
 HEAL_BUSY_GRACE_SEC = 60.0
 #: Transcripts prewarmed into the cache after start (most recently active first).
 PREWARM_SESSIONS = 8
 
 FAULT_ENV = "CCC_PANEL_SERVER_FAULT"
-FAULTS = ("before-claim", "after-claim-crash", "after-claim-raise", "after-show", "cookie-hang")
+FAULTS = ("before-claim", "after-claim-crash", "after-claim-raise", "after-show")
 #: Credentials and focus hints a resident process must never inherit (V2, R17).
 SCRUBBED_ENV = ("ITERM_SESSION_ID", "ITERM2_COOKIE", "ITERM2_KEY")
 
@@ -673,54 +671,6 @@ def _log(message: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Frontmost over the warm iTerm link (D4)
-# --------------------------------------------------------------------------- #
-class ItermFrontmost:
-    """``peek.Frontmost`` answered by the resident iTerm2 API link — one per request.
-
-    The focused uuid is fetched once and memoised, so the resolution sees ONE consistent
-    tab even if focus moves mid-request. ``is_ccc_tui`` compares the focused uuid with
-    the live TUI's published identity (``jumpstate.get_tui``) instead of a ``ps`` scan.
-    """
-
-    _UNSET = object()
-
-    def __init__(self, link_thread: Any) -> None:
-        self._link = link_thread
-        self._uuid: Any = self._UNSET
-
-    def uuid(self) -> str | None:
-        if self._uuid is self._UNSET:
-            self._uuid = self._link.call(
-                lambda link: link.current_session_uuid(), timeout=LINK_CALL_SEC
-            )
-        return self._uuid
-
-    def _variable(self, name: str) -> str | None:
-        uuid = self.uuid()
-        if not uuid:
-            return None
-        return self._link.call(
-            lambda link: link.session_variable(uuid, name), timeout=LINK_CALL_SEC
-        )
-
-    def cwd(self) -> str | None:
-        return self._variable("path")
-
-    def tty(self) -> str | None:
-        return self._variable("tty")
-
-    def is_ccc_tui(self) -> bool:
-        from . import jumpstate  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
-
-        tui = jumpstate.get_tui()
-        uuid = self.uuid()
-        if tui is None or not uuid or not pid_alive(tui[0]):
-            return False
-        return tui[1].split(":")[-1].strip().upper() == uuid.strip().upper()
-
-
-# --------------------------------------------------------------------------- #
 # AppKit host (the resident process)
 # --------------------------------------------------------------------------- #
 class ModalLoop:  # pylint: disable=no-member  # AppKit attrs resolve via PyObjC
@@ -800,21 +750,17 @@ def _eager_imports() -> None:
 
 
 class AppKitHost:  # pylint: disable=too-many-instance-attributes,no-member
-    """The resident process: AppKit app, timers, iTerm link, cache, watchdog."""
+    """The resident process: AppKit app, timers, transcript cache, watchdog."""
 
     def __init__(self, p: Paths, *, smoke_frontmost: Any = None, smoke_timeout: float = 0.0):
         self.p = p
         self.smoke_frontmost = smoke_frontmost
         self.smoke_timeout = smoke_timeout
         self.fault = os.environ.get(FAULT_ENV, "")
-        self.link: Any = None
         self.cache: Any = None
         self.activity: Any = None
         self.timers: list[Any] = []
         self.watchdog: Any = None
-        self._probe_delay = PROBE_MIN_SEC
-        self._next_probe = 0.0
-        self._probing = False
         self.core = Core(
             p,
             os.getpid(),
@@ -823,21 +769,18 @@ class AppKitHost:  # pylint: disable=too-many-instance-attributes,no-member
             resolve_peek=self._resolve_peek,
             show_peek=self._show_peek,
             post_main=self._post_main,
-            link_ready=self._link_ready,
             fault=self.fault,
             restart_fn=self.reexec,
         )
 
     # -- seams -------------------------------------------------------------- #
     def _frontmost(self) -> Any:
+        """A fresh focus seam per request (it memoises one consistent tab)."""
         if self.smoke_frontmost is not None:
             return self.smoke_frontmost
-        return ItermFrontmost(self.link)
+        from . import peek  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
-    def _link_ready(self) -> bool:
-        if self.smoke_frontmost is not None:
-            return True
-        return bool(self.link is not None and self.link.link.ready)
+        return peek.default_frontmost()
 
     def _post_main(self, fn: Callable[[], None]) -> None:
         from PyObjCTools import (
@@ -878,36 +821,6 @@ class AppKitHost:  # pylint: disable=too-many-instance-attributes,no-member
             finally:
                 panel.close()
 
-    # -- link probe (degraded → ready) -------------------------------------- #
-    def _maybe_probe(self) -> None:
-        if self.smoke_frontmost is not None or self._probing or self.core.busy:
-            return
-        if self.core.state == "ready" and self._link_ready():
-            return
-        if time.monotonic() < self._next_probe:
-            return
-        self._probing = True
-
-        def _probe() -> None:
-            ok = bool(self.link.call(lambda link: link.reconnect(), timeout=PROBE_TIMEOUT_SEC))
-            self._post_main(lambda: self._probed(ok))
-
-        threading.Thread(target=_probe, name="panel-link-probe", daemon=True).start()
-
-    def _probed(self, ok: bool) -> None:
-        self._probing = False
-        if ok:
-            self._probe_delay = PROBE_MIN_SEC
-            _log("iTerm link ready")
-        else:
-            self._next_probe = time.monotonic() + self._probe_delay
-            _log(f"iTerm link unavailable — degraded, re-probe in {self._probe_delay:.0f}s")
-            self._probe_delay = min(self._probe_delay * 2, PROBE_MAX_SEC)
-        if self.core.state == "starting":
-            self.core.set_state("ready" if ok else "degraded")
-        else:
-            self.core.settle()
-
     # -- lifecycle ---------------------------------------------------------- #
     def _schedule(self, interval: float, fn: Callable[[], None], modes: list[Any]) -> None:
         import AppKit  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
@@ -925,15 +838,13 @@ class AppKitHost:  # pylint: disable=too-many-instance-attributes,no-member
         self.timers.append(timer)
 
     def _tick_default(self) -> None:
-        self._maybe_probe()
         self.core.tick_default()
 
     def start(self) -> None:
-        """Everything but the run loop: app, activity token, link, cache, timers."""
+        """Everything but the run loop: app, activity token, cache, timers."""
         import AppKit  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
         from . import (  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
-            iterm_api,
             parkpanel,
             watchdog,
         )
@@ -948,21 +859,10 @@ class AppKitHost:  # pylint: disable=too-many-instance-attributes,no-member
             | AppKit.NSActivityLatencyCritical,
             "ccc panel server: chord panels must open without App Nap latency",
         )
-        if self.smoke_frontmost is None:
-            cookie: Callable[[], tuple[str, str] | None] = iterm_api.fetch_cookie
-            if self.fault == "cookie-hang":
-
-                def cookie() -> tuple[str, str] | None:
-                    time.sleep(3600)  # injected fault: a cookie request that never answers
-                    return iterm_api.fetch_cookie()
-
-            self.link = iterm_api.LinkThread(iterm_api.CookieItermLink(cookie=cookie))
         self.cache = _new_cache()
         write_pidfile(self.p, self.core.pid, "starting", self.core.stamp)
-        if self.smoke_frontmost is not None:
-            self.core.set_state("ready")
-        else:
-            self._maybe_probe()
+        self.core.set_state("ready")
+        if self.smoke_frontmost is None:
             threading.Thread(target=self._prewarm, name="panel-prewarm", daemon=True).start()
         self._schedule(POLL_SEC, self._tick_default, [AppKit.NSDefaultRunLoopMode])
         self._schedule(POLL_SEC, self.core.tick_modal, [AppKit.NSModalPanelRunLoopMode])
@@ -1044,8 +944,6 @@ class AppKitHost:  # pylint: disable=too-many-instance-attributes,no-member
             timer.invalidate()
         self.timers = []
         self._end_activity()
-        if self.link is not None:
-            self.link.stop()
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(code)
@@ -1055,9 +953,6 @@ class AppKitHost:  # pylint: disable=too-many-instance-attributes,no-member
         import AppKit  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
         AppKit.NSApplication.sharedApplication().run()
-
-
-PROBE_TIMEOUT_SEC = 5.5  # cookie fetch (5 s bound) + connect
 
 
 def _new_cache() -> Any:
@@ -1113,7 +1008,7 @@ def serve(p: Paths | None = None) -> int:
 
 
 class _SmokeFrontmost:
-    """No iTerm: an untracked tab in the current directory (read-only resolution)."""
+    """No terminal: an untracked tab in the current directory (read-only resolution)."""
 
     def uuid(self) -> str | None:
         return None
@@ -1230,7 +1125,7 @@ def status_line(p: Paths | None = None) -> tuple[str, str]:
     if not pid_alive(info.pid):
         return "dead", f"pid {info.pid} not alive (pidfile left behind)"
     if info.state == "degraded":
-        return "degraded", f"pid {info.pid} degraded (iTerm link down → chords run cold)"
+        return "degraded", f"pid {info.pid} degraded (chords run cold)"
     if info.stamp < code_stamp():
         return "stale", f"pid {info.pid} {info.state}, code changed — ccc panel-server --restart"
     return "ok", f"pid {info.pid} {info.state}"
