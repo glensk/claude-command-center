@@ -1204,20 +1204,68 @@ takes exactly one of the id or `--file` and validates the id is a real, un-archi
 otherwise; `ccc start-job` remains the in-tab exec that actually replaces the process).
 
 **Where did it land? (tp#90, 2026-09-02).** The `launcher` config key picks the backend:
-`iterm` (default; an unknown value means `iterm` with a one-time warning) | `ghostty` | `tmux`.
+`iterm` (default; an unknown value means `iterm` with a one-time warning) | `ghostty` |
+`term-open` | `tmux`.
 The ladder per backend: `iterm` = iTerm2 via AppleScript →
 iTerm2 via the Python API (only when iTerm2's root-owned `disable-automation-auth` switch makes
 that path free of Apple events — otherwise the `iterm2` package would re-run the very
 `osascript` that just failed, with no timeout) → a window in the persistent tmux session
 (`tmux_session`); `ghostty` = a Ghostty tab via AppleScript → the same tmux window, and only
 after a *definite* refusal (no `osascript`, Ghostty missing, Automation denied) — an uncertain
-create (a timeout or an error after the create event) never starts a second backend; `tmux` =
-the tmux window alone. `open-job` never hides the rung: the human line says where the job runs,
-`-j/--json` prints exactly one line `{"version": 1, "session_id": "<uuid>", "launcher":
-"iterm_applescript" | "iterm_api" | "ghostty" | "tmux"}` (an open enum), and a tmux landing on a
-GUI-configured Mac adds a `warning:` on stderr. **Exit 0 iff something launched** — tmux included, the job IS running —
-and 1 iff nothing did; consumers (gitlab-ci-watch) read `launcher` to tell a visible tab from a
-tmux window, and never retry a launch that returned 0.
+create (a timeout or an error after the create event) never starts a second backend;
+`term-open` = an external launcher command (below) → the same tmux window, under the same
+refusal-only rule; `tmux` = the tmux window alone. `open-job` never hides the rung: the human
+line says where the job runs, and a tmux landing on a GUI-configured Mac adds a `warning:` on
+stderr.
+
+`-j/--json` prints exactly one line, **the launch contract** (version 3, tp#3467):
+
+```json
+{"version": 3, "session_id": "<uuid>", "launcher": "term-open", "backend": "ghostty",
+ "outcome": "created", "request_id": "<id>"}
+```
+
+- `launcher` — the rung: `iterm_applescript` | `iterm_api` | `ghostty` | `term-open` | `tmux`,
+  `""` when nothing launched (an open enum: map an unknown value to "unknown").
+- `backend` — the terminal that actually hosts the job: `iterm` | `ghostty` | `terminal`
+  (Terminal.app, a launcher's fallback) | `tmux`; `""` unknown.
+- `outcome` — `created` (a confirmed tab, or a tmux window), `uncertain` (the launch was not
+  confirmed: the tab may exist — **never launch again**), `refused` (nothing launched; the line
+  then adds `reason` when one is known).
+- `request_id` — the id a `term-open` launch sent (`TERM_OPEN_ID` in the new tab), `""` for the
+  built-in rungs.
+
+A tmux landing adds the `tmux` object (version 2's field). **Exit 0 iff something launched or
+may have** — tmux and `uncertain` included, the job IS or may be running — and 1 iff nothing
+did (`refused`); consumers (gitlab-ci-watch) read `outcome`/`backend` to tell a visible tab
+from a tmux window and an unconfirmed launch from a failure, and never retry a launch that
+returned 0. Version 2 (`{"version": 2, "session_id", "launcher"}`, no JSON line on a refusal)
+is gone; `ccc terminal-probe -j` (version 1) carries the same `backend`, `outcome` and
+`request_id` keys.
+
+**The `term-open` launcher.** `launcher = "term-open"` hands the tab to an external command,
+`term_open_cmd` (default `term-open`, looked up on PATH), so ccc needs no code for the
+terminal you use; the command picks the terminal from its own configuration. ccc runs
+`<cmd> open -j -r <request id> [-d DIR] [-e KEY=VAL]… -c <program>` with
+`TERM_OPEN_TIMEOUT_S` set to the launch timeout and reads one JSON line back:
+`{"outcome": "created" | "refused" | "uncertain", "terminal", "tty", "term_id",
+"request_id", "detail"}` (exit 0 / 3 / 4; 2 = usage or config error). The launcher must set
+`TERM_OPEN_ID=<request id>` in the new surface. Only a stated `refused` (or exit 2/3, or a
+command that is not found or cannot start) moves the ladder on; any other reply that is not a
+`created` for ccc's own request id — a timeout, no JSON, an unknown outcome — is `uncertain`.
+A launcher may land the tab in a fallback terminal after a clear refusal of its configured
+one; `backend` then names that terminal. `ccc doctor` (Terminal) checks the command resolves;
+the launcher's own `probe` reports its terminal's Automation grant.
+
+**The terminal registry (tp#3467).** Each session row records the terminal its claude process
+runs in, stamped by the hooks from `$CLAUDE_PID` once per process (a new pid or a new
+`$TERM_OPEN_ID` re-probes; the same process again costs no `ps`): `term_pid` and
+`term_pid_start` (its `ps` start stamp — the incarnation, so a recycled pid is never the same
+process), `term_tty`, `term_backend` (`iterm` | `ghostty` | `terminal` | `tmux`, from the
+process ancestry) and `term_id` (the launcher's `TERM_OPEN_ID`, `""` for a tab ccc did not open
+through `term-open`). The record is replaced as a whole, so it always describes one process.
+TTYs are reused: a caller that acts on a tab revalidates tty → pid → start stamp first and
+refuses on a mismatch. `iterm_session_id` stays for the iTerm2 paths that still key on it.
 
 Under launchd the AppleScript rung is gated by macOS **Automation (TCC)** for the launchd job's
 *real executable path* (the process launchd started — for a job launched by another program,

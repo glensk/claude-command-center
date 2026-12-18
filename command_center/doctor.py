@@ -566,6 +566,7 @@ def _delivery_channels_check(now: float | None = None) -> Check:
 _TERMINAL_TITLES = {
     "iterm": "Terminal (iTerm2 launch path)",
     "ghostty": "Terminal (Ghostty launch path)",
+    "term-open": "Terminal (term-open launch path)",
     "tmux": "Terminal (tmux launcher)",
 }
 _GRANT_REMEDY = "re-allow under System Settings › Privacy & Security › Automation"
@@ -593,10 +594,25 @@ def _caller_in_ghostty(env: dict[str, str] | None = None) -> str:
     return ""
 
 
+def _term_open_check(cfg: config.Config, prefix: str = "") -> Check:
+    """OK when ``launcher = "term-open"``'s command (``term_open_cmd``) resolves, else FAIL.
+
+    The launcher owns its terminal's Automation grant and fallback; ``<cmd> probe -j``
+    reports them (never run here: the doctor sends no Apple event on its behalf)."""
+    from . import termopen  # pylint: disable=import-outside-toplevel
+
+    cmd = str(cfg.term_open_cmd or "").strip() or termopen.DEFAULT_CMD
+    argv = termopen.command_argv(cmd)
+    label = f"{prefix}{cmd}" if prefix else "term-open launcher"
+    if argv is None:
+        return Check(FAIL, label, f"{cmd!r} not found (config term_open_cmd) — no tabs open")
+    return Check(OK, label, f"{argv[0]} — its terminal and grant: `{cmd} probe -j`")
+
+
 def _launcher_mismatch_check(backend: str) -> Check | None:
     """WARN when this shell runs in Ghostty while ``launcher`` is not ``ghostty`` (the
     incident: a relay from a Ghostty session under ``launcher = "iterm"``); else ``None``."""
-    if backend == "ghostty" or not _caller_in_ghostty():
+    if backend in ("ghostty", "term-open") or not _caller_in_ghostty():
         return None
     return Check(
         WARN,
@@ -771,6 +787,8 @@ def _section_terminal(cfg: config.Config | None = None) -> Section:
 
     if backend == "ghostty":
         section.checks.extend(_ghostty_checks(exe))
+    elif backend == "term-open":
+        section.checks.append(_term_open_check(cfg))
     elif backend == "tmux":
         section.checks.append(
             Check(NA, "tmux launcher", 'launcher = "tmux" — jobs open in the tmux session')
@@ -919,6 +937,8 @@ def _section_features(  # pylint: disable=too-many-branches,too-many-statements
             section.checks.append(
                 Check(FAIL, "launcher=ghostty → osascript", "not found (no Ghostty tabs)")
             )
+    elif cfg.launcher == "term-open":
+        section.checks.append(_term_open_check(cfg, prefix="launcher=term-open → "))
     elif cfg.launcher == "tmux":
         if shutil.which("tmux"):
             section.checks.append(Check(OK, "launcher=tmux → tmux", "present"))

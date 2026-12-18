@@ -251,7 +251,45 @@ def ensure_current_session(store: Store, sid: str, cwd: str) -> tuple[Session, s
     if iterm and iterm != (session.iterm_session_id or ""):
         store.update_fields(sid, iterm_session_id=iterm)
         session = store.get(sid) or session
+    session = stamp_terminal_identity(store, sid, session)
     return session, warning
+
+
+def stamp_terminal_identity(store: Store, sid: str, session: Session) -> Session:
+    """Record which terminal hosts this session's claude process (tp#3467 B6).
+
+    ``$CLAUDE_PID`` names the process; a NEW pid (or a new ``$TERM_OPEN_ID``) costs one
+    ``ps`` pass (:func:`terminal.terminal_identity`) and stamps ``term_pid`` + its start
+    stamp, ``term_tty``, ``term_backend`` and ``term_id`` together, so the row always
+    describes ONE incarnation. The same pid and id again — every later hook event — is
+    two string compares and no ``ps``. Without ``$CLAUDE_PID``, or when the probe cannot
+    prove a live claude process, nothing is written (the next event retries).
+    """
+    raw_pid = os.environ.get("CLAUDE_PID", "").strip()
+    if not raw_pid.isdigit() or int(raw_pid) <= 0:
+        return session
+    pid = int(raw_pid)
+    term_id = os.environ.get("TERM_OPEN_ID", "").strip()
+    from . import termopen  # lazy: keep the hook import light
+
+    if not termopen.valid_request_id(term_id):
+        term_id = ""
+    if pid == session.term_pid and term_id == session.term_id and session.term_pid_start:
+        return session
+    from . import terminal  # lazy: only a new incarnation probes
+
+    seen = terminal.terminal_identity(pid)
+    if seen is None:
+        return session
+    store.update_fields(
+        sid,
+        term_pid=seen.pid,
+        term_pid_start=seen.start,
+        term_tty=seen.tty,
+        term_backend=seen.backend,
+        term_id=term_id,
+    )
+    return store.get(sid) or session
 
 
 def _read_payload() -> dict[str, Any]:

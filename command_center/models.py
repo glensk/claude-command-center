@@ -699,6 +699,15 @@ class Session:
     done_check_cmd: str | None = None  # exit 0 => done
     importance: int = 0  # 0..3 -> "", "!", "!!", "!!!"
     iterm_session_id: str | None = None  # $ITERM_SESSION_ID, to focus the live tab
+    # The terminal registry (tp#3467 B6): the claude process the hook last saw (pid + its
+    # ``ps`` start stamp = the incarnation), its tty, the terminal hosting it (``iterm`` /
+    # ``ghostty`` / ``terminal`` / ``tmux``, "" unknown) and the launcher's ``TERM_OPEN_ID``
+    # ("" when the tab was not opened by term-open). Every mutation revalidates against it.
+    term_pid: int = 0
+    term_pid_start: str = ""
+    term_tty: str = ""
+    term_backend: str = ""
+    term_id: str = ""
     prompt_count: int = 0  # user prompts seen (for nag throttling)
     last_response_at: int = 0  # epoch ms
     # Epoch ms reconcile first saw the process gone after being alive (0 = alive, or

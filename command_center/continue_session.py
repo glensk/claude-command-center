@@ -494,7 +494,10 @@ def launch_policy(store: Store, src: Source) -> LaunchPolicy:  # pylint: disable
 
 
 def _app_name(backend: str) -> str:
-    """The app name of a GUI *backend* (``ghostty`` → Ghostty, else iTerm2)."""
+    """The app name of a GUI *backend* (``ghostty`` → Ghostty, ``term-open`` → term-open,
+    else iTerm2)."""
+    if backend == "term-open":
+        return "term-open"
     return "Ghostty" if backend == "ghostty" else "iTerm2"
 
 

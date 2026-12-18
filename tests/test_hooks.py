@@ -194,6 +194,49 @@ def test_iterm_session_not_cleared_when_env_absent(
     assert got.iterm_session_id == "w0t1p0:KEEP-789"
 
 
+@pytest.mark.usefixtures("home")
+def test_terminal_registry_stamped_once_per_incarnation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tp#3467 B6: the hook records pid + start stamp, tty, hosting terminal and
+    ``$TERM_OPEN_ID`` together; the same process again costs no ``ps``; a new process
+    replaces the whole record (a stale ``term_id`` never survives into it)."""
+    from command_center import terminal  # pylint: disable=import-outside-toplevel
+
+    probes: list[int] = []
+
+    def identity(pid: int) -> terminal.TerminalIdentity:
+        probes.append(pid)
+        return terminal.TerminalIdentity(pid, f"start-{pid}", f"/dev/ttys{pid}", "ghostty")
+
+    monkeypatch.setattr(terminal, "terminal_identity", identity)
+    monkeypatch.setenv("CLAUDE_PID", "101")
+    monkeypatch.setenv("TERM_OPEN_ID", "req-1")
+    hooks.handle_session_start({"session_id": "s1", "cwd": "/repo"})
+    hooks.handle_post_tool_use({"session_id": "s1", "cwd": "/repo"})
+    got = Store().get("s1")
+    assert got is not None
+    assert (got.term_pid, got.term_pid_start, got.term_tty, got.term_backend, got.term_id) == (
+        101,
+        "start-101",
+        "/dev/ttys101",
+        "ghostty",
+        "req-1",
+    )
+    assert probes == [101]
+    monkeypatch.setenv("CLAUDE_PID", "202")
+    monkeypatch.delenv("TERM_OPEN_ID")
+    hooks.handle_post_tool_use({"session_id": "s1", "cwd": "/repo"})
+    got = Store().get("s1")
+    assert got is not None
+    assert (got.term_pid, got.term_tty, got.term_id) == (202, "/dev/ttys202", "")
+    assert probes == [101, 202]
+    # A probe that cannot prove a live claude process writes nothing.
+    monkeypatch.setattr(terminal, "terminal_identity", lambda _pid: None)
+    monkeypatch.setenv("CLAUDE_PID", "303")
+    hooks.handle_post_tool_use({"session_id": "s1", "cwd": "/repo"})
+    got = Store().get("s1")
+    assert got is not None and got.term_pid == 202
+
+
 def test_post_tool_use_captures_payload_todos(home: Path) -> None:
     from command_center.models import loads_todos  # pylint: disable=import-outside-toplevel
 

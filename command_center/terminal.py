@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open a session in a new terminal tab (macOS: iTerm2 or Ghostty — never Terminal.app).
+"""Open a session in a new terminal tab (macOS: iTerm2 or Ghostty, or an external launcher).
 
 Used by the TUI's one-key "resume" action: open a fresh tab rooted in the
 session's cwd and run ``claude --resume <id>``.
@@ -56,14 +56,23 @@ _TAB_COLORS: dict[str, tuple[int, int, int]] = {
 #: ``ccc terminal-probe -j`` (``"launcher"``). ``iterm_applescript`` = an iTerm2 tab via
 #: ``osascript``; ``iterm_api`` = an iTerm2 tab via the Python-API socket; ``ghostty`` = a
 #: Ghostty tab via ``osascript`` (config ``launcher = "ghostty"``; the launch may be
-#: unconfirmed — :func:`launch_uncertain`); ``tmux`` = a window in the persistent tmux
+#: unconfirmed — :func:`launch_uncertain`); ``term-open`` = a tab opened by the external
+#: launcher command (config ``launcher = "term-open"``, :mod:`command_center.termopen`; the
+#: hosting terminal is :func:`launch_backend`); ``tmux`` = a window in the persistent tmux
 #: session — the job runs, but nobody is looking at it.
 LAUNCHER_ITERM_APPLESCRIPT = "iterm_applescript"
 LAUNCHER_ITERM_API = "iterm_api"
 LAUNCHER_GHOSTTY = "ghostty"
+LAUNCHER_TERM_OPEN = "term-open"
 LAUNCHER_TMUX = "tmux"
 LAUNCHERS = frozenset(
-    {LAUNCHER_ITERM_APPLESCRIPT, LAUNCHER_ITERM_API, LAUNCHER_GHOSTTY, LAUNCHER_TMUX}
+    {
+        LAUNCHER_ITERM_APPLESCRIPT,
+        LAUNCHER_ITERM_API,
+        LAUNCHER_GHOSTTY,
+        LAUNCHER_TERM_OPEN,
+        LAUNCHER_TMUX,
+    }
 )
 #: Ghostty's bundle id: every Ghostty script addresses ``application id`` (not the name).
 GHOSTTY_BUNDLE_ID = "com.mitchellh.ghostty"
@@ -71,8 +80,10 @@ GHOSTTY_BUNDLE_ID = "com.mitchellh.ghostty"
 #: reported failure but the successor claimed its draft anyway (tp#2449: under load a timed-out
 #: Apple event may still open the tab), so where it runs is unknown.
 LAUNCHER_UNCONFIRMED = "unconfirmed"
-#: The rungs that put a visible terminal tab (iTerm2 or Ghostty) on screen.
-TAB_LAUNCHERS = frozenset({LAUNCHER_ITERM_APPLESCRIPT, LAUNCHER_ITERM_API, LAUNCHER_GHOSTTY})
+#: The rungs that put a visible terminal tab (iTerm2, Ghostty, a term-open tab) on screen.
+TAB_LAUNCHERS = frozenset(
+    {LAUNCHER_ITERM_APPLESCRIPT, LAUNCHER_ITERM_API, LAUNCHER_GHOSTTY, LAUNCHER_TERM_OPEN}
+)
 #: The marker ``ccc terminal-probe`` prints into the tab it opens (followed by a nonce).
 PROBE_MARKER_PREFIX = "CCC-TERMINAL-PROBE"
 
@@ -406,11 +417,15 @@ def tmux_session_name() -> str:
 #: The GUI tab backends a launch can pin (config ``launcher`` or ``start_job_launch(backend=)``).
 BACKEND_ITERM = "iterm"
 BACKEND_GHOSTTY = LAUNCHER_GHOSTTY
-GUI_BACKENDS = frozenset({BACKEND_ITERM, BACKEND_GHOSTTY})
+#: The external launcher (:mod:`command_center.termopen`): the terminal is ITS config.
+BACKEND_TERM_OPEN = LAUNCHER_TERM_OPEN
+GUI_BACKENDS = frozenset({BACKEND_ITERM, BACKEND_GHOSTTY, BACKEND_TERM_OPEN})
 #: Every valid config ``launcher`` value.
 LAUNCHER_MODES = frozenset({*GUI_BACKENDS, LAUNCHER_TMUX})
 #: The reason a GUI backend is unavailable on a host without ``osascript`` (Linux, Termux).
 REASON_NO_OSASCRIPT = "no osascript"
+#: The reason ``launcher = "term-open"`` is unavailable: its command does not resolve.
+REASON_NO_TERM_OPEN = "term-open launcher command not found (config term_open_cmd)"
 #: The reason a tab-only launch has no backend under ``launcher = "tmux"``.
 REASON_TMUX_MODE = "launcher is tmux (no GUI tab backend configured)"
 #: Unknown config ``launcher`` values already warned about (one stderr warning per value).
@@ -443,7 +458,8 @@ def _configured_launcher() -> str:
     if mode not in _LAUNCHER_WARNED:
         _LAUNCHER_WARNED.add(mode)
         print(
-            f"warning: unknown launcher {raw!r} in config (expected iterm, ghostty or tmux); "
+            f"warning: unknown launcher {raw!r} in config (expected iterm, ghostty, term-open "
+            "or tmux); "
             "using iterm",
             file=sys.stderr,
         )
@@ -451,9 +467,19 @@ def _configured_launcher() -> str:
 
 
 def pinned_backend(name: str) -> Backend:
-    """The GUI *name* backend (``iterm`` / ``ghostty``) with its availability on this host."""
+    """The GUI *name* backend (``iterm`` / ``ghostty`` / ``term-open``) with its availability
+    on this host: ``osascript`` for the built-in rungs, the launcher command for
+    ``term-open`` (:data:`REASON_NO_TERM_OPEN` when it does not resolve)."""
     if name not in GUI_BACKENDS:
-        raise ValueError(f"unknown GUI backend {name!r} (expected iterm or ghostty)")
+        raise ValueError(f"unknown GUI backend {name!r} (expected iterm, ghostty or term-open)")
+    if name == BACKEND_TERM_OPEN:
+        from . import termopen  # pylint: disable=import-outside-toplevel
+
+        return (
+            Backend(name)
+            if termopen.available()
+            else Backend(name, available=False, reason=REASON_NO_TERM_OPEN)
+        )
     if shutil.which("osascript") is None:
         return Backend(name, available=False, reason=REASON_NO_OSASCRIPT)
     return Backend(name)
@@ -462,7 +488,8 @@ def pinned_backend(name: str) -> Backend:
 def resolve_backend(*, allow_tmux: bool) -> Backend:
     """The backend this launch dispatches on: the config ``launcher`` (tp#3396 B2).
 
-    ``iterm`` (default) / ``ghostty`` open AppleScript tabs; ``tmux`` opens windows in the
+    ``iterm`` (default) / ``ghostty`` open AppleScript tabs; ``term-open`` runs the external
+    launcher command (:mod:`command_center.termopen`); ``tmux`` opens windows in the
     persistent tmux session (``tmux_session``). An unknown value means ``iterm`` (one stderr
     warning per value). There is no ``auto`` mode.
 
@@ -1332,7 +1359,17 @@ def _iterm_api_close(pane: str) -> str:
 
 
 #: The configured GUI backends (config ``launcher``) and the app name a warning shows.
-_GUI_BACKEND_NAMES = {"iterm": "iTerm2", LAUNCHER_GHOSTTY: "Ghostty"}
+_GUI_BACKEND_NAMES = {
+    "iterm": "iTerm2",
+    LAUNCHER_GHOSTTY: "Ghostty",
+    LAUNCHER_TERM_OPEN: "term-open",
+}
+#: App names of the backends a launch can land on (:func:`launch_backend`).
+_LANDED_APP_NAMES = {
+    "iterm": "iTerm2",
+    BACKEND_GHOSTTY: "Ghostty",
+    "terminal": "Terminal.app (the launcher's fallback)",
+}
 
 
 def degraded_launch_warning(launcher: str) -> str:
@@ -1374,6 +1411,11 @@ def describe_launcher(launcher: str) -> str:  # pylint: disable=too-many-return-
         if launch_uncertain(launcher):
             return "probably in a new Ghostty tab (the launch was not confirmed)"
         return "in a new Ghostty tab"
+    if launcher == LAUNCHER_TERM_OPEN:
+        app = _LANDED_APP_NAMES.get(launch_backend(launcher), "") or "terminal"
+        if launch_uncertain(launcher):
+            return f"probably in a new {app} tab (term-open; the launch was not confirmed)"
+        return f"in a new {app} tab (term-open)"
     if launcher == LAUNCHER_TMUX:
         return f"in a new window of tmux session {_tmux_session()!r} — NOT an iTerm2 tab"
     if launcher == LAUNCHER_UNCONFIRMED:
@@ -1385,16 +1427,21 @@ class LaunchOutcome(str):
     """A launcher string (one of :data:`LAUNCHERS`) that also carries how sure the launch is.
 
     Compares, hashes and serializes as the plain launcher string, so the public string API
-    is unchanged; a caller that cares reads :func:`launch_uncertain`. Only a Ghostty launch
-    can be uncertain (a timeout or failure after the create event, or a readback mismatch):
-    the tab may exist, so nothing falls back to another rung. An empty outcome may carry
-    the ``reason`` nothing was tried (:func:`launch_reason`, e.g. :data:`REASON_NO_OSASCRIPT`).
+    is unchanged; a caller that cares reads :func:`launch_uncertain`. Only a Ghostty or a
+    term-open launch can be uncertain (a timeout or failure after the create event, or a
+    readback mismatch): the tab may exist, so nothing falls back to another rung. An empty
+    outcome may carry the ``reason`` nothing was tried (:func:`launch_reason`, e.g.
+    :data:`REASON_NO_OSASCRIPT`). A term-open outcome also carries the hosting ``backend``
+    (:func:`launch_backend`), its ``tty`` and the ``request_id`` ccc sent (``TERM_OPEN_ID``).
     """
 
     uncertain: bool
     terminal_id: str
     reason: str
     tmux: TmuxLanding | None
+    backend: str
+    tty: str
+    request_id: str
 
     def __new__(  # pylint: disable=too-many-arguments  # keyword-only facts of one launch
         cls,
@@ -1404,18 +1451,69 @@ class LaunchOutcome(str):
         terminal_id: str = "",
         reason: str = "",
         tmux: TmuxLanding | None = None,
+        backend: str = "",
+        tty: str = "",
+        request_id: str = "",
     ) -> LaunchOutcome:
         obj = super().__new__(cls, value)
         obj.uncertain = uncertain
         obj.terminal_id = terminal_id
         obj.reason = reason
         obj.tmux = tmux
+        obj.backend = backend
+        obj.tty = tty
+        obj.request_id = request_id
         return obj
 
 
 def launch_uncertain(launcher: str) -> bool:
     """True when *launcher* reports a launch that may or may not have opened its tab."""
     return bool(getattr(launcher, "uncertain", False))
+
+
+#: The backend each built-in rung lands on (a term-open outcome carries its own).
+_RUNG_BACKENDS = {
+    LAUNCHER_ITERM_APPLESCRIPT: BACKEND_ITERM,
+    LAUNCHER_ITERM_API: BACKEND_ITERM,
+    LAUNCHER_GHOSTTY: BACKEND_GHOSTTY,
+    LAUNCHER_TMUX: LAUNCHER_TMUX,
+}
+#: The version of :func:`launch_contract`'s record (``ccc open-job -j``).
+LAUNCH_CONTRACT_VERSION = 3
+#: :func:`launch_contract` outcomes.
+OUTCOME_CREATED = "created"
+OUTCOME_REFUSED = "refused"
+OUTCOME_UNCERTAIN = "uncertain"
+
+
+def launch_backend(launcher: str) -> str:
+    """The terminal that hosts *launcher*'s landing: ``iterm`` / ``ghostty`` / ``terminal`` /
+    ``tmux``, or ``""`` (nothing launched, or a term-open reply that named none)."""
+    if launcher == LAUNCHER_TERM_OPEN:
+        return str(getattr(launcher, "backend", "") or "")
+    return _RUNG_BACKENDS.get(str(launcher), "")
+
+
+def launch_contract(launcher: str) -> dict[str, str]:
+    """The versioned launch result (tp#3467 B6): ``{launcher, backend, outcome, request_id}``.
+
+    ``outcome`` is ``created`` (a confirmed tab or a tmux window), ``uncertain`` (the tab
+    may exist — never launch again) or ``refused`` (nothing launched; ``launcher`` is
+    ``""``). ``request_id`` is the id a term-open launch sent (``TERM_OPEN_ID`` in the
+    surface), ``""`` for the built-in rungs. Callers add ``version`` and ``session_id``.
+    """
+    if not launcher:
+        outcome = OUTCOME_REFUSED
+    elif launch_uncertain(launcher):
+        outcome = OUTCOME_UNCERTAIN
+    else:
+        outcome = OUTCOME_CREATED
+    return {
+        "launcher": str(launcher),
+        "backend": launch_backend(launcher),
+        "outcome": outcome,
+        "request_id": str(getattr(launcher, "request_id", "") or ""),
+    }
 
 
 def launch_tmux(launcher: str) -> TmuxLanding | None:
@@ -1436,7 +1534,30 @@ def launch_reason(launcher: str) -> str:
     return str(getattr(launcher, "reason", "") or "")
 
 
-def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of one ladder
+def _term_open_rung(
+    command: str, *, timeout: float | None, cwd: str, env: Sequence[str]
+) -> tuple[str, str]:
+    """The ``term-open`` rung of :func:`_open_tab`: ``(outcome, "")`` when the launcher
+    created the tab or may have (flagged :func:`launch_uncertain`), else ``("", reason)``."""
+    from . import termopen  # pylint: disable=import-outside-toplevel
+
+    opened = termopen.open_tab(
+        command, timeout=launch_timeout() if timeout is None else timeout, cwd=cwd, env=env
+    )
+    if opened.outcome == termopen.REFUSED:
+        return "", f"term-open refused the tab: {_one_line(opened.detail)[:160]}"
+    landed = LaunchOutcome(
+        LAUNCHER_TERM_OPEN,
+        uncertain=opened.outcome != termopen.CREATED,
+        terminal_id=opened.term_id,
+        backend=opened.backend,
+        tty=opened.tty,
+        request_id=opened.request_id,
+    )
+    return landed, ""
+
+
+def _open_tab(  # pylint: disable=too-many-arguments,too-many-return-statements  # one ladder: keyword knobs, one exit per rung
     command: str,
     *,
     tmux_fallback: bool,
@@ -1459,6 +1580,9 @@ def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of on
     - ``ghostty``: :func:`_ghostty` → tmux ONLY after a definite refusal; an uncertain
       Ghostty launch returns :data:`LAUNCHER_GHOSTTY` flagged :func:`launch_uncertain`
       (the tab may exist — a second backend could start the command twice).
+    - ``term-open``: the external launcher (:func:`command_center.termopen.open_tab`), same
+      rule: ``created`` → :data:`LAUNCHER_TERM_OPEN` with the hosting backend, ``uncertain``
+      → the same flagged :func:`launch_uncertain`, ``refused`` → tmux (when permitted).
 
     tmux only when *tmux_fallback* (job launches, attached-prompt fires) — never for a
     resume or a ``tmux attach``, where a tmux window would be nonsense. *command* must
@@ -1468,7 +1592,12 @@ def _open_tab(  # pylint: disable=too-many-arguments  # keyword-only knobs of on
     """
     timeout = tab_timeout if tab_timeout is not None else iterm_timeout
     refused = ""
-    if (backend or resolve_backend(allow_tmux=False).name) == LAUNCHER_GHOSTTY:
+    name = backend or resolve_backend(allow_tmux=False).name
+    if name == LAUNCHER_TERM_OPEN:
+        landed, refused = _term_open_rung(command, timeout=timeout, cwd=cwd, env=env)
+        if landed:
+            return landed
+    elif name == LAUNCHER_GHOSTTY:
         result = _ghostty(command, timeout=timeout, cwd=cwd, env=env)
         if result.outcome == TAB_CONFIRMED:
             return LaunchOutcome(LAUNCHER_GHOSTTY, terminal_id=result.terminal_id)
@@ -2703,6 +2832,60 @@ def gui_app_pid(pid: int, table: dict[int, Any]) -> tuple[str, int]:
         if _ITERM_SERVER_MARKER in command.split(" -", 1)[0]:
             return BACKEND_ITERM, ancestor
     return "", 0
+
+
+#: Terminal.app's executable inside its bundle: a launcher's fallback surface (tp#3467).
+_TERMINAL_APP_MARKER = "/Terminal.app/Contents/MacOS/"
+#: :func:`hosting_backend`'s answer for Terminal.app.
+BACKEND_TERMINAL_APP = "terminal"
+
+
+def hosting_backend(pid: int, table: dict[int, Any]) -> str:
+    """The terminal hosting *pid* for the session registry (tp#3467 B6).
+
+    :func:`gui_app_in_ancestry` (``iterm`` / ``ghostty``), else ``terminal`` when
+    Terminal.app is among its parents (a launcher's fallback tab), else ``tmux`` when a tmux
+    server is (a pane's processes descend from the detached server, not from a GUI app),
+    else ``""``. Only the registry uses the wider vocabulary; the launch policy keeps
+    :func:`gui_app_in_ancestry`.
+    """
+    app = gui_app_in_ancestry(pid, table)
+    if app:
+        return app
+    found = ""
+    for ancestor in pid_ancestry(pid, table):
+        row = table.get(ancestor)
+        program = str(row.command if row is not None else "").split(" ", 1)[0]
+        if _TERMINAL_APP_MARKER in program:
+            return BACKEND_TERMINAL_APP
+        if ancestor != pid and os.path.basename(program) == "tmux":
+            found = LAUNCHER_TMUX
+    return found
+
+
+@dataclass(frozen=True)
+class TerminalIdentity:
+    """Where a live claude process runs (tp#3467 B6): its pid, ``ps`` start stamp (the
+    incarnation), controlling tty and :func:`hosting_backend`."""
+
+    pid: int
+    start: str
+    tty: str
+    backend: str
+
+
+def terminal_identity(pid: int) -> TerminalIdentity | None:
+    """*pid*'s :class:`TerminalIdentity` from one fresh ``ps`` pass, or ``None`` when the
+    table is unreadable, *pid* is no ``claude`` process, or its start stamp is unknown."""
+    if pid <= 0:
+        return None
+    table = ps_table()
+    if not table or not pid_is_claude(pid, table):
+        return None
+    start = pid_start(pid)
+    if not start:
+        return None
+    return TerminalIdentity(pid, start, pid_tty(pid, table), hosting_backend(pid, table))
 
 
 def tmux_pane_ttys() -> frozenset[str] | None:

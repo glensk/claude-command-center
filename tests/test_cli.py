@@ -2646,7 +2646,14 @@ def test_open_job_json_is_one_line_naming_the_launcher(
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 1
     reply = json.loads(lines[0])
-    assert reply == {"version": 2, "session_id": "job-json", "launcher": "iterm_api"}
+    assert reply == {
+        "version": 3,
+        "session_id": "job-json",
+        "launcher": "iterm_api",
+        "backend": "iterm",
+        "outcome": "created",
+        "request_id": "",
+    }
     assert "tmux" not in reply  # only a tmux landing carries the tmux object
 
 
@@ -2657,8 +2664,9 @@ def test_open_job_json_ghostty_landing(
     capsys: pytest.CaptureFixture[str],
     uncertain: bool,
 ) -> None:
-    """tp#3396 B3 (D9): a Ghostty landing is ``"launcher": "ghostty"`` under the SAME JSON
-    version (an open enum), confirmed or not; only the human line says "probably"."""
+    """tp#3396 B3 (D9): a Ghostty landing is ``"launcher": "ghostty"`` (an open enum),
+    confirmed or not; tp#3467 B6 serialises the uncertainty as ``outcome`` (exit 0 either
+    way: an uncertain tab may exist, so nobody may launch again)."""
     import json
 
     from command_center import terminal
@@ -2670,9 +2678,12 @@ def test_open_job_json_ghostty_landing(
     assert cmd_open_job(argparse.Namespace(session_id="job-ghostty", json=True)) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {
-        "version": 2,
+        "version": 3,
         "session_id": "job-ghostty",
         "launcher": "ghostty",
+        "backend": "ghostty",
+        "outcome": "uncertain" if uncertain else "created",
+        "request_id": "",
     }
     assert captured.err == ""  # a Ghostty tab is no degraded landing
     assert cmd_open_job(argparse.Namespace(session_id="job-ghostty", json=False)) == 0
@@ -2683,7 +2694,7 @@ def test_open_job_json_ghostty_landing(
 def test_open_job_help_lists_ghostty(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["open-job", "-h"])
-    assert "iterm_api | ghostty | tmux" in " ".join(capsys.readouterr().out.split())
+    assert "iterm_api | ghostty | term-open | tmux" in " ".join(capsys.readouterr().out.split())
 
 
 def test_open_job_json_tmux_landing_carries_attach_target(
@@ -2710,9 +2721,12 @@ def test_open_job_json_tmux_landing_carries_attach_target(
     reply = json.loads(lines[0])
     assert looked_up == ["job-tmux-json"]
     assert reply == {
-        "version": 2,
+        "version": 3,
         "session_id": "job-tmux-json",
         "launcher": "tmux",
+        "backend": "tmux",
+        "outcome": "created",
+        "request_id": "",
         "tmux": {
             "session": "ccc",
             "window": 7,
@@ -2737,7 +2751,7 @@ def test_open_job_json_tmux_pane_not_located_is_null_and_exit_zero(
     monkeypatch.setattr("command_center.terminal.TMUX_LOCATE_WAIT_S", 0.0)
     assert cmd_open_job(argparse.Namespace(session_id="job-tmux-lost", json=True)) == 0
     reply = json.loads(capsys.readouterr().out)
-    assert reply["version"] == 2
+    assert reply["version"] == 3
     assert "tmux" in reply and reply["tmux"] is None
 
 
@@ -2775,14 +2789,53 @@ def test_open_job_tmux_landing_exits_zero_names_tmux_and_warns(
 def test_open_job_nothing_launched_is_exit_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import json
+
+    from command_center import terminal
     from command_center.cli import cmd_open_job
 
     _draft(tmp_path, monkeypatch, "job-none")
-    _stub_open_tab(monkeypatch, launcher="")
+    _stub_open_tab(monkeypatch, launcher=terminal.LaunchOutcome("", reason="no osascript"))
     assert cmd_open_job(argparse.Namespace(session_id="job-none", json=True)) == 1
     captured = capsys.readouterr()
-    assert captured.out == ""  # no JSON line for "nothing launched"
+    assert json.loads(captured.out) == {  # tp#3467 B6: a refusal is a contract line too
+        "version": 3,
+        "session_id": "job-none",
+        "launcher": "",
+        "backend": "",
+        "outcome": "refused",
+        "request_id": "",
+        "reason": "no osascript",
+    }
     assert "could not open a terminal tab" in captured.err
+
+
+def test_open_job_json_term_open_fallback_landing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """tp#3467 B6: a term-open launch reports the terminal that actually hosts the tab (a
+    Terminal.app fallback included) and the request id the surface carries."""
+    import json
+
+    from command_center import terminal
+    from command_center.cli import cmd_open_job
+
+    _draft(tmp_path, monkeypatch, "job-to")
+    landed = terminal.LaunchOutcome("term-open", backend="terminal", request_id="r-1")
+    _stub_open_tab(monkeypatch, launcher=landed)
+    assert cmd_open_job(argparse.Namespace(session_id="job-to", json=True)) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "version": 3,
+        "session_id": "job-to",
+        "launcher": "term-open",
+        "backend": "terminal",
+        "outcome": "created",
+        "request_id": "r-1",
+    }
+    assert captured.err == ""
+    assert cmd_open_job(argparse.Namespace(session_id="job-to", json=False)) == 0
+    assert "Terminal.app" in capsys.readouterr().out
 
 
 def test_terminal_probe_json_contract(
@@ -2801,6 +2854,9 @@ def test_terminal_probe_json_contract(
     assert json.loads(capsys.readouterr().out) == {
         "version": 1,
         "launcher": "iterm_applescript",
+        "backend": "iterm",
+        "outcome": "created",
+        "request_id": "",
         "marker": "CCC-TERMINAL-PROBE abc123def456",
     }
     monkeypatch.setattr(

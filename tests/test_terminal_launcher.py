@@ -174,7 +174,7 @@ def test_open_tab_reports_the_rung_that_landed(monkeypatch: pytest.MonkeyPatch) 
     assert terminal._open_tab("x", tmux_fallback=False) == terminal.LAUNCHER_ITERM_API
     monkeypatch.setattr(terminal, "_iterm", lambda _c: True)
     assert terminal._open_tab("x", tmux_fallback=False) == terminal.LAUNCHER_ITERM_APPLESCRIPT
-    assert terminal.TAB_LAUNCHERS == {"iterm_applescript", "iterm_api", "ghostty"}
+    assert terminal.TAB_LAUNCHERS == {"iterm_applescript", "iterm_api", "ghostty", "term-open"}
     assert terminal.LAUNCHERS == terminal.TAB_LAUNCHERS | {"tmux"}
 
 

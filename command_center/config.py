@@ -67,12 +67,17 @@ CODEX_DEBATE_PART_BRIEF_KIB_DEFAULT = 32
 DEFAULTS: dict[str, object] = {
     "idle_timeout_min": 60,  # auto-close interactive sessions idle longer than this
     "kill_closes_tab": False,  # also close the iTerm tab / tmux pane when reaping
-    # Terminal launcher for resume/start-job: "iterm" | "ghostty" | "tmux". "iterm" =
-    # iTerm2 tabs (AppleScript, macOS); "ghostty" = Ghostty tabs (AppleScript, macOS);
+    # Terminal launcher for resume/start-job: "iterm" | "ghostty" | "term-open" | "tmux".
+    # "iterm" = iTerm2 tabs (AppleScript, macOS); "ghostty" = Ghostty tabs (AppleScript,
+    # macOS); "term-open" = the external launcher command `term_open_cmd` (it picks the
+    # terminal and answers one JSON line, see docs/reference.md "Where did it land?");
     # "tmux" = windows in the persistent "ai" tmux session. With a GUI launcher but no
     # osascript on PATH (Linux/Termux/SSH-only box) the tmux path engages automatically
     # for callers that permit tmux. An unknown value means "iterm" (one warning).
     "launcher": "iterm",
+    # The command `launcher = "term-open"` runs (split like a shell word list; looked up on
+    # PATH): `<cmd> open -j -r <id> [-d DIR] [-e KEY=VAL]... -c <program>`.
+    "term_open_cmd": "term-open",
     # ``claude --effort`` passed at job launch (start-job, both first-launch and resume
     # paths) so effort never depends on settings.json's effortLevel (unset there = high).
     # One of low|medium|high|xhigh; "" omits the flag (settings.json decides again).
@@ -1375,6 +1380,7 @@ class Config:
     idle_timeout_min: int = 60
     kill_closes_tab: bool = False
     launcher: str = "iterm"
+    term_open_cmd: str = "term-open"
     launch_effort: str = "xhigh"
     stale_days: int = 7
     deadline_warn_days: int = 2

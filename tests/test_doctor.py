@@ -550,6 +550,22 @@ def test_ghostty_section_missing_app_or_osascript_fails(
     assert _statuses(_ghostty_section())["osascript"] == doctor.FAIL
 
 
+@pytest.mark.parametrize("on_path", [True, False])
+def test_term_open_section_checks_the_launcher_command(
+    monkeypatch: pytest.MonkeyPatch, _mac: None, on_path: bool
+) -> None:
+    """tp#3467 B6: ``launcher = "term-open"`` has its own section; the one row it owns is
+    whether ``term_open_cmd`` resolves (its grant is the launcher's ``probe``)."""
+    from command_center import termopen
+
+    monkeypatch.setattr(termopen.shutil, "which", lambda n: f"/opt/bin/{n}" if on_path else None)
+    cfg = config.Config(launcher="term-open")
+    section = doctor._section_terminal(cfg)
+    assert section.title == "Terminal (term-open launch path)"
+    expected = doctor.OK if on_path else doctor.FAIL
+    assert _statuses(section)["term-open launcher"] == expected
+
+
 @pytest.mark.parametrize(
     ("env", "launcher", "warns"),
     [

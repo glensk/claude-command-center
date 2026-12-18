@@ -3391,8 +3391,10 @@ def cmd_claim_fire(args: argparse.Namespace) -> int:
 # The machine-readable contract of `ccc new-job --json` / `ccc jobs --json`. Bump only
 # on an incompatible change; additive fields keep version 1 (consumers read by key).
 JSON_SCHEMA_VERSION = 1
-# `ccc open-job --json` has its own version: 2 added the `tmux` object of a tmux landing.
-OPEN_JOB_JSON_VERSION = 2
+# `ccc open-job --json` has its own version: 2 added the `tmux` object of a tmux landing;
+# 3 is the launch contract (tp#3467 B6: `backend`, `outcome`, `request_id`, and a JSON line
+# for a refusal too) — `terminal.LAUNCH_CONTRACT_VERSION`.
+OPEN_JOB_JSON_VERSION = 3
 
 
 def _new_job_json(session: Session, created: bool, join: ThreadJoin | None = None) -> str:
@@ -5054,17 +5056,24 @@ def cmd_open_job(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
     an unreadable/unparseable ``--file`` or one whose frontmatter has no ``session_id``).
 
     The launch ladder is the configured backend's: iTerm2 (AppleScript) → iTerm2 (Python
-    API, only when TCC-free) → tmux, or Ghostty → tmux (only after a definite refusal), and
-    the rung that landed it is REPORTED, never hidden (tp#90): the human line says where the
-    job runs, ``-j/--json`` prints exactly one line ``{"version": 2, "session_id",
-    "launcher"}`` with ``launcher`` ∈ ``iterm_applescript | iterm_api | ghostty | tmux`` (an
-    open enum: consumers map an unknown value to "unknown"), and a tmux landing on a Mac set
-    to a GUI backend adds a ``warning:`` on stderr. An unconfirmed Ghostty launch keeps
-    ``"ghostty"``; its human line says "probably". A tmux landing's JSON
+    API, only when TCC-free) → tmux, Ghostty → tmux, or the term-open launcher → tmux (both
+    only after a definite refusal), and the rung that landed it is REPORTED, never hidden
+    (tp#90): the human line says where the job runs, ``-j/--json`` prints exactly one line,
+    the launch contract (version 3, :func:`terminal.launch_contract`) ``{"version": 3,
+    "session_id", "launcher", "backend", "outcome", "request_id"}`` with ``launcher`` ∈
+    ``iterm_applescript | iterm_api | ghostty | term-open | tmux | ""`` (an open enum:
+    consumers map an unknown value to "unknown"), ``backend`` the terminal hosting it
+    (``iterm | ghostty | terminal | tmux``, ``""`` unknown), ``outcome`` ∈ ``created |
+    uncertain | refused`` and ``request_id`` the term-open launch id (``""`` otherwise);
+    a tmux landing on a Mac set to a GUI backend adds a ``warning:`` on stderr. An
+    unconfirmed launch is ``"outcome": "uncertain"`` (its human line says "probably"): the
+    tab may exist, so a caller must never launch again. A tmux landing's JSON
     also carries ``"tmux": {"session", "window", "pane", "attach_argv"}`` (see
     :func:`terminal.tmux_landing`), or ``"tmux": null`` when the pane is not found right after
-    the launch; other launchers have no ``tmux`` key. Exit 0 iff something launched (tmux
-    included — the job IS running, located or not); 1 iff nothing did.
+    the launch; other launchers have no ``tmux`` key. A refusal prints the contract too
+    (``"launcher": ""``, ``"outcome": "refused"``, plus ``"reason"`` when one is known).
+    Exit 0 iff something launched or may have (tmux and ``uncertain`` included — the job IS
+    or may be running); 1 iff nothing did.
     """
     from . import terminal
 
@@ -5093,18 +5102,22 @@ def cmd_open_job(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
     if refused is not None:
         return refused
     launcher = terminal.start_job_launch(session_id)
+    as_json = getattr(args, "json", False)
+    reply: dict[str, Any] = {
+        "version": OPEN_JOB_JSON_VERSION,
+        "session_id": session_id,
+        **terminal.launch_contract(launcher),
+    }
     if not launcher:
+        if as_json:
+            reason = terminal.launch_reason(launcher)
+            print(json.dumps({**reply, **({"reason": reason} if reason else {})}))
         print(
             f"error: could not open a terminal tab — run: ccc start-job {session_id}",
             file=sys.stderr,
         )
         return 1
-    if getattr(args, "json", False):
-        reply: dict[str, Any] = {
-            "version": OPEN_JOB_JSON_VERSION,
-            "session_id": session_id,
-            "launcher": launcher,
-        }
+    if as_json:
         if launcher == terminal.LAUNCHER_TMUX:
             # None (JSON null) when the pane is not found in time: the job still launched,
             # so the exit status stays 0 — the caller just has no attach target.
@@ -5126,7 +5139,8 @@ def cmd_terminal_probe(args: argparse.Namespace) -> int:
     state touched. Made for the launchd question of tp#90: run it from a real LaunchAgent
     (gitlab-ci-watch's ``tests/acceptance/launchd_tab_probe.sh`` does) and look for the
     marker in a NEW iTerm2 session. ``-j/--json`` prints one line ``{"version": 1,
-    "launcher", "marker"}``; exit 0 iff something launched. A tmux landing leaves nothing
+    "launcher", "marker", "backend", "outcome", "request_id"}`` (the last three as in
+    ``open-job``'s launch contract); exit 0 iff something launched. A tmux landing leaves nothing
     behind (the window closes when ``printf`` exits); an iTerm2 tab stays open with the
     marker in it.
     """
@@ -5134,7 +5148,8 @@ def cmd_terminal_probe(args: argparse.Namespace) -> int:
 
     marker, launcher = terminal.probe_launch()
     if getattr(args, "json", False):
-        print(json.dumps({"version": JSON_SCHEMA_VERSION, "launcher": launcher, "marker": marker}))
+        reply = {"version": JSON_SCHEMA_VERSION, **terminal.launch_contract(launcher)}
+        print(json.dumps({**reply, "marker": marker}))
     elif launcher:
         print(f"probe {marker!r} launched {terminal.describe_launcher(launcher)}")
     if not launcher:
@@ -8662,10 +8677,12 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "-j",
         "--json",
         action="store_true",
-        help="print one JSON line {version, session_id, launcher[, tmux]} instead of the human "
-        "line; launcher is iterm_applescript | iterm_api | ghostty | tmux (an open enum; tmux "
+        help="print one JSON line, the launch contract {version, session_id, launcher, "
+        "backend, outcome, request_id[, tmux][, reason]} instead of the human line; launcher "
+        "is iterm_applescript | iterm_api | ghostty | term-open | tmux (an open enum; tmux "
         "= the job runs, but not in a tab; then tmux = {session, window, pane, attach_argv}, "
-        "or null if the pane was not found)",
+        "or null if the pane was not found); outcome is created | uncertain (the tab may "
+        "exist: never launch again) | refused",
     )
     p_openjob.set_defaults(func=cmd_open_job)
 

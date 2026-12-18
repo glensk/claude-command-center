@@ -793,15 +793,19 @@ then opens with a `queue-operation` record — the exact signature `is_oneshot_h
 tab and no error anywhere. That is how job `42fc3505` was lost on 2026-08-28.
 
 **A tab is never assumed, it is reported (tp#90).** `open-job` exits 0 whenever the job
-launched — in a terminal tab (iTerm2 `iterm_applescript` / `iterm_api`, or Ghostty `ghostty`) OR a tmux window (`tmux`) —
-and says which (`-j/--json` → `{"version": 2, "session_id", "launcher"}`); it exits 1 only when
-nothing launched. A tmux landing's JSON adds `"tmux": {"session", "window", "pane",
+launched — in a terminal tab (iTerm2 `iterm_applescript` / `iterm_api`, Ghostty `ghostty`, or
+the external launcher `term-open`) OR a tmux window (`tmux`) — and says which (`-j/--json` →
+the launch contract `{"version": 3, "session_id", "launcher", "backend", "outcome",
+"request_id"}`, built by `terminal.launch_contract`; `outcome: uncertain` exits 0 too, since
+the tab may exist); it exits 1 only when nothing launched (`outcome: refused`, still one JSON
+line). A tmux landing's JSON adds `"tmux": {"session", "window", "pane",
 "attach_argv"}` (e.g. `{"session": "ccc", "window": 7, "pane": "%12", "attach_argv": ["tmux",
 "attach", "-t", "ccc:7"]}`), built by `terminal.tmux_landing` from the same `list-panes` data
 `tmux_pane_for_session` uses and polled for up to `TMUX_LOCATE_WAIT_S` (5 s) while `start-job`
 execs claude; `"tmux": null` when the pane is not found in that time (exit status unchanged —
-the job runs). Other launchers have no `tmux` key. Version 2 added the field (open-job has its
-own `OPEN_JOB_JSON_VERSION`; `new-job`/`jobs`/`terminal-probe` stay at 1). Under launchd the AppleScript rung depends on the macOS Automation grant for
+the job runs). Other launchers have no `tmux` key. Version 2 added the field, version 3 the
+contract keys (open-job has its own `OPEN_JOB_JSON_VERSION`; `new-job`/`jobs`/`terminal-probe`
+stay at 1). Under launchd the AppleScript rung depends on the macOS Automation grant for
 the launchd job's *executable path* (a new python build = a new prompt), and the Python-API
 rung is NOT an escape from that gate (the `iterm2` package fetches its cookie via AppleScript,
 with no timeout — so it runs only behind iTerm2's `disable-automation-auth` switch). To prove
@@ -809,7 +813,9 @@ a context can reach a tab, run `ccc terminal-probe -j` from it (no job, no Claud
 look for its marker in a NEW terminal tab; `ccc doctor` (Terminal) shows the grant for ccc's
 own interpreter. Never add a Terminal.app rung back, and never bound the API rung with a
 thread — a blocked `osascript` keeps running and can open a tab after ccc moved on. The
-`launcher` key is `iterm | ghostty | tmux`. The Ghostty runner passes untrusted text only as
+`launcher` key is `iterm | ghostty | term-open | tmux`; `term-open` (`termopen.py`) runs
+`term_open_cmd` and is refused only on a stated refusal, exit 2/3 or a command that cannot
+start — anything else unconfirmed is uncertain. The Ghostty runner passes untrusted text only as
 `on run argv` arguments, pins the tab by the returned object and reads its selection back;
 only a definite refusal may fall through to another rung.
 

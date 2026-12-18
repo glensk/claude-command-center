@@ -264,9 +264,15 @@ account switch, or any toggle — walking back up to 20 steps per run. See
   relay successors, focusing a live session, and `ccc jump` focusing or opening the TUI tab.
   These stay iTerm2-only: tab badges and titles, the peek panel, the jump toggle-back, send
   and answer, `ccc snapshot`, and switch-now. (Karabiner drives the global chords.)
+- **Any terminal through a launcher command** (`launcher = "term-open"`): ccc runs
+  `term_open_cmd` (default `term-open`) to open job and resume tabs and reads one JSON line
+  back (`created` / `refused` / `uncertain`, the hosting terminal, a request id), so job
+  launch works in whatever terminal that command drives, a fallback terminal included.
+  Focus, titles, send and close still go through the iTerm2 / Ghostty paths above. See
+  [docs/reference.md](docs/reference.md), "Where did it land?".
 - **Terminal.app / other terminals**: core tracking, `ccc ls`, the TUI and the daemon
   all work; `ccc install-shell` adds cross-terminal OSC tab badges; the iTerm-specific
-  launch/peek/jump niceties do not.
+  launch/peek/jump niceties do not (ccc's built-in launcher has no Terminal.app rung).
 - **Linux (Ubuntu) is a supported core path**, not an afterthought — a plain terminal
   runs the store, CLI, the TUI, the Claude Code hooks, the routed checkers,
   future jobs, `ccc obsidian-setup`, `notify-send` desktop alerts, OSC tab

@@ -544,6 +544,7 @@ def _isolate_tab_symbol_side_effects(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("CCC_TAB_RGB_DIR", str(tmp_path / "iterm-tab-rgb"))
     monkeypatch.setenv("CCC_ROLE_MARK_DIR", str(tmp_path / "ccc-role-mark"))
     monkeypatch.delenv("ITERM_SESSION_ID", raising=False)
+    monkeypatch.delenv("TERM_OPEN_ID", raising=False)  # a term-open tab's id (tp#3467 B6)
 
 
 @pytest.fixture(autouse=True)
@@ -585,6 +586,9 @@ def _isolate_relay_source_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(codex_login.PUSH_HOOK_ENV, raising=False)
     monkeypatch.setattr(terminal, "tmux_pane_ttys", frozenset)
     monkeypatch.setattr(terminal, "gui_app_in_ancestry", lambda *_a: "")
+    # The hook's terminal registry stamp (tp#3467 B6) probes the real ``ps`` for a
+    # ``$CLAUDE_PID`` a test sets; registry tests patch their own fake over this.
+    monkeypatch.setattr(terminal, "terminal_identity", lambda *_a: None)
 
 
 @pytest.fixture(autouse=True)
