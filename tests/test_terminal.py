@@ -47,6 +47,56 @@ def test_close_iterm_session_no_osascript(monkeypatch: pytest.MonkeyPatch) -> No
     assert terminal.close_iterm_session("") == ""
 
 
+@pytest.mark.parametrize(
+    ("answer", "closed"),
+    [("true\n", True), ("moved", False), ("none", False), ("not-running", False), (None, False)],
+)
+def test_the_guarded_ghostty_close_matches_id_and_tty_in_one_call(
+    monkeypatch: pytest.MonkeyPatch, answer: str | None, closed: bool
+) -> None:
+    """tp#3469 B3: one osascript gets the id AND the tty as argv items; it checks both
+    before ``close`` (never ``close tab``) and never launches Ghostty."""
+    calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_osascript(script: str, timeout: float = 10, args: tuple[str, ...] = ()) -> str | None:
+        del timeout
+        calls.append((script, tuple(args)))
+        return answer
+
+    monkeypatch.setattr(terminal, "_osascript", fake_osascript)
+    assert terminal.close_ghostty_terminal_guarded("G-1", "/dev/ttys009") is closed
+    assert len(calls) == 1
+    script, args = calls[0]
+    assert args == ("G-1", "/dev/ttys009")
+    assert "is not running then return" in script.split("tell application", 1)[0]
+    guard = script.index("(tty of theTerm) is not wantTty")
+    assert script.index("(id of theTerm) is wantId") < guard < script.index("close theTerm")
+    assert "close tab" not in script and "G-1" not in script
+
+
+def test_the_guarded_ghostty_close_needs_both_needles(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_osascript(*_a: object, **_k: object) -> str:
+        raise AssertionError("nothing to close: osascript must not run")
+
+    monkeypatch.setattr(terminal, "_osascript", no_osascript)
+    assert terminal.close_ghostty_terminal_guarded("", "/dev/ttys009") is False
+    assert terminal.close_ghostty_terminal_guarded("G-1", "") is False
+
+
+def test_gui_app_pid_names_the_app_process_in_the_ancestry() -> None:
+    from command_center.snapshot import PsRow
+
+    table = {
+        1: PsRow(0, "", "S", "launchd"),
+        900: PsRow(1, "", "S", "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+        4000: PsRow(900, "ttys009", "S", "-zsh"),
+        4242: PsRow(4000, "ttys009", "S+", "claude"),
+        7000: PsRow(1, "ttys011", "S", "-zsh"),
+    }
+    assert terminal.gui_app_pid(4242, table) == (terminal.BACKEND_GHOSTTY, 900)
+    assert terminal.gui_app_pid(7000, table) == ("", 0)
+
+
 @pytest.mark.real_title_writer
 def test_set_session_titles_builds_script(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[list[str]] = []

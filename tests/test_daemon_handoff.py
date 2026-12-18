@@ -113,6 +113,13 @@ def _sweep(
     return report
 
 
+def _events() -> str:
+    from command_center import config
+
+    path = config.app_home() / "events.log"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
 def _set_row(sid: str, **fields: Any) -> None:
     sets = ", ".join(f"{name} = ?" for name in fields)
     with Store() as store:
@@ -272,11 +279,28 @@ def test_an_expired_arm_is_still_closed(spawns: _Spawns) -> None:
     assert spawns.calls == [_closer(tid)]
 
 
-def test_a_gone_source_without_debt_is_never_closed(spawns: _Spawns) -> None:
+@pytest.mark.parametrize("snapshot", ["missing", "dead"])
+def test_a_gone_source_without_a_record_is_retired_never_closed(
+    spawns: _Spawns, ps: _Ps, snapshot: str
+) -> None:
+    """tp#3469 B3: no sidecar entry for its token — the token retires with the manual-close
+    line, nothing is spawned or closed."""
+    del ps
+    tid = _transfer("finalized")
+    gone = {} if snapshot == "missing" else {SRC: LiveSession(1, SRC, "/repo", alive=False)}
+    assert _sweep(gone).is_empty()
+    assert not spawns.calls and not _row().close_token
+    assert f"handoff {tid}: {handoff_close.MANUAL_CLOSE}" in _events()
+
+
+def test_a_gone_source_whose_last_claude_still_runs_keeps_its_token(
+    spawns: _Spawns, ps: _Ps
+) -> None:
     _transfer("finalized")
+    _set_row(SRC, last_seen_pid=4242)
+    ps.table = {4242: PsRow(1, "ttys001", "S+", "claude --resume x")}
     assert _sweep({}).is_empty()
-    assert _sweep({SRC: LiveSession(1, SRC, "/repo", alive=False)}).is_empty()
-    assert not spawns.calls
+    assert not spawns.calls and _row().close_token and _row().close_requested_at
 
 
 def test_a_kept_debt_is_retried_regardless_of_liveness(spawns: _Spawns) -> None:
@@ -715,15 +739,18 @@ def test_dry_run_reports_a_reclaim_and_writes_nothing(
 
 
 @pytest.mark.parametrize("status", ["busy", "gone"])
-def test_a_busy_or_gone_source_without_debt_is_not_reclaimed_this_pass(
+def test_a_dead_holder_is_reclaimed_before_the_liveness_gate(
     spawns: _Spawns, ps: _Ps, clock: list[int], status: str
 ) -> None:
-    del clock
+    """tp#3469 B3: the stale-holder reclaim runs first, so a busy or exited source's dead
+    closer never strands its token in flight."""
     _transfer("finalized")
+    token = _row().close_token
     _in_flight(age=10 * STALE)  # dead holder (the stub ps does not list it)
-    before = _close_cols()
-    assert _sweep({} if status == "gone" else _live(status=status)).is_empty()
-    assert _close_cols() == before and not spawns.calls and ps.reads == 0
+    report = _sweep({} if status == "gone" else _live(status=status))
+    assert report.handoff_reclaimed == [SRC] and not report.handoff_closers
+    assert _close_cols() == (token, clock[0], 0, "", "") and not spawns.calls
+    assert ps.reads == 1
 
 
 def test_a_failing_reclaim_is_isolated_per_candidate(
@@ -751,6 +778,193 @@ def test_a_failing_reclaim_is_isolated_per_candidate(
     assert report.handoff_reclaimed == [SRC2] and not spawns.calls
     assert _row().close_requested_at == 0 and _row(SRC2).close_requested_at > 0
     assert f"handoff {broken} failed" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ exited sources (tp#3469 B3)
+
+GAPP, GSHELL, GCLAUDE, GSPLIT_SHELL = 900, 4000, 4242, 4100
+GSTART = "Mon Nov  2 20:00:00 2026"
+GTTY = "/dev/ttys009"
+GTERM, GSPLIT = "G-SOURCE", "G-SPLIT"
+#: The real (pure, table-only) ancestry walk; conftest stubs it to "" for every test.
+_GUI_APP_IN_ANCESTRY = terminal.gui_app_in_ancestry
+
+
+class _Ghostty:
+    """A fake ``ps`` and Ghostty: the source's login shell and claude on GTTY under the
+    Ghostty app, a sibling split on its own tty; terminals map id → tty."""
+
+    def __init__(self) -> None:
+        self.table: dict[int, PsRow] = {
+            1: PsRow(0, "", "S", "launchd"),
+            GAPP: PsRow(1, "", "S", "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+            GSHELL: PsRow(GAPP, "ttys009", "S", "-zsh"),
+            GCLAUDE: PsRow(GSHELL, "ttys009", "S+", "claude --resume x"),
+            GSPLIT_SHELL: PsRow(GAPP, "ttys010", "S", "-zsh"),
+        }
+        self.terms = {GTERM: GTTY, GSPLIT: "/dev/ttys010"}
+        self.closed: list[str] = []
+        self.queries = 0
+
+    def ps_table(self) -> dict[int, PsRow]:
+        return dict(self.table)
+
+    def pid_start(self, pid: int) -> str:
+        return GSTART if pid in self.table else ""
+
+    def on_tty(self, tty: str) -> tuple[str, ...]:
+        self.queries += 1
+        return tuple(tid for tid, on in self.terms.items() if on == tty)
+
+    def close(self, terminal_id: str, tty: str) -> bool:
+        self.closed.append(terminal_id)
+        if self.terms.get(terminal_id) != tty:
+            return False
+        del self.terms[terminal_id]
+        for pid in [p for p, row in self.table.items() if f"/dev/{row.tty}" == tty]:
+            del self.table[pid]
+        return True
+
+    def exit_source(self) -> None:
+        """The source's claude exits on its own; its login shell stays on the tty."""
+        del self.table[GCLAUDE]
+
+
+@pytest.fixture(name="ghostty")
+def _ghostty(monkeypatch: pytest.MonkeyPatch) -> _Ghostty:
+    world = _Ghostty()
+    monkeypatch.setattr(terminal, "ps_table", world.ps_table)
+    monkeypatch.setattr(terminal, "pid_start", world.pid_start)
+    monkeypatch.setattr(terminal, "gui_app_in_ancestry", _GUI_APP_IN_ANCESTRY)
+    monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", world.on_tty)
+    monkeypatch.setattr(terminal, "close_ghostty_terminal_guarded", world.close)
+    return world
+
+
+def _expected_seen(token: str) -> handoff_close.Seen:
+    return handoff_close.Seen(
+        close_token=token,
+        pid=GCLAUDE,
+        start=GSTART,
+        tty=GTTY,
+        backend=terminal.BACKEND_GHOSTTY,
+        ghostty_id=GTERM,
+        ghostty_app=f"{GAPP}:{GSTART}",
+        skeleton=((GSHELL, GSTART, "-zsh"),),
+    )
+
+
+def _run_closer(monkeypatch: pytest.MonkeyPatch, tid: str, *, live: bool) -> int:
+    """Run the closer the sweep spawned (registry live or empty; never a signal)."""
+
+    def _discover_raw(_self: Any, session_id: str = "") -> list[LiveSession]:
+        return list(_live(session_id).values()) if live else []
+
+    def _no_sigterm(pid: int) -> bool:
+        raise AssertionError(f"an exited source's leftover is never signalled (pid {pid})")
+
+    monkeypatch.setattr(cli.ClaudeAdapter, "discover_raw", _discover_raw)
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    monkeypatch.setattr(handoff_close, "own_identity", lambda: "555:Tue Nov  3 01:00:00 2026")
+    args = argparse.Namespace(session=SRC, handoff_transfer=tid, iterm="", pid=0)
+    return handoff_close.run(args)
+
+
+def test_the_sidecar_records_a_live_source_under_its_token_and_prunes_it(
+    spawns: _Spawns, ghostty: _Ghostty
+) -> None:
+    del spawns
+    _transfer("finalized")
+    token = _row().close_token
+    _sweep(_live(status="busy"))
+    assert handoff_close.load_seen() == {SRC: _expected_seen(token)}
+    queries = ghostty.queries
+    _sweep(_live(status="busy"))
+    assert ghostty.queries == queries  # nothing moved: the bound id is reused, no query
+    with Store() as store:
+        assert store.retire_close(SRC, token)
+    _sweep(_live(status="busy"))
+    assert handoff_close.load_seen() == {}
+
+
+def test_an_ambiguous_tty_is_recorded_without_a_terminal(
+    spawns: _Spawns, ghostty: _Ghostty
+) -> None:
+    del spawns
+    _transfer("finalized")
+    ghostty.terms["G-OTHER"] = GTTY
+    _sweep(_live(status="busy"))
+    assert handoff_close.load_seen()[SRC].ghostty_id == ""
+
+
+def test_busy_idle_exit_then_the_leftover_is_closed_and_the_token_retired(
+    spawns: _Spawns, ghostty: _Ghostty, clock: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass to pass: busy (no spawn) → idle (closer spawned; it refuses, token pending) →
+    the source exits on its own → the next paced pass spawns the closer, which closes the
+    ONE recorded Ghostty terminal and retires the fresh token (empty ``close_bound``)."""
+    tid = _transfer("finalized")
+    token = _row().close_token
+    assert _row().close_bound == ""
+    assert not _sweep(_live(status="busy")).handoff_closers and not spawns.calls
+    assert _sweep(_live(status="idle")).handoff_closers == [SRC]
+    ghostty.exit_source()
+    clock[0] += 60_000
+    assert _sweep({}).is_empty()  # paced: inside the window, nothing yet
+    clock[0] += WINDOW
+    assert _sweep({}).handoff_closers == [SRC]
+    assert spawns.calls == [_closer(tid)] * 2
+    assert _row().close_token == token  # the sweep itself closes nothing
+    assert _run_closer(monkeypatch, tid, live=False) == 0
+    assert ghostty.closed == [GTERM] and ghostty.terms == {GSPLIT: "/dev/ttys010"}
+    assert (_row().close_token, _row().close_bound) == ("", "")
+    _sweep({})
+    assert handoff_close.load_seen() == {}  # pruned with its token
+
+
+def test_a_registry_shell_source_gets_the_closer(spawns: _Spawns, ghostty: _Ghostty) -> None:
+    del ghostty
+    tid = _transfer("finalized")
+    assert _sweep(_live(status="shell")).handoff_closers == [SRC]
+    assert spawns.calls == [_closer(tid)]
+
+
+def test_a_live_source_with_a_record_goes_to_close_source(
+    spawns: _Spawns, ghostty: _Ghostty, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del spawns, ghostty
+    tid = _transfer("finalized")
+    _sweep(_live(status="busy"))
+    seen: list[str] = []
+
+    def _close_source(*_a: Any) -> int:
+        seen.append("close_source")
+        return 1
+
+    def _never(*_a: Any) -> int:
+        raise AssertionError("a live source never takes the leftover path")
+
+    monkeypatch.setattr(handoff_close, "close_source", _close_source)
+    monkeypatch.setattr(handoff_close, "close_leftover", _never)
+    assert _run_closer(monkeypatch, tid, live=True) == 1
+    assert seen == ["close_source"] and SRC in handoff_close.load_seen()
+
+
+def test_dry_run_records_nothing_and_spawns_nothing(spawns: _Spawns, ghostty: _Ghostty) -> None:
+    _transfer("finalized")
+    _transfer("finalized", src=SRC2, dst=DST2)
+    assert _sweep({**_live(status="busy"), **_live(SRC2, "busy")}, dry_run=True).is_empty()
+    assert not handoff_close.seen_path().exists()
+    _sweep({**_live(status="busy"), **_live(SRC2, "busy")})
+    seen = handoff_close.load_seen()
+    del seen[SRC2]  # SRC2 left no record: the gone path would retire its token
+    handoff_close.save_seen(seen)
+    ghostty.exit_source()
+    before = (_close_cols(), _close_cols(SRC2), handoff_close.load_seen())
+    report = _sweep({}, dry_run=True)
+    assert report.handoff_closers == [SRC] and not spawns.calls
+    assert (_close_cols(), _close_cols(SRC2), handoff_close.load_seen()) == before
+    assert _close_cols(SRC2)[0] and not ghostty.closed and not _events()
 
 
 # ------------------------------------------------------------------ dead transfers (tp#2172 C5)

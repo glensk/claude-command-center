@@ -12,7 +12,11 @@ indexed query (:meth:`TransferStoreMixin.handoff_finalize_candidates`):
 * a non-capped ``finalized`` transfer whose source row still holds a PENDING close token
   gets the B3 closer (``close-now --handoff-transfer``) when the source is live and idle,
   or — a kept ``handoff:`` debt (signal sent, pane still open) — regardless of liveness:
-  the closer's ``retry_terminal`` closes the pane without signalling again.
+  the closer's ``retry_terminal`` closes the pane without signalling again. tp#3469 B3: a
+  live source's terminal identity is recorded under its token (``handoff_close_seen.json``,
+  :func:`_record_seen`); once it is gone from the registry the closer is spawned when that
+  record matches the token (``handoff_close.close_leftover`` proves exit and identity), else
+  its token retires with a manual-close line (:func:`_retire_unrecorded`).
 
 * such a transfer whose token is IN FLIGHT (claimed by a closer or the source's Stop
   chain) is left alone unless its holder is dead (tp#1595): claimed at least
@@ -68,7 +72,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -152,7 +156,7 @@ class _SnapshotRegistry:  # pylint: disable=too-few-public-methods  # the one me
 
 
 @dataclass
-class _Pass:
+class _Pass:  # pylint: disable=too-many-instance-attributes  # one pass's shared state
     """The shared state of one :func:`run`."""
 
     store: Store
@@ -162,6 +166,10 @@ class _Pass:
     now: int
     pacing: dict[str, int]
     ps: dict[int, Any] | None = None  # one ps_table() per pass, read on first need
+    #: tp#3469 B3: the leftover-close sidecar (``handoff_close.load_seen``) and whether this
+    #: pass changed it (saved once, atomically, after the candidate loop).
+    seen: dict[str, Any] = field(default_factory=dict)
+    seen_dirty: bool = False
 
     def ps_rows(self) -> dict[int, Any]:
         """The pass's shared ``ps`` table (an empty dict = unreadable)."""
@@ -242,21 +250,125 @@ def _reclaim_stale(sweep: _Pass, cand: HandoffCandidate) -> None:
         sweep.report.handoff_reclaimed.append(sid)
 
 
-def _close_finalized(sweep: _Pass, cand: HandoffCandidate) -> None:
-    """A ``finalized`` transfer whose source still holds its close token: the B3 closer."""
-    from . import continue_session
-    from .adapters.claude_agents import contract_status
+def _record_seen(sweep: _Pass, cand: HandoffCandidate, entry: LiveSession) -> None:
+    """Record a live source's terminal identity under its pending token (tp#3469 B3).
+
+    From the pass's ONE ``ps`` table: the source's pid:start and tty, its GUI backend and
+    app ``pid:start``, the ONE Ghostty terminal on the tty (``handoff_close._bind_ghostty``;
+    reused from the previous record while nothing it depends on moved) and the skeleton —
+    every non-claude ``(pid, start, command)`` on the tty. Anything unreadable records
+    nothing this pass (the previous entry stays)."""
+    from . import handoff_close, terminal
+
+    table = sweep.ps_rows()
+    if not table or entry.pid <= 0:
+        return
+    ident = terminal.probe_identity(entry.pid, table)
+    start = ident.start if ident.kind == terminal.IDENTITY_OK else ""
+    tty = terminal.pid_tty(entry.pid, table)
+    if not start or not tty:
+        return
+    backend, app_pid = terminal.gui_app_pid(entry.pid, table)
+    app = terminal.probe_identity(app_pid, table).token(app_pid) if app_pid else ""
+    skeleton = handoff_close.tty_skeleton(tty, table, skip_claude=True)
+    if skeleton is None or (app_pid and not app):
+        return
+    sid = cand.source_session
+    prior = sweep.seen.get(sid)
+    key = (cand.close_token, entry.pid, start, tty, app)
+    if (
+        prior is not None
+        and prior.ghostty_id
+        and key
+        == (
+            prior.close_token,
+            prior.pid,
+            prior.start,
+            prior.tty,
+            prior.ghostty_app,
+        )
+    ):
+        ghostty_id = prior.ghostty_id
+    else:
+        ghostty_id = handoff_close._bind_ghostty(entry.pid, table, tty)[0]  # pylint: disable=protected-access
+    seen = handoff_close.Seen(
+        close_token=cand.close_token,
+        pid=entry.pid,
+        start=start,
+        tty=tty,
+        backend=backend,
+        ghostty_id=ghostty_id,
+        ghostty_app=app,
+        skeleton=skeleton,
+    )
+    if seen != prior:
+        sweep.seen[sid] = seen
+        sweep.seen_dirty = True
+
+
+def _retire_unrecorded(sweep: _Pass, cand: HandoffCandidate) -> None:
+    """A gone source with no record of its terminal: retire its token, close nothing.
+
+    Only while the row still holds THIS pending token and a readable ``ps`` does not show
+    the row's last claude pid alive; claimed (holderless — a crash in between leaves a
+    token the stale reclaim hands back) and retired by compare-and-swap."""
+    from . import handoff_close, hooks, terminal
 
     sid, tid = cand.source_session, cand.transfer_id
-    if not cand.debt:
-        entry = sweep.snapshot.get(sid)
-        if entry is None or not entry.alive:
-            return  # gone: reconcile closes the row as done; nothing to close
-        if contract_status(entry.raw_status) != "idle":
-            return  # busy: the closer would refuse; a later pass (or its own Stop) tries
-    if cand.token_state != "pending":
-        if cand.token_state == "in_flight":
-            _reclaim_stale(sweep, cand)  # a dead holder's token goes pending; spawn next pass
+    row = sweep.store.get(sid)
+    if row is None or row.close_token != cand.close_token or not row.close_requested_at:
+        return
+    table = sweep.ps_rows()
+    last = int(row.last_seen_pid or 0)
+    if not table or (last > 0 and terminal.pid_is_claude(last, table)):
+        return  # ps unreadable, or its last claude may still run: a later pass decides
+    line = f"handoff {tid}: {handoff_close.MANUAL_CLOSE} (no record of its terminal)"
+    if sweep.dry_run:
+        print(f"ccc daemon: would retire: {line}", file=sys.stderr)
+        return
+    if not sweep.store.claim_close(sid, cand.close_token, ""):
+        return
+    if sweep.store.retire_close(sid, cand.close_token, holder=""):
+        hooks._log_event(sid, "close-now", line)  # pylint: disable=protected-access
+        print(f"ccc daemon: {line}", file=sys.stderr)
+
+
+def _closer_due(sweep: _Pass, cand: HandoffCandidate) -> bool:
+    """A pending token without a debt: may its closer run (pacing aside)?
+
+    A live source is recorded (:func:`_record_seen`) and is due when registry-idle
+    (``shell`` admitted); a gone one is due when the sidecar recorded THIS token, else its
+    token is retired here (:func:`_retire_unrecorded`)."""
+    from .adapters.claude_agents import contract_status
+
+    entry = sweep.snapshot.get(cand.source_session)
+    if entry is not None and entry.alive:
+        if not sweep.dry_run:
+            _record_seen(sweep, cand, entry)
+        # busy: the closer would refuse; a later pass (or its own Stop) tries
+        return contract_status(entry.raw_status, False) == "idle"
+    seen = sweep.seen.get(cand.source_session)
+    if seen is not None and seen.close_token == cand.close_token:
+        return True
+    _retire_unrecorded(sweep, cand)
+    return False
+
+
+def _close_finalized(sweep: _Pass, cand: HandoffCandidate) -> None:
+    """A ``finalized`` transfer whose source still holds its close token: the B3 closer.
+
+    Gate order (tp#3469 B3): a dead holder's in-flight token is reclaimed first, whatever
+    the source's liveness; then a live source is recorded (:func:`_record_seen`) and gets
+    the closer when registry-idle (``shell`` admitted: the closer's stability proof decides);
+    a gone one gets it when the sidecar recorded THIS token (the closer proves the exit and
+    the terminal identity), else its token is retired (:func:`_retire_unrecorded`)."""
+    from . import continue_session
+
+    sid, tid = cand.source_session, cand.transfer_id
+    if cand.token_state == "in_flight":
+        _reclaim_stale(sweep, cand)  # a dead holder's token goes pending; spawn next pass
+        return
+    if cand.token_state != "pending" or not (cand.debt or _closer_due(sweep, cand)):
         return
     if sweep.now - sweep.pacing.get(sid, 0) < PACING_MS:
         return
@@ -274,6 +386,16 @@ def _close_finalized(sweep: _Pass, cand: HandoffCandidate) -> None:
         sweep.report.handoff_closers.append(sid)
     else:
         sweep.report.handoff_errors.append(f"{tid}: closer spawn failed")
+
+
+def _prune_seen(sweep: _Pass, candidates: list[HandoffCandidate]) -> None:
+    """Drop every sidecar entry whose source no longer holds the token it was recorded
+    under (retired, replaced, or no longer a candidate)."""
+    tokens = {c.source_session: c.close_token for c in candidates if c.state != ACCEPTED}
+    keep = {sid: seen for sid, seen in sweep.seen.items() if tokens.get(sid) == seen.close_token}
+    if keep != sweep.seen:
+        sweep.seen = keep
+        sweep.seen_dirty = True
 
 
 # ------------------------------------------------------------ dead transfers (tp#2172 D5)
@@ -407,22 +529,29 @@ def _query(report: Tally, name: str, read: Callable[[], list[Any]]) -> list[Any]
 
 def run(store: Store, snapshot: dict[str, LiveSession], report: Tally, dry_run: bool) -> None:
     """One sweep over the three candidate queries; never raises."""
-    from . import continue_session
+    from . import continue_session, handoff_close
 
     now = now_ms()
     grace_ms = continue_session.LAUNCH_GRACE_S * 1000
+    errors = len(report.handoff_errors)
     candidates: list[HandoffCandidate] = _query(report, "query", store.handoff_finalize_candidates)
+    queried = len(report.handoff_errors) == errors  # a failed query never prunes the sidecar
     dead: list[Transfer] = _query(
         report, "dead query", lambda: store.dead_transfer_candidates(now - grace_ms)
     )
     orphans: list[Transfer] = _query(report, "orphan query", store.orphan_close_candidates)
-    if not (candidates or dead or orphans):
+    seen = handoff_close.load_seen()
+    if not (candidates or dead or orphans or (seen and queried)):
         return
-    sweep = _Pass(store, snapshot, report, dry_run, now, _load_pacing())
+    sweep = _Pass(store, snapshot, report, dry_run, now, _load_pacing(), seen=seen)
     before = dict(sweep.pacing)
     for cand in candidates:
         step = _finalize_stranded if cand.state == ACCEPTED else _close_finalized
         _guarded(sweep, cand.transfer_id, functools.partial(step, sweep, cand))
+    if queried:
+        _prune_seen(sweep, candidates)
+    if not dry_run and sweep.seen_dirty:
+        handoff_close.save_seen(sweep.seen)
     watch = continue_session.SuccessorWatch.from_env() if dead else None
     for transfer in dead:
         _guarded(

@@ -2685,16 +2685,24 @@ _ITERM_SERVER_MARKER = "/iTerm2/iTermServer-"
 
 def gui_app_in_ancestry(pid: int, table: dict[int, Any]) -> str:
     """The GUI terminal (``ghostty`` / ``iterm``) among *pid*'s parents, else ``""``."""
+    return gui_app_pid(pid, table)[0]
+
+
+def gui_app_pid(pid: int, table: dict[int, Any]) -> tuple[str, int]:
+    """``(name, app pid)`` of the GUI terminal among *pid*'s parents, else ``("", 0)``.
+
+    The pid is the app process itself (Ghostty's executable, iTerm2's or its job server),
+    so a caller can pin that process by its start time (tp#3469 B3)."""
     for ancestor in sorted(pid_ancestry(pid, table)):
         row = table.get(ancestor)
         command = str(row.command if row is not None else "")
         program = command.split(" ", 1)[0]
         for name, marker in _GUI_APP_MARKERS:
             if marker in program:
-                return name
+                return name, ancestor
         if _ITERM_SERVER_MARKER in command.split(" -", 1)[0]:
-            return BACKEND_ITERM
-    return ""
+            return BACKEND_ITERM, ancestor
+    return "", 0
 
 
 def tmux_pane_ttys() -> frozenset[str] | None:
@@ -3408,6 +3416,44 @@ def close_ghostty_terminal(terminal_id: str) -> bool:
     if not terminal_id:
         return False
     out = _osascript(_APPLESCRIPT_GHOSTTY_CLOSE, args=(terminal_id,))
+    return out is not None and out.strip().lower() == "true"
+
+
+#: Closes the terminal with the wanted id ONLY while it still has the wanted tty — both
+#: checked in the same invocation as the close (tp#3469 B3). ``not-running`` first, so the
+#: guard never launches Ghostty; ``moved`` = the id is on another tty; ``none`` = no such id.
+_APPLESCRIPT_GHOSTTY_CLOSE_GUARDED = f"""
+on run argv
+    set wantId to item 1 of argv
+    set wantTty to item 2 of argv
+    if application id "{GHOSTTY_BUNDLE_ID}" is not running then return "not-running"
+    tell application id "{GHOSTTY_BUNDLE_ID}"
+        repeat with aTerm in terminals
+            set theTerm to contents of aTerm
+            if (id of theTerm) is wantId then
+                if (tty of theTerm) is not wantTty then return "moved"
+                close theTerm
+                return "true"
+            end if
+        end repeat
+    end tell
+    return "none"
+end run
+"""
+
+
+def close_ghostty_terminal_guarded(terminal_id: str, tty: str) -> bool:
+    """Close the Ghostty terminal *terminal_id* only while its tty is still *tty*.
+
+    The id and the tty are matched in the SAME AppleScript invocation as the close, so a
+    terminal that moved (or an id reused on another tty) is never closed; never its tab
+    (sibling splits survive) and never a launch of Ghostty. ``True`` = the close was sent
+    (not proof: the caller re-queries :func:`ghostty_terminals_on_tty`). Both needles travel
+    as ``on run argv`` items.
+    """
+    if not terminal_id or not tty:
+        return False
+    out = _osascript(_APPLESCRIPT_GHOSTTY_CLOSE_GUARDED, args=(terminal_id, tty))
     return out is not None and out.strip().lower() == "true"
 
 

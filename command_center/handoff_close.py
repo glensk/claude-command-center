@@ -45,6 +45,13 @@ returned. A retry of an unsignalled debt whose source is gone closes the termina
 whose SAME pid:start still runs goes through every check of :func:`close_source` again,
 never a blind re-signal. The Stop chain's ``close-now`` on a handed-off row adopts its
 claimed token and runs the same worker (:func:`run_claimed`).
+
+tp#3469 B3: a source that left the registry and has the daemon sweep's :class:`Seen` record
+of THIS token goes to :func:`close_leftover` instead: its pid:start proven gone, its Ghostty
+terminal is closed (guarded by id AND tty in one call, confirmed by a re-query) only when the
+app, the one terminal on the tty and every process on it still match the record; anything
+else retires the token with a manual-close line and closes nothing. Unconfirmed Ghostty
+closes are bounded by :data:`GHOSTTY_MAX_ATTEMPTS`.
 """
 
 from __future__ import annotations
@@ -60,6 +67,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 # pylint: disable=cyclic-import  # cli dispatches here lazily; the shared close steps live in cli
+# pylint: disable=too-many-lines  # one module owns the whole handoff close (live + leftover)
 
 import argparse
 import dataclasses
@@ -90,6 +98,12 @@ EXIT_POLL_SEC = 0.25
 CLOSE_DEADLINE_SEC = 75.0
 #: ``close_bound`` prefix of a kept close debt (signal sent, terminal close outstanding).
 DEBT_PREFIX = "handoff:"
+#: tp#3469 B3: a Ghostty close not confirmed by a re-query this many times (or, for an exited
+#: source's leftover, a failed query) retires the token with :data:`MANUAL_CLOSE`.
+GHOSTTY_MAX_ATTEMPTS = 3
+#: The events lines of an exited source whose terminal is not (or no longer) closed by ccc.
+ALREADY_CLOSED = "source gone, terminal already closed"
+MANUAL_CLOSE = "source gone, terminal unknown: close by hand if open"
 
 
 def _sleep(seconds: float) -> None:
@@ -144,7 +158,7 @@ Evidence = tuple[Any, ...]
 
 
 @dataclass(frozen=True)
-class Debt:
+class Debt:  # pylint: disable=too-many-instance-attributes  # one field per recorded fact
     """A kept close debt: the process was signalled, its pane/tab is still to close."""
 
     pid: int
@@ -156,10 +170,22 @@ class Debt:
     #: Did the SIGTERM go out? Bound ``False`` before the signal, advanced to ``True`` once
     #: it returned; a legacy debt without the field decodes ``True`` (its old meaning).
     signalled: bool = True
+    #: tp#3469 B3: the terminal identity of an exited source's leftover (:class:`Seen`):
+    #: the Ghostty app's ``"pid:start"`` and every ``(pid, start, command)`` that held the
+    #: tty while the source lived. A debt with *app* closes only under the full identity
+    #: proof (:func:`_close_leftover_terminal`); one without keeps the B9 semantics.
+    app: str = ""
+    skeleton: tuple[tuple[int, str, str], ...] = ()
+    #: Ghostty closes tried and not confirmed so far (:data:`GHOSTTY_MAX_ATTEMPTS` retires).
+    attempts: int = 0
 
     def encode(self) -> str:
-        """The ``close_bound`` value carrying this debt."""
-        return DEBT_PREFIX + json.dumps(dataclasses.asdict(self), sort_keys=True)
+        """The ``close_bound`` value carrying this debt (the B3 fields only when set)."""
+        data = dataclasses.asdict(self)
+        for key in ("app", "skeleton", "attempts"):
+            if not data[key]:
+                del data[key]
+        return DEBT_PREFIX + json.dumps(data, sort_keys=True)
 
     @classmethod
     def decode(cls, raw: str) -> Debt | None:
@@ -176,9 +202,119 @@ class Debt:
                 tty=str(data.get("tty") or ""),
                 ghostty=str(data.get("ghostty") or ""),
                 signalled=bool(data.get("signalled", True)),
+                app=str(data.get("app") or ""),
+                skeleton=parse_skeleton(data.get("skeleton")),
+                attempts=int(data.get("attempts") or 0),
             )
         except (ValueError, KeyError, TypeError):
             return None
+
+
+def parse_skeleton(raw: Any) -> tuple[tuple[int, str, str], ...]:
+    """A stored skeleton (``[[pid, start, command], ...]``) as sorted tuples; ``ValueError``
+    / ``TypeError`` on any other shape."""
+    if not raw:
+        return ()
+    if not isinstance(raw, list):
+        raise TypeError("skeleton is not a list")
+    return tuple(sorted((int(pid), str(start), str(cmd)) for pid, start, cmd in raw))
+
+
+@dataclass(frozen=True)
+class Seen:  # pylint: disable=too-many-instance-attributes  # one field per recorded fact
+    """A live handed-off source's terminal, recorded by the daemon sweep (tp#3469 B3).
+
+    One entry of :func:`seen_path` per source, keyed to the pending close token it was
+    recorded under: the source's ``pid``/``start``/``tty``, its GUI ``backend``, the ONE
+    Ghostty terminal on that tty (``ghostty_id``, ``""`` = none or ambiguous), the Ghostty
+    app's ``"pid:start"`` and the ``skeleton`` — every non-claude ``(pid, start, command)``
+    on the tty. After the source exits, :func:`close_leftover` closes that terminal only
+    when all of it still matches.
+    """
+
+    close_token: str
+    pid: int
+    start: str
+    tty: str
+    backend: str = ""
+    ghostty_id: str = ""
+    ghostty_app: str = ""
+    skeleton: tuple[tuple[int, str, str], ...] = ()
+
+    def to_json(self) -> dict[str, Any]:
+        """The JSON object stored in the sidecar."""
+        data = dataclasses.asdict(self)
+        data["skeleton"] = [list(item) for item in self.skeleton]
+        return data
+
+    @classmethod
+    def from_json(cls, data: Any) -> Seen | None:
+        """The entry in *data* (``None`` for anything malformed)."""
+        if not isinstance(data, dict):
+            return None
+        try:
+            return cls(
+                close_token=str(data["close_token"]),
+                pid=int(data["pid"]),
+                start=str(data["start"]),
+                tty=str(data["tty"]),
+                backend=str(data.get("backend") or ""),
+                ghostty_id=str(data.get("ghostty_id") or ""),
+                ghostty_app=str(data.get("ghostty_app") or ""),
+                skeleton=parse_skeleton(data.get("skeleton")),
+            )
+        except (ValueError, KeyError, TypeError):
+            return None
+
+
+def seen_path() -> Path:
+    """``{source session: Seen}`` — written only by the daemon sweep (atomic replace)."""
+    return config.app_home() / "handoff_close_seen.json"
+
+
+def load_seen() -> dict[str, Seen]:
+    """The sidecar's entries (``{}`` when missing or unreadable; bad entries dropped)."""
+    try:
+        data = json.loads(seen_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    found = {str(sid): Seen.from_json(raw) for sid, raw in data.items()}
+    return {sid: seen for sid, seen in found.items() if seen is not None}
+
+
+def save_seen(entries: dict[str, Seen]) -> None:
+    """Replace the sidecar atomically (a failure only costs the record: never raises)."""
+    path = seen_path()
+    tmp = path.with_suffix(".tmp")
+    try:
+        payload = {sid: seen.to_json() for sid, seen in sorted(entries.items())}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def tty_skeleton(
+    tty: str, table: dict[int, Any], *, skip_claude: bool
+) -> tuple[tuple[int, str, str], ...] | None:
+    """Every ``(pid, start, command)`` on *tty* in *table* (sorted), claude processes left
+    out with *skip_claude*; ``None`` when a start stamp is unreadable (never a guess)."""
+    from . import terminal
+
+    found: list[tuple[int, str, str]] = []
+    for pid in sorted(table):
+        if terminal.pid_tty(pid, table) != tty:
+            continue
+        if skip_claude and terminal.pid_is_claude(pid, table):
+            continue
+        start = terminal.pid_start(pid)
+        if not start:
+            return None
+        found.append((pid, start, str(table[pid].command)))
+    return tuple(found)
 
 
 def lineage_refusal(store: Store, transfer_id: str, session_id: str) -> str:  # pylint: disable=too-many-return-statements
@@ -591,13 +727,40 @@ def _refuse(claim: Claim | None, sid: str, tid: str, reason: str, *, keep: str =
     )
 
 
-def _finish(claim: Claim, debt: Debt, signalled: bool, closed: bool, why: str = "") -> int:
+def _drop(claim: Claim, line: str, *, closed: bool = False, notify: bool = False) -> int:
+    """Retire this closer's token WITHOUT closing anything (tp#3469 B3) and log *line*.
+
+    *closed*: the terminal is positively gone already (exit 0); otherwise *line* is a
+    manual close (exit 1). Nothing is signalled or closed here."""
+    from . import cli, hooks
+
+    _retire(claim)
+    sid, tid = claim.session_id, claim.transfer_id
+    if closed:
+        hooks._log_event(sid, "close-now", f"handoff {tid}: {line}")  # pylint: disable=protected-access
+        return 0
+    return cli._close_now_abort(  # pylint: disable=protected-access
+        sid, f"handoff {tid}: {line}", 0, advice="close the source tab by hand", notify=notify
+    )
+
+
+def _finish(  # pylint: disable=too-many-arguments
+    claim: Claim,
+    debt: Debt,
+    signalled: bool,
+    closed: bool,
+    why: str = "",
+    *,
+    attempted: bool = False,
+) -> int:
     """Retire on a proven close; else keep the debt (terminal-only retry) and notify.
 
     *signalled*: the SIGTERM went out, or (a retry) the source is proven gone. *why* (or a
     debt with no terminal bound at all) makes it a manual close: no retry can close that
     terminal, so the advice says to close the source tab by hand. A Ghostty debt retires
     only on a confirmed close (*closed*): an empty tty never proves its surface gone.
+    *attempted*: a Ghostty close was tried and not confirmed — it counts toward
+    :data:`GHOSTTY_MAX_ATTEMPTS`, after which the token retires with a manual-close line.
     """
     from . import cli, hooks
 
@@ -609,6 +772,15 @@ def _finish(claim: Claim, debt: Debt, signalled: bool, closed: bool, why: str = 
             sid, "close-now", f"handoff {tid}: source pid {debt.pid} reaped, {how}"
         )
         return 0
+    if attempted and not closed:
+        debt = dataclasses.replace(debt, attempts=debt.attempts + 1)
+        if debt.attempts >= GHOSTTY_MAX_ATTEMPTS:
+            return _drop(
+                claim,
+                f"Ghostty terminal {debt.ghostty} close not confirmed after "
+                f"{debt.attempts} attempts — {MANUAL_CLOSE}",
+                notify=True,
+            )
     restored = _restore(claim, debt.encode())
     what = "terminal close failed after SIGTERM" if signalled else "SIGTERM failed"
     if signalled and not (why or debt.pane or debt.iterm or debt.ghostty):
@@ -673,26 +845,46 @@ def _ghostty_closed(debt: Debt) -> bool:
     return ids is not None and debt.ghostty not in ids
 
 
-def _close_debt_terminal(debt: Debt, *, exited: bool, sid: str = "") -> tuple[bool, str]:
-    """Close the debt's pane, else iTerm id, else (only after a proven *exit* and a
-    revalidated tty) its Ghostty terminal: ``(closed, why not — a manual close)``.
+def _guarded_ghostty_close(debt: Debt) -> bool:
+    """Send the guarded close (id AND tty matched in the same invocation, tp#3469 B3), then
+    confirm it by a re-query (:func:`_ghostty_closed`) — whatever the close reported: a
+    timed-out close whose surface is gone is closed, a ``true`` whose surface stays is not."""
+    from . import terminal
 
-    A Ghostty close counts as closed only once :func:`_ghostty_closed` confirms it; an
-    unconfirmed one answers ``(False, "")`` (a retry may close it) and, with a *sid*,
-    leaves an ``events.log`` line."""
+    try:
+        terminal.close_ghostty_terminal_guarded(debt.ghostty, debt.tty)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        pass
+    return _ghostty_closed(debt)
+
+
+def _close_debt_terminal(debt: Debt, *, exited: bool, sid: str = "") -> tuple[bool, str]:
+    """:func:`_close_debt_terminal_counted` without the *attempted* flag: ``(closed, why)``
+    (the ordinary ``close-now``'s Ghostty step)."""
+    closed, why, _attempted = _close_debt_terminal_counted(debt, exited=exited, sid=sid)
+    return closed, why
+
+
+def _close_debt_terminal_counted(
+    debt: Debt, *, exited: bool, sid: str = ""
+) -> tuple[bool, str, bool]:
+    """Close the debt's pane, else iTerm id, else (only after a proven *exit* and a
+    revalidated tty) its Ghostty terminal: ``(closed, why not — a manual close, attempted)``.
+
+    The Ghostty close is guarded (:func:`_guarded_ghostty_close`) and counts as closed only
+    once the re-query confirms it; an unconfirmed one answers ``(False, "", True)`` (a retry
+    may close it, :data:`GHOSTTY_MAX_ATTEMPTS` bounds them) and, with a *sid*, leaves an
+    ``events.log`` line."""
     from . import cli, hooks
 
-    ghostty, why = "", ""
     if not debt.pane and not debt.iterm and debt.ghostty:
         if not exited:
-            return False, ""
+            return False, "", False
         ghostty, why = _ghostty_target(debt)
         if not ghostty:
-            return False, why
-    closed = cli._close_terminal(  # pylint: disable=protected-access
-        debt.pane, "" if debt.pane else debt.iterm, ghostty=ghostty
-    )
-    if ghostty and closed and not _ghostty_closed(debt):
+            return False, why, False
+        if _guarded_ghostty_close(debt):
+            return True, "", True
         if sid:
             hooks._log_event(  # pylint: disable=protected-access
                 sid,
@@ -700,8 +892,11 @@ def _close_debt_terminal(debt: Debt, *, exited: bool, sid: str = "") -> tuple[bo
                 f"Ghostty terminal {ghostty} still on {debt.tty} after its close "
                 "(or the re-query failed) — not confirmed, kept for a retry",
             )
-        return False, ""
-    return closed, why
+        return False, "", True
+    closed = cli._close_terminal(  # pylint: disable=protected-access
+        debt.pane, "" if debt.pane else debt.iterm
+    )
+    return closed, "", False
 
 
 def _orphan_lineage(claim: Claim) -> bool:
@@ -767,7 +962,7 @@ def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> 
         return _refuse(claim, sid, claim.transfer_id, str(exc), keep=claim.bound)
     try:
         signalled = cli._sigterm(bound.pid)  # pylint: disable=protected-access
-        closed, why = False, unbound
+        closed, why, attempted = False, unbound, False
         if signalled:
             from . import closelog
 
@@ -776,12 +971,12 @@ def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> 
                 sid, bound.pid, "handoff-close", note=f"transfer={claim.transfer_id}"
             )
             exited = _wait_exit(bound.pid, start)
-            closed, why = _close_debt_terminal(debt, exited=exited, sid=sid)
+            closed, why, attempted = _close_debt_terminal_counted(debt, exited=exited, sid=sid)
             why = why or unbound
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         # The signal may have gone out: keep the debt, a retry never signals again.
         return _refuse(claim, sid, claim.transfer_id, f"internal error ({exc})", keep=debt.encode())
-    return _finish(claim, debt, signalled, closed, why)
+    return _finish(claim, debt, signalled, closed, why, attempted=attempted)
 
 
 def retry_terminal(
@@ -819,8 +1014,155 @@ def retry_terminal(
     ):
         _retire(claim)  # the tab was reused (a claude runs there again): never close it
         return _refuse(None, sid, tid, f"a live claude holds {debt.tty} — close debt dropped")
-    closed, why = _close_debt_terminal(debt, exited=True, sid=sid)
-    return _finish(claim, debt, True, closed, why)
+    if debt.app and debt.ghostty and not debt.pane and not debt.iterm:
+        return _close_leftover_terminal(claim, debt, table)  # tp#3469 B3: full identity proof
+    closed, why, attempted = _close_debt_terminal_counted(debt, exited=True, sid=sid)
+    return _finish(claim, debt, True, closed, why, attempted=attempted)
+
+
+# --- tp#3469 B3: an exited source's Ghostty leftover ----------------------------------------
+
+
+def _unconfirmed(claim: Claim, debt: Debt, why: str) -> int:
+    """One more unconfirmed leftover attempt: kept as a debt for a paced retry, or — the
+    :data:`GHOSTTY_MAX_ATTEMPTS`-th — the token retires with the manual-close line."""
+    debt = dataclasses.replace(debt, attempts=debt.attempts + 1)
+    if debt.attempts >= GHOSTTY_MAX_ATTEMPTS:
+        return _drop(claim, f"{MANUAL_CLOSE} ({why}; {debt.attempts} unconfirmed attempts)")
+    return _refuse(
+        claim,
+        claim.session_id,
+        claim.transfer_id,
+        f"{why} — attempt {debt.attempts} of {GHOSTTY_MAX_ATTEMPTS}, retried later",
+        keep=debt.encode(),
+    )
+
+
+def _identity_mismatch(  # pylint: disable=too-many-return-statements  # one per proof
+    debt: Debt, ids: tuple[str, ...], holders: list[int], table: dict[int, Any]
+) -> tuple[str, str]:
+    """``("", "")`` when the terminal identity still holds; else ``("mismatch", why)`` (never
+    closed) or ``("retry", why)`` (a start stamp unreadable right now).
+
+    Exactly the recorded id on the tty, the Ghostty app still the recorded ``pid:start``,
+    and every process now on the tty one of the recorded ``(pid, start, command)`` triples
+    (a same-pid ``exec`` changes the command; a reused tty brings a new pid)."""
+    from . import terminal
+
+    if ids != (debt.ghostty,):
+        return "mismatch", f"{len(ids)} Ghostty terminals on {debt.tty}"
+    app_pid, _sep, app_start = debt.app.partition(":")
+    if not app_pid.isdigit() or int(app_pid) not in table:
+        return "mismatch", "the Ghostty app it ran in is gone (restarted)"
+    now_start = terminal.pid_start(int(app_pid))
+    if not now_start:
+        return "retry", "the Ghostty app's start time is unreadable"
+    if now_start != app_start:
+        return "mismatch", "the Ghostty app was restarted"
+    recorded = set(debt.skeleton)
+    for pid in holders:
+        start = terminal.pid_start(pid)
+        if not start:
+            return "retry", f"the start time of pid {pid} on {debt.tty} is unreadable"
+        if (pid, start, str(table[pid].command)) not in recorded:
+            return "mismatch", f"pid {pid} on {debt.tty} is not the recorded shell"
+    return "", ""
+
+
+def _close_leftover_terminal(  # pylint: disable=too-many-return-statements  # one per verdict
+    claim: Claim, debt: Debt, table: dict[int, Any]
+) -> int:
+    """Close an exited source's Ghostty terminal under the full identity proof, else retire.
+
+    The source is already proven gone (*table*). Id gone and no process on the tty: retired
+    as already closed. Any mismatch (:func:`_identity_mismatch`, the id moved off the tty):
+    retired with the manual-close line, nothing closed. A failed query or an unconfirmed
+    close: :func:`_unconfirmed`. Never signals."""
+    from . import hooks, terminal
+
+    holders = sorted(pid for pid in table if terminal.pid_tty(pid, table) == debt.tty)
+    try:
+        ids = terminal.ghostty_terminals_on_tty(debt.tty)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        ids = None
+    if ids is None:
+        return _unconfirmed(claim, debt, "the Ghostty terminal query failed")
+    if debt.ghostty not in ids:
+        if not holders:
+            return _drop(claim, ALREADY_CLOSED, closed=True)
+        why = f"Ghostty terminal {debt.ghostty} no longer has {debt.tty}"
+        return _drop(claim, f"{MANUAL_CLOSE} ({why})")
+    kind, why = _identity_mismatch(debt, ids, holders, table)
+    if kind == "retry":
+        return _unconfirmed(claim, debt, why)
+    if kind:
+        return _drop(claim, f"{MANUAL_CLOSE} ({why})")
+    if _guarded_ghostty_close(debt):
+        _retire(claim)
+        hooks._log_event(  # pylint: disable=protected-access
+            claim.session_id,
+            "close-now",
+            f"handoff {claim.transfer_id}: source pid {debt.pid} gone, "
+            f"its Ghostty terminal {debt.ghostty} closed",
+        )
+        return 0
+    return _unconfirmed(
+        claim, debt, f"Ghostty terminal {debt.ghostty} still on {debt.tty} after its close"
+    )
+
+
+def close_leftover(claim: Claim, seen: Seen) -> int:
+    """The source left the registry: close its Ghostty leftover only on full identity proof.
+
+    *seen* is the sweep's record for THIS token. A readable ``ps`` must show its pid:start
+    gone (else the token goes back pending: the live closer's case). A source without a
+    Ghostty backend, a bound terminal id or a recorded app is retired with the
+    manual-close line; otherwise :func:`_close_leftover_terminal` decides. Never signals.
+    """
+    from . import terminal
+
+    sid, tid = claim.session_id, claim.transfer_id
+    table = terminal.ps_table()
+    if not table:
+        return _refuse(
+            claim, sid, tid, "ps unreadable — leftover close retried later", keep=claim.bound
+        )
+    if not _gone(seen.pid, seen.start, table):
+        reason = f"source pid {seen.pid} still running — no leftover close"
+        return _refuse(claim, sid, tid, reason, keep=claim.bound)
+    if seen.backend != terminal.BACKEND_GHOSTTY or not seen.ghostty_id or not seen.ghostty_app:
+        what = seen.backend or "no GUI"
+        why = f"{what} terminal, no single Ghostty terminal recorded on {seen.tty or 'its tty'}"
+        return _drop(claim, f"{MANUAL_CLOSE} ({why})")
+    debt = Debt(
+        pid=seen.pid,
+        start=seen.start,
+        tty=seen.tty,
+        ghostty=seen.ghostty_id,
+        signalled=False,
+        app=seen.ghostty_app,
+        skeleton=seen.skeleton,
+    )
+    return _close_leftover_terminal(claim, debt, table)
+
+
+def _leftover_seen(args: argparse.Namespace, claim: Claim) -> Seen | None:
+    """The sweep's record of THIS token when the source has no live registry entry (the
+    dispatch hint for :func:`close_leftover`); ``None`` for a live, unreadable or unrecorded
+    source and for an orphan close."""
+    from . import cli
+
+    if getattr(args, "orphan", False):
+        return None
+    seen = load_seen().get(claim.session_id)
+    if seen is None or seen.close_token != claim.token:
+        return None
+    try:
+        adapter = cli._adapter()  # pylint: disable=protected-access
+        live = [e for e in adapter.discover_raw(claim.session_id) if e.alive]
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return None
+    return None if live else seen
 
 
 def _deadline_sec(cfg: config.Config) -> float:
@@ -831,11 +1173,16 @@ def _deadline_sec(cfg: config.Config) -> float:
 
 
 def _dispatch(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> int:
-    """A won claim: a kept debt retries (:func:`retry_terminal`), else :func:`close_source`."""
+    """A won claim: a kept debt retries (:func:`retry_terminal`); a source gone from the
+    registry with the sweep's record of this token closes its leftover
+    (:func:`close_leftover`, tp#3469 B3); else :func:`close_source`."""
     debt = Debt.decode(claim.bound)
     try:
         if debt:
             return retry_terminal(claim, debt, args=args, cfg=cfg)
+        seen = _leftover_seen(args, claim)
+        if seen is not None:
+            return close_leftover(claim, seen)
         return close_source(args, claim, cfg)
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return _refuse(

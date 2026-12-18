@@ -87,6 +87,10 @@ class World:  # pylint: disable=too-many-instance-attributes
     ghostty_denied: bool = False
     #: The close reports success but the surface stays (``"true"`` means sent, not closed).
     ghostty_close_sticks: bool = False
+    #: The close goes through but the osascript times out (reports ``False``).
+    ghostty_close_times_out: bool = False
+    #: Per-pid start stamps (``pid_start``) ahead of ``starts`` / START.
+    pid_starts: dict[int, str] = field(default_factory=dict)
 
     def status(self) -> str:
         return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
@@ -159,7 +163,9 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
             world.table.pop(SHELL, None)
         return world.close_result
 
-    def _pid_start(_pid: int) -> str:
+    def _pid_start(pid: int) -> str:
+        if pid in world.pid_starts:
+            return world.pid_starts[pid]
         return world.starts.pop(0) if world.starts else START
 
     def _ghostty_on_tty(tty: str) -> tuple[str, ...] | None:
@@ -168,15 +174,20 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
             return None
         return tuple(tid for tid, on in world.ghostty.items() if on == tty)
 
-    def _close_ghostty(terminal_id: str) -> bool:
+    def _close_ghostty(terminal_id: str, tty: str) -> bool:
+        """The guarded close: id AND tty matched in the same call (tp#3469 B3)."""
         world.ghostty_closed.append(terminal_id)
-        if not world.ghostty_close_ok or terminal_id not in world.ghostty:
+        if not world.ghostty_close_ok or world.ghostty.get(terminal_id) != tty:
             return False
         if world.ghostty_close_sticks:
             return True
-        if world.ghostty.pop(terminal_id) == f"/dev/{TTY}":
-            world.table.pop(SHELL, None)  # that terminal's shell held the source tty
-        return True
+        world.ghostty.pop(terminal_id)
+        for pid in [p for p, row in world.table.items() if f"/dev/{row.tty}" == tty]:
+            world.table.pop(pid)  # the terminal's processes held its tty
+        return not world.ghostty_close_times_out
+
+    def _unguarded(_terminal_id: str) -> bool:
+        raise AssertionError("every Ghostty close is guarded by id AND tty")
 
     def _sleep(_sec: float) -> None:
         if world.on_sleep:
@@ -196,7 +207,8 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
     monkeypatch.setattr(terminal, "tmux_pane_for_session", lambda _sid: None)
     monkeypatch.setattr(terminal, "close_iterm_session", _close)
     monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", _ghostty_on_tty)
-    monkeypatch.setattr(terminal, "close_ghostty_terminal", _close_ghostty)
+    monkeypatch.setattr(terminal, "close_ghostty_terminal_guarded", _close_ghostty)
+    monkeypatch.setattr(terminal, "close_ghostty_terminal", _unguarded)
     monkeypatch.setattr("command_center.spawn.spawn_ccc", _no_spawn)
     monkeypatch.setattr(handoff_close, "STABLE_WINDOW_SEC", 0.0)
     monkeypatch.setattr(handoff_close, "EXIT_WAIT_SEC", 0.0)
@@ -1422,3 +1434,195 @@ def test_an_ordinary_close_now_never_signals_a_pid_replaced_during_the_ghostty_l
     assert cli.cmd_close_now(_plain_stop_claim()) == 1
     assert not world.killed and not world.ghostty_closed
     assert "no longer this session's claude" in _events(tmp_path)
+
+
+# --- tp#3469 B3: an exited source's Ghostty leftover (close_leftover) -----------------------
+
+GAPP = f"{GHOSTTY_APP}:{START}"
+
+
+def _exited_leftover(world: World, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A Ghostty source the sweep recorded while alive, then exited on its own: the registry
+    lists no live entry and ``ps`` no longer holds its claude; its login shell stays."""
+    token = _ghostty_source(world, monkeypatch)
+    handoff_close.save_seen(
+        {
+            SRC: handoff_close.Seen(
+                close_token=token,
+                pid=PID,
+                start=START,
+                tty=f"/dev/{TTY}",
+                backend=terminal.BACKEND_GHOSTTY,
+                ghostty_id=GTERM,
+                ghostty_app=GAPP,
+                skeleton=((SHELL, START, "-zsh"),),
+            )
+        }
+    )
+    world.entries = 0
+    world.table.pop(PID)
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    return token
+
+
+def test_an_exited_sources_ghostty_leftover_is_closed_on_identity_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    _exited_leftover(world, monkeypatch)
+    assert handoff_close.run(_args()) == 0
+    assert world.ghostty_closed == [GTERM] and world.ghostty == {GSPLIT: SPLIT_TTY}
+    assert not world.killed and not world.closed
+    assert (_row().close_token, _row().close_bound) == ("", "")
+    assert f"its Ghostty terminal {GTERM} closed" in _events(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("change", "text"),
+    [
+        ("exec", f"pid {SHELL} on /dev/{TTY} is not the recorded shell"),
+        ("extra", f"pid 5000 on /dev/{TTY} is not the recorded shell"),
+        ("moved", f"Ghostty terminal {GTERM} no longer has /dev/{TTY}"),
+        ("restarted", "the Ghostty app was restarted"),
+        ("two", f"2 Ghostty terminals on /dev/{TTY}"),
+    ],
+)
+def test_a_leftover_whose_identity_changed_is_retired_never_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, text: str
+) -> None:
+    """Same-pid exec, a reused tty, a moved terminal, a restarted Ghostty, two terminals on
+    the tty: nothing is closed, the token retires with the manual-close line."""
+    world = _install(tmp_path, monkeypatch)
+    _exited_leftover(world, monkeypatch)
+    if change == "exec":
+        world.table[SHELL] = PsRow(GHOSTTY_APP, TTY, "S+", "vim notes.md")
+    elif change == "extra":
+        world.table[5000] = PsRow(GHOSTTY_APP, TTY, "S", "-zsh")
+    elif change == "moved":
+        world.ghostty[GTERM] = SPLIT_TTY
+    elif change == "restarted":
+        world.pid_starts[GHOSTTY_APP] = "Tue Nov  3 08:00:00 2026"
+    else:
+        world.ghostty["G-OTHER"] = f"/dev/{TTY}"
+    assert handoff_close.run(_args()) == 1
+    assert not world.ghostty_closed and not world.killed
+    assert (_row().close_token, _row().close_bound) == ("", "")
+    events = _events(tmp_path)
+    assert handoff_close.MANUAL_CLOSE in events and text in events
+
+
+def test_a_leftover_whose_terminal_is_already_closed_is_retired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    _exited_leftover(world, monkeypatch)
+    world.ghostty.pop(GTERM)
+    world.table.pop(SHELL)  # nothing holds the tty any more
+    assert handoff_close.run(_args()) == 0
+    assert not world.ghostty_closed and _row().close_token == ""
+    assert handoff_close.ALREADY_CLOSED in _events(tmp_path)
+
+
+def test_a_leftover_close_that_times_out_with_the_surface_gone_is_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    world.ghostty_close_times_out = True
+    _exited_leftover(world, monkeypatch)
+    assert handoff_close.run(_args()) == 0
+    assert world.ghostty_closed == [GTERM] and _row().close_token == ""
+
+
+@pytest.mark.parametrize("failure", ["sticks", "denied"])
+def test_an_unconfirmed_leftover_close_is_retried_then_retired_after_three(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A close reported ``true`` whose surface stays, or a failed query: a paced retry with
+    the identity kept as a debt; the third unconfirmed attempt retires (manual close)."""
+    world = _install(tmp_path, monkeypatch)
+    token = _exited_leftover(world, monkeypatch)
+    world.ghostty_close_sticks = failure == "sticks"
+    world.ghostty_denied = failure == "denied"
+    for attempt in (1, 2):
+        assert handoff_close.run(_args()) == 1
+        row = _row()
+        assert row.close_token == token and row.close_requested_at > 0
+        debt = handoff_close.Debt.decode(row.close_bound)
+        assert debt is not None and debt.attempts == attempt and debt.app == GAPP
+        assert debt.skeleton == ((SHELL, START, "-zsh"),) and not debt.signalled
+    assert handoff_close.run(_args()) == 1
+    assert world.ghostty_closed == ([GTERM] * 3 if failure == "sticks" else [])
+    assert not world.killed and _row().close_token == ""
+    assert "3 unconfirmed attempts" in _events(tmp_path)
+
+
+def test_a_leftover_debt_retry_closes_once_the_surface_goes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    world.ghostty_close_sticks = True
+    _exited_leftover(world, monkeypatch)
+    assert handoff_close.run(_args()) == 1
+    world.ghostty_close_sticks = False
+    assert handoff_close.run(_args()) == 0
+    assert world.ghostty_closed == [GTERM, GTERM] and world.ghostty == {GSPLIT: SPLIT_TTY}
+    assert _row().close_token == ""
+
+
+def test_a_leftover_whose_source_still_runs_is_handed_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The registry dropped it but ``ps`` still shows its pid:start: nothing is closed."""
+    world = _install(tmp_path, monkeypatch)
+    token = _exited_leftover(world, monkeypatch)
+    world.table[PID] = PsRow(SHELL, TTY, "S+", "claude --resume x")
+    assert handoff_close.run(_args()) == 1
+    assert not world.ghostty_closed and not world.killed
+    row = _row()
+    assert (row.close_token, row.close_bound) == (token, "") and row.close_requested_at > 0
+    assert "still running — no leftover close" in _events(tmp_path)
+
+
+def test_a_live_source_never_takes_the_leftover_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    real_sigterm = cli._sigterm  # pylint: disable=protected-access
+    _exited_leftover(world, monkeypatch)
+    world.entries = 1  # the registry lists it live
+    world.table[PID] = PsRow(SHELL, TTY, "S+", "claude --resume x")
+
+    def _never(*_a: Any) -> int:
+        raise AssertionError("a live source must go through close_source")
+
+    monkeypatch.setattr(handoff_close, "close_leftover", _never)
+    monkeypatch.setattr(cli, "_sigterm", real_sigterm)
+    assert handoff_close.run(_args()) == 0  # close_source: signalled, then its terminal closed
+    assert world.killed == [(PID, signal.SIGTERM)] and world.ghostty_closed == [GTERM]
+
+
+def test_a_legacy_ghostty_debt_retires_after_three_unconfirmed_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1's debt (no recorded identity) keeps its semantics but its retries are bounded."""
+    world = _install(tmp_path, monkeypatch)
+    world.ghostty_close_sticks = True
+    token = _ghostty_source(world, monkeypatch)
+    assert handoff_close.run(_args()) == 1
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    assert handoff_close.run(_args()) == 1
+    assert _row().close_token == token
+    assert handoff_close.Debt.decode(_row().close_bound).attempts == 2  # type: ignore[union-attr]
+    assert handoff_close.run(_args()) == 1
+    assert world.ghostty_closed == [GTERM] * 3 and _row().close_token == ""
+    assert "close not confirmed after 3 attempts" in _events(tmp_path)
+
+
+def test_a_seen_entry_round_trips_and_a_bad_one_is_dropped() -> None:
+    seen = handoff_close.Seen(
+        "tok", PID, START, f"/dev/{TTY}", "ghostty", GTERM, GAPP, ((1, "s", "c"),)
+    )
+    handoff_close.save_seen({SRC: seen})
+    assert handoff_close.load_seen() == {SRC: seen}
+    handoff_close.seen_path().write_text(json.dumps({SRC: {"pid": "x"}}), encoding="utf-8")
+    assert handoff_close.load_seen() == {}

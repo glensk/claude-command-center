@@ -480,6 +480,30 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   source; a source that cannot be bound means a manual close). It never closes a tab by age and
   never re-arms a completed close, so a tab the user reopened stays open. `ccc daemon
   --dry-run -v` shows `handoff_finalized=` / `handoff_closers=` / `handoff_reclaimed=`.
+  Every Ghostty close is guarded (`terminal.close_ghostty_terminal_guarded`: the id AND the
+  tty matched in the same AppleScript call, never `close tab`, never launching Ghostty) and
+  re-queried; after `GHOSTTY_MAX_ATTEMPTS` (3) unconfirmed attempts the token retires with a
+  manual-close line.
+- **An exited relayed source's Ghostty leftover closes only on full identity proof**
+  (tp#3469 B3). While a handed-off source lives with a pending token, the sweep records
+  `handoff_close_seen.json` (`handoff_close.Seen`, atomic replace, from the pass's one `ps`
+  table; pruned when the token goes or changes): token, pid:start, tty, backend, the ONE
+  Ghostty terminal on the tty (`_bind_ghostty`, else empty), the Ghostty app's pid:start and
+  the skeleton (every non-claude `(pid, start, command)` on the tty — the login shell that
+  stays behind). Gate order in `_close_finalized`: stale-holder reclaim first, then the
+  liveness gate (registry `shell` admitted; the closer's stability proof decides idle). A
+  gone source with a record of THIS token gets the closer (paced); without one its token
+  retires (holderless claim + retire CAS, unless the row's `last_seen_pid` is a live claude)
+  with "source gone, terminal unknown: close by hand if open". Registry disappearance is
+  only the closer's dispatch hint (`_leftover_seen`); `close_leftover` proves the pid:start
+  gone on a readable `ps`, then closes only when ALL hold: Ghostty backend, a recorded id,
+  the app still the recorded pid:start, exactly that id on the tty, and every process on
+  the tty a recorded triple (an `exec` changes the command). Id gone and nothing on the
+  tty: retired "source gone, terminal already closed". Any mismatch: retired with the
+  manual-close line, nothing closed. A failed query or unconfirmed close becomes a
+  `handoff:` debt carrying the identity (`Debt.app`/`skeleton`/`attempts`; `retry_terminal`
+  re-runs the same proof, never a signal). A debt without those fields keeps the B9
+  semantics. iTerm/tmux leftovers of an exited source are retired, never closed.
 - **The relay drain skips Bash-tool shells; nothing else does.** Only the handoff closer's
   drain (`handoff_close._drain`, after the stable-idle proof) passes
   `drain_state(skip_bash_tool_shells=True)`: a descendant POSITIVELY identified as a Claude
@@ -503,8 +527,8 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   live holder (however old) and an unreadable `ps` are never stale, and a legacy token
   without a claim time is first stamped "seen now" (`mark_in_flight_seen`). The reclaim
   (`reclaim_stale_close`) CASes on exactly the values read, puts the token back PENDING and
-  KEEPS `close_bound`, so a `handoff:` debt stays a debt; it runs after the live/idle/debt
-  gate, spawns nothing (the pending branch does, paced, on a later pass) and writes nothing
+  KEEPS `close_bound`, so a `handoff:` debt stays a debt; it runs BEFORE the live/idle/debt
+  gate (tp#3469 B3: a busy or exited source's dead closer is reclaimed too), spawns nothing (the pending branch does, paced, on a later pass) and writes nothing
   under `--dry-run`. **The debt is written before the signal**: after the revalidation
   the closer stores its `handoff:` debt on the still in-flight token (`bind_close_debt`,
   holder CAS; a failed write refuses unsignalled), so a closer killed after SIGTERM leaves
