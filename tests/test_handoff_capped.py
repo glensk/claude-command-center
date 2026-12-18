@@ -658,7 +658,8 @@ def test_same_seat_capped_handoff_passes_pick(
     assert handoff_capped.intercept("src", "/cpriv-continue-in-new-session") is True
     assert calls == [["continue-session", "start", "--capped", "-A", "private", "-P", "-s", "src"]]
     reason = json.loads(capsys.readouterr().out)["reason"]
-    assert "opens on private (or the other seat when private is full)" in reason
+    assert "on private (or the other seat when private is full) is queued" in reason
+    assert "unless ccc refuses it (it then notifies)" in reason
     assert handoff_capped.PICK_COMMANDS == {
         "/cwork-continue-in-new-session",
         "/cpriv-continue-in-new-session",

@@ -1447,11 +1447,25 @@ def _ignored_fields(active: Any, candidate: Any) -> list[str]:
     return names
 
 
+class _NotAdmitted(Exception):
+    """The relay burst guard refused the supersede (tp#3484); *code* = ``start``'s exit."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 def _settle_active(
-    store: Store, adapter: ClaudeAdapter, active: Any, candidate: Any
+    store: Store,
+    adapter: ClaudeAdapter,
+    active: Any,
+    candidate: Any,
+    admit: Callable[[], int | None] | None = None,
 ) -> _Chosen | None:
     """D6 on an active transfer that this call meets: a :class:`_Chosen` to drive, or
-    ``None`` once a differing transfer with a dead successor is aborted (``superseded``)."""
+    ``None`` once a differing transfer with a dead successor is aborted (``superseded``).
+    *admit* (tp#3484) runs right before that abort; a refusal raises :class:`_NotAdmitted`
+    and leaves the old transfer untouched."""
     from .transfer_store import OPENED, PREPARED
 
     ignored = _ignored_fields(active, candidate)
@@ -1462,6 +1476,9 @@ def _settle_active(
         verdict = successor_state(store, adapter, active, _now_ms())
     tid = active.transfer_id
     if verdict.startswith(DEAD_PREFIX):  # dead or never started: no successor will accept it
+        refused = admit() if admit is not None else None
+        if refused is not None:
+            raise _NotAdmitted(refused)
         code, message = abort_transfer(
             store,
             tid,
@@ -1492,19 +1509,27 @@ def _settle_active(
     return _Chosen(active, ignored)
 
 
-def _reuse_or_create(store: Store, adapter: ClaudeAdapter, candidate: Any, now: int) -> _Chosen:
+def _reuse_or_create(
+    store: Store,
+    adapter: ClaudeAdapter,
+    candidate: Any,
+    now: int,
+    admit: Callable[[], int | None] | None = None,
+) -> _Chosen:
     """The transfer to drive (tp#2172 D6): an identical active one (a retry); a differing
     active one whose successor is live or starting, as stored; else a fresh one (a
-    differing active transfer with a dead successor is aborted first). A concurrent
-    create (``TransferConflict``) is re-read once and judged by the same rules."""
+    differing active transfer with a dead successor is aborted first, once *admit*, the
+    relay burst guard of tp#3484, let it). A concurrent create (``TransferConflict``) is
+    re-read once and judged by the same rules."""
     from .transfer_store import TransferConflict, new_transfer_id
 
     for _attempt in range(2):
         active = store.active_transfer(candidate.source_session)
         if active is not None:
-            chosen = _settle_active(store, adapter, active, candidate)
+            chosen = _settle_active(store, adapter, active, candidate, admit)
             if chosen is not None:
                 return chosen
+            admit = None  # admitted once: a re-read never asks again
         candidate.transfer_id = new_transfer_id()
         candidate.target_session = str(uuid.uuid4())
         candidate.handoff_path = str(handoff_path(candidate.transfer_id))
@@ -2574,6 +2599,37 @@ def cmd_start(args: argparse.Namespace) -> int:
         here.finish()
 
 
+def _burst_refusal(store: Store, src: Source, args: argparse.Namespace) -> int | None:
+    """The relay burst guard (tp#3484): ``None`` = go on, else ``start``'s exit code.
+
+    A hit refuses with one events.log line (via :func:`_fail` under ``-C``, which also
+    notifies); ``-n`` only prints; ``-X -B`` overrides with a note (and a log line unless
+    ``-n``). The refusal names no config knob: the relaying model follows error hints.
+    """
+    from . import config, relay_burst
+    from .models import now_ms
+
+    burst = relay_burst.check(store, src.session_id, now_ms=now_ms(), cfg=config.load_config())
+    if burst is None:
+        return None
+    dry = bool(getattr(args, "dry_run", False))
+    if getattr(args, "allow_burst", False):
+        detail = f"relay burst override (-B): {relay_burst.summary(burst)}"
+        print(f"note: {detail}", file=sys.stderr)
+        if not dry:
+            relay_burst.log(src.session_id, detail)
+        return None
+    text = relay_burst.message(burst, src.session_id)
+    if dry:
+        print(f"error: {text}", file=sys.stderr)
+        return 1
+    if getattr(args, "capped", False):
+        return _fail(args, src.session_id, text)
+    relay_burst.log(src.session_id, f"relay burst refused: {relay_burst.summary(burst)}")
+    print(f"error: {text}", file=sys.stderr)
+    return 1
+
+
 def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
     args: argparse.Namespace, here: ForegroundChild | None
 ) -> int:
@@ -2586,6 +2642,12 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
         print(
             "error: -X/--outside requires -s/--session <id> (the source is never taken "
             "from the environment)",
+            file=sys.stderr,
+        )
+        return 2
+    if getattr(args, "allow_burst", False) and not outside:
+        print(
+            "error: -B/--allow-burst needs -X/--outside -s <sid> (an operator's shell)",
             file=sys.stderr,
         )
         return 2
@@ -2630,6 +2692,9 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
         session = store.get(src.session_id)
         if session is not None and session.handed_off_to:
             return _fail(args, src.session_id, f"{src.session_id} was already handed off")
+        refused = _burst_refusal(store, src, args) if active is None else None
+        if refused is not None:
+            return refused
         raw, problem = _start_input(args)
         if problem:
             return _fail(args, src.session_id, problem)
@@ -2674,9 +2739,17 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
                 return _dry_run(candidate, src, composed.text, args.json, composed.sidecars)
             if later:
                 return _store_deferred(store, candidate, src, composed, args)
-            chosen = _reuse_or_create(store, adapter, candidate, now_ms())
+            chosen = _reuse_or_create(
+                store,
+                adapter,
+                candidate,
+                now_ms(),
+                admit=(lambda: _burst_refusal(store, src, args)) if active is not None else None,
+            )
         except StartRefused as exc:
             return _fail(args, src.session_id, str(exc))
+        except _NotAdmitted as exc:  # tp#3484: the supersede of a dead transfer was refused
+            return exc.code
         transfer = chosen.transfer
         # tp#3396 B4: from the source, ONCE; -T runs the successor here and needs none
         policy = launch_policy(store, src) if here is None else None
@@ -4539,6 +4612,13 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
         action="store_true",
         help="run from another shell, not the source session: requires -s, implies "
         "--await-idle, the source must be live (tp#1722)",
+    )
+    p_start.add_argument(
+        "-B",
+        "--allow-burst",
+        action="store_true",
+        help="operator override of the relay burst guard; only with -X/--outside -s SID "
+        "(never from inside the relaying session)",
     )
     p_start.add_argument("-s", "--session", help="the source session id (default: this session)")
     p_start.add_argument("-O", "--overseer", help="model of the new session (default: observed)")

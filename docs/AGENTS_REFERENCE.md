@@ -634,6 +634,12 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
 - **`--facts-only` / `--capped` share one path** (`_compose_generated`): a capped router that
   is unset, fails or returns anything but the strict JSON supplement falls back to
   facts-only, never to a refusal. `start -j` prints JSON on a dry run only.
+- **A relay burst is refused at `start`** (`relay_burst.py`, tp#3484): the source's inbound
+  lineage (prepared/opened/accepted/finalized hops and launched failed ones, timed by
+  launch, accept, then creation) with ≥ `relay_burst_max` relays in
+  `relay_burst_window_min` refuses before any relay write; `-B` only with `-X`; `launch`
+  never re-checks; the refusal text never matches the relay hook's retry patterns and never
+  names the config knob.
 
 ## The `no_codex` job flag (do not regress)
 

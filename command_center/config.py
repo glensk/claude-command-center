@@ -477,6 +477,14 @@ DEFAULTS: dict[str, object] = {
     # transfer a `continue-session start` created, so it is ON; false = the model runs
     # `accept` from its preamble, as before (the rollback).
     "handoff_auto_accept": True,
+    # tp#3484: `continue-session start` refuses when the source's inbound lineage already
+    # holds this many relays (earlier successors in one chain) within
+    # `relay_burst_window_min` minutes: a facts-only successor re-ran its source's relay
+    # instruction six times. A guard that fails closed: only the integer 0 turns it off;
+    # anything else out of 0..100 falls back to 3. `start -X -s SID -B` overrides once.
+    "relay_burst_max": 3,
+    # tp#3484: the burst window in minutes (1..1440; anything else falls back to 30).
+    "relay_burst_window_min": 30,
     # `ccc continue-session collect|start` (tp#1479): fact PROVIDERS, a list of tables
     # {argv = [...], timeout_s = N, optional = bool, name = "..."}; placeholders {session}
     # {cwd} {transcript} {config_dir} {phase} {tp_ids}. Each prints a typed-record JSON
@@ -1512,6 +1520,8 @@ class Config:
     accept_hook_timeout_sec: int = 180  # one accept hook run's budget (10..480)
     accept_hook_retry_sec: int = 420  # accept's hook retry window (0 = off, ≤ 480)
     handoff_auto_accept: bool = True  # the first handoff prompt runs accept (UserPromptSubmit)
+    relay_burst_max: int = 3  # tp#3484: lineage relays that refuse the next (0 = off)
+    relay_burst_window_min: int = 30  # tp#3484: the burst window (1..1440 min)
     handoff_facts: list[dict[str, object]] = field(default_factory=list)  # fact providers
     shared_store_path: str = ""  # tp#2372 F3b: the shared thread store ("" = off)
     idle_overlay_path: str = ""  # the idle toggle's overlay file ("" = off: settings.json)
@@ -1619,6 +1629,16 @@ def _clamped_int(value: int, low: int, high: int, fallback: int) -> int:
     return max(low, min(high, number))
 
 
+def _burst_int(value: object, low: int, high: int, default: int) -> int:
+    """*value* when it is a real ``int`` (never a ``bool``) inside ``low..high``, else
+    *default* (tp#3484). A safety guard fails closed: a bool, a float (``inf`` too), a
+    string or an out-of-range number never turns the relay burst guard off; never raises.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+        return value
+    return default
+
+
 def launch_secret_check_armed(cfg: Config) -> bool:
     """Whether the launch credential check runs (the ONE arming formula, tp#2266).
 
@@ -1690,6 +1710,9 @@ def load_config() -> Config:
     cfg.bridge_input_guard = cfg.bridge_input_guard is not False
     cfg.accept_hook_timeout_sec = _clamped_int(cfg.accept_hook_timeout_sec, 10, 480, 180)
     cfg.accept_hook_retry_sec = _clamped_int(cfg.accept_hook_retry_sec, 0, 480, 420)
+    # tp#3484: only the explicit integer 0 turns the relay burst guard off.
+    cfg.relay_burst_max = _burst_int(cfg.relay_burst_max, 0, 100, 3)
+    cfg.relay_burst_window_min = _burst_int(cfg.relay_burst_window_min, 1, 1440, 30)
     if loaded_from_disk:
         _CONFIG_MEMO = (memo_key, copy.deepcopy(cfg))
     return cfg

@@ -64,6 +64,7 @@ class Machine:  # pylint: disable=too-many-instance-attributes  # one fake machi
     transfers: dict[str, str] = dataclasses.field(default_factory=dict)
     aborted: list[str] = dataclasses.field(default_factory=list)
     start_code: int = 0
+    start_err: str = "error: refused by the fake"
     #: After the SIGTERM another claude takes the pane over.
     pane_taken: bool = False
     #: tp's reboot reservation (one slot per source; tp#3247 B5i).
@@ -118,7 +119,7 @@ class Machine:  # pylint: disable=too-many-instance-attributes  # one fake machi
                 return 1, "", f"error: transfer {argv[1]} is {state}"
             return 0, json.dumps({"code": 0, "message": "aborted"}), ""
         if self.start_code:
-            return self.start_code, "", "error: refused by the fake"
+            return self.start_code, "", self.start_err
         key = argv[argv.index("-K") + 1]
         tid = self.transfers.setdefault(key, f"t{len(self.transfers) + 1:012d}")
         sid = argv[argv.index("-s") + 1]
@@ -700,6 +701,31 @@ def test_a_refused_transfer_is_retried_then_salvaged(machine: Machine) -> None:
     assert entry["hard_reason"].startswith("deadline (handoff_valid: transfer_refused:")
     assert entry["state"] == rp.ST_HARD and "refused by the fake" in entry["salvage_error"]
     assert machine.killed == []
+
+
+@pytest.mark.parametrize(
+    ("stderr", "final"),
+    [
+        ("note: x\nerror: relay burst: session 0123abcd is the 3rd relay …", True),
+        ("error: handoff: relay burst: quoted from elsewhere", False),
+    ],
+    ids=["burst", "quoted"],
+)
+def test_a_relay_burst_refusal_is_final(machine: Machine, stderr: str, final: bool) -> None:
+    """tp#3484: ``start`` refusing a relay burst (exit 1, a stderr line STARTING with
+    ``error: relay burst:``) makes the entry ``refused``: no retry, no salvage. Any other
+    error, even one that quotes the words, keeps the retry path."""
+    machine.start_code, machine.start_err = 1, stderr
+    machine.park(deadline_min=1)
+    entry = machine.entry()
+    if not final:
+        assert entry["hard_reason"].startswith("deadline (handoff_valid: transfer_refused:")
+        assert len(machine.starts()) > 1
+        return
+    assert entry["state"] == rp.ST_REFUSED and entry["reason"].startswith("relay_burst: ")
+    assert machine.starts() == [machine.calls[0]] and len(machine.calls) == 1  # no retry
+    assert not machine.starts("-F") and "salvage_transfer" not in entry  # no salvage
+    assert not machine.killed
 
 
 def test_a_changed_pid_before_the_sigterm_is_hard(

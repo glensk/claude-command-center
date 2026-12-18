@@ -283,8 +283,9 @@ def intercept(sid: str, prompt: str) -> bool:  # pylint: disable=too-many-return
     log_event(sid, f"capped handoff to {label} started ({why})")
     _block(
         f"capped seat ({why}): the handoff summary is being written by the configured "
-        f"router; a NEW session opens on {label}"
-        f"{' (or the other seat when ' + label + ' is full)' if picks else ''} when it is ready "
+        f"router; a NEW session on {label}"
+        f"{' (or the other seat when ' + label + ' is full)' if picks else ''} is queued and "
+        "opens when it is ready, unless ccc refuses it (it then notifies) "
         "(`ccc continue-session status`). If nothing opens: " + fallback
     )
     return True

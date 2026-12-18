@@ -160,6 +160,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .bridge_json import BridgeError
+from .relay_burst import REFUSAL_LINE
 
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
@@ -1720,6 +1721,11 @@ class Parker:
             )
             return
         why = _tail(err) or str(doc.get("failure") or doc.get("error") or f"exit {code}")
+        if code == 1 and any(
+            line.startswith(REFUSAL_LINE) for line in (err or "").splitlines()
+        ):  # tp#3484: a relay burst refusal is final, never retried or salvaged
+            self.set_state(entry, ST_REFUSED, f"relay_burst: {why}")
+            return
         self.note(entry, f"transfer_refused: {why}")
 
     def _intend_close(self, entry: dict[str, Any]) -> None:

@@ -3144,7 +3144,7 @@ def test_capped_and_clear_spawns_the_detached_start(
     capsys.readouterr()
     assert switch_intercept.intercept(SID, "/cwork-to-cpriv") is True
     assert calls == [["continue-session", "start", "--capped", "-A", "private", "-s", SID]]
-    assert "a NEW session opens on private" in json.loads(capsys.readouterr().out)["reason"]
+    assert "a NEW session on private is queued" in json.loads(capsys.readouterr().out)["reason"]
     # the same account as the capped seat: refused, pointing to the other seat
     assert switch_intercept.intercept(SID, "/cwork-continue-in-new-session") is True
     assert "/cwork-to-cpriv-cache-write-hit" in json.loads(capsys.readouterr().out)["reason"]
@@ -6179,3 +6179,122 @@ def test_this_terminal_builds_no_launch_policy(
     )
     assert harness.start("-T") == 0
     assert _only_transfer().launcher == "this_terminal"
+
+
+# ------------------------------------------ the lineage relay burst guard (tp#3484)
+
+
+def _seed_relay_burst(count: int) -> None:
+    """*count* finalized relays ending in SID, one a minute: the lineage of a facts-only
+    successor that re-ran its source's relay instruction six times."""
+    from command_center.models import now_ms  # pylint: disable=import-outside-toplevel
+    from command_center.transfer_store import Transfer, new_transfer_id  # pylint: disable=C0415
+
+    now = now_ms()
+    chain = [f"ancestor-{i}" for i in range(count)] + [SID]
+    with Store() as store:
+        for i, (source, target) in enumerate(zip(chain, chain[1:], strict=False)):
+            at = now - (count - i) * 60_000
+            row = store.create_transfer(
+                Transfer(
+                    transfer_id=new_transfer_id(), source_session=source, target_session=target
+                ),
+                at,
+            )
+            store.conn.execute(
+                "UPDATE transfers SET state = 'finalized', accepted_at = ? WHERE transfer_id = ?",
+                (at, row.transfer_id),
+            )
+        store.conn.commit()
+
+
+def _relay_burst_log(kind: str) -> list[str]:
+    from command_center import config  # pylint: disable=import-outside-toplevel
+
+    path = config.app_home() / "events.log"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    return [line for line in lines if f"\thandoff\trelay burst {kind}" in line]
+
+
+def _outgoing() -> list[Any]:
+    with Store() as store:
+        return [t for t in store.transfers_of(SID) if t.source_session == SID]
+
+
+@pytest.mark.parametrize(("seeded", "refused"), [(3, True), (2, False)])
+def test_relay_burst_refuses_the_next_relay_of_a_burst(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], seeded: int, refused: bool
+) -> None:
+    """A lineage with 3 relays in 30 min refuses the 4th start before any relay write
+    (one events.log line, no transfer row, no launch); 2 relays pass."""
+    _seed_relay_burst(seeded)
+    capsys.readouterr()
+    code = harness.start()
+    err = capsys.readouterr().err
+    if not refused:
+        assert code == 0 and len(_outgoing()) == 1 and "relay burst" not in err
+        return
+    assert code == 1
+    assert any(line.startswith("error: relay burst: session sess-000") for line in err.splitlines())
+    assert "3rd relay of its lineage within 30 min" in err and "do NOT retry" in err
+    assert not _outgoing() and not harness.launches
+    (line,) = _relay_burst_log("refused")
+    assert line.split("\t")[1] == SID and "3 relays in 30 min" in line
+
+
+def test_relay_burst_usage_and_dry_run_write_nothing(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``-B`` needs ``-X`` (exit 2, nothing written); ``-n`` refuses without a log line."""
+    _seed_relay_burst(3)
+    capsys.readouterr()
+    assert harness.start("-B") == 2
+    assert "-B/--allow-burst needs -X/--outside" in capsys.readouterr().err
+    assert harness.start("-n") == 1
+    assert "error: relay burst:" in capsys.readouterr().err
+    assert not _outgoing() and not harness.launches
+    assert not _relay_burst_log("")
+
+
+def test_relay_burst_refuses_a_supersede_and_keeps_an_identical_retry(
+    world: _World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A differing re-run whose active transfer's successor is dead is refused BEFORE the
+    abort (the old transfer stays, no new row); the identical retry keeps its admission."""
+    first = _first_opened(world)
+    _seed_relay_burst(3)
+    world.harness.clock += continue_session.LAUNCH_GRACE_S + 1  # never started: dead
+    original = world.harness.file.read_text(encoding="utf-8")
+    world.harness.file.write_text(_handoff_text(**{"Current state": "changed"}), encoding="utf-8")
+    capsys.readouterr()
+    assert world.harness.start() == 1
+    assert "error: relay burst:" in capsys.readouterr().err
+    (kept,) = _outgoing()
+    assert kept.transfer_id == first.transfer_id and kept.state == "opened"
+    world.harness.file.write_text(original, encoding="utf-8")
+    world.script = _accept_on_first_poll
+    assert world.harness.start() == 0
+    (driven,) = _outgoing()
+    assert driven.transfer_id == first.transfer_id and driven.state == "finalized"
+    assert len(_relay_burst_log("refused")) == 1
+
+
+def test_relay_burst_operator_override_from_outside(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``start -X -s SID -B`` relays past the guard with a note and one override line;
+    ``-n -X -B`` prints the note only."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
+    clock = _Clock(harness, grow_until=0)
+    monkeypatch.setattr(continue_session, "_sleep", clock.sleep)
+    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    _seed_relay_burst(3)
+    capsys.readouterr()
+    assert cli.main(_outside("-s", SID, "-B", "-n")) == 0
+    assert "note: relay burst override (-B): 3 relays in 30 min" in capsys.readouterr().err
+    assert not _relay_burst_log("") and not _outgoing()
+    assert cli.main(_outside("-s", SID, "-B")) == 0
+    assert "note: relay burst override (-B):" in capsys.readouterr().err
+    (transfer,) = _outgoing()
+    assert harness.launches == [transfer.target_session]
+    assert len(_relay_burst_log("override (-B)")) == 1 and not _relay_burst_log("refused")
