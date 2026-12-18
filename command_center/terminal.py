@@ -3558,7 +3558,10 @@ def _ghostty(
 
 
 #: Finds the terminal on a tty and selects/focuses it (``focus`` = "true"), or returns its
-#: id (``id`` mode). The tty arrives as an ``on run argv`` item.
+#: id (``id`` mode). The tty arrives as an ``on run argv`` item. ``activate window`` only
+#: raises the window inside Ghostty: with another app in front (Safari, the f+j jump) the
+#: app-level ``activate`` is what brings Ghostty forward (tp#3467: macOS cooperative
+#: activation ignores Ghostty raising itself from a background Apple event).
 _APPLESCRIPT_GHOSTTY_TTY = """
 on run argv
     set wantTty to item 1 of argv
@@ -3575,6 +3578,7 @@ on run argv
                         select tab theTab
                         focus theTerm
                         activate window theWindow
+                        activate
                         return "true"
                     end if
                 end repeat
@@ -3660,6 +3664,8 @@ def focus_ghostty_tty(tty: str) -> bool:
 #: Finds a terminal by tty (first) or by a substring of its ``name`` (title), and focuses
 #: it. Returns ``"true"`` (focused) or ``"none"`` (the walk ran and nothing matched), so a
 #: failed query (``osascript`` error / timeout) is told apart from "no such terminal".
+#: The app-level ``activate`` brings Ghostty in front of another app (see
+#: :data:`_APPLESCRIPT_GHOSTTY_TTY`).
 _APPLESCRIPT_GHOSTTY_FIND = """
 on run argv
     set wantTty to item 1 of argv
@@ -3684,6 +3690,7 @@ on run argv
                             select tab theTab
                             focus theTerm
                             activate window theWindow
+                            activate
                             return "true"
                         end if
                     end repeat

@@ -631,6 +631,11 @@ def test_ghostty_helpers_pass_ids_as_argv(monkeypatch: pytest.MonkeyPatch) -> No
         ("T-gone",),
     ]
     assert "close tab" not in terminal._APPLESCRIPT_GHOSTTY_CLOSE
+    # A focus must activate the APP, not only its window: from Safari (f+j) `activate
+    # window` alone left Ghostty behind (2026-12-18).
+    for script in (terminal._APPLESCRIPT_GHOSTTY_TTY, terminal._APPLESCRIPT_GHOSTTY_FIND):
+        lines = [line.strip() for line in script.splitlines()]
+        assert lines[lines.index("activate window theWindow") + 1] == "activate"
     assert terminal.close_ghostty_terminal("") is False
     assert terminal.focus_ghostty_tty("") is False
     assert len(osa.calls) == 4
