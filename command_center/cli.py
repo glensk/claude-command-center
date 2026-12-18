@@ -1471,34 +1471,85 @@ def _sigterm(pid: int) -> bool:
     return True
 
 
+@_dataclass
+class _Reap:  # pylint: disable=too-many-instance-attributes  # one close decision, flat
+    """What :func:`_close_now_reap` decided — an empty *reason* means the close proceeds.
+
+    *verified* is the baseline ``"pid:start"`` (``""`` = none), *reaped* whether the
+    SIGTERM went out, *handoff* that the row became handed off during the wait (the handoff
+    worker runs instead, nothing was signalled). *pane* / *iterm* are the tmux pane and the
+    iTerm id known BEFORE the signal; without either, *ghostty* is the ONE Ghostty terminal
+    bound to *tty* (else *unbound* says why not, ``""`` for a non-Ghostty source).
+    """
+
+    reason: str = ""
+    cause: str = ""
+    verified: str = ""
+    reaped: bool = False
+    handoff: bool = False
+    start: str = ""
+    pane: str = ""
+    iterm: str = ""
+    tty: str = ""
+    ghostty: str = ""
+    unbound: str = ""
+
+
+def _close_now_targets(
+    session_id: str, pid: int, args: argparse.Namespace, *, stored_iterm: str
+) -> _Reap:
+    """The terminal targets of an ordinary close, resolved BEFORE the signal (never raises).
+
+    The tmux pane, else the hook's fresh ``--iterm`` id or *stored_iterm*; with neither,
+    *pid*'s tty bound to exactly ONE Ghostty terminal (:func:`handoff_close._bind_ghostty`,
+    Ghostty in its ancestry only).
+    """
+    from . import handoff_close, terminal
+
+    pane = _tmux_pane_id(session_id)
+    iterm = (getattr(args, "iterm", "") or "").strip()
+    if pane or iterm or stored_iterm or pid <= 0:
+        return _Reap(pane=pane, iterm=iterm)
+    try:
+        table = terminal.ps_table()
+        tty = terminal.pid_tty(pid, table) if table else ""
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        table, tty = {}, ""
+    ghostty, unbound = handoff_close._bind_ghostty(pid, table, tty)  # pylint: disable=protected-access
+    return _Reap(tty=tty, ghostty=ghostty, unbound=unbound)
+
+
 def _close_now_reap(  # pylint: disable=too-many-return-statements
-    session_id: str, pid: int, cfg: config.Config
-) -> tuple[str, str, str, bool]:
-    """Wait out *pid*'s Stop chain, then reap it — ``(reason, cause, "pid:start", reaped)``.
+    session_id: str, pid: int, cfg: config.Config, args: argparse.Namespace | None = None
+) -> _Reap:
+    """Wait out *pid*'s Stop chain, then reap it.
 
     An empty reason means the close may proceed. FAIL-CLOSED: an unbindable pid, a baseline
     probe without a start stamp, a timeout with hooks still running, an unobservable chain,
     or an identity that changed during the wait each return a reason plus its typed cause
-    (``CLOSE_*``) and signal NOTHING. The third element is the VERIFIED ``"pid:start"`` of
-    the baseline probe (``""`` when there was none) — what a restored arm gets bound to.
-    The identity re-check runs on a FRESH snapshot immediately before the SIGTERM, so a pid
-    recycled during a minutes-long wait is never signalled.
+    (``CLOSE_*``) and signal NOTHING. ``verified`` is the VERIFIED ``"pid:start"`` of the
+    baseline probe (``""`` when there was none) — what a restored arm gets bound to.
+    After the wait a row that became handed off (``handoff_close.keeps_close_token``)
+    answers ``handoff`` and signals nothing: its token is the handoff worker's. The terminal
+    targets (and a Ghostty binding) are resolved next, and the identity re-check runs on a
+    FRESH snapshot after them, immediately before the SIGTERM, so a pid recycled during the
+    wait or the Ghostty lookup is never signalled.
     """
     import time
 
-    from . import terminal
+    from . import handoff_close, terminal
 
     if pid <= 0:
-        return "no live Claude pid (neither --pid nor registry)", CLOSE_NO_PID, "", False
+        return _Reap("no live Claude pid (neither --pid nor registry)", CLOSE_NO_PID)
     with Store() as store:
         row = store.get(session_id)
     first = terminal.probe_identity(pid)
     if first.kind == terminal.IDENTITY_PS_UNREADABLE:
-        return f"pid {pid} could not be identified (ps unreadable)", CLOSE_PS_UNREADABLE, "", False
+        return _Reap(f"pid {pid} could not be identified (ps unreadable)", CLOSE_PS_UNREADABLE)
     if first.kind != terminal.IDENTITY_OK:
-        return f"pid {pid} is gone", CLOSE_PID_GONE, "", False
+        return _Reap(f"pid {pid} is gone", CLOSE_PID_GONE)
     if not first.is_claude:
-        return f"pid {pid} is not a claude process", CLOSE_PID_REPLACED, "", False
+        return _Reap(f"pid {pid} is not a claude process", CLOSE_PID_REPLACED)
     bound = first.token(pid)
     causes: list[str] = []
     state, running = _wait_for_stop_drain(
@@ -1511,22 +1562,30 @@ def _close_now_reap(  # pylint: disable=too-many-return-statements
     if state == terminal.DRAIN_RUNNING:
         names = ", ".join(_command_names(running)) or "unnamed hook process(es)"
         reason = f"Stop hooks still running after {cfg.stop_barrier_wait_sec}s: {names}"
-        return reason, CLOSE_HOOKS_RUNNING, bound, False
+        return _Reap(reason, CLOSE_HOOKS_RUNNING, bound)
     if state != terminal.DRAIN_DRAINED:
         cause = causes[-1] if causes else CLOSE_PS_UNREADABLE
         reason = "the Stop chain could not be observed (ps unreadable or pid gone)"
-        return reason, cause, bound, False
+        return _Reap(reason, cause, bound)
     time.sleep(_CLOSE_NOW_RENDER_SEC)  # let the tab render the turn's last output
+    with Store() as store:
+        if handoff_close.keeps_close_token(store, session_id):
+            return _Reap(verified=bound, handoff=True)
+        row = store.get(session_id) or row
+    stored = (row.iterm_session_id or "") if row else ""
+    reap = _close_now_targets(session_id, pid, args or argparse.Namespace(), stored_iterm=stored)
+    reap.verified, reap.start = bound, first.start
     final = terminal.probe_identity(pid)
     if final.kind == terminal.IDENTITY_PS_UNREADABLE:
         reason = f"pid {pid} could not be re-identified after the Stop wait (ps unreadable)"
-        return reason, CLOSE_PS_UNREADABLE, bound, False
+        return _Reap(reason, CLOSE_PS_UNREADABLE, bound)
     if final.kind != terminal.IDENTITY_OK:
-        return f"pid {pid} is gone after the Stop wait", CLOSE_PID_GONE, bound, False
+        return _Reap(f"pid {pid} is gone after the Stop wait", CLOSE_PID_GONE, bound)
     if not final.is_claude or final.start != first.start:
         reason = f"pid {pid} is no longer this session's claude after the Stop wait"
-        return reason, CLOSE_PID_REPLACED, bound, False
-    return "", "", bound, _sigterm(pid)
+        return _Reap(reason, CLOSE_PID_REPLACED, bound)
+    reap.reaped = _sigterm(pid)
+    return reap
 
 
 def _own_identity() -> tuple[str, bool]:
@@ -1688,12 +1747,17 @@ def cmd_close_now(args: argparse.Namespace) -> int:
 
     Never raises. The terminal close is best-effort: the hosting tmux pane (first match) or
     the iTerm pane/tab, the latter only on fresh evidence (a hook-supplied ``--iterm`` id, or
-    a live PID reaped this run), never on stale-store-only evidence.
+    a live PID reaped this run), never on stale-store-only evidence. With neither, a source
+    under Ghostty has its tty bound to ONE Ghostty terminal before the final identity probe;
+    that terminal alone is closed after a proven exit (:func:`_close_now_terminal`), and the
+    ``session-close`` line says ``terminal=ghostty-closed`` or ``ghostty-unbound:<why>``.
 
     ``--handoff-transfer <id>`` selects the token-scoped handoff closer instead
     (:func:`command_center.handoff_close.run`): it closes a FINALIZED transfer's source
     only once it is provably and stably idle, and reuses the drain, SIGTERM and terminal
-    close below.
+    close below. A Stop-chain ``close-now`` on a handed-off row (``keeps_close_token``, at
+    the start or again after the drain wait) adopts its held token and runs that same worker
+    (:func:`_close_now_worker`); it never spends a handoff token on the success path here.
     """
     import time
 
@@ -1708,50 +1772,153 @@ def cmd_close_now(args: argparse.Namespace) -> int:
     # (0) Hold the claimed --token under our own identity first (tp#1595), so the daemon
     #     sweep never takes it while we run.
     holder, own_unreadable = _close_now_hold(session_id, args)
+    if _close_now_handed_off(session_id):
+        # (1) A handed-off source: its token is the handoff worker's (tp#1595), adopted here.
+        return _close_now_worker(session_id, args, cfg, holder)
     if not cfg.stop_barrier_enabled:
-        # (1) Escape hatch: the pre-lease blind settle, then reap what the registry names.
+        # (2) Escape hatch: the pre-lease blind settle, then reap what the registry names.
         time.sleep(_CLOSE_NOW_SETTLE_SEC)
         pid = _live_session_pid(session_id)
-        reaped_pid = pid > 0 and _sigterm(pid)
+        reap = _close_now_blind_reap(session_id, pid, args)
     else:
-        # (2) Bind the process (the hook's $CLAUDE_PID, else the live registry entry), wait
+        # (3) Bind the process (the hook's $CLAUDE_PID, else the live registry entry), wait
         #     for its Stop chain and reap it — or refuse and touch nothing. An unreadable
         #     self-probe refuses as ps-unreadable before anything is probed or signalled:
-        #     the token never stays in flight unheld while we wait.
+        #     the token never stays in flight unheld while we wait. A row handed off during
+        #     the wait switches to the handoff worker, never the success path below.
         pid = int(getattr(args, "pid", 0) or 0) or _live_session_pid(session_id)
         if own_unreadable:
-            reason, cause, verified, reaped_pid = (
-                "own process could not be identified (ps unreadable)",
-                CLOSE_PS_UNREADABLE,
-                "",
-                False,
-            )
+            reap = _Reap("own process could not be identified (ps unreadable)", CLOSE_PS_UNREADABLE)
         else:
-            reason, cause, verified, reaped_pid = _close_now_reap(session_id, pid, cfg)
-        if reason:
-            rearmed_until = _close_now_settle_arm(session_id, args, cause, verified, holder)
-            return _close_now_abort(session_id, reason, rearmed_until)
+            reap = _close_now_reap(session_id, pid, cfg, args)
+    if reap.handoff:
+        return _close_now_worker(session_id, args, cfg, holder)
+    if reap.reason:
+        rearmed_until = _close_now_settle_arm(session_id, args, reap.cause, reap.verified, holder)
+        return _close_now_abort(session_id, reap.reason, rearmed_until)
     _close_now_settle_arm(session_id, args, "", "", holder)  # closing: the arm is spent
-    with Store() as store:
-        session = store.get(session_id)
-    # (3) Terminal close, first match wins: (a) the tmux pane, (b) iTerm — the hook-supplied
-    # fresh id, else the stored id ONLY when a live PID was reaped this run (stale-evidence
-    # guard — never close on a store-only id).
-    pane_id = _tmux_pane_id(session_id)
-    iterm = (getattr(args, "iterm", "") or "").strip()
-    target = iterm or (
-        session.iterm_session_id if reaped_pid and session and session.iterm_session_id else ""
-    )
-    closed = _close_terminal(pane_id, "" if pane_id else target)
+    _closed, terminal_note = _close_now_terminal(session_id, pid, reap)
     from . import closelog
 
     closelog.log_close(
         session_id,
         pid,
         "close-now",
-        note=f"signalled={'yes' if reaped_pid else 'no'} terminal={'closed' if closed else 'none'}",
+        note=f"signalled={'yes' if reap.reaped else 'no'} terminal={terminal_note}",
     )
     return 0
+
+
+def _close_now_blind_reap(session_id: str, pid: int, args: argparse.Namespace) -> _Reap:
+    """The barrier-off reap: no drain and no identity probe (the escape hatch), but a row
+    handed off meanwhile answers ``handoff`` unsignalled, and the terminal targets (a
+    Ghostty binding included) are resolved before the SIGTERM."""
+    from . import terminal
+
+    if _close_now_handed_off(session_id):
+        return _Reap(handoff=True)
+    with Store() as store:
+        row = store.get(session_id)
+    reap = _close_now_targets(
+        session_id, pid, args, stored_iterm=(row.iterm_session_id or "") if row else ""
+    )
+    if pid > 0:
+        reap.start = terminal.pid_start(pid) if reap.ghostty else ""
+        reap.reaped = _sigterm(pid)
+    return reap
+
+
+def _close_now_terminal(session_id: str, pid: int, reap: _Reap) -> tuple[bool, str]:
+    """The ordinary close's terminal step — ``(closed, closelog terminal= value)``.
+
+    First match wins: (a) the tmux pane, (b) iTerm — the hook-supplied fresh id, else the
+    stored id ONLY when a live PID was reaped this run (stale-evidence guard — never close
+    on a store-only id), (c) the ONE Ghostty terminal bound before the signal, closed only
+    after the exit is proven, while it still has the recorded tty, and confirmed by a
+    re-query (:func:`command_center.handoff_close._close_debt_terminal`; never its tab).
+    The value is ``closed``, ``ghostty-closed``, ``ghostty-unbound:<why>`` or ``none``.
+    """
+    from . import handoff_close
+
+    if reap.ghostty:
+        start = reap.start
+        exited = bool(reap.reaped and start) and handoff_close._wait_exit(  # pylint: disable=protected-access
+            pid, start
+        )
+        debt = handoff_close.Debt(pid=pid, start=start, tty=reap.tty, ghostty=reap.ghostty)
+        closed, why = handoff_close._close_debt_terminal(  # pylint: disable=protected-access
+            debt, exited=exited, sid=session_id
+        )
+        if closed:
+            return True, "ghostty-closed"
+        if not why:
+            why = "close not confirmed" if exited else "source exit not proven"
+        return False, f"ghostty-unbound:{why}"
+    with Store() as store:
+        session = store.get(session_id)
+    stored = session.iterm_session_id if session and session.iterm_session_id else ""
+    target = reap.iterm or (stored if reap.reaped else "")
+    closed = _close_terminal(reap.pane, "" if reap.pane else target)
+    if closed:
+        return True, "closed"
+    return False, f"ghostty-unbound:{reap.unbound}" if reap.unbound else "none"
+
+
+def _close_now_handed_off(session_id: str) -> bool:
+    """Does *session_id*'s close token belong to its handoff (``keeps_close_token``)?"""
+    from . import handoff_close
+
+    try:
+        with Store() as store:
+            return handoff_close.keeps_close_token(store, session_id)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return False
+
+
+def _close_now_worker(
+    session_id: str, args: argparse.Namespace, cfg: config.Config, holder: str | None
+) -> int:
+    """A handed-off source: adopt the claimed ``--token`` and run the handoff worker.
+
+    The token must be HELD by this process (:func:`_close_now_hold`); otherwise nothing is
+    signalled and a still holderless in-flight token goes back pending (no TTL, its
+    ``close_bound`` kept byte-for-byte) for the daemon sweep's closer. Held, it becomes a
+    :class:`command_center.handoff_close.Claim` (the row's lineage transfer and current
+    ``close_bound``) and :func:`command_center.handoff_close.run_claimed` closes the source
+    exactly like ``--handoff-transfer``: one implementation of the relay signal and of the
+    token lifecycle, retired only on a proven close.
+    """
+    from . import handoff_close
+
+    token = str(getattr(args, "token", "") or "")
+    armed_at = int(getattr(args, "armed_at", 0) or 0)
+    restored = False
+    transfer_id, bound = "", ""
+    try:
+        with Store() as store:
+            row = store.get(session_id)
+            transfer_id = store.lineage_transfer_id(session_id) or ""
+            bound = (row.close_bound or "") if row is not None else ""
+            if token and (holder is None or not transfer_id):
+                # Not adoptable: hand the SAME in-flight token back (holder CAS: ours, or
+                # still holderless when our hold never happened), its binding kept.
+                restored = store.restore_close(
+                    session_id,
+                    token,
+                    armed_at=armed_at,
+                    bound=bound,
+                    now=now_ms(),
+                    holder=holder or "",
+                )
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        transfer_id = ""
+    if holder is None or not token or not transfer_id:
+        reason = "handed-off source: the close token is not held by this close-now"
+        return _close_now_abort(
+            session_id, f"{reason} — not signalled", armed_at if restored else 0, notify=False
+        )
+    claim = handoff_close.Claim(session_id, transfer_id, token, armed_at, bound, holder)
+    return handoff_close.run_claimed(args, claim, cfg)
 
 
 def _tmux_pane_id(session_id: str) -> str:

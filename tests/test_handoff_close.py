@@ -85,6 +85,8 @@ class World:  # pylint: disable=too-many-instance-attributes
     ghostty_closed: list[str] = field(default_factory=list)
     ghostty_close_ok: bool = True
     ghostty_denied: bool = False
+    #: The close reports success but the surface stays (``"true"`` means sent, not closed).
+    ghostty_close_sticks: bool = False
 
     def status(self) -> str:
         return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
@@ -170,6 +172,8 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
         world.ghostty_closed.append(terminal_id)
         if not world.ghostty_close_ok or terminal_id not in world.ghostty:
             return False
+        if world.ghostty_close_sticks:
+            return True
         if world.ghostty.pop(terminal_id) == f"/dev/{TTY}":
             world.table.pop(SHELL, None)  # that terminal's shell held the source tty
         return True
@@ -198,6 +202,10 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
     monkeypatch.setattr(handoff_close, "EXIT_WAIT_SEC", 0.0)
     monkeypatch.setattr(handoff_close, "_sleep", _sleep)
     monkeypatch.setattr(handoff_close, "own_identity", lambda: OWN)
+    # The Stop chain's close-now: its own identity (the token holder), no render/settle wait.
+    monkeypatch.setattr(cli, "_own_identity", lambda: (OWN, False))
+    monkeypatch.setattr(cli, "_CLOSE_NOW_RENDER_SEC", 0.0)
+    monkeypatch.setattr(cli, "_CLOSE_NOW_SETTLE_SEC", 0.0)
     return world
 
 
@@ -671,6 +679,7 @@ def test_running_stop_hook_is_refused(tmp_path: Path, monkeypatch: pytest.Monkey
 # --- debt before the signal (tp#1595 B2) -------------------------------------------------
 
 _EXPECTED_DEBT = handoff_close.Debt(PID, START, "", ITERM, f"/dev/{TTY}")
+_UNSIGNALLED_DEBT = handoff_close.Debt(PID, START, "", ITERM, f"/dev/{TTY}", signalled=False)
 
 
 class _Killed(BaseException):
@@ -690,10 +699,10 @@ def _reclaim(token: str) -> None:
         )
 
 
-def _assert_in_flight_with_debt(token: str) -> None:
+def _assert_in_flight_with_debt(token: str, debt: handoff_close.Debt = _EXPECTED_DEBT) -> None:
     row = _row()
     assert (row.close_token, row.close_requested_at, row.close_holder) == (token, 0, OWN)
-    assert handoff_close.Debt.decode(row.close_bound) == _EXPECTED_DEBT
+    assert handoff_close.Debt.decode(row.close_bound) == debt
 
 
 def test_the_debt_is_on_the_row_before_the_signal(
@@ -713,7 +722,7 @@ def test_the_debt_is_on_the_row_before_the_signal(
     assert len(seen) == 1
     row = seen[0]
     assert (row.close_token, row.close_requested_at, row.close_holder) == (token, 0, OWN)
-    assert handoff_close.Debt.decode(row.close_bound) == _EXPECTED_DEBT
+    assert handoff_close.Debt.decode(row.close_bound) == _UNSIGNALLED_DEBT
     assert world.killed == [(PID, signal.SIGTERM)]
     assert _row().close_token == ""  # proven close: retired as before
 
@@ -773,9 +782,9 @@ def test_a_closer_killed_after_the_signal_leaves_a_debt_the_retry_closes_unsigna
     retried: list[handoff_close.Debt] = []
     real_retry = handoff_close.retry_terminal
 
-    def _retry(claim: handoff_close.Claim, debt: handoff_close.Debt) -> int:
+    def _retry(claim: handoff_close.Claim, debt: handoff_close.Debt, **kw: Any) -> int:
         retried.append(debt)
-        return real_retry(claim, debt)
+        return real_retry(claim, debt, **kw)
 
     monkeypatch.setattr(handoff_close, "retry_terminal", _retry)
     assert handoff_close.run(_args()) == 0
@@ -786,31 +795,53 @@ def test_a_closer_killed_after_the_signal_leaves_a_debt_the_retry_closes_unsigna
     assert (row.close_token, row.close_bound) == ("", "")
 
 
-def test_a_closer_killed_before_the_signal_leaves_a_debt_the_retry_never_signals(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", ["crash", "sigterm_false"])
+@pytest.mark.parametrize("source", ["live", "gone"])
+def test_an_unsignalled_debt_reruns_every_check_or_closes_the_terminal_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, source: str
 ) -> None:
-    """The residual window (debt written, kill() not reached): fail safe, the tab stays."""
+    """Regression: a debt bound before the signal made a live source wait forever.
+
+    A closer killed between the debt write and the syscall, or a ``_sigterm`` that returned
+    False, leaves the debt ``signalled=False``. A retry on the SAME live pid:start runs the
+    full close checks before any signal; on a gone source it closes the terminal only.
+    """
     world = _install(tmp_path, monkeypatch)
     token = _seed()
+    real_sigterm = cli._sigterm  # pylint: disable=protected-access
 
-    def _killed_before_kill(_pid: int) -> bool:
+    def _crash(_pid: int) -> bool:
         raise _Killed
 
-    monkeypatch.setattr(cli, "_sigterm", _killed_before_kill)
-    with pytest.raises(_Killed):
-        handoff_close.run(_args())
-    assert not world.killed and not world.closed
-    _assert_in_flight_with_debt(token)
-
-    _reclaim(token)
-    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
-    assert handoff_close.run(_args()) == 1
+    if failure == "crash":
+        monkeypatch.setattr(cli, "_sigterm", _crash)
+        with pytest.raises(_Killed):
+            handoff_close.run(_args())
+        _assert_in_flight_with_debt(token, _UNSIGNALLED_DEBT)
+        _reclaim(token)
+    else:
+        monkeypatch.setattr(cli, "_sigterm", lambda _pid: False)
+        assert handoff_close.run(_args()) == 1
+        assert "SIGTERM failed" in _events(tmp_path)
     assert not world.killed and not world.closed
     row = _row()
-    assert row.close_token == token and row.close_requested_at > 0  # pending, debt kept
-    assert handoff_close.Debt.decode(row.close_bound) == _EXPECTED_DEBT
-    assert "still running after SIGTERM" in _events(tmp_path)
-    assert "not re-signalled" in _events(tmp_path)
+    assert row.close_token == token and row.close_requested_at > 0
+    assert handoff_close.Debt.decode(row.close_bound) == _UNSIGNALLED_DEBT
+
+    if source == "gone":
+        world.table.pop(PID)  # it exited on its own
+        monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    else:
+        monkeypatch.setattr(cli, "_sigterm", real_sigterm)
+        world.statuses = ["busy"]  # the full checks run: a busy source is refused unsignalled
+        assert handoff_close.run(_args()) == 1
+        assert not world.killed and "source busy" in _events(tmp_path)
+        assert handoff_close.Debt.decode(_row().close_bound) == _UNSIGNALLED_DEBT
+        world.statuses = ["idle"]
+    assert handoff_close.run(_args()) == 0
+    assert world.killed == ([(PID, signal.SIGTERM)] if source == "live" else [])
+    assert world.closed == [ITERM]
+    assert (_row().close_token, _row().close_bound) == ("", "")
 
 
 def test_an_error_after_the_signal_keeps_the_debt(
@@ -1049,15 +1080,20 @@ SPLIT_TTY = "/dev/ttys010"
 _GUI_APP_IN_ANCESTRY = terminal.gui_app_in_ancestry
 
 
-def _ghostty_source(world: World, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Seed the handoff with no iTerm id and the source shell under the Ghostty app."""
+def _ghostty_tree(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The source shell under the Ghostty app, its tty on GTERM (a split on its own tty)."""
     monkeypatch.setattr(terminal, "gui_app_in_ancestry", _GUI_APP_IN_ANCESTRY)
-    token = _seed()
-    with Store() as store:
-        store.update_fields(SRC, iterm_session_id="")
     world.table[GHOSTTY_APP] = PsRow(1, "", "S", "/Applications/Ghostty.app/Contents/MacOS/ghostty")
     world.table[SHELL] = PsRow(GHOSTTY_APP, TTY, "S", "-zsh")
     world.ghostty = {GTERM: f"/dev/{TTY}", GSPLIT: SPLIT_TTY}
+
+
+def _ghostty_source(world: World, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Seed the handoff with no iTerm id and the source shell under the Ghostty app."""
+    token = _seed()
+    with Store() as store:
+        store.update_fields(SRC, iterm_session_id="")
+    _ghostty_tree(world, monkeypatch)
     return token
 
 
@@ -1065,7 +1101,8 @@ def test_a_legacy_debt_without_a_ghostty_key_decodes_to_no_terminal() -> None:
     legacy = 'handoff:{"iterm": "w0", "pane": "", "pid": 7, "start": "s", "tty": "/dev/ttys1"}'
     assert handoff_close.Debt.decode(legacy) == handoff_close.Debt(7, "s", "", "w0", "/dev/ttys1")
     assert handoff_close.Debt.decode(legacy).ghostty == ""  # type: ignore[union-attr]
-    debt = handoff_close.Debt(7, "s", tty="/dev/ttys1", ghostty=GTERM)
+    assert handoff_close.Debt.decode(legacy).signalled is True  # type: ignore[union-attr]
+    debt = handoff_close.Debt(7, "s", tty="/dev/ttys1", ghostty=GTERM, signalled=False)
     assert handoff_close.Debt.decode(debt.encode()) == debt
 
 
@@ -1087,7 +1124,7 @@ def test_a_ghostty_source_is_bound_before_the_signal_and_its_terminal_closed(
     queries, bound = seen[0]
     assert queries == [f"/dev/{TTY}"]  # bound before the signal
     assert handoff_close.Debt.decode(bound) == handoff_close.Debt(
-        PID, START, "", "", f"/dev/{TTY}", GTERM
+        PID, START, "", "", f"/dev/{TTY}", GTERM, signalled=False
     )
     assert world.killed == [(PID, signal.SIGTERM)]
     assert world.ghostty_closed == [GTERM] and not world.closed
@@ -1206,3 +1243,182 @@ def test_a_ghostty_retry_whose_terminal_moved_off_the_tty_is_a_manual_close(
     assert _row().close_token == token  # the debt is kept
     assert f"Ghostty terminal {GTERM} no longer has /dev/{TTY}" in _events(tmp_path)
     assert world.notes and "close the source tab by hand" in world.notes[0]
+
+
+def test_a_reported_ghostty_close_whose_surface_stays_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: Ghostty's "true" means sent; the id still on the tty is no close."""
+    world = _install(tmp_path, monkeypatch)
+    world.ghostty_close_sticks = True
+    token = _ghostty_source(world, monkeypatch)
+    assert handoff_close.run(_args()) == 1
+    assert world.ghostty_closed == [GTERM]
+    row = _row()
+    assert row.close_token == token and row.close_requested_at > 0
+    debt = handoff_close.Debt.decode(row.close_bound)
+    assert debt is not None and debt.ghostty == GTERM and debt.signalled
+    assert "not confirmed, kept for a retry" in _events(tmp_path)
+    world.ghostty_close_sticks = False
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    assert handoff_close.run(_args()) == 0
+    assert world.ghostty_closed == [GTERM, GTERM] and _row().close_token == ""
+
+
+def test_a_ghostty_terminal_that_lost_the_tty_after_the_bind_is_not_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    token = _ghostty_source(world, monkeypatch)
+    real_sigterm = cli._sigterm  # pylint: disable=protected-access
+
+    def _sigterm_then_move(pid: int) -> bool:
+        sent = real_sigterm(pid)
+        world.ghostty[GTERM] = "/dev/ttys099"  # bound to the tty, now on another one
+        return sent
+
+    monkeypatch.setattr(cli, "_sigterm", _sigterm_then_move)
+    assert handoff_close.run(_args()) == 1
+    assert world.killed == [(PID, signal.SIGTERM)] and not world.ghostty_closed
+    assert _row().close_token == token
+    assert f"Ghostty terminal {GTERM} no longer has /dev/{TTY}" in _events(tmp_path)
+
+
+# --- the Stop chain's close-now on a handed-off row runs the handoff worker -----------------
+
+
+def _stop_claim(token: str) -> argparse.Namespace:
+    """The release-locks Stop hook's holderless claim and the close-now argv it spawns."""
+    with Store() as store:
+        armed_at = store.claim_close(SRC, token, "")
+    assert armed_at
+    return argparse.Namespace(
+        session=SRC, iterm="", pid=PID, armed_at=armed_at, token=token, bound=""
+    )
+
+
+def _session_closes(tmp_path: Path) -> list[str]:
+    return [line for line in _events(tmp_path).splitlines() if "\tsession-close\t" in line]
+
+
+def test_a_relayed_ghostty_source_is_closed_by_the_worker_from_close_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: close-now SIGTERMed a relayed Ghostty source, logged terminal=none and
+    retired its token. Now it adopts the token and the worker closes the ONE terminal."""
+    world = _install(tmp_path, monkeypatch)
+    token = _ghostty_source(world, monkeypatch)
+    assert cli.cmd_close_now(_stop_claim(token)) == 0
+    assert world.killed == [(PID, signal.SIGTERM)]
+    assert world.ghostty_closed == [GTERM] and world.ghostty == {GSPLIT: SPLIT_TTY}
+    assert (_row().close_token, _row().close_bound) == ("", "")
+    closes = _session_closes(tmp_path)
+    assert len(closes) == 1 and "path=handoff-close" in closes[0]
+    assert "reaped, closed" in _events(tmp_path)
+
+
+def test_a_relayed_source_with_two_terminals_on_its_tty_keeps_its_token_and_debt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    token = _ghostty_source(world, monkeypatch)
+    world.ghostty["G-OTHER"] = f"/dev/{TTY}"
+    assert cli.cmd_close_now(_stop_claim(token)) == 1
+    assert world.killed == [(PID, signal.SIGTERM)] and not world.ghostty_closed
+    row = _row()
+    assert row.close_token == token and row.close_requested_at > 0 and row.close_holder == ""
+    assert handoff_close.Debt.decode(row.close_bound) == handoff_close.Debt(
+        PID, START, "", "", f"/dev/{TTY}"
+    )
+    assert "2 Ghostty terminals on /dev/ttys009" in _events(tmp_path)
+
+
+def test_a_relayed_source_whose_hold_fails_is_never_signalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No own identity: nothing signalled, the holderless token back pending, bound kept."""
+    world = _install(tmp_path, monkeypatch)
+    token = _seed()
+    monkeypatch.setattr(cli, "_own_identity", lambda: ("", True))
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    assert cli.cmd_close_now(_stop_claim(token)) == 1
+    assert not world.killed and not world.closed
+    row = _row()
+    assert (row.close_token, row.close_holder, row.close_bound) == (token, "", "")
+    assert row.close_requested_at > 0
+    assert "not held by this close-now" in _events(tmp_path)
+
+
+def test_a_handoff_finalized_during_the_stop_wait_runs_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row became handed off while close-now waited: the worker closes, never the
+    ordinary success path (which would spend the handoff token)."""
+    world = _install(tmp_path, monkeypatch)
+    token = _seed(state="accepted")
+    real_wait = cli._wait_for_stop_drain  # pylint: disable=protected-access
+
+    def _wait_and_finalize(*a: Any, **k: Any) -> Any:
+        with Store() as store:
+            store.conn.execute(
+                "UPDATE transfers SET state = 'finalized' WHERE transfer_id = ?", (TID,)
+            )
+            store.conn.commit()
+        return real_wait(*a, **k)
+
+    monkeypatch.setattr(cli, "_wait_for_stop_drain", _wait_and_finalize)
+    assert cli.cmd_close_now(_stop_claim(token)) == 0
+    assert world.killed == [(PID, signal.SIGTERM)]
+    assert world.closed == [ITERM] and _row().close_token == ""
+    closes = _session_closes(tmp_path)
+    assert len(closes) == 1 and "path=handoff-close" in closes[0]
+
+
+# --- the ordinary (non-handoff) close-now on a Ghostty source -------------------------------
+
+
+def _plain_stop_claim() -> argparse.Namespace:
+    with Store() as store:
+        store.ensure(SRC, cwd="/repo")
+        token = store.arm_close(SRC, now_ms())
+    return _stop_claim(token)
+
+
+@pytest.mark.parametrize("terminals", [1, 2])
+def test_an_ordinary_close_now_closes_the_one_ghostty_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminals: int
+) -> None:
+    """Regression: the Stop-chain close-now had no Ghostty branch (``terminal=none``)."""
+    world = _install(tmp_path, monkeypatch)
+    _ghostty_tree(world, monkeypatch)
+    if terminals == 2:
+        world.ghostty["G-OTHER"] = f"/dev/{TTY}"
+    assert cli.cmd_close_now(_plain_stop_claim()) == 0
+    assert world.killed == [(PID, signal.SIGTERM)] and not world.closed
+    assert _row().close_token == ""  # the arm is spent as before
+    closes = _session_closes(tmp_path)
+    assert len(closes) == 1 and "path=close-now" in closes[0]
+    if terminals == 1:
+        assert world.ghostty_closed == [GTERM] and GSPLIT in world.ghostty
+        assert "terminal=ghostty-closed" in closes[0]
+    else:
+        assert not world.ghostty_closed
+        assert "terminal=ghostty-unbound:2 Ghostty terminals on /dev/ttys009" in closes[0]
+
+
+def test_an_ordinary_close_now_never_signals_a_pid_replaced_during_the_ghostty_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    _ghostty_tree(world, monkeypatch)
+    real_lookup = terminal.ghostty_terminals_on_tty
+
+    def _lookup_while_replaced(tty: str) -> tuple[str, ...] | None:
+        world.starts = ["Wed Nov  3 09:00:00 2026"] * 20  # the pid now names a newcomer
+        return real_lookup(tty)
+
+    monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", _lookup_while_replaced)
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    assert cli.cmd_close_now(_plain_stop_claim()) == 1
+    assert not world.killed and not world.ghostty_closed
+    assert "no longer this session's claude" in _events(tmp_path)

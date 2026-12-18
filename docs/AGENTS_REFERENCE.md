@@ -460,9 +460,20 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   (`handoff_close.py`): it claims the source's close token, binds ONE live process (PID +
   start time), requires 10 s of stable idle (one transcript identity throughout), drains the
   Stop chain, revalidates, SIGTERMs and closes the terminal (a Ghostty source: the ONE bound
-  Ghostty terminal, never its tab, closed only after a proven exit and a revalidated tty); any
+  Ghostty terminal, never its tab, closed only after a proven exit and a revalidated tty, and
+  counted closed only once a re-query of `ghostty_terminals_on_tty` shows the id gone); any
   refusal hands the token
-  back. `handoff_sweep.py` runs in EVERY `ccc daemon` pass, independent of reaping: it
+  back. The Stop chain's `close-now` on a handed-off row (`keeps_close_token`, checked at
+  the start and again after the drain wait, also with the barrier off) is the same worker:
+  it adopts its claimed token only when its `hold_close` succeeded (else it refuses
+  unsignalled and hands a holderless token back) and runs `handoff_close.run_claimed`, so
+  there is one implementation of the relay signal and token lifecycle and a handoff token
+  is never spent through the ordinary success path. **The debt records the signal**:
+  `Debt.signalled` is bound `False` before the SIGTERM and advanced to `True` (holder CAS)
+  once `_sigterm` returned; a legacy debt without the field reads `True`. A retry of an
+  unsignalled debt closes the terminal only when the source is gone, and re-runs every
+  `close_source` check while the same pid:start lives — never a blind re-signal.
+  `handoff_sweep.py` runs in EVERY `ccc daemon` pass, independent of reaping: it
   finalizes stranded `accepted` transfers and retries pending close tokens of finalized
   ones (one closer spawn per source per 10 min); a kept `handoff:` close debt (signal sent,
   pane still open) is retried by closing the pane only (the Ghostty terminal id for a Ghostty

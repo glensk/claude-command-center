@@ -628,7 +628,7 @@ def test_a_reclaimed_debt_with_the_source_gone_is_retried_pane_only(
     def no_signal(*_a: object) -> Any:
         raise AssertionError("a reclaimed debt must never be signalled again")
 
-    def retry(claim: handoff_close.Claim, debt: handoff_close.Debt) -> int:
+    def retry(claim: handoff_close.Claim, debt: handoff_close.Debt, **_kw: object) -> int:
         retried.append(debt)
         assert claim.holder == "555:Tue Nov  3 01:00:00 2026"
         return 0

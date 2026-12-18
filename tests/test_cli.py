@@ -2135,35 +2135,50 @@ def _expired_claim() -> CloseClaim:
     return claim
 
 
-@pytest.mark.parametrize(
-    ("case", "bound"),
-    [
-        ("hooks_running", _CLOSE_BOUND),
-        ("no_pid", ""),
-        ("pid_replaced", _CLOSE_BOUND),
-        ("pid_gone", _CLOSE_BOUND),
-    ],
-)
+@pytest.mark.parametrize("case", ["hooks_running", "pid_replaced", "pid_gone"])
 def test_close_now_refusal_hands_a_handoff_token_back_pending(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, bound: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """TTL-expired HOOKS_RUNNING, NO_PID, PID_REPLACED, PID_GONE → pending, never retired."""
+    """Handed off DURING the wait, then TTL-expired HOOKS_RUNNING, PID_REPLACED or PID_GONE
+    → pending, never retired."""
     _setup_close(tmp_path, monkeypatch)
-    _handoff_lineage()
-    if case == "hooks_running":
-        _stub_wait(monkeypatch, "running")
-    elif case == "no_pid":
-        monkeypatch.setattr(cli.ClaudeAdapter, "discover", lambda _self: [])
-    else:
-        _stub_wait(monkeypatch, "unknown", case)
+    running = case == "hooks_running"
+
+    def _wait(*_a: object, unknown_causes: list[str] | None = None) -> tuple[str, list[str]]:
+        _handoff_lineage()
+        if running:
+            return "running", ["/bin/zsh /home/me/.claude/run-stop-hook.sh"]
+        if unknown_causes is not None:
+            unknown_causes.append(case)
+        return "unknown", []
+
+    monkeypatch.setattr(cli, "_wait_for_stop_drain", _wait)
     killed, closed = _no_tab_effects(monkeypatch)
     claim = _expired_claim()
-    assert cli.cmd_close_now(_close_args(claim, pid=0 if case == "no_pid" else _CLOSE_PID)) == 1
+    assert cli.cmd_close_now(_close_args(claim)) == 1
     assert not killed and not closed
-    assert _arm_row() == (claim.armed_at, claim.token, bound)  # pending, no new stamp
+    assert _arm_row() == (claim.armed_at, claim.token, _CLOSE_BOUND)  # pending, no new stamp
     assert _holder_row() == (0, "")
     log = (tmp_path / "command-center" / "events.log").read_text(encoding="utf-8")
     assert "handed back pending for the handoff closer" in log
+
+
+def test_close_now_on_a_handed_off_row_runs_the_handoff_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The adopted token goes through the handoff worker: its refusal hands it back pending."""
+    _setup_close(tmp_path, monkeypatch)
+    _handoff_lineage()
+    monkeypatch.setattr(cli.ClaudeAdapter, "discover", lambda _self: [])
+    monkeypatch.setattr(cli.ClaudeAdapter, "discover_raw", lambda _self, _sid="": [])
+    killed, closed = _no_tab_effects(monkeypatch)
+    claim = _expired_claim()
+    assert cli.cmd_close_now(_close_args(claim, pid=0)) == 1
+    assert not killed and not closed
+    assert _arm_row() == (claim.armed_at, claim.token, "")  # pending, no new stamp
+    assert _holder_row() == (0, "")
+    log = (tmp_path / "command-center" / "events.log").read_text(encoding="utf-8")
+    assert "handoff t1595b4: no live source process" in log
 
 
 @pytest.mark.parametrize(
@@ -2182,19 +2197,6 @@ def test_close_now_refusal_without_a_licensed_handoff_still_retires(
     claim = _expired_claim()
     assert cli.cmd_close_now(_close_args(claim)) == 1
     assert not killed
-    assert _arm_row() == (0, "", "")
-
-
-def test_close_now_success_on_a_handoff_row_still_retires(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The SIGTERM went out: the handoff token is spent like any other."""
-    _setup_close(tmp_path, monkeypatch)
-    _handoff_lineage()
-    killed, closed = _no_tab_effects(monkeypatch)
-    claim = _expired_claim()
-    assert cli.cmd_close_now(_close_args(claim)) == 0
-    assert killed and closed == ["w0t1p0:FRESH"]
     assert _arm_row() == (0, "", "")
 
 

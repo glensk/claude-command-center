@@ -36,7 +36,15 @@ tty bound to exactly ONE Ghostty terminal before the signal (:func:`_bind_ghostt
 terminal alone (never its tab: sibling splits survive) is closed only after the exit is
 proven and only while it still has the recorded tty (:func:`_ghostty_target`). An
 ambiguous tty, denied Automation or a terminal that moved means no close: the debt is
-kept with a manual-close diagnostic.
+kept with a manual-close diagnostic. A Ghostty close counts only once a re-query shows the
+id gone from the tty (a reported success alone is "sent", never "closed").
+
+The debt records whether the signal went out (:attr:`Debt.signalled`): it is bound
+``signalled=False`` before the SIGTERM and advanced under the holder CAS once the signal
+returned. A retry of an unsignalled debt whose source is gone closes the terminal only; one
+whose SAME pid:start still runs goes through every check of :func:`close_source` again,
+never a blind re-signal. The Stop chain's ``close-now`` on a handed-off row adopts its
+claimed token and runs the same worker (:func:`run_claimed`).
 """
 
 from __future__ import annotations
@@ -145,6 +153,9 @@ class Debt:
     iterm: str = ""
     tty: str = ""
     ghostty: str = ""  # tp#3396 B9: the ONE Ghostty terminal bound to *tty* ("" = none)
+    #: Did the SIGTERM go out? Bound ``False`` before the signal, advanced to ``True`` once
+    #: it returned; a legacy debt without the field decodes ``True`` (its old meaning).
+    signalled: bool = True
 
     def encode(self) -> str:
         """The ``close_bound`` value carrying this debt."""
@@ -164,6 +175,7 @@ class Debt:
                 iterm=str(data.get("iterm") or ""),
                 tty=str(data.get("tty") or ""),
                 ghostty=str(data.get("ghostty") or ""),
+                signalled=bool(data.get("signalled", True)),
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -480,7 +492,7 @@ def _bind_debt(claim: Claim, debt: Debt) -> None:
     """Record *debt* on the in-flight token BEFORE the signal; :class:`Refused` when not.
 
     From here on a closer killed mid-close leaves a debt, so a reclaim + retry goes through
-    :func:`retry_terminal` (pane only, never a second signal) instead of re-binding.
+    :func:`retry_terminal` (never a blind second signal) instead of re-binding.
     """
     try:
         with Store() as store:
@@ -489,6 +501,21 @@ def _bind_debt(claim: Claim, debt: Debt) -> None:
         raise Refused(f"the close debt could not be recorded ({exc})", "unobservable") from exc
     if not ok:
         raise Refused("the close token changed hands before the signal", "close_in_flight")
+
+
+def _mark_signalled(claim: Claim, debt: Debt) -> Debt:
+    """The signal went out: advance the row's debt to ``signalled=True`` (holder CAS).
+
+    Returns the advanced debt either way; a lost CAS (the token changed hands) or a store
+    error leaves the row as it is — the later restore/retire CASes on the holder as well.
+    """
+    signalled = dataclasses.replace(debt, signalled=True)
+    try:
+        with Store() as store:
+            store.bind_close_debt(claim.session_id, claim.token, claim.holder, signalled.encode())
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        pass
+    return signalled
 
 
 def _gone(pid: int, start: str, table: dict[int, Any]) -> bool:
@@ -565,15 +592,17 @@ def _refuse(claim: Claim | None, sid: str, tid: str, reason: str, *, keep: str =
 
 
 def _finish(claim: Claim, debt: Debt, signalled: bool, closed: bool, why: str = "") -> int:
-    """Retire on a proven close; else keep the debt (pane-only retry) and notify.
+    """Retire on a proven close; else keep the debt (terminal-only retry) and notify.
 
-    *why* (or a debt with no terminal bound at all) makes it a manual close: no retry can
-    close that terminal, so the advice says to close the source tab by hand.
+    *signalled*: the SIGTERM went out, or (a retry) the source is proven gone. *why* (or a
+    debt with no terminal bound at all) makes it a manual close: no retry can close that
+    terminal, so the advice says to close the source tab by hand. A Ghostty debt retires
+    only on a confirmed close (*closed*): an empty tty never proves its surface gone.
     """
     from . import cli, hooks
 
     sid, tid = claim.session_id, claim.transfer_id
-    if signalled and (closed or pane_gone(debt)):
+    if signalled and (closed or (not debt.ghostty and pane_gone(debt))):
         _retire(claim)
         how = "closed" if closed else "pane/tab already gone"
         hooks._log_event(  # pylint: disable=protected-access
@@ -631,10 +660,27 @@ def _ghostty_target(debt: Debt) -> tuple[str, str]:
     return debt.ghostty, ""
 
 
-def _close_debt_terminal(debt: Debt, *, exited: bool) -> tuple[bool, str]:
+def _ghostty_closed(debt: Debt) -> bool:
+    """Confirm a reported Ghostty close: the id is gone from ``ghostty_terminals_on_tty``.
+
+    A failed query or the id still on the tty is no confirmation (never raises)."""
+    from . import terminal
+
+    try:
+        ids = terminal.ghostty_terminals_on_tty(debt.tty)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return False
+    return ids is not None and debt.ghostty not in ids
+
+
+def _close_debt_terminal(debt: Debt, *, exited: bool, sid: str = "") -> tuple[bool, str]:
     """Close the debt's pane, else iTerm id, else (only after a proven *exit* and a
-    revalidated tty) its Ghostty terminal: ``(closed, why not — a manual close)``."""
-    from . import cli
+    revalidated tty) its Ghostty terminal: ``(closed, why not — a manual close)``.
+
+    A Ghostty close counts as closed only once :func:`_ghostty_closed` confirms it; an
+    unconfirmed one answers ``(False, "")`` (a retry may close it) and, with a *sid*,
+    leaves an ``events.log`` line."""
+    from . import cli, hooks
 
     ghostty, why = "", ""
     if not debt.pane and not debt.iterm and debt.ghostty:
@@ -646,6 +692,15 @@ def _close_debt_terminal(debt: Debt, *, exited: bool) -> tuple[bool, str]:
     closed = cli._close_terminal(  # pylint: disable=protected-access
         debt.pane, "" if debt.pane else debt.iterm, ghostty=ghostty
     )
+    if ghostty and closed and not _ghostty_closed(debt):
+        if sid:
+            hooks._log_event(  # pylint: disable=protected-access
+                sid,
+                "close-now",
+                f"Ghostty terminal {ghostty} still on {debt.tty} after its close "
+                "(or the re-query failed) — not confirmed, kept for a retry",
+            )
+        return False, ""
     return closed, why
 
 
@@ -697,7 +752,15 @@ def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> 
         # tp#3396 B9: no pane and no iTerm id — bind the tty to ONE Ghostty terminal now,
         # before the signal (an ambiguous tty or denied Automation binds nothing).
         ghostty, unbound = ("", "") if pane or iterm else _bind_ghostty(bound.pid, table, tty)
-        debt = Debt(pid=bound.pid, start=start, pane=pane, iterm=iterm, tty=tty, ghostty=ghostty)
+        debt = Debt(
+            pid=bound.pid,
+            start=start,
+            pane=pane,
+            iterm=iterm,
+            tty=tty,
+            ghostty=ghostty,
+            signalled=False,
+        )
         _revalidate(adapter, claim, bound, stamp)
         _bind_debt(claim, debt)
     except Refused as exc:
@@ -708,11 +771,12 @@ def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> 
         if signalled:
             from . import closelog
 
+            debt = _mark_signalled(claim, debt)
             closelog.log_close(
                 sid, bound.pid, "handoff-close", note=f"transfer={claim.transfer_id}"
             )
             exited = _wait_exit(bound.pid, start)
-            closed, why = _close_debt_terminal(debt, exited=exited)
+            closed, why = _close_debt_terminal(debt, exited=exited, sid=sid)
             why = why or unbound
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         # The signal may have gone out: keep the debt, a retry never signals again.
@@ -720,10 +784,21 @@ def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> 
     return _finish(claim, debt, signalled, closed, why)
 
 
-def retry_terminal(claim: Claim, debt: Debt) -> int:
-    """A kept debt: close the recorded pane/tab only — NEVER signal again.
+def retry_terminal(
+    claim: Claim,
+    debt: Debt,
+    *,
+    args: argparse.Namespace | None = None,
+    cfg: config.Config | None = None,
+) -> int:
+    """A kept debt: close the recorded pane/tab only — never a blind second signal.
 
-    A Ghostty debt is closed only while its terminal still has the recorded tty."""
+    A Ghostty debt is closed only while its terminal still has the recorded tty. An
+    UNSIGNALLED debt (:attr:`Debt.signalled` ``False``: a crash between the debt write and
+    the syscall, or a failed SIGTERM) whose source is gone takes the same terminal-only
+    path; while the same pid:start still runs, every :func:`close_source` check runs again
+    before any signal (with *args* and *cfg*; without them it refuses, debt kept).
+    """
     from . import terminal
 
     sid, tid = claim.session_id, claim.transfer_id
@@ -731,7 +806,12 @@ def retry_terminal(claim: Claim, debt: Debt) -> int:
     if not table:
         return _refuse(claim, sid, tid, "ps unreadable", keep=debt.encode())
     if not _gone(debt.pid, debt.start, table):
-        reason = f"source pid {debt.pid} still running after SIGTERM — not re-signalled"
+        if not debt.signalled and args is not None and cfg is not None:
+            return close_source(args, claim, cfg)
+        if not debt.signalled:
+            reason = f"source pid {debt.pid} still running, never signalled — not signalled"
+        else:
+            reason = f"source pid {debt.pid} still running after SIGTERM — not re-signalled"
         return _refuse(claim, sid, tid, reason, keep=debt.encode())
     if debt.tty and any(
         terminal.pid_tty(pid, table) == debt.tty and terminal.pid_is_claude(pid, table)
@@ -739,8 +819,42 @@ def retry_terminal(claim: Claim, debt: Debt) -> int:
     ):
         _retire(claim)  # the tab was reused (a claude runs there again): never close it
         return _refuse(None, sid, tid, f"a live claude holds {debt.tty} — close debt dropped")
-    closed, why = _close_debt_terminal(debt, exited=True)
+    closed, why = _close_debt_terminal(debt, exited=True, sid=sid)
     return _finish(claim, debt, True, closed, why)
+
+
+def _deadline_sec(cfg: config.Config) -> float:
+    """ONE ps deadline for the whole close (tp#1868 B5); the Stop-chain drain keeps its own
+    configured wait on top (D5: it is out of this budget)."""
+    drain = float(cfg.stop_barrier_wait_sec) if cfg.stop_barrier_enabled else 0.0
+    return CLOSE_DEADLINE_SEC + drain
+
+
+def _dispatch(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> int:
+    """A won claim: a kept debt retries (:func:`retry_terminal`), else :func:`close_source`."""
+    debt = Debt.decode(claim.bound)
+    try:
+        if debt:
+            return retry_terminal(claim, debt, args=args, cfg=cfg)
+        return close_source(args, claim, cfg)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return _refuse(
+            claim, claim.session_id, claim.transfer_id, f"internal error ({exc})", keep=claim.bound
+        )
+
+
+def run_claimed(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> int:
+    """The worker for a token ALREADY held: the Stop chain's ``close-now`` on a handed-off row.
+
+    *claim* is the adopted in-flight token (held under ``claim.holder`` via
+    ``cli._close_now_hold``) with the row's ``close_bound`` and its lineage transfer; the
+    close runs exactly as for ``--handoff-transfer`` (:func:`close_source` or a debt retry),
+    inside the same ``ps`` deadline.
+    """
+    from . import terminal
+
+    with terminal.ps_deadline(_deadline_sec(cfg)):
+        return _dispatch(args, claim, cfg)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -752,10 +866,7 @@ def run(args: argparse.Namespace) -> int:
     cfg = config.load_config()
     from . import terminal
 
-    # ONE ps deadline for the whole close (tp#1868 B5); the Stop-chain drain keeps its own
-    # configured wait on top (D5: it is out of this budget).
-    drain = float(cfg.stop_barrier_wait_sec) if cfg.stop_barrier_enabled else 0.0
-    with terminal.ps_deadline(CLOSE_DEADLINE_SEC + drain):
+    with terminal.ps_deadline(_deadline_sec(cfg)):
         return _run(args, sid, tid, cfg)
 
 
@@ -780,9 +891,4 @@ def _run(args: argparse.Namespace, sid: str, tid: str, cfg: config.Config) -> in
         reason = "the close is held by another closer"
     if reason:
         return _refuse(None, sid, tid, reason)
-    claim = Claim(sid, tid, token, armed_at, bound, holder)
-    debt = Debt.decode(bound)
-    try:
-        return retry_terminal(claim, debt) if debt else close_source(args, claim, cfg)
-    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        return _refuse(claim, sid, tid, f"internal error ({exc})", keep=bound)
+    return _dispatch(args, Claim(sid, tid, token, armed_at, bound, holder), cfg)

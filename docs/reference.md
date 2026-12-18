@@ -180,7 +180,14 @@ pid or a pid whose identity changed leaves the process and the tab ALIVE, with a
 token and to the verified `pid:start` of that Claude process, with its ORIGINAL stamp, so
 the same process's next Stop retries with every check — within the 10-minute TTL, never
 extended. The notification then says "re-armed until HH:MM; it closes after your NEXT turn
-ends". Every other refusal (pid gone or replaced, none resolvable) retires the arm, and so
+ends". With no tmux pane and no iTerm id, a session running under Ghostty has its tty bound
+to exactly ONE Ghostty terminal before the final identity check; after the process exits
+that terminal alone is closed (never its tab, so sibling splits survive), and the
+`session-close` line in `events.log` says `terminal=ghostty-closed` or
+`terminal=ghostty-unbound:<why>` (e.g. two terminals on the tty). A handed-off (relayed)
+session is closed by the handoff closer instead: `close-now` adopts its close token and
+runs the same idle-proof, drain, signal and close steps, keeping the token (or a close
+debt) for a retry whenever the close is not proven. Every other refusal (pid gone or replaced, none resolvable) retires the arm, and so
 do `--undo`, a new arm, a `switch-account -N` and any SessionStart other than `compact` /
 `clear` (a new process); the notification then says to close the tab by hand or run
 `/ccc-mark-done-and-close` again inside that session (`mark-done --close` from another
