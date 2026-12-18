@@ -399,6 +399,139 @@ def test_command_tokens_drop_redirects(command: str) -> None:
     assert terminal.drain_state(CLAUDE_PID, table, tokens, set()) == (terminal.DRAIN_DRAINED, [])
 
 
+# Claude Code's hardened git call as `ps` showed it live (sanitized): its stdin-watcher
+# `/bin/sh -c …` wrapper (pid 20835, child of the claude at CLAUDE_PID) and the git child.
+_GIT_FIXTURE = Path(__file__).parent / "fixtures" / "drain" / "git_fsmonitor.ps"
+_WATCHER_PID, _GIT_PID = 20835, 20843
+_REAL_HOOK = "/bin/zsh /Users/me/.claude/hooks/x.sh"
+_PLUGIN_HOOK = "node /opt/plugins/codex/scripts/stop-review-gate-hook.mjs"
+_CONFIGURED = "/bin/zsh /Users/me/scripts/commit-all.sh"
+
+
+def _git_table(*, watcher: bool = True) -> dict[int, object]:
+    """The fixture rows under a claude at CLAUDE_PID; without *watcher*, the git row alone."""
+    from command_center import snapshot
+
+    table: dict[int, object] = dict(snapshot.parse_ps(_GIT_FIXTURE.read_text(encoding="utf-8")))
+    table[CLAUDE_PID] = _row(1, "claude")
+    if not watcher:
+        del table[_WATCHER_PID]
+        table[_GIT_PID] = _row(CLAUDE_PID, table[_GIT_PID].command)  # type: ignore[attr-defined]
+    return table
+
+
+def test_the_git_fixture_is_the_live_shape() -> None:
+    """The fixture keeps every word the over-match tripped on (28 hook pairs, `/dev/null`)."""
+    table = _git_table()
+    for pid in (_WATCHER_PID, _GIT_PID):
+        command = table[pid].command  # type: ignore[attr-defined]
+        assert command.count("-c hook.") == 28 and "-c core.hooksPath=/dev/null" in command
+        assert "core.alternateRefsCommand=f() { git" in command
+        assert command.endswith(" fsmonitor--daemon run")
+    assert table[_WATCHER_PID].ppid == CLAUDE_PID  # type: ignore[attr-defined]
+    assert table[_GIT_PID].ppid == _WATCHER_PID  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("relay", [False, True])
+@pytest.mark.parametrize("watcher", [True, False])
+@pytest.mark.parametrize(
+    ("extra", "under"),
+    [
+        (None, 0),
+        (_REAL_HOOK, CLAUDE_PID),
+        (_PLUGIN_HOOK, CLAUDE_PID),
+        (_CONFIGURED, CLAUDE_PID),
+        (_CONFIGURED, -1),  # beneath the git rows: no subtree pruning
+    ],
+)
+def test_drain_state_ignores_claude_codes_hardened_git_call(
+    relay: bool, watcher: bool, extra: str | None, under: int
+) -> None:
+    """Regression: a long-lived `git fsmonitor--daemon` read as a Stop hook named `null`.
+
+    Its argv disables every git hook by name (`-c hook.<name>.enabled=false`), so the
+    `hook` substring matched it and every close of its session was refused. Masked, the git
+    rows drain; a real hook beside or beneath them still counts, with its original argv.
+    """
+    table = _git_table(watcher=watcher)
+    if extra is not None:
+        parent = under if under > 0 else (_WATCHER_PID if watcher else _GIT_PID)
+        table[6001] = _row(parent, extra)
+    tokens = terminal._command_tokens(_CONFIGURED)
+    state, running = terminal.drain_state(
+        CLAUDE_PID, table, tokens, set(), skip_bash_tool_shells=relay
+    )
+    if extra is None:
+        assert (state, running) == (terminal.DRAIN_DRAINED, [])
+    else:
+        assert (state, running) == (terminal.DRAIN_RUNNING, [extra])
+    assert terminal.drain_state(CLAUDE_PID, {}, tokens, set(), skip_bash_tool_shells=relay) == (
+        terminal.DRAIN_UNKNOWN,
+        [],
+    )
+
+
+@pytest.mark.parametrize("relay", [False, True])
+@pytest.mark.parametrize(
+    ("command", "state"),
+    [
+        ("python3 -m runner hook.stop.command=/repo/commit-all.sh", terminal.DRAIN_RUNNING),
+        (
+            "/opt/bin/runner -c hook.pre-commit.enabled=false -c core.hooksPath=/dev/null run",
+            terminal.DRAIN_RUNNING,
+        ),
+        (
+            "/usr/bin/git -c core.hooksPath=/dev/null log -- /Users/me/.claude/hooks/x.sh",
+            terminal.DRAIN_RUNNING,
+        ),
+        ("/usr/bin/git -c core.hooksPath=/dev/null status", terminal.DRAIN_DRAINED),
+        ("git --config-env=hook.x.command=X status", terminal.DRAIN_DRAINED),
+        ("git --config-env HOOK.x.Command=X -C /repo status", terminal.DRAIN_DRAINED),
+    ],
+)
+def test_drain_state_masks_hook_config_only_inside_a_git_call(
+    relay: bool, command: str, state: str
+) -> None:
+    """Only a recognized git row loses its hook-config pairs; nothing else is masked."""
+    table = _tree(pid5001=command)
+    expected = (state, [command] if state == terminal.DRAIN_RUNNING else [])
+    assert (
+        terminal.drain_state(CLAUDE_PID, table, set(), set(), skip_bash_tool_shells=relay)
+        == expected
+    )
+
+
+def test_git_hook_config_mask_keeps_everything_but_the_pairs() -> None:
+    """Words after `--`, bare assignments and multi-word operands are never dropped."""
+    from command_center import install
+
+    mask = install.git_hook_config_mask
+    words = "git -c hook.a.enabled=false -c alias.x=y -c hook.a.enabled status -c hook.b.c=d"
+    assert mask(words.split()) == "git -c alias.x=y -c hook.a.enabled status -c hook.b.c=d".split()
+    assert mask("git -- -c hook.a.b=c".split()) == "git -- -c hook.a.b=c".split()
+    assert mask("sh /x/git -c hook.a.b=c".split()) == "sh /x/git -c hook.a.b=c".split()
+    live = _git_table()[_GIT_PID].command.split()  # type: ignore[attr-defined]
+    masked = " ".join(mask(live))
+    assert "hook" not in masked.lower() and "/dev/null" not in masked
+    assert "-c core.alternateRefsCommand=f() { git --git-dir=" in masked
+    assert masked.endswith("-c core.safecrlf=false fsmonitor--daemon run")
+
+
+def test_a_configured_git_call_yields_no_null_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: a Stop command passing `core.hooksPath=/dev/null` made `null` a token."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "nowhere"))
+    cwd = tmp_path / "repo"
+    stop = "/bin/sh /repo/stop.sh /usr/bin/git -c core.hooksPath=/dev/null status"
+    _write_project_settings(cwd, stop)
+    tokens = terminal.stop_hook_tokens(str(cwd))
+    assert "stop.sh" in tokens
+    assert not [token for token in tokens if "null" in token]
+    table = _tree(pid5001="cat /dev/null")
+    assert terminal.drain_state(CLAUDE_PID, table, tokens, set()) == (terminal.DRAIN_DRAINED, [])
+
+
 def test_drain_state_unknown_on_a_failed_observation() -> None:
     """`snapshot.read_ps` returns {} on ANY failure — an empty table is never proof of quiet."""
     assert terminal.drain_state(CLAUDE_PID, {}, set(), set()) == (terminal.DRAIN_UNKNOWN, [])

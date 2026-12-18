@@ -516,6 +516,21 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   close` keep counting them. Separately, every drain token (`_command_tokens`) and display
   name (`install.hook_command_name`) drops shell redirects and their operands
   (`install.drop_redirects`): `/dev/null` is never a token, `null` never a name.
+- **Git hook-config words are not hooks** (tp#3469 B6). Claude Code's own hardened git calls
+  disable every git hook by name (`-c hook.<name>.enabled=false` … `-c
+  core.hooksPath=/dev/null`), so a long-lived `git fsmonitor--daemon` under claude read as a
+  Stop hook named `null` and refused every close. `install.git_hook_config_mask` drops only
+  complete `-c hook.<name>.<key>=…` / `-c core.hooksPath=…` pairs (and the same keys in
+  `--config-env`), only on a RECOGNIZED git row (argv[0] basename `git`, or Claude Code's
+  stdin-watcher `/bin/sh -c exec 3<&0; "$@" & … sh <git> …` prefix) and only between the git
+  word and the subcommand; a multi-word operand (`core.alternateRefsCommand=f() { … }; f`)
+  stays text, words after `--` and every non-git row (`python3 -m runner
+  hook.stop.command=…`) are never masked. Every drain (relay, close-now, switch-now, bridge
+  close) scans the masked text (`terminal._hook_scan_words`), reports the ORIGINAL argv and
+  still walks the row's children; `_command_tokens` masks too and never yields a token from
+  a `/dev/null` value. `hook_command_name` names a recognized git row `git` and never takes
+  a name from a `/dev/null` (assignment) value — also in `ccc doctor`. `live_hook_children`
+  stays the plain probe.
 - **A dead closer's in-flight token is reclaimed, a live one's never** (tp#1595). Every
   claim records its holder's `"pid:start"` (`close_holder`) and the claim time
   (`close_claimed_at`); the handoff closer probes its own identity BEFORE claiming and

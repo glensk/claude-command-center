@@ -2813,18 +2813,36 @@ def _is_generic_executable(base: str) -> bool:
     return base in _GENERIC_EXECUTABLES or base.startswith("python")
 
 
+def _hook_scan_words(command: str) -> list[str]:
+    """The words of *command* a hook scan may look at: git hook-config pairs masked.
+
+    The ONE word filter of :func:`drain_state` and :func:`_command_tokens`: inside a
+    recognized git invocation the ``-c hook.<name>.<key>=…`` / ``-c core.hooksPath=…``
+    pairs (:func:`install.git_hook_config_mask`) are gone, so Claude Code's own hardened
+    git call (which disables every hook by name) is never a "hook" by its argv.
+    """
+    from . import install  # pylint: disable=import-outside-toplevel
+
+    return install.git_hook_config_mask(command.split())
+
+
 def _command_tokens(command: str) -> set[str]:
     """Match tokens for one hook command: every path-looking word plus its basename.
 
-    Redirect operators and their operands (``>/dev/null``, ``2>&1``, ``< /dev/null`` —
-    :func:`install.drop_redirects`) are dropped first: ``/dev/null`` is no hook path, and a
-    ``null`` token would match every process that discards its stdin.
+    The git hook-config mask (:func:`_hook_scan_words`) runs first, then redirect operators
+    and their operands (``>/dev/null``, ``2>&1``, ``< /dev/null`` —
+    :func:`install.drop_redirects`) are dropped: ``/dev/null`` is no hook path, and a
+    ``null`` token would match every process that discards its stdin. For the same reason
+    no word whose (assignment) value is exactly ``/dev/null`` yields a token (``/usr/bin/git
+    -c core.hooksPath=/dev/null status`` inside a configured Stop command).
     """
     from . import install  # pylint: disable=import-outside-toplevel
 
     tokens: set[str] = set()
-    for raw in install.drop_redirects(command.split()):
+    for raw in install.drop_redirects(_hook_scan_words(command)):
         word = raw.strip("\"'`()[]{},").strip()
+        if word.partition("=")[2].strip("\"'`()[]{},") == "/dev/null" or word == "/dev/null":
+            continue
         if len(word) < _MIN_TOKEN_LEN or word in _TOKEN_NOISE or "/" not in word:
             continue
         base = word.rsplit("/", 1)[-1].lower()
@@ -2898,7 +2916,11 @@ def drain_state(
     every descendant of *pid* is walked and counts as a live hook when its command line
     holds ``hook`` (the deliberate over-match :func:`live_hook_children` uses) or any token
     of *tokens* (:func:`stop_hook_tokens`); pids in *exclude* — the caller's own branch,
-    see :func:`own_branch_pids` — are skipped, their children are not.
+    see :func:`own_branch_pids` — are skipped, their children are not. Both checks read the
+    command with a recognized git invocation's hook-config pairs masked
+    (:func:`_hook_scan_words`): Claude Code's hardened git calls disable every git hook BY
+    NAME, so a long-lived ``git fsmonitor--daemon`` is no Stop hook. The original argv is
+    what *running* reports, and the children of such a row are still walked.
 
     Best effort by construction: hooks contributed by Claude Code **plugins** or by a
     managed-settings file appear in no file ccc reads, so they are covered only by the
@@ -2950,7 +2972,8 @@ def drain_state(
         stack.extend(children.get(current, []))
         if current in exclude:
             continue
-        command = row.command.lower()
+        # Scan the git-hook-config-masked text; report the ORIGINAL argv.
+        command = " ".join(_hook_scan_words(row.command)).lower()
         if "hook" in command or any(token in command for token in tokens):
             running.append(row.command)
     return (DRAIN_RUNNING, running) if running else (DRAIN_DRAINED, [])

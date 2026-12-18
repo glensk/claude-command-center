@@ -2244,6 +2244,14 @@ def test_wait_for_stop_drain_types_an_unknown_scan(
     assert state == terminal.DRAIN_UNKNOWN and causes == [cause]
 
 
+# Claude Code's hardened git call (sanitized live `ps` rows): the stdin-watcher `/bin/sh`
+# wrapper (pid 20835, a child of the bound claude) and its `git fsmonitor--daemon` child.
+_GIT_PS = (Path(__file__).parent / "fixtures" / "drain" / "git_fsmonitor.ps").read_text(
+    encoding="utf-8"
+)
+_GIT_ARGVS = [line.split(None, 4)[4] for line in _GIT_PS.splitlines()]
+
+
 @pytest.mark.parametrize(
     ("command", "name"),
     [
@@ -2251,13 +2259,64 @@ def test_wait_for_stop_drain_types_an_unknown_scan(
         ("/bin/zsh /home/me/.claude/run-stop-hook.sh 2>/dev/null", "run-stop-hook.sh"),
         ("notify >/dev/null 2>&1", "notify"),
         (">/dev/null", ""),
+        (_GIT_ARGVS[0], "git"),
+        (_GIT_ARGVS[1], "git"),
+        ("/bin/zsh /home/me/.claude/hooks/x.sh -c core.hooksPath=/dev/null", "x.sh"),
+        ("/opt/bin/notify '/dev/null'", "notify"),
+        ("'/dev/null'", ""),
     ],
 )
-def test_hook_command_name_never_names_a_redirect_target(command: str, name: str) -> None:
-    """Regression: a refusal named `null` (the `< /dev/null` operand) instead of the process."""
+def test_hook_command_name_never_names_a_null_sink(command: str, name: str) -> None:
+    """Regression: a refusal named `null` (a `/dev/null` redirect or git `core.hooksPath`)."""
     from command_center import install
 
     assert install.hook_command_name(command) == name
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_close_now_drains_past_claude_codes_hardened_git_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mixed: bool
+) -> None:
+    """Regression: a `git fsmonitor--daemon` under claude refused every close ("null").
+
+    Its argv disables every git hook by name, so the `hook` over-match counted it. Now the
+    real waiter sees two clean scans and closes; a real hook beside it still refuses, named.
+    """
+    import signal
+
+    from command_center import config, snapshot, terminal
+    from command_center.snapshot import PsRow
+
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    _barrier(True)
+    if mixed:  # one RUNNING scan is the answer: do not spin out the whole wait
+        cfg = config.load_config()
+        cfg.stop_barrier_wait_sec = 0
+        config.save_config(cfg)
+    _no_settle(monkeypatch)
+    table: dict[int, object] = {**_quiet_tree(), **snapshot.parse_ps(_GIT_PS)}
+    if mixed:
+        table[6001] = PsRow(_CLOSE_PID, "ttys009", "S", "/bin/zsh /home/me/.claude/hooks/x.sh")
+    _stub_drain_probes(monkeypatch, table)
+    scans: list[int] = []
+
+    def _scan() -> dict[int, object]:
+        scans.append(1)
+        return table
+
+    monkeypatch.setattr(terminal, "ps_table", _scan)
+    notes = _refusals(monkeypatch)
+    killed, closed = _no_tab_effects(monkeypatch)
+    args = argparse.Namespace(session="s1", iterm="w0t1p0:FRESH", pid=_CLOSE_PID)
+    if not mixed:
+        assert cli.cmd_close_now(args) == 0
+        assert len(scans) >= 2 and not notes
+        assert killed == [(_CLOSE_PID, signal.SIGTERM)] and closed == ["w0t1p0:FRESH"]
+        return
+    assert cli.cmd_close_now(args) == 1
+    assert not killed and not closed
+    assert notes and "Stop hooks still running" in notes[0] and "x.sh" in notes[0]
+    assert "null" not in notes[0] and "git" not in notes[0]
 
 
 def test_close_now_sigterms_a_fresh_live_pid(

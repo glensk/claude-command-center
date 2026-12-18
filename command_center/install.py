@@ -223,6 +223,144 @@ def drop_redirects(words: list[str]) -> list[str]:
     return kept
 
 
+# Claude Code's stdin-watcher wrapper around its own hardened git calls, as `ps` shows it:
+# `/bin/sh -c <this script> sh <git> …` (the `sh` is the script's `$0`, then `"$@"` runs).
+_GIT_WATCHER_SCRIPT = (
+    'exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & '
+    "stopper=$!; wait $watcher; kill $stopper"
+).split()
+# Git global options whose operand is the NEXT word (the `--opt=value` form is one word).
+_GIT_OPTIONS_WITH_OPERAND = frozenset(
+    {"-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--attr-source"}
+)
+# A git subcommand (or alias) word: anything else in the option region is a word of a
+# multi-word option operand, which `ps`'s space-joined argv splits apart.
+_GIT_SUBCOMMAND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# A config key that configures git hooks: `hook.<name>.<key>` or `core.hooksPath`
+# (section and key are case-insensitive in git; the subsection may hold dots).
+_GIT_HOOK_KEY_RE = re.compile(r"^(?:hook\..+\.[^.]+|core\.hookspath)$", re.IGNORECASE)
+
+
+def _basename(word: str) -> str:
+    return word.strip(_WORD_TRIM).rsplit("/", 1)[-1]
+
+
+def git_executable_index(words: list[str]) -> int | None:
+    """Index of the git executable word when *words* is a RECOGNIZED git invocation.
+
+    Two shapes only: argv[0] itself has basename ``git``, or argv is Claude Code's
+    stdin-watcher wrapper (``/bin/sh -c exec 3<&0; "$@" & … kill $stopper sh <git> …``)
+    whose ``"$@"`` program has basename ``git``. Anything else — a shell or a hook that
+    merely carries ``git`` words as arguments — is ``None``.
+    """
+    if not words:
+        return None
+    if _basename(words[0]) == "git":
+        return 0
+    # `/bin/sh -c <watcher script> sh <git> …`: argv[0], `-c`, the script words, `$0`.
+    git_at = len(_GIT_WATCHER_SCRIPT) + 3
+    prefix = ["sh", "-c", *_GIT_WATCHER_SCRIPT, "sh"]
+    if len(words) > git_at and [_basename(words[0]), *words[1:git_at]] == prefix:
+        return git_at if _basename(words[git_at]) == "git" else None
+    return None
+
+
+def _shell_state(word: str, depth: int, quote: str) -> tuple[int, str, bool]:
+    """Fold *word* into a running ``(brace/paren depth, open quote)`` shell-text state.
+
+    The third value says the fragment goes on after *word* (an open group or quote, or a
+    word ending in a ``;``/``&&``/``|`` separator): the next word is still operand text.
+    """
+    for char in word:
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "{(":
+            depth += 1
+        elif char in "})" and depth > 0:
+            depth -= 1
+    goes_on = bool(depth or quote) or word.endswith((";", "&&", "||", "|"))
+    return depth, quote, goes_on
+
+
+def _is_git_hook_assignment(operand: str) -> bool:
+    """True for a complete ``<hook key>=<value>`` operand (:data:`_GIT_HOOK_KEY_RE`)."""
+    key, sep, _value = operand.partition("=")
+    return bool(sep) and _GIT_HOOK_KEY_RE.match(key) is not None
+
+
+def git_hook_config_mask(words: list[str]) -> list[str]:
+    """*words* without the git HOOK-config option pairs of a recognized git invocation.
+
+    Claude Code's hardened git calls disable every hook on the command line (``-c
+    hook.pre-commit.enabled=false`` … ``-c core.hooksPath=/dev/null``), so the word
+    ``hook`` (and a ``/dev/null`` path) sits in the argv of a process that runs no hook at
+    all — a long-lived ``git fsmonitor--daemon`` then read as a Stop hook forever.
+
+    Only on a row :func:`git_executable_index` recognizes, and only between the git
+    executable word and the git subcommand, this drops complete ``-c <key>=<value>``
+    pairs and ``--config-env=<key>=<env>`` / ``--config-env <key>=<env>`` words whose key
+    is ``hook.<name>.<key>`` or ``core.hooksPath`` (case-insensitive). Everything else is
+    kept verbatim: bare assignments, words after ``--`` or after the subcommand, the words
+    of a multi-word operand (``core.alternateRefsCommand=f() { git …; }; f`` — ``ps`` joins
+    argv with spaces), and every word of a row that is not a recognized git invocation.
+    """
+    start = git_executable_index(words)
+    if start is None:
+        return list(words)
+    kept = list(words[: start + 1])
+    depth, quote, goes_on = 0, "", False
+    index = start + 1
+    while index < len(words):
+        word = words[index]
+        if goes_on:  # still inside a multi-word operand: plain text, never masked
+            depth, quote, goes_on = _shell_state(word, depth, quote)
+            kept.append(word)
+            index += 1
+            continue
+        if word == "--":
+            break
+        if word in ("-c", "--config-env") and index + 1 < len(words):
+            operand = words[index + 1]
+            if not _is_git_hook_assignment(operand):
+                kept += [word, operand]
+            depth, quote, goes_on = _shell_state(operand, depth, quote)
+            index += 2
+            continue
+        if word.startswith("--config-env="):
+            if not _is_git_hook_assignment(word.removeprefix("--config-env=")):
+                kept.append(word)
+            index += 1
+            continue
+        if word in _GIT_OPTIONS_WITH_OPERAND and index + 1 < len(words):
+            operand = words[index + 1]
+            kept += [word, operand]
+            depth, quote, goes_on = _shell_state(operand, depth, quote)
+            index += 2
+            continue
+        if word.startswith("-"):
+            kept.append(word)
+            index += 1
+            continue
+        if _GIT_SUBCOMMAND_RE.match(word) is None:  # a stray word of a multi-word operand
+            depth, quote, goes_on = _shell_state(word, depth, quote)
+            kept.append(word)
+            index += 1
+            continue
+        break  # the git subcommand: it and everything after it stay
+    return kept + list(words[index:])
+
+
+def _name_candidate(word: str) -> str:
+    """The part of *word* a hook name may come from: an assignment's value, quotes trimmed."""
+    word = word.strip(_WORD_TRIM)
+    if "=" in word:
+        word = word.split("=", 1)[1].strip(_WORD_TRIM)
+    return word
+
+
 def hook_command_name(command: str) -> str:
     """A short, human name for a hook *command* — what a report or a refusal can print.
 
@@ -231,16 +369,23 @@ def hook_command_name(command: str) -> str:
     interpreter; argv[0]'s basename when no word looks like a path, and the stripped
     command itself when there is no word at all. Redirect operators and their operands
     (:func:`drop_redirects`) are never candidates, so ``… < /dev/null`` is never ``null``;
-    a command made of redirects only has no name (``""``).
+    a command made of redirects only has no name (``""``). A recognized git invocation
+    (:func:`git_executable_index`) is named ``git``, and no candidate whose (assignment)
+    value is exactly ``/dev/null`` ever names a command (``core.hooksPath=/dev/null``,
+    ``'/dev/null'``), so a real hook beside such a word keeps its own name.
     """
     words = command.split()
     if not words:
         return command.strip()
+    git_index = git_executable_index(words)
+    if git_index is not None:
+        return _basename(words[git_index])
     words = drop_redirects(words)
-    if not words:
+    candidates = [word for word in words if _name_candidate(word) != "/dev/null"]
+    if not candidates:
         return ""
-    paths = [word for word in words if "/" in word]
-    return (paths[-1] if paths else words[0]).rsplit("/", 1)[-1]
+    paths = [word for word in candidates if "/" in _name_candidate(word)]
+    return (paths[-1] if paths else candidates[0]).rsplit("/", 1)[-1]
 
 
 def _is_ccc_hook_command(command: str) -> bool:
