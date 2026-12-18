@@ -1329,6 +1329,58 @@ def test_a_relayed_ghostty_source_is_closed_by_the_worker_from_close_now(
     assert "reaped, closed" in _events(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("barrier", "statuses", "code", "waits"),
+    [
+        pytest.param(True, ["busy", "busy", "busy", "idle"], 0, 2, id="busy-then-idle"),
+        pytest.param(
+            False, ["busy", "busy", "busy", "idle"], 0, 2, id="busy-then-idle-barrier-off"
+        ),
+        pytest.param(
+            True, ["busy", "busy", "busy", "busy", "idle"], 1, 3, id="busy-past-the-bound"
+        ),
+        pytest.param(True, ["waiting"], 1, 0, id="waiting"),
+    ],
+)
+def test_the_stop_worker_waits_for_the_registry_to_leave_busy(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    barrier: bool,
+    statuses: list[str],
+    code: int,
+    waits: int,
+) -> None:
+    """Regression: the Stop chain's close-now refused a registry `busy` one second after the
+    spawn and every relayed tab waited for the sweep. Now it waits, bounded, for the turn end."""
+    from command_center import config
+
+    world = _install(tmp_path, monkeypatch, barrier=barrier)
+    token = _ghostty_source(world, monkeypatch)
+    cfg = config.load_config()
+    cfg.stop_barrier_wait_sec = 3
+    config.save_config(cfg)
+    world.statuses = statuses
+    slept: list[float] = []
+    fake_sleep = handoff_close._sleep  # pylint: disable=protected-access
+
+    def _counting_sleep(sec: float) -> None:
+        slept.append(sec)
+        fake_sleep(sec)
+
+    monkeypatch.setattr(handoff_close, "_sleep", _counting_sleep)
+    assert cli.cmd_close_now(_stop_claim(token)) == code
+    assert slept.count(handoff_close.TURN_END_POLL_SEC) == waits
+    row = _row()
+    if code == 0:
+        assert world.killed == [(PID, signal.SIGTERM)]
+        assert world.ghostty_closed == [GTERM] and world.ghostty == {GSPLIT: SPLIT_TTY}
+        assert (row.close_token, row.close_bound) == ("", "")
+    else:
+        assert not world.killed and not world.closed and not world.ghostty_closed
+        assert (row.close_token, row.close_holder, row.close_bound) == (token, "", "")
+        assert row.close_requested_at > 0
+
+
 def test_a_relayed_source_with_two_terminals_on_its_tty_keeps_its_token_and_debt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

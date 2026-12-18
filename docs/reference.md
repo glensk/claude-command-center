@@ -187,7 +187,11 @@ that terminal alone is closed (never its tab, so sibling splits survive), and th
 `terminal=ghostty-unbound:<why>` (e.g. two terminals on the tty). A handed-off (relayed)
 session is closed by the handoff closer instead: `close-now` adopts its close token and
 runs the same idle-proof, drain, signal and close steps, keeping the token (or a close
-debt) for a retry whenever the close is not proven. Every other refusal (pid gone or replaced, none resolvable) retires the arm, and so
+debt) for a retry whenever the close is not proven. Its close-now first waits up to
+`stop_barrier_wait_sec` (either barrier setting) for the bound source's registry status to
+leave `busy` (Claude Code flips it only after the Stop chain exits) before the unchanged
+stable-idle proof; the `--handoff-transfer` closers never wait, and `stop_barrier_enabled`
+still controls only the drain. Every other refusal (pid gone or replaced, none resolvable) retires the arm, and so
 do `--undo`, a new arm, a `switch-account -N` and any SessionStart other than `compact` /
 `clear` (a new process); the notification then says to close the tab by hand or run
 `/ccc-mark-done-and-close` again inside that session (`mark-done --close` from another
@@ -2334,7 +2338,7 @@ committed unit.
 | `file_lock_ttl_sec`       |  `1800` | a held lock with no edit for this long is stale → reclaimable                                                                                                                                                                                                     |
 | `file_lock_wait_sec`      |     `0` | `>0`: `PreToolUse` polls a held lock this long before denying                                                                                                                                                                                                     |
 | `stop_barrier_enabled`    |  `true` | end of turn LEASES the session's locks instead of releasing them (off = the pre-lease release)                                                                                                                                                                    |
-| `stop_barrier_wait_sec`   |   `180` | how long that lease protects them, and how long `close-now`/`switch-now` wait for the Stop chain (clamped to `0..900`; `0` is NOT an opt-out — it empties the lease and makes every close/relaunch unprovable, hence refused: use `stop_barrier_enabled = false`) |
+| `stop_barrier_wait_sec`   |   `180` | how long that lease protects them, and how long `close-now`/`switch-now` wait for the Stop chain, and how long the relayed Stop worker waits for the registry to leave `busy` (clamped to `0..900`; `0` is NOT an opt-out — it empties the lease and makes every close/relaunch unprovable, hence refused: use `stop_barrier_enabled = false`) |
 | `stop_barrier_settle_sec` |     `2` | required gap between the two clean drain scans before a `close-now`/`switch-now` kill                                                                                                                                                                             |
 
 ```commands

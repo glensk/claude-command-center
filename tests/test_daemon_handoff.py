@@ -937,7 +937,7 @@ def test_a_live_source_with_a_record_goes_to_close_source(
     _sweep(_live(status="busy"))
     seen: list[str] = []
 
-    def _close_source(*_a: Any) -> int:
+    def _close_source(*_a: Any, **_k: Any) -> int:
         seen.append("close_source")
         return 1
 

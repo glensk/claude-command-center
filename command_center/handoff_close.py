@@ -15,6 +15,8 @@ process is provably and stably idle. Token-scoped and process-bound:
 4. Require registry ``idle``, ``inspect_transcript(...).turn_active is False`` and an
    unchanged transcript identity (inode, mtime, size) over :data:`STABLE_WINDOW_SEC` —
    also with ``stop_barrier_enabled = false``, where only the Stop-chain drain is skipped.
+   The Stop chain's worker (:func:`run_claimed`) first waits up to ``stop_barrier_wait_sec``
+   for the registry to leave ``busy`` (:func:`await_turn_end`, tp#3483).
    The orphan close of a successor that has NO transcript at all (``--orphan``, tp#2326
    B7: a ``no-first-turn`` stub never got a prompt) proves idle instead by the same PID +
    start time, registry ``idle`` and a still ``pending`` handoff ledger row.
@@ -72,6 +74,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 import argparse
 import dataclasses
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -89,6 +92,8 @@ if TYPE_CHECKING:  # pragma: no cover
 #: Module-level so tests can shrink the window instead of sleeping.
 STABLE_WINDOW_SEC = 10.0
 STABLE_POLL_SEC = 2.0
+#: tp#3483: the poll interval of the Stop worker's wait for the registry to leave ``busy``.
+TURN_END_POLL_SEC = 1.0
 #: How long to wait for the SIGTERM'd process to exit before the terminal close.
 EXIT_WAIT_SEC = 10.0
 EXIT_POLL_SEC = 0.25
@@ -547,6 +552,39 @@ def await_stable(adapter: ClaudeAdapter, session_id: str, bound: Bound) -> Evide
             return first
 
 
+def await_turn_end(adapter: ClaudeAdapter, session_id: str, bound: Bound, budget_sec: float) -> int:
+    """Wait up to *budget_sec* for the bound source's registry status to leave ``busy``.
+
+    Returns the number of polls slept (0 with no read for a budget ``<= 0``), or
+    :class:`Refused`. Bounded by BOTH ``ceil(budget_sec / TURN_END_POLL_SEC)`` polls and a
+    monotonic deadline; a read returning after the deadline never qualifies. A non-``busy``
+    reading (idle, waiting, unknown; ``shell`` provisionally) returns and leaves the verdict
+    to the unchanged stable-idle proof (tp#3483: Claude Code flips the registry to idle only
+    after the Stop chain exits).
+    """
+    from .adapters.claude_agents import contract_status
+
+    if budget_sec <= 0:
+        return 0
+    deadline = time.monotonic() + budget_sec
+    polls = math.ceil(budget_sec / TURN_END_POLL_SEC)
+    slept = 0
+    while True:
+        if slept >= polls or time.monotonic() >= deadline:
+            raise Refused("source busy (registry busy)", "busy")
+        entry = _live_entry(adapter, session_id)
+        if entry.pid != bound.pid:
+            raise Refused(
+                f"the live source pid changed ({bound.pid} → {entry.pid})", "identity_changed"
+            )
+        if time.monotonic() >= deadline:
+            raise Refused("source busy (registry busy)", "busy")
+        if contract_status(entry.raw_status, False) != "busy":
+            return slept
+        _sleep(max(0.0, min(TURN_END_POLL_SEC, deadline - time.monotonic())))
+        slept += 1
+
+
 def _drain(bound: Bound, cfg: config.Config, sid: str = "", *, relay: bool = True) -> None:
     """The close-now Stop-chain drain (barrier on only); :class:`Refused` unless drained.
 
@@ -914,9 +952,15 @@ def _orphan_lineage(claim: Claim) -> bool:
     )
 
 
-def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> int:
-    """First run: bind, prove stable idle, drain, revalidate, SIGTERM, close the terminal."""
-    from . import cli, terminal
+def close_source(
+    args: argparse.Namespace, claim: Claim, cfg: config.Config, *, turn_end_wait_sec: float = 0.0
+) -> int:
+    """First run: bind, prove stable idle, drain, revalidate, SIGTERM, close the terminal.
+
+    *turn_end_wait_sec* > 0 (the Stop worker only) first waits that long for the registry to
+    leave ``busy`` (:func:`await_turn_end`), after the bind and before the stable-idle proof.
+    """
+    from . import cli, hooks, terminal
 
     adapter = cli._adapter()  # pylint: disable=protected-access
     sid = claim.session_id
@@ -935,6 +979,14 @@ def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> 
             orphan=bool(getattr(args, "orphan", False)) and _orphan_lineage(claim),
             config_dir=entry.config_dir or "",
         )
+        if turn_end_wait_sec > 0:
+            polls = await_turn_end(adapter, sid, bound, turn_end_wait_sec)
+            hooks._log_event(  # pylint: disable=protected-access
+                sid,
+                "close-now",
+                f"handoff {claim.transfer_id}: turn end settled after {polls} polls"
+                f" (worker pid {os.getpid()})",
+            )
         stamp = await_stable(adapter, sid, bound)
         if cfg.stop_barrier_enabled:
             _drain(bound, cfg, sid)
@@ -1172,10 +1224,13 @@ def _deadline_sec(cfg: config.Config) -> float:
     return CLOSE_DEADLINE_SEC + drain
 
 
-def _dispatch(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> int:
+def _dispatch(
+    args: argparse.Namespace, claim: Claim, cfg: config.Config, *, turn_end_wait_sec: float = 0.0
+) -> int:
     """A won claim: a kept debt retries (:func:`retry_terminal`); a source gone from the
     registry with the sweep's record of this token closes its leftover
-    (:func:`close_leftover`, tp#3469 B3); else :func:`close_source`."""
+    (:func:`close_leftover`, tp#3469 B3); else :func:`close_source` (the only one that gets
+    *turn_end_wait_sec*)."""
     debt = Debt.decode(claim.bound)
     try:
         if debt:
@@ -1183,7 +1238,7 @@ def _dispatch(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> int
         seen = _leftover_seen(args, claim)
         if seen is not None:
             return close_leftover(claim, seen)
-        return close_source(args, claim, cfg)
+        return close_source(args, claim, cfg, turn_end_wait_sec=turn_end_wait_sec)
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return _refuse(
             claim, claim.session_id, claim.transfer_id, f"internal error ({exc})", keep=claim.bound
@@ -1196,12 +1251,15 @@ def run_claimed(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> i
     *claim* is the adopted in-flight token (held under ``claim.holder`` via
     ``cli._close_now_hold``) with the row's ``close_bound`` and its lineage transfer; the
     close runs exactly as for ``--handoff-transfer`` (:func:`close_source` or a debt retry),
-    inside the same ``ps`` deadline.
+    inside the same ``ps`` deadline. tp#3483: a first close waits up to
+    ``stop_barrier_wait_sec`` (either barrier setting) for the registry to leave ``busy``, and
+    the deadline grows by that wait so the full close budget remains after it.
     """
     from . import terminal
 
-    with terminal.ps_deadline(_deadline_sec(cfg)):
-        return _dispatch(args, claim, cfg)
+    wait = float(cfg.stop_barrier_wait_sec)
+    with terminal.ps_deadline(_deadline_sec(cfg) + wait):
+        return _dispatch(args, claim, cfg, turn_end_wait_sec=wait)
 
 
 def run(args: argparse.Namespace) -> int:

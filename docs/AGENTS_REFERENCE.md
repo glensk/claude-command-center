@@ -468,7 +468,11 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   it adopts its claimed token only when its `hold_close` succeeded (else it refuses
   unsignalled and hands a holderless token back) and runs `handoff_close.run_claimed`, so
   there is one implementation of the relay signal and token lifecycle and a handoff token
-  is never spent through the ordinary success path. **The debt records the signal**:
+  is never spent through the ordinary success path. The Stop chain's `close-now` first waits
+  up to `stop_barrier_wait_sec` (either barrier setting) for the bound source's registry
+  status to leave `busy` (Claude Code flips it only after the Stop chain exits) before the
+  unchanged stable-idle proof; the `--handoff-transfer` closers never wait, and
+  `stop_barrier_enabled` still controls only the drain. **The debt records the signal**:
   `Debt.signalled` is bound `False` before the SIGTERM and advanced to `True` (holder CAS)
   once `_sigterm` returned; a legacy debt without the field reads `True`. A retry of an
   unsignalled debt closes the terminal only when the source is gone, and re-runs every
