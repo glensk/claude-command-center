@@ -192,17 +192,53 @@ def _ccc_hook_arg(command: str) -> str | None:
     return None
 
 
+# A shell redirect word: an optional fd (``2``) or ``&``, the operator, then an optional
+# ATTACHED operand (``>/dev/null``, ``2>&1``, ``&>log``). An optional leading backslash
+# covers the escaped ``\<`` a Bash-tool shell's argv carries.
+_REDIRECT_RE = re.compile(r"^\\?(?:\d+|&)?(?:>>|>&|>\||<>|<<<|<<|<&|>|<)(.*)$")
+# Quoting/grouping characters stripped before a word is classified (the token scan's set).
+_WORD_TRIM = "\"'`()[]{},"
+
+
+def drop_redirects(words: list[str]) -> list[str]:
+    """*words* without shell redirect operators and their operands, attached or separated.
+
+    ``cmd >/dev/null``, ``cmd > /dev/null``, ``cmd < /dev/null``, ``cmd 2>/dev/null``,
+    ``cmd 2>&1`` and ``cmd &>log`` all come back as ``["cmd"]``: a redirect target is
+    never a hook's path, so neither a match token nor a display name may come from it
+    (``/dev/null`` would otherwise read as a hook named ``null`` and match every process
+    that discards its stdin).
+    """
+    kept: list[str] = []
+    skip_next = False
+    for word in words:
+        if skip_next:
+            skip_next = False
+            continue
+        match = _REDIRECT_RE.match(word.strip(_WORD_TRIM))
+        if match is None:
+            kept.append(word)
+        elif not match.group(1):
+            skip_next = True  # a bare operator: its operand is the next word
+    return kept
+
+
 def hook_command_name(command: str) -> str:
     """A short, human name for a hook *command* — what a report or a refusal can print.
 
     The basename of the LAST path-looking word, which for the common wrapper shapes
     (``/bin/zsh /…/run-stop-hook.sh``, ``node /…/hook.mjs``) names the hook rather than its
     interpreter; argv[0]'s basename when no word looks like a path, and the stripped
-    command itself when there is no word at all.
+    command itself when there is no word at all. Redirect operators and their operands
+    (:func:`drop_redirects`) are never candidates, so ``… < /dev/null`` is never ``null``;
+    a command made of redirects only has no name (``""``).
     """
     words = command.split()
     if not words:
         return command.strip()
+    words = drop_redirects(words)
+    if not words:
+        return ""
     paths = [word for word in words if "/" in word]
     return (paths[-1] if paths else words[0]).rsplit("/", 1)[-1]
 

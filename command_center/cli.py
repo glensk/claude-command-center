@@ -1854,6 +1854,9 @@ def _wait_for_stop_drain(
     wait_sec: float,
     settle_sec: float,
     unknown_causes: list[str] | None = None,
+    *,
+    skip_bash_tool_shells: bool = False,
+    skipped: dict[int, str] | None = None,
 ) -> tuple[str, list[str]]:
     """Wait until *pid*'s Stop-hook chain looks drained: ``(state, still-running commands)``.
 
@@ -1879,6 +1882,11 @@ def _wait_for_stop_drain(
     ``CLOSE_PID_GONE``, a non-``claude`` pid ``CLOSE_PID_REPLACED`` — plus a final
     ``CLOSE_PS_UNREADABLE`` when a lone clean scan is downgraded; its LAST entry types
     the returned ``DRAIN_UNKNOWN``.
+
+    *skip_bash_tool_shells* is passed to every :func:`terminal.drain_state` scan — ONLY a
+    relay close sets it, after its stable-idle proof; ``close-now`` and ``switch-now`` keep
+    the default. *skipped*, when given, collects ``pid → command`` of the Bash-tool shells
+    any scan left out.
     """
     import time
 
@@ -1891,9 +1899,17 @@ def _wait_for_stop_drain(
     clean_since: float | None = None
     while True:
         table = terminal.ps_table()
+        left_out: list[tuple[int, str]] = []
         state, running = terminal.drain_state(
-            pid, table, tokens, terminal.own_branch_pids(pid, table)
+            pid,
+            table,
+            tokens,
+            terminal.own_branch_pids(pid, table),
+            skip_bash_tool_shells=skip_bash_tool_shells,
+            skipped=left_out,
         )
+        if skipped is not None:
+            skipped.update(left_out)
         if state == terminal.DRAIN_UNKNOWN and unknown_causes is not None:
             unknown_causes.append(_unknown_scan_cause(pid, table))
         now = time.monotonic()

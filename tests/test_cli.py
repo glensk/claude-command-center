@@ -2242,6 +2242,22 @@ def test_wait_for_stop_drain_types_an_unknown_scan(
     assert state == terminal.DRAIN_UNKNOWN and causes == [cause]
 
 
+@pytest.mark.parametrize(
+    ("command", "name"),
+    [
+        ("/bin/zsh -c 'echo hi' < /dev/null", "zsh"),
+        ("/bin/zsh /home/me/.claude/run-stop-hook.sh 2>/dev/null", "run-stop-hook.sh"),
+        ("notify >/dev/null 2>&1", "notify"),
+        (">/dev/null", ""),
+    ],
+)
+def test_hook_command_name_never_names_a_redirect_target(command: str, name: str) -> None:
+    """Regression: a refusal named `null` (the `< /dev/null` operand) instead of the process."""
+    from command_center import install
+
+    assert install.hook_command_name(command) == name
+
+
 def test_close_now_sigterms_a_fresh_live_pid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

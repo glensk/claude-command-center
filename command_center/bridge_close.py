@@ -315,7 +315,7 @@ def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
         bound = hc.Bound(entry.pid, start, cwd, path)
         stamp = hc.await_stable(adapter, sid, bound)
         if cfg.stop_barrier_enabled:
-            hc._drain(bound, _bound_cfg(cfg))
+            hc._drain(bound, _bound_cfg(cfg), sid, relay=False)
         with deps.store() as store:
             work = _probe(
                 adapter, store, sid, bound.pid, path, disposable_shell=_disposable(staff_agent)

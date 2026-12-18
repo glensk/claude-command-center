@@ -2806,9 +2806,16 @@ def _is_generic_executable(base: str) -> bool:
 
 
 def _command_tokens(command: str) -> set[str]:
-    """Match tokens for one hook command: every path-looking word plus its basename."""
+    """Match tokens for one hook command: every path-looking word plus its basename.
+
+    Redirect operators and their operands (``>/dev/null``, ``2>&1``, ``< /dev/null`` —
+    :func:`install.drop_redirects`) are dropped first: ``/dev/null`` is no hook path, and a
+    ``null`` token would match every process that discards its stdin.
+    """
+    from . import install  # pylint: disable=import-outside-toplevel
+
     tokens: set[str] = set()
-    for raw in command.split():
+    for raw in install.drop_redirects(command.split()):
         word = raw.strip("\"'`()[]{},").strip()
         if len(word) < _MIN_TOKEN_LEN or word in _TOKEN_NOISE or "/" not in word:
             continue
@@ -2866,7 +2873,13 @@ def stop_hook_tokens(cwd: str) -> set[str]:
 
 
 def drain_state(
-    pid: int, table: dict[int, Any], tokens: set[str], exclude: set[int]
+    pid: int,
+    table: dict[int, Any],
+    tokens: set[str],
+    exclude: set[int],
+    *,
+    skip_bash_tool_shells: bool = False,
+    skipped: list[tuple[int, str]] | None = None,
 ) -> tuple[str, list[str]]:
     """Has *pid*'s Stop-hook chain drained? ``(state, still-running command lines)``.
 
@@ -2886,7 +2899,21 @@ def drain_state(
     themselves are protected by the Stop lease, not by this predicate. A keep-warm timer
     (a Bash-tool shell whose argv names ``cc-keepwarm.sh``) and its whole subtree are
     skipped: it is disposable and would otherwise read as a hook for up to an hour.
+
+    *skip_bash_tool_shells* (relay closes only, after their stable-idle proof) also skips
+    every descendant POSITIVELY identified as a Claude Code Bash-tool shell
+    (:func:`adapters.claude.is_bash_tool_shell`: the snapshot signature AND the
+    ``<shell> -c source …`` shape) together with its whole subtree: Stop hooks are never
+    spawned that way, and an older background shell does not protect a relayed source.
+    There is no age cap — elapsed time is never proof. A real Stop-hook sibling still
+    counts, and an unreadable table is still ``DRAIN_UNKNOWN``. *skipped*, when given,
+    receives ``(pid, command)`` of every Bash-tool shell left out this way.
     """
+    is_bash_tool_shell: Callable[[str], bool] | None = None
+    if skip_bash_tool_shells:
+        from .adapters import claude as claude_adapter  # pylint: disable=import-outside-toplevel
+
+        is_bash_tool_shell = claude_adapter.is_bash_tool_shell
     if not table or pid <= 0 or pid not in table or not pid_is_claude(pid, table):
         return DRAIN_UNKNOWN, []
     children: dict[int, list[int]] = {}
@@ -2906,6 +2933,11 @@ def drain_state(
         if _KEEPWARM_MARKER in row.command:
             # A keep-warm timer (and its guard child) is disposable and sleeps for up to
             # an hour: never a Stop hook, so neither it nor its subtree blocks a drain.
+            continue
+        if is_bash_tool_shell is not None and is_bash_tool_shell(row.command):
+            # A Bash-tool shell is never a Stop hook: it and its subtree are not counted.
+            if skipped is not None:
+                skipped.append((current, row.command))
             continue
         stack.extend(children.get(current, []))
         if current in exclude:

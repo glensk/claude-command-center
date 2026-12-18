@@ -241,7 +241,7 @@ def _prepare_now(
     config.save_config(cfg)
     monkeypatch.setattr(terminal, "stop_hook_tokens", lambda _cwd: set())
     monkeypatch.setattr(terminal, "own_branch_pids", lambda _pid, _table: set())
-    monkeypatch.setattr(terminal, "drain_state", lambda *_args: (terminal.DRAIN_DRAINED, []))
+    monkeypatch.setattr(terminal, "drain_state", lambda *_a, **_k: (terminal.DRAIN_DRAINED, []))
     monkeypatch.setattr("time.sleep", lambda _seconds: None)
     monkeypatch.setattr(terminal, "ps_table", lambda: {})
     monkeypatch.setattr(terminal, "iterm_session_tty", lambda _sid: TTY)

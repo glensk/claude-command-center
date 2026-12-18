@@ -262,6 +262,35 @@ def test_keep_warm_child_only_still_closes(tmp_path: Path, monkeypatch: pytest.M
     assert world.killed == [(PID, signal.SIGTERM)]
 
 
+@pytest.mark.parametrize("stop_hook", [False, True])
+def test_relay_drain_skips_a_bash_tool_shell_but_not_a_stop_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_hook: bool
+) -> None:
+    """Regression: a long-lived Bash-tool shell mentioning `hooks/` blocked the relay close."""
+    world = _install(tmp_path, monkeypatch)
+    world.table[5000] = PsRow(
+        PID,
+        TTY,
+        "S",
+        "/bin/zsh -c source /home/me/.claude/shell-snapshots/snapshot-zsh-1.sh && "
+        "eval 'tail -f /home/me/.claude/hooks/x.log' < /dev/null",
+    )
+    world.table[5001] = PsRow(5000, TTY, "S", "tail -f /home/me/.claude/hooks/x.log")
+    if stop_hook:
+        world.table[5002] = PsRow(PID, TTY, "S", "/bin/sh /home/me/.claude/run-stop-hook.sh")
+    token = _seed()
+    if stop_hook:
+        assert handoff_close.run(_args()) == 1
+        _assert_refused_and_restored(world, token, tmp_path, "running: run-stop-hook.sh — NOT")
+        return
+    assert handoff_close.run(_args()) == 0
+    assert world.killed == [(PID, signal.SIGTERM)]
+    assert (
+        "DEBUG drain skipped Bash-tool shells: 5000 tail -f /home/me/.claude/hooks/x.log"
+        in _events(tmp_path)
+    )
+
+
 @pytest.mark.parametrize("status", ["busy", "waiting", "brand-new-status"])
 def test_busy_or_unknown_registry_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str

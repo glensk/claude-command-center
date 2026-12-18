@@ -816,6 +816,26 @@ def is_keepwarm_command(command: str) -> bool:
     return _KEEPWARM_MARKER in command
 
 
+#: The shells Claude Code's Bash tool runs a call in (``<shell> -c source <snapshot> …``).
+_BASH_TOOL_SHELLS = frozenset({"zsh", "bash", "sh"})
+
+
+def is_bash_tool_shell(command: str) -> bool:
+    """True when *command* is POSITIVELY a Claude Code Bash-tool shell's argv.
+
+    Both halves are required: the snapshot path (``_BG_SHELL_SIGNATURE``) AND the
+    invocation shape ``<shell> -c source …`` (argv[0] a zsh/bash/sh, argv[1] ``-c``,
+    argv[2] ``source``). A process that merely mentions a snapshot path — or a hook that
+    happens to run under a shell — is not one.
+    """
+    if _BG_SHELL_SIGNATURE not in command:
+        return False
+    words = command.split(maxsplit=3)
+    if len(words) < 4 or words[1] != "-c" or words[2] != "source":
+        return False
+    return words[0].rsplit("/", 1)[-1].lstrip("-") in _BASH_TOOL_SHELLS
+
+
 def pending_background_work(transcript: Path) -> list[str] | None:
     """Ids of background Bash tasks / agents the session started but was never told finished.
 

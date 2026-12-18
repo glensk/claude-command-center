@@ -469,6 +469,18 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   source; a source that cannot be bound means a manual close). It never closes a tab by age and
   never re-arms a completed close, so a tab the user reopened stays open. `ccc daemon
   --dry-run -v` shows `handoff_finalized=` / `handoff_closers=` / `handoff_reclaimed=`.
+- **The relay drain skips Bash-tool shells; nothing else does.** Only the handoff closer's
+  drain (`handoff_close._drain`, after the stable-idle proof) passes
+  `drain_state(skip_bash_tool_shells=True)`: a descendant POSITIVELY identified as a Claude
+  Code Bash-tool shell (`adapters.claude.is_bash_tool_shell`: the `shell-snapshots/snapshot-`
+  signature AND the `<shell> -c source …` shape) is left out with its whole subtree, so a
+  long-lived background shell whose argv mentions `hooks/` no longer blocks a relay close.
+  No age cap (elapsed time is never proof); a real Stop-hook sibling still counts, an
+  unreadable `ps` still refuses, the refusal names only counted processes and an
+  `events.log` `DEBUG` line names the skipped shells. `close-now`, `switch-now` and `ccc
+  close` keep counting them. Separately, every drain token (`_command_tokens`) and display
+  name (`install.hook_command_name`) drops shell redirects and their operands
+  (`install.drop_redirects`): `/dev/null` is never a token, `null` never a name.
 - **A dead closer's in-flight token is reclaimed, a live one's never** (tp#1595). Every
   claim records its holder's `"pid:start"` (`close_holder`) and the claim time
   (`close_claimed_at`); the handoff closer probes its own identity BEFORE claiming and

@@ -290,6 +290,65 @@ def test_drain_state_skips_a_keepwarm_timer_and_its_guard() -> None:
     assert running == ["/bin/sh /Users/me/.claude/hooks/auto-commit.sh"]
 
 
+_BASH_TOOL_SHELL = (
+    "/bin/zsh -c source /Users/me/.claude/shell-snapshots/snapshot-zsh-1700000000-ab12.sh"
+    " && setopt NO_EXTENDED_GLOB 2>/dev/null || true"
+    " && eval 'tail -f /Users/me/.claude/hooks/x.log' < /dev/null && pwd -P >| /tmp/claude-1-cwd"
+)
+
+
+@pytest.mark.parametrize(
+    ("sibling", "relay_state"),
+    [
+        (None, terminal.DRAIN_DRAINED),
+        ("/bin/zsh /Users/me/.claude/run-stop-hook.sh", terminal.DRAIN_RUNNING),
+        ("node /opt/plugins/codex/scripts/stop-review-gate-hook.mjs", terminal.DRAIN_RUNNING),
+        ("python3 /x/hooks/scan.py shell-snapshots/snapshot-zsh-1.sh", terminal.DRAIN_RUNNING),
+    ],
+)
+def test_drain_state_relay_skips_only_bash_tool_shells(
+    sibling: str | None, relay_state: str
+) -> None:
+    """Regression: a long-lived Bash-tool shell mentioning `hooks/` blocked every relay close.
+
+    A relay close skips it with its subtree; an ordinary close still counts it, and a real
+    Stop hook or a non-Bash-tool process (wrong shape, plugin-scope hook) still blocks.
+    """
+    table = _tree(pid5001=_BASH_TOOL_SHELL)
+    table[5002] = _row(5001, "tail -f /Users/me/.claude/hooks/x.log")
+    if sibling is not None:
+        table[5003] = _row(CLAUDE_PID, sibling)
+    skipped: list[tuple[int, str]] = []
+    state, running = terminal.drain_state(
+        CLAUDE_PID, table, set(), set(), skip_bash_tool_shells=True, skipped=skipped
+    )
+    assert (state, running) == (relay_state, [sibling] if sibling else [])
+    assert skipped == [(5001, _BASH_TOOL_SHELL)]
+    assert terminal.drain_state(CLAUDE_PID, table, set(), set())[0] == terminal.DRAIN_RUNNING
+    assert terminal.drain_state(CLAUDE_PID, {}, set(), set(), skip_bash_tool_shells=True) == (
+        terminal.DRAIN_UNKNOWN,
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/opt/bin/notify.sh >/dev/null",
+        "/opt/bin/notify.sh > /dev/null",
+        "/opt/bin/notify.sh < /dev/null 2>&1",
+        "/opt/bin/notify.sh 2>/dev/null",
+        "/opt/bin/notify.sh &>/tmp/log",
+    ],
+)
+def test_command_tokens_drop_redirects(command: str) -> None:
+    """Regression: `cmd >/dev/null` made `null` a token matching any `< /dev/null` process."""
+    tokens = terminal._command_tokens(command)
+    assert tokens == {"/opt/bin/notify.sh", "notify.sh"}
+    table = _tree(pid5001="cat < /dev/null")
+    assert terminal.drain_state(CLAUDE_PID, table, tokens, set()) == (terminal.DRAIN_DRAINED, [])
+
+
 def test_drain_state_unknown_on_a_failed_observation() -> None:
     """`snapshot.read_ps` returns {} on ANY failure — an empty table is never proof of quiet."""
     assert terminal.drain_state(CLAUDE_PID, {}, set(), set()) == (terminal.DRAIN_UNKNOWN, [])

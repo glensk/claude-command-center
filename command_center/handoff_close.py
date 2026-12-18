@@ -399,13 +399,40 @@ def await_stable(adapter: ClaudeAdapter, session_id: str, bound: Bound) -> Evide
             return first
 
 
-def _drain(bound: Bound, cfg: config.Config) -> None:
-    """The close-now Stop-chain drain (barrier on only); :class:`Refused` unless drained."""
-    from . import cli, terminal
+def _drain(bound: Bound, cfg: config.Config, sid: str = "", *, relay: bool = True) -> None:
+    """The close-now Stop-chain drain (barrier on only); :class:`Refused` unless drained.
 
+    Every caller runs it only after the stable-idle proof. A *relay* close (the handoff
+    worker — the default) skips Claude Code Bash-tool shells and their subtrees
+    (``skip_bash_tool_shells``): an older background shell whose argv mentions ``hooks/``
+    is no Stop hook and does not protect a relayed source. The skipped shells are named on
+    a ``DEBUG`` events line of *sid*; a refusal lists only counted processes. ``ccc close``
+    (:mod:`command_center.bridge_close`) passes ``relay=False`` and keeps counting them.
+    """
+    from . import cli, hooks, terminal
+
+    skipped: dict[int, str] = {}
     state, running = cli._wait_for_stop_drain(  # pylint: disable=protected-access
-        bound.pid, bound.cwd, cfg.stop_barrier_wait_sec, cfg.stop_barrier_settle_sec
+        bound.pid,
+        bound.cwd,
+        cfg.stop_barrier_wait_sec,
+        cfg.stop_barrier_settle_sec,
+        skip_bash_tool_shells=relay,
+        skipped=skipped,
     )
+    if skipped:
+        from . import inflight, install  # pylint: disable=import-outside-toplevel
+
+        def _short(command: str) -> str:
+            shell = inflight.shell_command_from_argv(command)
+            if shell:
+                return inflight.brief_command(shell, 40)
+            return install.hook_command_name(command) or "?"
+
+        shells = ", ".join(f"{pid} {_short(command)}" for pid, command in sorted(skipped.items()))
+        hooks._log_event(  # pylint: disable=protected-access
+            sid, "close-now", f"DEBUG drain skipped Bash-tool shells: {shells}"
+        )
     if state == terminal.DRAIN_RUNNING:
         names = ", ".join(cli._command_names(running))  # pylint: disable=protected-access
         raise Refused(
@@ -660,7 +687,7 @@ def close_source(args: argparse.Namespace, claim: Claim, cfg: config.Config) -> 
         )
         stamp = await_stable(adapter, sid, bound)
         if cfg.stop_barrier_enabled:
-            _drain(bound, cfg)
+            _drain(bound, cfg, sid)
         table = terminal.ps_table()
         tty = terminal.pid_tty(bound.pid, table)
         pane = cli._tmux_pane_id(sid)  # pylint: disable=protected-access
