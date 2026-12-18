@@ -8,7 +8,7 @@ import argparse
 import dataclasses
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2157,10 +2157,25 @@ class _World:  # pylint: disable=too-many-instance-attributes  # the successor s
         self.harness.clock += seconds
         self.script(self)
 
-    @staticmethod
-    def active() -> Any:
-        with Store() as store:
-            return store.active_transfer(SID)
+    _store: Store | None = None
+
+    def active(self) -> Any:
+        """The source's active transfer, read through one connection kept for the test.
+
+        ``sleep`` reads it on every poll (hundreds per wait); a fresh ``Store()`` each
+        time re-ran the whole schema script and column checks and dominated the runtime.
+        A plain SELECT on the kept connection still sees every committed write."""
+        from command_center import config  # pylint: disable=import-outside-toplevel
+
+        if self._store is None or self._store.path != config.db_path():
+            self.close()
+            self._store = Store()
+        return self._store.active_transfer(SID)
+
+    def close(self) -> None:
+        if self._store is not None:
+            self._store.close()
+            self._store = None
 
     @property
     def target(self) -> str:
@@ -2208,8 +2223,12 @@ class _World:  # pylint: disable=too-many-instance-attributes  # the successor s
 
 
 @pytest.fixture(name="world")
-def _world(harness: _Harness, fixture_session: _Adapter, monkeypatch: pytest.MonkeyPatch) -> _World:
-    return _World(harness, fixture_session, monkeypatch)
+def _world(
+    harness: _Harness, fixture_session: _Adapter, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_World]:
+    world = _World(harness, fixture_session, monkeypatch)
+    yield world
+    world.close()
 
 
 def _transfers() -> list[Any]:

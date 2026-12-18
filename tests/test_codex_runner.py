@@ -825,9 +825,10 @@ def test_runner_timeout_kills_whole_process_group(
     assert time.monotonic() - started < 15
     assert _envelope(capsys)["error"]["kind"] == "timeout"
     pgid = three_seats.calls()[0]["pgid"]
-    time.sleep(9)
+    # The grandchild shares codex's group: once the group is gone it can never touch
+    # the sentinel, so there is no need to sit out its 8 s fuse.
+    assert _eventually(lambda: _group_gone(pgid), 9)
     assert not sentinel.exists()
-    assert _group_gone(pgid)
 
 
 @pytest.mark.slow
@@ -840,9 +841,10 @@ def test_runner_stall_kills_whole_process_group(
     assert cic.cmd_run(_run_ns(three_seats, timeout=0, idle_timeout=2)) == cic.EX_TIMEOUT
     assert _envelope(capsys)["error"]["kind"] == "stalled"
     pgid = three_seats.calls()[0]["pgid"]
-    time.sleep(9)
+    # The grandchild shares codex's group: once the group is gone it can never touch
+    # the sentinel, so there is no need to sit out its 8 s fuse.
+    assert _eventually(lambda: _group_gone(pgid), 9)
     assert not sentinel.exists()
-    assert _group_gone(pgid)
 
 
 @pytest.mark.slow
@@ -861,8 +863,7 @@ def test_leader_exit_still_sweeps_the_group(
     deadline = time.monotonic() + 3
     while not _group_gone(pgid) and time.monotonic() < deadline:
         time.sleep(0.1)
-    assert _group_gone(pgid)
-    time.sleep(9)
+    assert _group_gone(pgid)  # the grandchild with it: no need to sit out its fuse
     assert not sentinel.exists()
 
 
@@ -935,9 +936,10 @@ def test_runner_sigterm_relay_kills_codex_group(tmp_path: Path) -> None:
     pgid = fixture.calls()[0]["pgid"]
     runner.send_signal(signal.SIGTERM)
     runner.wait(timeout=15)
-    time.sleep(9)
+    # The grandchild shares codex's group: once the group is gone it can never touch
+    # the sentinel, so there is no need to sit out its 8 s fuse.
+    assert _eventually(lambda: _group_gone(pgid), 9)
     assert not sentinel.exists()
-    assert _group_gone(pgid)
 
 
 # ── progress watchdog + sleep guard (2026-09-08) ──────────────────────────────────

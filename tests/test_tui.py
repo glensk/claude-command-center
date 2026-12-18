@@ -2023,7 +2023,7 @@ def test_inline_edit_long_prompt_keeps_caret_in_view(
         draft_sid,
         "/Users/x/repo",
         "Prepare draft",
-        prompt="\n".join(f"line {i}" for i in range(120)),
+        prompt="\n".join(f"line {i}" for i in range(60)),  # still taller than the pane
     )
     store.close()
 
@@ -2063,18 +2063,18 @@ def test_inline_edit_long_prompt_keeps_caret_in_view(
             assert prompt.outer_size.height > wrap.scrollable_content_region.height
             assert caret_visible()
             offscreen = 0
-            for _ in range(130):  # down past the last line, then some
+            for _ in range(70):  # down past the last line, then some
                 await press("down")
                 offscreen += not caret_visible()
             assert offscreen == 0
-            assert prompt.cursor_location[0] == 119  # reached the end of the prompt
+            assert prompt.cursor_location[0] == 59  # reached the end of the prompt
 
             await press("end")
             for char in "tail":
                 await press(char)
             assert caret_visible()
 
-            for _ in range(140):  # …and all the way back up
+            for _ in range(80):  # …and all the way back up
                 await press("up")
             assert caret_visible()
             assert prompt.cursor_location == (0, 0)
@@ -2089,7 +2089,7 @@ def test_inline_edit_long_prompt_keeps_caret_in_view(
     draft = store.get(draft_sid)
     store.close()
     assert draft is not None
-    assert (draft.prompt or "").splitlines()[-1] == "line 119tail"
+    assert (draft.prompt or "").splitlines()[-1] == "line 59tail"
 
 
 def test_draft_next_step_cell_shows_models_readout(
