@@ -2930,7 +2930,8 @@ def drain_state(
     (a Bash-tool shell whose argv names ``cc-keepwarm.sh``) and its whole subtree are
     skipped: it is disposable and would otherwise read as a hook for up to an hour.
 
-    *skip_bash_tool_shells* (relay closes only, after their stable-idle proof) also skips
+    *skip_bash_tool_shells* (relay closes, after their stable-idle proof, and a manually
+    forced ``switch-now``) also skips
     every descendant POSITIVELY identified as a Claude Code Bash-tool shell
     (:func:`adapters.claude.is_bash_tool_shell`: the snapshot signature AND the
     ``<shell> -c source …`` shape) together with its whole subtree: Stop hooks are never

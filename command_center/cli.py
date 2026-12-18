@@ -2050,10 +2050,10 @@ def _wait_for_stop_drain(
     ``CLOSE_PS_UNREADABLE`` when a lone clean scan is downgraded; its LAST entry types
     the returned ``DRAIN_UNKNOWN``.
 
-    *skip_bash_tool_shells* is passed to every :func:`terminal.drain_state` scan — ONLY a
-    relay close sets it, after its stable-idle proof; ``close-now`` and ``switch-now`` keep
-    the default. *skipped*, when given, collects ``pid → command`` of the Bash-tool shells
-    any scan left out.
+    *skip_bash_tool_shells* is passed to every :func:`terminal.drain_state` scan — set by a
+    relay close, after its stable-idle proof, and by a manually ``--force``d ``switch-now``
+    (not with ``--auto``); ``close-now`` keeps the default. *skipped*, when given, collects
+    ``pid → command`` of the Bash-tool shells any scan left out.
     """
     import time
 
@@ -2626,7 +2626,8 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     FAIL-CLOSED at every step: text is typed into the tab only after the process is
     bound to the hook-supplied ``$CLAUDE_PID`` (a registry pid is accepted only when it
     sits on this tab's tty), no other live process owns the id, no background work is
-    pending (unless the arm was ``--force``d), the target is still the logged-in
+    pending (unless the arm was ``--force``d, and then, unless ``--auto``, the Stop drain
+    leaves Bash-tool shells out), the target is still the logged-in
     identity it was armed for and still trusts the cwd, the source and target
     transcript paths are the SAME file, the Stop-hook chain has been OBSERVED drained
     (an unobservable state aborts — see :func:`_wait_for_stop_drain`), the process is gone
@@ -2669,6 +2670,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         return 1
     no_codex = bool(getattr(args, "no_codex", False))
     force = bool(getattr(args, "force", False))
+    auto = bool(getattr(args, "auto", False))
     manual = accounts.relaunch_command(
         accounts.LaunchTarget(target, no_codex), session_id, cwd, prompt
     )
@@ -2771,11 +2773,24 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         return fail(invalid)
     # (6) The Stop chain (auto-commit, linters, scans) must be over before the kill. The
     # shared tri-state predicate: only a PROVEN drain may proceed — "cannot tell" aborts.
+    # A manually forced arm already accepted killing background work, so Bash-tool shells
+    # and their subtrees are not waited on; `--auto` never skips.
     cfg = config.load_config()
     started = terminal.pid_start(pid)
+    skipped: dict[int, str] = {}
     state, running = _wait_for_stop_drain(
-        pid, cwd, cfg.stop_barrier_wait_sec, cfg.stop_barrier_settle_sec
+        pid,
+        cwd,
+        cfg.stop_barrier_wait_sec,
+        cfg.stop_barrier_settle_sec,
+        skip_bash_tool_shells=force and not auto,
+        skipped=skipped,
     )
+    if skipped:
+        pids = ", ".join(str(p) for p in sorted(skipped))
+        hooks._log_event(  # pylint: disable=protected-access
+            session_id, "switch-now", f"DEBUG drain skipped Bash-tool shells: pids {pids}"
+        )
     if state != terminal.DRAIN_DRAINED:
         if state == terminal.DRAIN_RUNNING:
             names = ", ".join(_command_names(running)) or "unnamed hook process(es)"
@@ -2804,7 +2819,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     # ours, no background work appeared, and the session is still sitting on THE SAME halt —
     # a new turn (the user typed something, an auto-retry succeeded) means the limit is no
     # longer what this process is recovering from.
-    if getattr(args, "auto", False):
+    if auto:
         halt_id = (getattr(args, "halt_id", "") or "").strip()
         adapter = _adapter()
         transcript_now = adapter.transcript_path(cwd, session_id, source)

@@ -504,16 +504,19 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   `handoff:` debt carrying the identity (`Debt.app`/`skeleton`/`attempts`; `retry_terminal`
   re-runs the same proof, never a signal). A debt without those fields keeps the B9
   semantics. iTerm/tmux leftovers of an exited source are retired, never closed.
-- **The relay drain skips Bash-tool shells; nothing else does.** Only the handoff closer's
-  drain (`handoff_close._drain`, after the stable-idle proof) passes
-  `drain_state(skip_bash_tool_shells=True)`: a descendant POSITIVELY identified as a Claude
+- **The relay drain and a manually forced switch-now skip Bash-tool shells; nothing else
+  does.** Only the handoff closer's drain (`handoff_close._drain`, after the stable-idle
+  proof) and a manually `--force`d `switch-now` pass `drain_state(skip_bash_tool_shells=True)`: a descendant POSITIVELY identified as a Claude
   Code Bash-tool shell (`adapters.claude.is_bash_tool_shell`: the `shell-snapshots/snapshot-`
   signature AND the `<shell> -c source …` shape) is left out with its whole subtree, so a
   long-lived background shell whose argv mentions `hooks/` no longer blocks a relay close.
   No age cap (elapsed time is never proof); a real Stop-hook sibling still counts, an
   unreadable `ps` still refuses, the refusal names only counted processes and an
-  `events.log` `DEBUG` line names the skipped shells. `close-now`, `switch-now` and `ccc
-  close` keep counting them. Separately, every drain token (`_command_tokens`) and display
+  `events.log` `DEBUG` line names the skipped shells (switch-now: their pids only, never the
+  command text). The forced switch-now is included because its arm already accepted killing
+  background work; `--auto` never skips; an unforced switch-now is normally vetoed earlier by
+  the background-work check (step 4), and its drain still counts any such shell it observes.
+  `close-now`, an unforced or `--auto` `switch-now` and `ccc close` keep counting them. Separately, every drain token (`_command_tokens`) and display
   name (`install.hook_command_name`) drops shell redirects and their operands
   (`install.drop_redirects`): `/dev/null` is never a token, `null` never a name.
 - **Git hook-config words are not hooks** (tp#3469 B6). Claude Code's own hardened git calls

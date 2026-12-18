@@ -35,6 +35,7 @@ from command_center.snapshot import PsRow
 from command_center.store import Store
 
 SID = "s1"
+_REAL_DRAIN_STATE = terminal.drain_state
 PID = 4321
 ITERM = "w0t1p0:UUID"
 TTY = "/dev/ttys009"
@@ -1365,7 +1366,7 @@ def test_switch_now_waits_out_the_stop_hook_chain_before_the_kill(
     monkeypatch.setattr(
         cli,
         "_wait_for_stop_drain",
-        lambda *_args: (terminal.DRAIN_RUNNING, ["/bin/zsh /me/.claude/run-stop-hook.sh"]),
+        lambda *_a, **_k: (terminal.DRAIN_RUNNING, ["/bin/zsh /me/.claude/run-stop-hook.sh"]),
     )
     assert cli.cmd_switch_now(env.args) == 1
     assert env.kill.signals == []
@@ -1378,10 +1379,82 @@ def test_switch_now_refuses_when_the_stop_chain_cannot_be_observed(
 ) -> None:
     """UNKNOWN (an unreadable ps, a pid that vanished) is fail-closed: nothing is signalled."""
     env = _prepare_now(tmp_path, monkeypatch, two_accounts)
-    monkeypatch.setattr(cli, "_wait_for_stop_drain", lambda *_args: (terminal.DRAIN_UNKNOWN, []))
+    monkeypatch.setattr(cli, "_wait_for_stop_drain", lambda *_a, **_k: (terminal.DRAIN_UNKNOWN, []))
     assert cli.cmd_switch_now(env.args) == 1
     assert env.kill.signals == []
     assert env.notes and "could not be observed" in env.notes[0]
+
+
+# claude (PID) -> a Claude Code Bash-tool shell -> `git commit` -> the repo's pre-commit hook;
+# only the last row carries the `hook` marker.
+_SHELL_PID, _COMMIT_PID, _PRE_COMMIT_PID, _SIBLING_PID = 5001, 5002, 5003, 5004
+_DRAIN_TREE: dict[int, PsRow] = {
+    PID: PsRow(1, "ttys009", "S", "claude"),
+    _SHELL_PID: PsRow(
+        PID,
+        "ttys009",
+        "S",
+        "/bin/zsh -c source /x/shell-snapshots/snapshot-zsh-1.sh && eval 'git commit -m x'",
+    ),
+    _COMMIT_PID: PsRow(_SHELL_PID, "ttys009", "S", "git commit -m x"),
+    _PRE_COMMIT_PID: PsRow(_COMMIT_PID, "ttys009", "S", "/repo/.git/hooks/pre-commit"),
+}
+_HOOK_SIBLING = PsRow(PID, "ttys009", "S", "/bin/zsh /x/hooks/stop.sh")
+
+
+@pytest.mark.parametrize(
+    ("over", "table", "refusal"),
+    [
+        ({"force": True}, _DRAIN_TREE, ""),
+        ({}, _DRAIN_TREE, "Stop hooks still running"),
+        ({"force": True, "auto": True}, _DRAIN_TREE, "Stop hooks still running"),
+        ({"force": True}, {**_DRAIN_TREE, _SIBLING_PID: _HOOK_SIBLING}, "Stop hooks still running"),
+        ({"force": True}, {}, "could not be observed"),
+    ],
+    ids=["forced", "unforced", "auto-forced", "forced-hook-sibling", "forced-empty-ps"],
+)
+def test_switch_now_forced_drain_skips_bash_tool_shells(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    tmp_path: Path,
+    two_accounts: tuple[Path, Path],  # pylint: disable=redefined-outer-name
+    monkeypatch: pytest.MonkeyPatch,
+    over: dict[str, object],
+    table: dict[int, PsRow],
+    refusal: str,
+) -> None:
+    """A manually forced switch-now's Stop drain leaves Bash-tool shells and their subtrees
+    out; unforced, `--auto` and a real Stop-hook sibling still refuse."""
+    import time
+
+    env = _prepare_now(tmp_path, monkeypatch, two_accounts)
+    for key, value in over.items():
+        setattr(env.args, key, value)
+    # The REAL drain predicate (``_prepare_now`` stubs its verdict) over the synthetic tree.
+    monkeypatch.setattr(terminal, "drain_state", _REAL_DRAIN_STATE)
+    monkeypatch.setattr(terminal, "ps_table", lambda: dict(table))
+    real_wait = cli._wait_for_stop_drain  # pylint: disable=protected-access
+
+    def fake_clock_wait(*args: Any, **kwargs: Any) -> tuple[str, list[str]]:
+        """The real drain wait on a fake monotonic clock (0.25 s per reading)."""
+        ticks = iter(range(10_000))
+        with pytest.MonkeyPatch.context() as scoped:
+            scoped.setattr(time, "monotonic", lambda: next(ticks) * 0.25)
+            return real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_wait_for_stop_drain", fake_clock_wait)
+    rc = cli.cmd_switch_now(env.args)
+    log_path = config.app_home() / "events.log"
+    log = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+    debug = [line for line in log.splitlines() if "DEBUG drain skipped Bash-tool shells" in line]
+    if not refusal:
+        assert rc == 0
+        assert env.kill.signals == [(PID, signal.SIGTERM)]
+        assert len(debug) == 1 and debug[0].endswith(f"pids {_SHELL_PID}")
+        assert "git commit" not in debug[0] and "snapshot" not in debug[0]
+        return
+    assert rc == 1
+    assert not env.kill.signals
+    assert env.typed == {"iterm": [], "tmux": []}
+    assert env.notes and refusal in env.notes[0]
 
 
 def test_switch_now_refuses_a_pid_recycled_during_the_hook_wait(

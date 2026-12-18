@@ -86,7 +86,10 @@ plugin, or a managed-settings file may add `Stop` hooks ccc never sees).
 so they first watch its process tree until the Stop chain looks drained — two consecutive
 clean scans `stop_barrier_settle_sec` apart, bounded by `stop_barrier_wait_sec`. A timeout
 with hooks still running, an unreadable `ps`, or a pid whose identity changed leaves the
-process **and** its tab alive (logged to `events.log`, plus a desktop notification). That
+process **and** its tab alive (logged to `events.log`, plus a desktop notification). A
+manually forced `switch-now` leaves positively identified Claude Code Bash-tool shells and
+their subtrees out of the wait; a real Stop-hook sibling still blocks it, and an unreadable
+`ps` still refuses. That
 observation is best effort by construction — hooks contributed by **plugins** or by a
 managed-settings file appear in no file ccc can read, and are only caught by a `hook`
 substring over-match — which is exactly why the *lease*, not the wait, carries the
