@@ -645,6 +645,11 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   `relay_burst_window_min` refuses before any relay write; `-B` only with `-X`; `launch`
   never re-checks; the refusal text never matches the relay hook's retry patterns and never
   names the config knob.
+- **Badge inheritance is staged only by the winner** (`badge_inherit.py`, `tabsymbol.apply_inherit`):
+  the winning accept CAS or the settled `start` JOIN_START writes the request in its own
+  transaction; a lost, refused or aborted op and a pending staff relay stage none. Applying
+  never steals a third tab's badge (held by anyone but the verified-live predecessor →
+  `distinct`) and a full palette never duplicates one; `finalize` does not touch badges.
 
 ## The `no_codex` job flag (do not regress)
 

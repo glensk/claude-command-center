@@ -2534,6 +2534,10 @@ with an id ccc never saw, `clear` and `compact` join nothing, even when the row 
 `handed_off_from` copied from a parent. The shared-file reservation and the thread
 generation CAS follow in a later step; these verbs then also write them.
 
+Badge: a joined park relay's successor inherits the predecessor's tab badge, staged at the
+settled `start` thread join (never for a staff relay awaiting `thread-accept`); see "Tab
+badges" for the free, shared, taken and full-palette cases.
+
 ### Shared thread rows (`shared_store_path`, tp#2372 F3b)
 
 Off by default. With `shared_store_path` set (the shared SQLite file of the item tracker
@@ -3214,6 +3218,11 @@ live session on the same account; a usage-limit halt newer than that turn caps a
 unknown `full_since` stays capped. `ccc continue-session state` prints the verdict (`seat:`;
 `capped` in `-j`).
 
+Badge: the successor's tab shows the source's badge. The request is staged inside the
+winning `accept` CAS and applied right after it (`ccc tab-symbol --sync` retries a `pending`
+one); an aborted, refused or lost transfer stages nothing, and a capped source keeps its
+badge on its still-open tab, shared with the successor. See "Tab badges".
+
 ### Rate-limit failover — switch seats instead of waiting (`auto_switch_on_limit`)
 
 The fast rung of halt recovery, and the one that preempts the reset-based rung below: when
@@ -3446,6 +3455,31 @@ shape *and* color no other open tab is wearing, regardless of folder). The palet
 order (`🔺 🟢 🟪 ⭐ 🔷 🤎 …`) breaks the final tie and is front-loaded for
 distinctness — one red and one warm-yellow up front, look-alikes (extra
 reds/yellows, dark glyphs) pushed to the tail.
+
+**A handed-off session's successor keeps its badge.** When a session is handed to a new
+one, the successor's tab shows the predecessor's badge instead of claiming a fresh one
+(the chip colour follows the emoji; the tab's `iterm-tab-rgb` colour is unchanged). The
+request is staged in the `badge_inherit` table only by the step that wins the handoff:
+the accepted CAS of a `continue-session` transfer, or the settled `start` thread join of a
+park relay. A lost, refused or aborted operation, and a staff relay still waiting for
+`thread-accept`, stage nothing. It is applied (`tabsymbol.apply_inherit`) in `accept`
+itself, at the successor's SessionStart, and by `ccc tab-symbol --sync`, which retries
+every `pending` request. The request is bound to the successor tab it is first applied on:
+if that tab has vanished by a later attempt it settles `distinct` and never repaints
+another tab. Outcome by who holds the badge:
+
+- **Free**: the successor takes it (`applied`).
+- **Shared with the predecessor**: the predecessor's tab is verifiably still open and shows
+  the badge (a capped source whose tab stays open); both tabs wear it while both are open
+  (`applied`).
+- **Held by anyone else**: the badge is never stolen; the successor keeps (or gets) a
+  distinct badge near the usual preference (`distinct`).
+- **Full palette**: no duplicate badge is invented; the request stays `pending` and
+  `--sync` retries it.
+
+The predecessor keeps its badge until its own tab closes, and a handed-off session never
+gets a new badge of its own. The title is recomposed with a bumped claim revision, so a
+title planned before the switch is rejected; a frozen tab keeps its title.
 
 The badge is keyed to the iTerm tab (`$ITERM_SESSION_ID`), not the Claude
 session, so it is claimed at **folder-entry time** (before `claude` runs) and is
