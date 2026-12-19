@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import threading
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -223,6 +225,151 @@ def test_palette_exhaustion_reclaims_oldest() -> None:
     assert set(claimed) == set(tabsymbol.PALETTE)  # every palette slot used
     overflow = tabsymbol.assign("w0t99p0:OVERFLOW")
     assert overflow in tabsymbol.PALETTE  # still gets a badge, no crash
+
+
+# --------------------------------------------------------------------------- #
+# claim: the collision-safe inheritance path
+# --------------------------------------------------------------------------- #
+PRED, SUCC = "tty-pred:P", "tty-succ:S"
+
+
+def _claims() -> dict[str, str]:
+    """Every tab's claim on disk (``slug → badge``), temp files and sidecars excluded."""
+    directory = tabsymbol.cache_dir()
+    return {
+        p.name: p.read_text(encoding="utf-8").strip()
+        for p in directory.iterdir()
+        if p.is_file() and not p.name.startswith(".") and p.suffix != ".dir"
+    }
+
+
+@pytest.mark.parametrize("failure", ["lock", "unreadable", "write"])
+def test_claim_failure_keeps_the_old_claim(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed lock, an unreadable claim of another tab or a failed publish returns None
+    and leaves the tab's previous badge (and every other file) exactly as it was."""
+    old, wanted = tabsymbol.PALETTE[1], tabsymbol.PALETTE[0]  # *wanted* is free
+    _seed_badge(SUCC, old, "/repo/s")
+    _seed_badge("tty-other:O", tabsymbol.PALETTE[2], "/repo/o")
+    if failure == "lock":
+
+        def refuse(*_a: Any) -> None:
+            raise OSError("no lock")
+
+        monkeypatch.setattr(tabsymbol.fcntl, "flock", refuse)
+    elif failure == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads a mode-000 file")
+        (tabsymbol.cache_dir() / "tty-other_O").chmod(0)
+    else:
+
+        def no_replace(*_a: Any) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(tabsymbol.os, "replace", no_replace)
+    assert tabsymbol.claim(SUCC, wanted, "/repo/s") is None
+    (tabsymbol.cache_dir() / "tty-other_O").chmod(0o644)
+    assert tabsymbol.read(SUCC) == old
+    assert sorted(p.name for p in tabsymbol.cache_dir().iterdir()) == [
+        ".lock",
+        "tty-other_O",
+        "tty-other_O.dir",
+        "tty-succ_S",
+        "tty-succ_S.dir",
+    ]
+
+
+def test_claim_takes_a_free_or_shared_badge_else_keeps_or_picks_a_like_one() -> None:
+    purple = "🟪"
+    _seed_badge(PRED, purple, "/repo/p")
+    assert tabsymbol.claim(SUCC, purple, "/repo/s", share_with=PRED) == purple
+    assert _claims() == {"tty-pred_P": purple, "tty-succ_S": purple}  # shared while both open
+    # Held by a tab that is not the caller's predecessor: never shared.
+    other = tabsymbol.claim("tty-third:T", purple, "/repo/t", share_with="tty-x:X")
+    assert other is not None and other != purple
+    assert tabsymbol._COLOR[other] == "purple"  # but the same colour family
+    # A tab that already wears a distinct badge keeps it rather than picking anew.
+    assert tabsymbol.claim("tty-third:T", purple, "/repo/t") == other
+    # Free again once the predecessor's claim is gone.
+    (tabsymbol.cache_dir() / "tty-pred_P").unlink()
+    (tabsymbol.cache_dir() / "tty-succ_S").unlink()
+    assert tabsymbol.claim("tty-third:T", purple, "/repo/t") == purple
+    assert tabsymbol.read("tty-third:T") == purple
+
+
+def test_pick_prefers_the_like_colour_then_shape_after_folder_distinctness() -> None:
+    pick = tabsymbol._pick
+    assert tabsymbol._COLOR[pick({"🟪"}, {"🟪": "/o"}, "/f", like="🟪") or ""] == "purple"
+    purples = {"🟪", "🟣", "💜"}  # the whole purple family is taken: same shape next
+    got = pick(purples, dict.fromkeys(purples, "/o"), "/f", like="🟪")
+    assert tabsymbol._SHAPE[got or ""] == "square"
+    # A purple sibling in the tab's own folder outranks the colour preference.
+    got = pick({"🟪", "🟣"}, {"🟪": "/o", "🟣": "/f"}, "/f", like="🟪")
+    assert tabsymbol._COLOR[got or ""] != "purple"
+    assert pick(set(), {}, "/f") == pick(set(), {}, "/f", like=None) == tabsymbol.PALETTE[0]
+
+
+def test_concurrent_claimants_of_one_badge_get_distinct_badges() -> None:
+    """Two successors claiming the same free badge at once: the lock serialises them, the
+    first wins it, the second gets a distinct one — never a duplicate."""
+    wanted = tabsymbol.PALETTE[3]
+    results: dict[str, str | None] = {}
+
+    def run(key: str) -> None:
+        results[key] = tabsymbol.claim(key, wanted, "/repo/same")
+
+    keys = ["tty-a:A", "tty-b:B"]
+    threads = [threading.Thread(target=run, args=(key,)) for key in keys]
+    with surface.dir_lock(tabsymbol.cache_dir()) as locked:
+        assert locked
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(0.2)
+        assert all(thread.is_alive() for thread in threads)  # both wait for the lock
+    for thread in threads:
+        thread.join(10)
+    got = {results[key] for key in keys}
+    assert wanted in got and len(got) == 2 and None not in got
+    assert set(_claims().values()) == got
+
+
+def _fill_palette() -> list[str]:
+    ids = [f"w0t{i}p0:ID{i}" for i in range(len(tabsymbol.PALETTE))]
+    assert {tabsymbol.assign(i, folder=f"/repo/{i}") for i in ids} == set(tabsymbol.PALETTE)
+    return ids
+
+
+def _age(*keys: str) -> None:
+    """Make *keys* the least-recently-touched claims, first in line for eviction."""
+    for n, key in enumerate(keys):
+        os.utime(tabsymbol.cache_dir() / tabsymbol.slug(key), (1 + n, 1 + n))
+
+
+def test_full_palette_never_duplicates_nor_evicts_an_inherited_claim() -> None:
+    """During the overlap the shared badge is never evicted (neither holder) and a claim
+    with no free badge returns None without evicting; after the predecessor's cleanup the
+    protected successor is skipped although it is the oldest claim."""
+    ids = _fill_palette()
+    pred = ids[2]
+    shared = tabsymbol.read(pred)
+    assert tabsymbol.claim(SUCC, shared, "/repo/s", share_with=pred) == shared
+    taken = tabsymbol.read(ids[5])
+    before = _claims()
+    assert tabsymbol.claim("tty-late:L", taken, "/repo/l") is None  # full: no eviction
+    assert _claims() == before
+    _age(pred, SUCC)
+    new = tabsymbol.assign("w0t90p0:NEW", folder="/repo/n", protected=[SUCC])
+    claims = _claims()
+    assert new != shared and claims[tabsymbol.slug(pred)] == claims["tty-succ_S"] == shared
+    assert len(claims) == len(before)  # exactly one ordinary tab was evicted
+    assert sorted(claims.values()) == sorted([*tabsymbol.PALETTE, shared])
+    # The predecessor's tab closes and is swept: the successor alone holds the badge.
+    (tabsymbol.cache_dir() / tabsymbol.slug(pred)).unlink()
+    _age(SUCC)
+    assert tabsymbol.assign("w0t91p0:NEW2", folder="/repo/m", protected=[SUCC]) != shared
+    claims = _claims()
+    assert claims["tty-succ_S"] == shared
+    assert sorted(claims.values()) == sorted(tabsymbol.PALETTE)  # no duplicate
 
 
 # --------------------------------------------------------------------------- #

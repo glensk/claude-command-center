@@ -45,6 +45,10 @@ an agent symbol is never stacked on a badge.
 The session row remembers the palette badge its tab was last confirmed to show
 (:func:`stamp_badge`, read back by :func:`recorded_badge`), so the badge is still known
 after the tab closed and its cache file was swept.
+
+:func:`claim` is the stricter path a successor tab uses to take over a predecessor's
+badge: it needs the lock and a fully readable cache, never evicts, publishes by atomic
+replace and returns only a confirmed badge (None leaves the old claim as it was).
 """
 
 from __future__ import annotations
@@ -215,36 +219,73 @@ def _folder_path(directory: Path, own: str) -> Path:
     return directory / f"{own}.dir"
 
 
-def _scan(directory: Path, own: str) -> tuple[set[str], dict[str, str], list[Path]]:
-    """Inspect other tabs: globally-used badges, each badge's folder, files oldest-first."""
-    used: set[str] = set()
-    folder_of: dict[str, str] = {}
-    files: list[Path] = []
+@dataclasses.dataclass
+class _Inventory:
+    """The other tabs' claims: badge → holder keys, each badge's folder, files oldest-first."""
+
+    holders: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    folder_of: dict[str, str] = dataclasses.field(default_factory=dict)
+    files: list[tuple[Path, str]] = dataclasses.field(default_factory=list)
+
+    @property
+    def used(self) -> set[str]:
+        """Every badge some other tab holds."""
+        return set(self.holders)
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _inventory(directory: Path, own: str, *, strict: bool) -> _Inventory | None:
+    """Read every other tab's claim; *strict* → None when the directory or a claim is unreadable.
+
+    Dot-names (``.lock``, temp files of :func:`_replace_text`) and ``.dir`` sidecars are
+    not claims. An unreadable sidecar only loses the folder hint, never the claim.
+    """
+    inv = _Inventory()
     try:
         entries = list(directory.iterdir())
     except OSError:
-        return used, folder_of, files
+        return None if strict else inv
     for entry in entries:
-        if entry.name == own or entry.name == ".lock" or entry.suffix == ".dir":
+        if entry.name == own or entry.name.startswith(".") or entry.suffix == ".dir":
             continue
         if not entry.is_file():
             continue
         try:
             value = entry.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            continue  # swept between the listing and the read: no longer a claim
         except OSError:
+            if strict:
+                return None
             continue
         if not value:
             continue
-        used.add(value)
-        files.append(entry)
+        inv.holders.setdefault(value, []).append(entry.name)
+        inv.files.append((entry, value))
         try:
-            folder_of[value] = (
+            inv.folder_of[value] = (
                 _folder_path(directory, entry.name).read_text(encoding="utf-8").strip()
             )
         except OSError:
-            folder_of[value] = ""
-    files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0)
-    return used, folder_of, files
+            inv.folder_of.setdefault(value, "")
+    inv.files.sort(key=lambda item: _mtime(item[0]))
+    return inv
+
+
+def _scan(directory: Path, own: str) -> _Inventory:
+    """The other tabs' claims, skipping whatever cannot be read (ordinary assignment)."""
+    return _inventory(directory, own, strict=False) or _Inventory()
+
+
+def _scan_strict(directory: Path, own: str) -> _Inventory | None:
+    """The other tabs' claims, or None if any of them cannot be read (:func:`claim`)."""
+    return _inventory(directory, own, strict=True)
 
 
 def _shape_color_counts(badges: Iterable[str]) -> tuple[dict[str, int], dict[str, int]]:
@@ -259,7 +300,9 @@ def _shape_color_counts(badges: Iterable[str]) -> tuple[dict[str, int], dict[str
     return shape_count, color_count
 
 
-def _pick(used: set[str], folder_of: dict[str, str], folder: str) -> str | None:
+def _pick(
+    used: set[str], folder_of: dict[str, str], folder: str, like: str | None = None
+) -> str | None:
     """Most-distinct free badge, derived from *all* currently-open badges.
 
     Lexicographic preference (lowest count wins), so a new tab gets — if possible —
@@ -267,9 +310,11 @@ def _pick(used: set[str], folder_of: dict[str, str], folder: str) -> str | None:
 
     1. shape unused *in this folder*  — the same-folder guarantee badges exist for
     2. color unused in this folder
-    3. shape unused *globally* (across every open tab, any folder)
-    4. color unused globally
-    5. palette order (front-loaded for distinctness) as the final tiebreak
+    3. with *like* (a badge the tab would rather wear but cannot): *like*'s color family,
+       then *like*'s shape
+    4. shape unused *globally* (across every open tab, any folder)
+    5. color unused globally
+    6. palette order (front-loaded for distinctness) as the final tiebreak
 
     Folder-distinctness stays primary so two sessions sharing one folder are never
     pushed together to free up a globally-rare glyph; among badges equally good for
@@ -282,11 +327,15 @@ def _pick(used: set[str], folder_of: dict[str, str], folder: str) -> str | None:
     siblings = [badge for badge, fld in folder_of.items() if fld == folder]
     folder_shape, folder_color = _shape_color_counts(siblings)
     global_shape, global_color = _shape_color_counts(folder_of)  # every other open tab
+    like_color = _COLOR.get(like or "")
+    like_shape = _SHAPE.get(like or "")
     return min(
         free,
         key=lambda b: (
             folder_shape.get(b[1], 0),
             folder_color.get(b[2], 0),
+            like_color is not None and b[2] != like_color,
+            like_shape is not None and b[1] != like_shape,
             global_shape.get(b[1], 0),
             global_color.get(b[2], 0),
             PALETTE.index(b[0]),
@@ -294,7 +343,28 @@ def _pick(used: set[str], folder_of: dict[str, str], folder: str) -> str | None:
     )[0]
 
 
-def assign(iterm_session_id: str | None, folder: str = "") -> str | None:
+def _evict(directory: Path, inv: _Inventory, protected: set[str]) -> str | None:
+    """Free the oldest evictable claim and return its badge, else None (nothing evictable).
+
+    A claim in *protected* (slugs of tabs whose badge was or is being inherited) and a badge
+    two files share are never taken: removing one holder of a shared badge would not free it.
+    """
+    for path, value in inv.files:
+        if path.name in protected or len(inv.holders.get(value, ())) > 1:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        with contextlib.suppress(OSError):
+            _folder_path(directory, path.name).unlink()
+        return value
+    return None
+
+
+def assign(
+    iterm_session_id: str | None, folder: str = "", *, protected: Iterable[str] = ()
+) -> str | None:
     """Return *iterm_session_id*'s badge, claiming the most-distinct free one if needed.
 
     Idempotent: a tab keeps its badge across ``cd``s. The chosen badge maximizes
@@ -305,7 +375,9 @@ def assign(iterm_session_id: str | None, folder: str = "") -> str | None:
     directory lock so two tabs
     opening at once never grab the same emoji. When the palette is globally
     exhausted the oldest other tab's badge is reclaimed (its file removed, so that
-    tab re-claims on its next ``cd``). *folder* groups tabs (typically the cwd).
+    tab re-claims on its next ``cd``) — never a tab in *protected* (keys whose badge
+    is inherited) nor a badge two tabs share; with nothing evictable the tab gets no
+    badge (None) rather than a duplicate. *folder* groups tabs (typically the cwd).
     """
     if not iterm_session_id:
         return None
@@ -326,26 +398,109 @@ def assign(iterm_session_id: str | None, folder: str = "") -> str | None:
         with contextlib.suppress(OSError):
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             stack.callback(lambda: fcntl.flock(lock.fileno(), fcntl.LOCK_UN))
-        used, folder_of, files = _scan(directory, own)
+        inv = _scan(directory, own)
         existing = read(iterm_session_id)
         if existing in PALETTE:
             # Keep the badge, but refresh the folder sidecar (the tab may have cd'd).
             with contextlib.suppress(OSError):
                 _folder_path(directory, own).write_text(folder, encoding="utf-8")
             return existing
-        chosen = _pick(used, folder_of, folder)
-        if chosen is None and files:
-            # Palette exhausted: steal the least-recently-touched tab's badge.
-            reclaimed = files[0]
-            chosen = reclaimed.read_text(encoding="utf-8").strip()
-            with contextlib.suppress(OSError):
-                reclaimed.unlink()
-                _folder_path(directory, reclaimed.name).unlink()
+        chosen = _pick(inv.used, inv.folder_of, folder)
+        if chosen is None and inv.files:
+            # Palette exhausted: steal the least-recently-touched evictable tab's badge.
+            chosen = _evict(directory, inv, {slug(key) for key in protected if key})
+            if chosen is None:
+                return None
         if chosen is None:
             chosen = PALETTE[0]
         with contextlib.suppress(OSError):
             own_path.write_text(chosen, encoding="utf-8")
             _folder_path(directory, own).write_text(folder, encoding="utf-8")
+        return chosen
+
+
+def _replace_text(path: Path, text: str) -> None:
+    """Publish *text* at *path* atomically (temp dot-file + ``os.replace``); raises OSError."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _own_claim(path: Path) -> str | None:
+    """The badge file's value ("" when absent); None when it exists but cannot be read."""
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+
+
+def _choose(
+    inv: _Inventory,
+    existing: str,
+    badge_pref: str | None,
+    folder: str,
+    sharer: str | None,
+) -> str | None:
+    """The badge :func:`claim` settles on (see there), or None for no badge."""
+    if badge_pref and badge_pref in PALETTE:
+        if all(holder == sharer for holder in inv.holders.get(badge_pref, [])):
+            return badge_pref
+    if existing in PALETTE:
+        return existing
+    return _pick(inv.used, inv.folder_of, folder, like=badge_pref)
+
+
+def claim(
+    key: str | None,
+    badge_pref: str | None,
+    folder: str = "",
+    *,
+    share_with: str | None = None,
+) -> str | None:
+    """Claim *badge_pref* for tab *key* if it is safe; return the confirmed badge, else None.
+
+    The inheritance path: unlike :func:`assign` it never continues without the cache lock,
+    never claims on a partial view of the other tabs (one unreadable claim → None), never
+    evicts, and publishes by atomic replace, so every failure leaves the tab's previous
+    claim untouched and returns None. The badge it settles on:
+
+    * *badge_pref* when no other tab holds it, or only *share_with* (the predecessor's
+      verified-live tab key: both tabs show it while both are open);
+    * else the tab's own palette badge, if it already holds one;
+    * else the most distinct free badge, preferring *badge_pref*'s colour family, then
+      its shape (folder distinctness still ranks first); a full palette → None.
+    """
+    if not key:
+        return None
+    from .surface import dir_lock  # lazy: stdlib-only module
+
+    directory = cache_dir()
+    own = slug(key)
+    sharer = slug(share_with) if share_with else None
+    with dir_lock(directory) as locked:
+        if not locked:
+            return None
+        inv = _scan_strict(directory, own)
+        existing = _own_claim(directory / own)
+        if inv is None or existing is None:
+            return None
+        chosen = _choose(inv, existing, badge_pref, folder, sharer)
+        if chosen is None:
+            return None
+        if chosen != existing:
+            try:
+                _replace_text(directory / own, chosen)
+            except OSError:
+                return None
+        with contextlib.suppress(OSError):  # the folder is a ranking hint, not the claim
+            _replace_text(_folder_path(directory, own), folder)
         return chosen
 
 
