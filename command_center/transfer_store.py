@@ -90,6 +90,7 @@ from .await_store import (
     reserved_ids,
     target_conflict,
 )
+from .badge_inherit import stage_badge_inherit
 
 _T = TypeVar("_T")
 
@@ -917,6 +918,15 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
                 self._cas_transfer(transfer_id, OPENED, now)  # a launcher race
                 if not self._cas_transfer(transfer_id, ACCEPTED, now):
                     raise _CasLost
+                # The successor's tab takes over the source's badge (tabsymbol.apply_inherit):
+                # staged only by this winning CAS, never by a lost or refused accept.
+                stage_badge_inherit(
+                    self.conn,
+                    transfer.target_session,
+                    transfer_id,
+                    transfer.source_session,
+                    now,
+                )
                 # tp#3247 B5i: tp's accept consumes the reboot reservation (or keeps it for
                 # its ledger-write retry): ccc never releases an accepted one.
                 self.conn.execute(

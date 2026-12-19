@@ -49,6 +49,8 @@ after the tab closed and its cache file was swept.
 :func:`claim` is the stricter path a successor tab uses to take over a predecessor's
 badge: it needs the lock and a fully readable cache, never evicts, publishes by atomic
 replace and returns only a confirmed badge (None leaves the old claim as it was).
+:func:`apply_inherit` drives it from the request a successful handoff staged in SQLite
+(``badge_inherit``): a handed-over session's successor shows its predecessor's badge.
 """
 
 from __future__ import annotations
@@ -70,7 +72,7 @@ import dataclasses
 import fcntl
 import hashlib
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -84,6 +86,7 @@ from .rolemark import (  # noqa: F401  # pylint: disable=unused-import  # re-exp
 )
 
 if TYPE_CHECKING:
+    from .badge_inherit import BadgeInherit
     from .config import Config
     from .models import Session
     from .store import Store
@@ -363,7 +366,10 @@ def _evict(directory: Path, inv: _Inventory, protected: set[str]) -> str | None:
 
 
 def assign(
-    iterm_session_id: str | None, folder: str = "", *, protected: Iterable[str] = ()
+    iterm_session_id: str | None,
+    folder: str = "",
+    *,
+    protected: Iterable[str] | Callable[[], Iterable[str]] = (),
 ) -> str | None:
     """Return *iterm_session_id*'s badge, claiming the most-distinct free one if needed.
 
@@ -378,6 +384,7 @@ def assign(
     tab re-claims on its next ``cd``) — never a tab in *protected* (keys whose badge
     is inherited) nor a badge two tabs share; with nothing evictable the tab gets no
     badge (None) rather than a duplicate. *folder* groups tabs (typically the cwd).
+    *protected* may be a callable, read only when an eviction is due.
     """
     if not iterm_session_id:
         return None
@@ -408,7 +415,8 @@ def assign(
         chosen = _pick(inv.used, inv.folder_of, folder)
         if chosen is None and inv.files:
             # Palette exhausted: steal the least-recently-touched evictable tab's badge.
-            chosen = _evict(directory, inv, {slug(key) for key in protected if key})
+            keys = protected() if callable(protected) else protected
+            chosen = _evict(directory, inv, {slug(key) for key in keys if key})
             if chosen is None:
                 return None
         if chosen is None:
@@ -482,26 +490,33 @@ def claim(
     from .surface import dir_lock  # lazy: stdlib-only module
 
     directory = cache_dir()
-    own = slug(key)
-    sharer = slug(share_with) if share_with else None
     with dir_lock(directory) as locked:
         if not locked:
             return None
-        inv = _scan_strict(directory, own)
-        existing = _own_claim(directory / own)
-        if inv is None or existing is None:
+        return _claim_locked(directory, key, badge_pref, folder, share_with)
+
+
+def _claim_locked(
+    directory: Path, key: str, badge_pref: str | None, folder: str, share_with: str | None
+) -> str | None:
+    """:func:`claim`'s body; the caller holds *directory*'s lock."""
+    own = slug(key)
+    sharer = slug(share_with) if share_with else None
+    inv = _scan_strict(directory, own)
+    existing = _own_claim(directory / own)
+    if inv is None or existing is None:
+        return None
+    chosen = _choose(inv, existing, badge_pref, folder, sharer)
+    if chosen is None:
+        return None
+    if chosen != existing:
+        try:
+            _replace_text(directory / own, chosen)
+        except OSError:
             return None
-        chosen = _choose(inv, existing, badge_pref, folder, sharer)
-        if chosen is None:
-            return None
-        if chosen != existing:
-            try:
-                _replace_text(directory / own, chosen)
-            except OSError:
-                return None
-        with contextlib.suppress(OSError):  # the folder is a ranking hint, not the claim
-            _replace_text(_folder_path(directory, own), folder)
-        return chosen
+    with contextlib.suppress(OSError):  # the folder is a ranking hint, not the claim
+        _replace_text(_folder_path(directory, own), folder)
+    return chosen
 
 
 def role_symbol(session_id: str | None) -> str | None:
@@ -512,13 +527,40 @@ def role_symbol(session_id: str | None) -> str | None:
     return symbol if symbol and symbol not in PALETTE else None
 
 
-def _claim(session: Session, key: str | None = None) -> tuple[str, str] | None:
+def inherit_protected(store: Store | None = None) -> Callable[[], set[str]]:
+    """The lazy *protected* of :func:`assign`: the tab keys a badge inheritance holds on to.
+
+    Read from *store* (else a store opened for it) only when an eviction is due; a store
+    error protects nothing rather than failing the claim.
+    """
+
+    def keys() -> set[str]:
+        try:
+            if store is not None:
+                return store.badge_inherit_keys()
+            from .store import Store as _Store  # lazy
+
+            with _Store() as opened:
+                return opened.badge_inherit_keys()
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            return set()
+
+    return keys
+
+
+def _claim(
+    session: Session, key: str | None = None, store: Store | None = None
+) -> tuple[str, str] | None:
     """``(palette badge claimed for the tab, symbol its title leads with)``, else None.
 
     The palette badge is what :func:`stamp_badge` records; the lead symbol is the agent's
-    symbol of an adopted staff role, else that same badge.
+    symbol of an adopted staff role, else that same badge. A handed-off session (its work
+    moved to a successor) claims no NEW badge: it keeps the one its tab holds, if any.
     """
-    badge = assign(key or tab_key(session), folder=session.cwd)
+    key = key or tab_key(session)
+    if session.handed_off_to and read(key) not in PALETTE:
+        return None
+    badge = assign(key, folder=session.cwd, protected=inherit_protected(store))
     if not badge:
         return None
     return badge, role_symbol(session.session_id) or badge
@@ -529,7 +571,7 @@ def badge_for(session: Session, key: str | None = None) -> str | None:
 
     The tab's palette badge is claimed either way (:func:`assign`, keyed by *key* or the
     session's :func:`tab_key`), so an adopted tab keeps its slot and falls back to it once
-    the role binding is gone (tp#1288).
+    the role binding is gone (tp#1288). A handed-off session gets no new badge.
     """
     claimed = _claim(session, key)
     return claimed[1] if claimed else None
@@ -639,10 +681,31 @@ class TitlePlan:
     # The tab's palette badge behind the title (a staff tab's title leads with its
     # agent's symbol instead): what :func:`record_titles` stamps as badge history.
     badge: str = ""
+    # The surface's claim revision read before the badge was claimed (None = unbound), and
+    # whether this plan follows a claim change (``surface.Change.rev`` / ``bump``).
+    rev: int | None = None
+    bump: bool = False
 
 
-def _plan(session: Session, key: str, core: str, badge: str = "") -> TitlePlan:
-    return TitlePlan(session, key, core, bare=core == staff_title(session), badge=badge)
+def _plan(  # pylint: disable=too-many-arguments
+    session: Session,
+    key: str,
+    core: str,
+    badge: str = "",
+    *,
+    rev: int | None = None,
+    bump: bool = False,
+) -> TitlePlan:
+    return TitlePlan(
+        session, key, core, bare=core == staff_title(session), badge=badge, rev=rev, bump=bump
+    )
+
+
+def _claim_rev(key: str) -> int:
+    """Surface *key*'s claim revision now: read it BEFORE claiming, plan with it."""
+    from . import surface  # lazy
+
+    return surface.load(key).rev
 
 
 def tty_verified(session: Session) -> bool:
@@ -669,7 +732,7 @@ def apply_titles(plans: Iterable[TitlePlan], *, force: bool = False) -> dict[str
         title = surface.apply(
             plan.key,
             session.term_tty,
-            surface.Change(core=plan.core, bare=plan.bare),
+            surface.Change(core=plan.core, bare=plan.bare, rev=plan.rev, bump=plan.bump),
             backend=session.term_backend,
             force=force,
             guard=lambda s=session: tty_verified(s),  # type: ignore[misc]
@@ -780,10 +843,11 @@ def push_title(session: Session) -> str | None:
     if session_names.titles_frozen(session):
         return None
     cfg = config.load_config()
+    rev = _claim_rev(key)
     claimed = _claim(session)
     if not claimed:
         return None
-    plans = [_plan(session, key, _session_core(session, claimed[1], cfg), claimed[0])]
+    plans = [_plan(session, key, _session_core(session, claimed[1], cfg), claimed[0], rev=rev)]
     shown = apply_titles(plans, force=True)
     from .store import Store  # lazy: the hook / CLI callers hold no store here
 
@@ -808,8 +872,11 @@ def seed_title(
     marker; a frozen tab is left alone and the write is recorded in *store*. Returns the
     badge, or ``None`` when there is nothing to key on.
     """
-    badge = assign(key, folder=cwd)
-    if not badge or not key:
+    if not key:
+        return None
+    rev = _claim_rev(key)
+    badge = assign(key, folder=cwd, protected=inherit_protected(store))
+    if not badge:
         return None
     from . import config, session_names  # lazy
 
@@ -819,7 +886,7 @@ def seed_title(
     shown_badge = role_symbol(session.session_id) or badge  # tp#1288
     titled = session if not cwd or cwd == session.cwd else dataclasses.replace(session, cwd=cwd)
     # tp#1366: a staff tab_name, the AIM words, the name
-    plans = [_plan(session, key, _session_core(titled, shown_badge, cfg), badge)]
+    plans = [_plan(session, key, _session_core(titled, shown_badge, cfg), badge, rev=rev)]
     shown = apply_titles(plans)
     if store is not None:
         record_titles(store, plans, shown)
@@ -870,31 +937,144 @@ def sync_live(store: Store, *, force: bool = False) -> list[str]:
 
     *force* rewrites titles the composer already wrote, for a terminal that dropped them
     (a Ghostty config with a fixed ``title`` ignores OSC 2 until it is reloaded).
+
+    A live tab whose session still has a ``pending`` badge inheritance (its tab was not
+    known yet, or the attempt failed) retries it first (:func:`apply_inherit`; one batch
+    read finds them all).
     """
     from . import config, session_names  # lazy
     from .store import pid_alive  # lazy
 
     cfg = config.load_config()
     owners = tab_owners(s for s in store.list_sessions() if not s.done and tab_key(s))
+    inheriting = _inheriting(store)
     plans: list[TitlePlan] = []
     badged: list[str] = []
     for session in owners:
         key = tab_key(session) or ""
+        dead = bool(session.last_seen_pid) and not pid_alive(session.last_seen_pid)
+        if session.session_id in inheriting and not dead:
+            _retry_inherit(store, session)
         if session_names.titles_frozen(session):
             continue
-        dead = bool(session.last_seen_pid) and not pid_alive(session.last_seen_pid)
         if dead and not read(key):
             # tp#1988: a row whose process is gone (its tab most likely closed) never
             # claims a NEW badge. Dozens of such rows outnumbered the palette, so every
             # pass stole the oldest live tab's badge and all tab titles kept rotating.
             continue
-        claimed = _claim(session)
+        rev = _claim_rev(key)
+        claimed = _claim(session, store=store)
         if not claimed:
             continue
-        plans.append(_plan(session, key, _session_core(session, claimed[1], cfg), claimed[0]))
+        plans.append(
+            _plan(session, key, _session_core(session, claimed[1], cfg), claimed[0], rev=rev)
+        )
         badged.append(session.session_id)
     record_titles(store, plans, apply_titles(plans, force=force))
     return badged
+
+
+def _inheriting(store: Store) -> set[str]:
+    """The sessions with a ``pending`` badge inheritance (empty on a store error)."""
+    try:
+        return store.badge_inherit_successors()
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return set()
+
+
+def _retry_inherit(store: Store, session: Session) -> None:
+    """:func:`apply_inherit` for the sync: a failure waits for the next pass."""
+    with contextlib.suppress(Exception):
+        apply_inherit(store, session)
+
+
+def _inherit_badge(store: Store, request: BadgeInherit) -> str:
+    """The badge *request* hands over: its staged history, else the predecessor's now
+    (a history stamped since, or the one-time recovery of a pre-history row)."""
+    if request.badge in PALETTE:
+        return request.badge
+    predecessor = store.get(request.predecessor)
+    return (recorded_badge(predecessor, store) or "") if predecessor is not None else ""
+
+
+def _live_sharer(store: Store, request: BadgeInherit, badge: str) -> str | None:
+    """The predecessor's tab key when that tab is verifiably still open AND shows *badge*.
+
+    Only then may the successor share the badge with it (both tabs open, e.g. a capped
+    source); any doubt returns None and the badge counts as held by someone else.
+    """
+    pred_key = request.pred_key
+    if not pred_key or not badge:
+        return None
+    predecessor = store.get(request.predecessor)
+    if predecessor is None or predecessor.done or tab_key(predecessor) != pred_key:
+        return None
+    if read(pred_key) != badge or not tty_verified(predecessor):
+        return None
+    return pred_key
+
+
+def apply_inherit(  # pylint: disable=too-many-return-statements  # one exit per guard
+    store: Store, session: Session
+) -> str | None:
+    """Give *session*'s tab the badge its predecessor showed, per its staged request.
+
+    The request (``badge_inherit``) is staged only by a successful handoff: the winning
+    accept of a transfer or the settled ``start`` thread join. One indexed lookup when
+    there is none. Under the badge cache lock the request is re-read and settled by a CAS,
+    bound to the tab it is first applied on (a request whose tab is gone never repaints a
+    later one: settled ``distinct``). The badge (:func:`claim`): free → taken; held only
+    by the predecessor's verified-live tab → shared while both are open; held by anyone
+    else → the tab keeps (or gets) a distinct badge near it, ``distinct``. A failed claim
+    or a full palette leaves the request ``pending`` for the next sync. The title then
+    goes through the composer with a bumped claim revision, so a title planned before the
+    switch is rejected; a frozen tab keeps its title. Returns the settled state, else None.
+    """
+    from .badge_inherit import INHERIT_APPLIED, INHERIT_DISTINCT, INHERIT_PENDING
+    from .models import now_ms
+    from .surface import dir_lock
+
+    key = tab_key(session)
+    if not key or session.done:
+        return None
+    request = store.badge_inherit_pending(session.session_id)
+    if request is None:
+        return None
+    badge = _inherit_badge(store, request)
+    sharer = _live_sharer(store, request, badge)
+    directory = cache_dir()
+    with dir_lock(directory) as locked:
+        if not locked:
+            return None
+        current = store.badge_inherit_row(request.successor, request.op_id)
+        if current is None or current.state != INHERIT_PENDING:
+            return None
+        if current.dest_gen and current.dest_gen != key:
+            settled = store.settle_badge_inherit(
+                current, INHERIT_DISTINCT, current.dest_gen, now_ms()
+            )
+            return INHERIT_DISTINCT if settled else None
+        rev = _claim_rev(key)
+        chosen = _claim_locked(directory, key, badge or None, session.cwd, sharer)
+        if chosen is None:
+            return None
+        state = INHERIT_APPLIED if chosen == badge else INHERIT_DISTINCT
+        if not store.settle_badge_inherit(current, state, key, now_ms()):
+            return None
+    _title_inherited(store, session, key, chosen, rev)
+    return state
+
+
+def _title_inherited(store: Store, session: Session, key: str, badge: str, rev: int) -> None:
+    """Re-title *session*'s tab after :func:`apply_inherit` changed its claim."""
+    from . import config, session_names  # lazy
+
+    if session_names.titles_frozen(session):
+        return
+    cfg = config.load_config()
+    lead = role_symbol(session.session_id) or badge
+    plans = [_plan(session, key, _session_core(session, lead, cfg), badge, rev=rev, bump=True)]
+    record_titles(store, plans, apply_titles(plans))
 
 
 def set_wait(tty: str, on: bool, *, marker: str | None = None, color: str = "") -> str | None:

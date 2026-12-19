@@ -22,6 +22,11 @@ state under one lock and the composer writes the whole title, so a wait marker s
 ``ccc set-aim`` runs keeps both. A *bare* core (a staff tab's ``tab_name``) is written
 whole, without the wait marker.
 
+**Claim revision**. A core is computed from the tab's badge claim; a writer that changed the
+claim (a successor taking over its predecessor's badge) bumps the surface's ``rev``, and a
+core planned against an older revision is rejected, so a title computed before the claim
+changed never overwrites the newer one.
+
 **Status colour** (:func:`set_status_color`): only through the external launcher's
 ``color`` verb when ``launcher = "term-open"`` (best effort: exit 3 = no colour path on
 that terminal, ignored); no other launcher gets a status colour from here. OSC 6 (iTerm2's
@@ -208,6 +213,7 @@ class TitleState:
     bare: bool = False
     written: str = ""
     color: str = ""
+    rev: int = 0
 
 
 def _state_path(key: str) -> Path:
@@ -315,6 +321,10 @@ class Change:
     core: str | None = None
     wait: str | None = None
     bare: bool | None = None
+    # The claim revision the core was planned against (None = not claim-bound); *bump*
+    # marks the write that follows a claim change: the surface's revision moves past it.
+    rev: int | None = None
+    bump: bool = False
 
 
 def apply(  # pylint: disable=too-many-arguments
@@ -332,7 +342,9 @@ def apply(  # pylint: disable=too-many-arguments
     not rewritten unless *force*; *guard* (the registry identity check) runs only when a
     write is due and vetoes it. Returns the title the surface now shows as far as ccc
     knows (its last written title), or ``None`` when nothing could be written or the
-    state has no core yet (a wait marker alone is recorded, never written).
+    state has no core yet (a wait marker alone is recorded, never written). A *change*
+    planned against an older claim revision than the surface's is rejected whole (None,
+    nothing changed); one with ``bump`` moves the revision past its own.
     """
     if not key:
         return None
@@ -340,6 +352,10 @@ def apply(  # pylint: disable=too-many-arguments
         if not locked:
             return None
         state = load(key)
+        if change.rev is not None and change.rev < state.rev:
+            return None  # a stale plan: the claim changed after it was computed
+        if change.bump:
+            state.rev = max(state.rev, change.rev or 0) + 1
         if tty and tty_slug(tty):
             state.tty = tty
         if change.core is not None:

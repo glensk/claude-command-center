@@ -164,3 +164,44 @@ def test_tab_symbol_wait_flag_marks_the_named_tty(
     assert titles(writes) == ["🟧 repo", "🔴 🟧 repo", "🟧 repo"]
     assert cli.main(["tab-symbol", "-k", "-T", TTY]) == 0
     assert capsys.readouterr().out.strip() == key
+
+
+def test_an_inherited_badge_retitles_a_waiting_tab_once_and_rejects_a_stale_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successor's tab switches once to the predecessor's badge, keeps its wait marker,
+    and a title planned against the claim before the switch can no longer overwrite it."""
+    from titlestub import hold, inherits, tab_row
+
+    from command_center.badge_inherit import stage_badge_inherit
+    from command_center.store import Store
+
+    monkeypatch.setattr(config, "load_config", config.Config)
+    key = "tty-ttys041-tsucc"
+    with Store() as store:
+        for sid in ("pred", "succ"):
+            store.ensure(sid, cwd="/r/repo")
+        # the predecessor's tab is closed: only its badge history is left
+        store.update_fields("pred", tab_badge="🟪", tab_badge_gen="tty-ttys040-tpred")
+        tab_row(store, "succ", key)
+        hold(key, "🔺")  # the successor's provisional badge
+        surface.apply(key, TTY, surface.Change(wait="🔴 "))
+        stale_rev = surface.load(key).rev
+        stale = surface.Change(core="🔺 repo", rev=stale_rev)
+        assert stage_badge_inherit(store.conn, "succ", "op-1", "pred", 1)
+        store.conn.commit()
+        writes = osc_writes(monkeypatch, verified=False)  # the predecessor's tab is gone
+        succ = store.get("succ")
+        assert succ is not None
+        assert tabsymbol.apply_inherit(store, succ) == "applied"
+        assert tabsymbol.apply_inherit(store, succ) is None  # applied once
+        assert inherits(store, "succ") == [("applied", key)]
+    assert tabsymbol.read(key) == "🟪"
+    assert titles(writes) == []  # the guard vetoed the write: the core is kept for later
+    core = tabsymbol.title_core("🟪", "/r/repo")
+    assert surface.load(key).core == core and surface.load(key).rev == stale_rev + 1
+    assert surface.apply(key, TTY, stale) is None  # planned before the switch: rejected
+    assert surface.load(key).core == core
+    writes = osc_writes(monkeypatch)
+    assert surface.apply(key, TTY, surface.Change(), force=True) == f"🔴 {core}"
+    assert titles(writes)[-1] == f"🔴 {core}"

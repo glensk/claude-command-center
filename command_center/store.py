@@ -36,6 +36,13 @@ from . import aimtext, automated, changestamp, config, repo_resolver
 from .aimprov import HandAim, stamp_row
 from .aimscore import score_aim_lexical
 from .await_store import AWAIT_SCHEMA, AwaitStoreMixin
+from .badge_inherit import (
+    BADGE_INHERIT_SCHEMA,
+    INHERIT_APPLIED,
+    INHERIT_PENDING,
+    BadgeInherit,
+    row_to_inherit,
+)
 from .bridge_store import (
     ADDED_DELIVERY_COLUMNS,
     ADDED_EVENT_COLUMNS,
@@ -635,7 +642,12 @@ class Store(  # pylint: disable=too-many-public-methods
         self._enable_wal()
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(
-            _SCHEMA + AWAIT_SCHEMA + BRIDGE_SCHEMA + TRANSFER_SCHEMA + THREAD_JOIN_SCHEMA
+            _SCHEMA
+            + AWAIT_SCHEMA
+            + BRIDGE_SCHEMA
+            + TRANSFER_SCHEMA
+            + THREAD_JOIN_SCHEMA
+            + BADGE_INHERIT_SCHEMA
         )
         self.conn.commit()
         self._ensure_columns()
@@ -1027,6 +1039,52 @@ class Store(  # pylint: disable=too-many-public-methods
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    # ---- badge inheritance (tabsymbol.apply_inherit) ----------------------
+    def badge_inherit_pending(self, successor: str) -> BadgeInherit | None:
+        """*successor*'s oldest ``pending`` badge request, or None (one indexed lookup)."""
+        return row_to_inherit(
+            self.conn.execute(
+                "SELECT * FROM badge_inherit WHERE successor = ? AND state = ? "
+                "ORDER BY created_at, op_id LIMIT 1",
+                (successor, INHERIT_PENDING),
+            ).fetchone()
+        )
+
+    def badge_inherit_row(self, successor: str, op_id: str) -> BadgeInherit | None:
+        """The badge request of (*successor*, *op_id*), or None."""
+        return row_to_inherit(
+            self.conn.execute(
+                "SELECT * FROM badge_inherit WHERE successor = ? AND op_id = ?",
+                (successor, op_id),
+            ).fetchone()
+        )
+
+    def badge_inherit_successors(self) -> set[str]:
+        """Every successor with a ``pending`` badge request (the sync's one batch read)."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT successor FROM badge_inherit WHERE state = ?", (INHERIT_PENDING,)
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def badge_inherit_keys(self) -> set[str]:
+        """The tab keys an inheritance holds on to (``pending`` / ``applied``): the
+        predecessor's and the successor's tab. Badge eviction never takes them."""
+        rows = self.conn.execute(
+            "SELECT pred_key, dest_gen FROM badge_inherit WHERE state IN (?, ?)",
+            (INHERIT_PENDING, INHERIT_APPLIED),
+        ).fetchall()
+        return {str(value) for row in rows for value in row if value}
+
+    def settle_badge_inherit(self, row: BadgeInherit, state: str, dest_gen: str, now: int) -> bool:
+        """``pending`` → *state*, bound to *dest_gen*; a CAS on *row*'s revision."""
+        cur = self.conn.execute(
+            "UPDATE badge_inherit SET state = ?, dest_gen = ?, revision = revision + 1, "
+            "updated_at = ? WHERE successor = ? AND op_id = ? AND state = ? AND revision = ?",
+            (state, dest_gen, now, row.successor, row.op_id, INHERIT_PENDING, row.revision),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
 
     # ---- sessions -------------------------------------------------------
     def get(self, session_id: str) -> Session | None:

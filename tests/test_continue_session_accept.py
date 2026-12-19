@@ -731,3 +731,112 @@ def test_status_names_the_recovery_step(
     out = capsys.readouterr().out
     assert tid in out and "next:" in out
     assert cli.main(["continue-session", "status", "t-missing"]) == 1
+
+
+SRC_TAB, NEW_TAB, OTHER_TAB = "tty-ttys040-tsrc", "tty-ttys041-tnew", "tty-ttys042-tother"
+
+
+def _tabs(new: str, *, source_open: bool = True) -> None:
+    """The source showed 🟪 (its tab still open, or closed and swept); the successor's tab
+    holds its provisional 🔺."""
+    from titlestub import hold, tab_row
+
+    with Store() as store:
+        if source_open:
+            tab_row(store, SID, SRC_TAB, badge="🟪", tty="/dev/ttys040")
+        else:
+            store.update_fields(SID, tab_badge="🟪", tab_badge_gen=SRC_TAB)
+        store.clear_draft(new)  # the launch claimed the draft
+        tab_row(store, new, NEW_TAB)
+    hold(NEW_TAB, "🔺")
+
+
+def _inherits(new: str) -> list[tuple[str, str]]:
+    from titlestub import inherits
+
+    with Store() as store:
+        return inherits(store, new)
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_accept_gives_the_successor_tab_the_source_badge_once(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    auto: bool,
+) -> None:
+    """Manual and first-prompt accept: the successor's tab switches once from its own badge
+    to the source's; the still-open (e.g. capped) source tab shares it; a repeat accept
+    repaints nothing."""
+    from titlestub import osc_writes, titles
+
+    from command_center import hooks, tabsymbol
+
+    tid = _opened_transfer(harness)
+    new = _as_successor(monkeypatch, harness, tid)
+    _tabs(new)
+    _hooks(monkeypatch)
+    writes = osc_writes(monkeypatch)
+    if auto:
+        with Store() as store:
+            job = store.get(new)
+        assert job is not None and job.prompt
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+        payload = {"session_id": new, "cwd": "/repo", "prompt": job.prompt}
+        assert hooks.handle_user_prompt(payload) == 0
+    else:
+        assert cli.main(["continue-session", "accept", tid]) == 0
+    assert _state(tid) == "finalized"
+    assert _inherits(new) == [("applied", NEW_TAB)]
+    assert tabsymbol.read(NEW_TAB) == "🟪" and tabsymbol.read(SRC_TAB) == "🟪"
+    assert [t.split(" ")[0] for t in titles(writes)] == ["🟪"]
+    with Store() as store:
+        successor = store.get(new)
+    assert successor is not None and successor.tab_badge == "🟪"
+    capsys.readouterr()
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", new)
+    assert cli.main(["continue-session", "accept", tid]) == 0  # repeat delivery
+    assert len(titles(writes)) == 1 and _inherits(new) == [("applied", NEW_TAB)]
+
+
+def test_an_unrelated_holder_keeps_the_badge_and_the_successor_settles_distinct(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The source's tab is closed and another live tab took 🟪 since: it keeps its claim,
+    the successor keeps its own badge."""
+    from titlestub import hold, osc_writes
+
+    from command_center import tabsymbol
+
+    tid = _opened_transfer(harness)
+    new = _as_successor(monkeypatch, harness, tid)
+    _tabs(new, source_open=False)
+    hold(OTHER_TAB, "🟪")
+    _hooks(monkeypatch)
+    osc_writes(monkeypatch)
+    assert cli.main(["continue-session", "accept", tid]) == 0
+    assert _inherits(new) == [("distinct", NEW_TAB)]
+    assert tabsymbol.read(OTHER_TAB) == "🟪" and tabsymbol.read(NEW_TAB) == "🔺"
+
+
+def test_a_refused_accept_stages_no_badge_and_a_raising_badge_step_changes_nothing(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from command_center import tabsymbol
+
+    tid = _opened_transfer(harness)
+    new = _as_successor(monkeypatch, harness, tid)
+    _tabs(new)
+    _hooks(monkeypatch)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SID)  # not the successor: refused
+    assert cli.main(["continue-session", "accept", tid]) == 1
+    assert _inherits(new) == []
+
+    def boom(*_a: object) -> None:
+        raise RuntimeError("badge cache on fire")
+
+    monkeypatch.setattr(tabsymbol, "apply_inherit", boom)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", new)
+    assert cli.main(["continue-session", "accept", tid]) == 0
+    assert _state(tid) == "finalized"
+    assert _inherits(new) == [("pending", NEW_TAB)]  # the next tab sync applies it

@@ -359,3 +359,69 @@ def test_the_migration_is_additive_and_idempotent(tmp_path: Path) -> None:
         cols = {r["name"] for r in store.conn.execute("PRAGMA table_info(sessions)")}
         assert {"thread_from", "thread_join"} <= cols
         store.conn.execute("SELECT op_id FROM thread_joins").fetchall()
+
+
+# --------------------------------------------------------------------------- #
+# the successor's tab badge
+# --------------------------------------------------------------------------- #
+def _released(sid: str, badge: str, key: str) -> None:
+    """*sid*'s tab showed *badge*, then closed: binding cleared, cache entry swept."""
+    from command_center import tabsymbol
+
+    with Store() as store:
+        store.update_fields(sid, tab_badge=badge, tab_badge_gen=key, term_surface="")
+    (tabsymbol.cache_dir() / tabsymbol.slug(key)).unlink(missing_ok=True)
+
+
+def _badge_job(home: Path, capsys: pytest.CaptureFixture[str], src: str, key: str) -> str:
+    """A park relay job from *src* whose tab *key* is bound and shows a provisional 🔺."""
+    from titlestub import hold, tab_row
+
+    from command_center import surface
+
+    new = str(_register(home, capsys, "-F", src)["session_id"])
+    with Store() as store:
+        tab_row(store, new, key)
+    hold(key, "🔺")
+    surface.apply(key, "/dev/ttys041", surface.Change(core="🔺 repo"))
+    return new
+
+
+def test_a_park_relay_chain_carries_the_badge_from_history(
+    home: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A→B→C, each predecessor's tab closed and its badge cache swept before the next
+    SessionStart: each successor switches once from its own badge to the inherited one."""
+    from titlestub import inherits, osc_writes, titles
+
+    from command_center import tabsymbol
+
+    a = _source(home)
+    _released(a, "🟪", "tty-ttys040-ta")
+    b = _badge_job(home, capsys, a, "tty-ttys041-tb")
+    writes = osc_writes(monkeypatch)
+    _start(b)
+    _start(b, "resume")  # a repeated start applies nothing again
+    assert tabsymbol.read("tty-ttys041-tb") == "🟪"
+    assert [t.split(" ")[0] for t in titles(writes)] == ["🟪"]
+    with Store() as store:
+        assert inherits(store, b) == [("applied", "tty-ttys041-tb")]
+        got = store.get(b)
+    assert got is not None and got.tab_badge == "🟪"  # B's own history, for C
+    _released(b, "🟪", "tty-ttys041-tb")
+    c = _badge_job(home, capsys, b, "tty-ttys042-tc")
+    _start(c)
+    assert tabsymbol.read("tty-ttys042-tc") == "🟪"
+
+
+def test_a_reserved_staff_join_inherits_no_badge(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from titlestub import inherits
+
+    src, new, _op = _staff(home, capsys)
+    _released(src, "🟪", "tty-ttys040-ts")
+    _start(new)
+    assert _state(new) == RESERVED
+    with Store() as store:
+        assert inherits(store, new) == []

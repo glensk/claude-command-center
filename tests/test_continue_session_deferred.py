@@ -16,9 +16,11 @@ from continuestub import (
     KEY,
     SID,
     _Adapter,
+    _as_successor,
     _authorize,
     _defer,
     _Harness,
+    _hooks,
     _launch_cmd,
     _only_transfer,
     _source_gone,
@@ -737,3 +739,48 @@ def test_salvage_note_follows_the_persisted_fact_not_a_replaced_handoff(
     )
     assert prompt_file.read_text(encoding="utf-8") == before
     assert doc["handoff_path"] not in before.split("\n\n", 1)[0]
+
+
+def test_a_deferred_successor_inherits_the_source_badge_and_an_aborted_one_nothing(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deferred launch's accept stages the badge while the successor's tab is not known
+    yet; the tab sync applies it once the tab is bound."""
+    from titlestub import inherits, osc_writes, tab_row, titles
+
+    from command_center import config, tabsymbol
+
+    with Store() as store:  # the source's tab is closed: only its badge history is left
+        store.update_fields(SID, tab_badge="🟫", tab_badge_gen="tty-ttys040-tsrc")
+    doc = _defer(harness, capsys)
+    _authorize(doc["transfer"])
+    _source_gone(harness, monkeypatch)
+    harness.accept_on_sleep = False  # the successor runs the real accept below
+    _launch_cmd(doc["transfer"])
+    new = _as_successor(monkeypatch, harness, doc["transfer"])
+    _hooks(monkeypatch)
+    assert cli.main(["continue-session", "accept", doc["transfer"]]) == 0
+    with Store() as store:
+        assert inherits(store, new) == [("pending", "")]  # no tab known at accept
+        store.clear_draft(new)
+        tab_row(store, new, "tty-ttys041-tnew")
+    monkeypatch.setattr(config, "load_config", config.Config)
+    writes = osc_writes(monkeypatch)
+    with Store() as store:
+        assert new in tabsymbol.sync_live(store)
+        assert new in tabsymbol.sync_live(store)  # applied once, not again
+        assert inherits(store, new) == [("applied", "tty-ttys041-tnew")]
+    assert tabsymbol.read("tty-ttys041-tnew") == "🟫"
+    assert [t.split(" ")[0] for t in titles(writes)] == ["🟫"]
+
+
+def test_an_aborted_deferred_transfer_stages_no_badge(
+    harness: _Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from titlestub import inherits
+
+    doc = _defer(harness, capsys)
+    assert cli.main(["continue-session", "abort", doc["transfer"], "-j"]) == 0
+    with Store() as store:
+        assert inherits(store, doc["target_session"]) == []
+        assert store.conn.execute("SELECT COUNT(*) FROM badge_inherit").fetchone()[0] == 0

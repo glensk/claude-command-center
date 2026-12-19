@@ -880,3 +880,89 @@ def test_session_end_keeps_leased_locks_and_drops_the_rest(home: Path) -> None:
     ]
     # Once the lease expires the row stops denying anything (and any peer reclaims it).
     assert store.list_file_locks(set(), ttl, now_ms() + 180_001) == []
+
+
+def _staged_successor(store: Store, key: str, *, dest: str = "") -> None:
+    """ "pred" showed 🟪 in a now closed tab; "succ" (tab *key*, provisional 🔺) holds a
+    staged inheritance (bound to *dest* when given)."""
+    from titlestub import hold, tab_row
+
+    from command_center import surface
+    from command_center.badge_inherit import stage_badge_inherit
+
+    for sid in ("pred", "succ"):
+        store.ensure(sid, cwd="/repo")
+    store.update_fields("pred", tab_badge="🟪", tab_badge_gen="tty-ttys040-tp")
+    tab_row(store, "succ", key)
+    hold(key, "🔺")
+    surface.apply(key, "/dev/ttys041", surface.Change(core="🔺 repo"))
+    assert stage_badge_inherit(store.conn, "succ", "op-1", "pred", 1)
+    if dest:
+        store.conn.execute("UPDATE badge_inherit SET dest_gen = ?", (dest,))
+    store.conn.commit()
+
+
+@pytest.mark.usefixtures("home")
+def test_session_start_and_a_racing_tab_sync_apply_the_inheritance_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent SessionStart and daemon sync: one of them applies it, the tab switches
+    once, and the loser's title (planned before the switch) never paints the old badge."""
+    import threading
+
+    from titlestub import inherits, osc_writes, titles
+
+    from command_center import config, tabsymbol
+
+    key = "tty-ttys041-tsucc"
+    with Store() as store:
+        _staged_successor(store, key)
+    monkeypatch.setattr(config, "load_config", config.Config)
+    writes = osc_writes(monkeypatch)
+
+    def sync() -> None:
+        with Store() as store:
+            tabsymbol.sync_live(store)
+
+    racers = [
+        threading.Thread(target=sync),
+        threading.Thread(
+            target=hooks.handle_session_start,
+            args=({"session_id": "succ", "cwd": "/repo", "source": "startup"},),
+        ),
+    ]
+    for racer in racers:
+        racer.start()
+    for racer in racers:
+        racer.join(30)
+    with Store() as store:
+        assert inherits(store, "succ") == [("applied", key)]
+    assert tabsymbol.read(key) == "🟪"
+    assert [t.split(" ")[0] for t in titles(writes)] == ["🟪"]
+
+
+@pytest.mark.usefixtures("home")
+def test_a_vanished_destination_is_never_repainted_and_a_handed_off_row_gets_no_new_badge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from titlestub import inherits, osc_writes, titles
+
+    from command_center import tabsymbol
+
+    key = "tty-ttys041-tlater"
+    with Store() as store:
+        _staged_successor(store, key, dest="tty-ttys039-tgone")  # bound to a closed tab
+        writes = osc_writes(monkeypatch)
+        succ = store.get("succ")
+        assert succ is not None
+        assert tabsymbol.apply_inherit(store, succ) == "distinct"
+        assert inherits(store, "succ") == [("distinct", "tty-ttys039-tgone")]
+        store.update_fields("pred", handed_off_to="succ", term_surface="tty-ttys040-tp2")
+        pred = store.get("pred")
+    assert tabsymbol.read(key) == "🔺" and titles(writes) == []
+    assert pred is not None and tabsymbol.badge_for(pred) is None  # no NEW badge
+    hold_key = "tty-ttys040-tp2"
+    from titlestub import hold
+
+    hold(hold_key, "🟢")
+    assert tabsymbol.badge_for(pred) == "🟢"  # it keeps the one its tab holds

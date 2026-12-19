@@ -577,6 +577,24 @@ def _join_thread_relay(store: Store, sid: str, source: object) -> None:
         pass
 
 
+def _inherit_badge(store: Store, sid: str, session: Session) -> Session:
+    """Apply *sid*'s staged badge inheritance after the park join (``tabsymbol.apply_inherit``).
+
+    One indexed lookup when there is none. Never raises: a badge step must not fail
+    SessionStart (the daemon's sync retries a ``pending`` request). Returns the fresh row.
+    """
+    try:
+        if store.badge_inherit_pending(sid) is None:
+            return session
+        current = store.get(sid) or session
+        from . import tabsymbol  # lazy: keep the hook import light
+
+        tabsymbol.apply_inherit(store, current)
+        return current
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return session
+
+
 def _shared_on() -> bool:
     """True when ``shared_store_path`` is set (tp#2372 F3b); off = no shared file touched."""
     try:
@@ -615,6 +633,7 @@ def handle_session_start(payload: dict[str, Any]) -> int:
         if payload.get("source") not in _CLOSE_KEEPING_SOURCES:
             store.disarm_close(sid)
         _join_thread_relay(store, sid, payload.get("source"))
+        session = _inherit_badge(store, sid, session)
         if _shared_on():
             from . import shared_lifecycle  # lazy: only with the shared store on
 

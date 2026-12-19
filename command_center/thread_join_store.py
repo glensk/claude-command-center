@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .await_store import immediate
+from .badge_inherit import stage_badge_inherit
 
 if TYPE_CHECKING:
     from .store import Store
@@ -201,8 +202,15 @@ class ThreadJoinStoreMixin:
             "WHERE op_id = ? AND state = 'reserved' AND joined_at = 0",
             params,
         )
+        joined = cur.rowcount > 0
+        if joined and settle:
+            # The settled park relay: its tab takes over the source's badge
+            # (tabsymbol.apply_inherit), staged in this same transaction.
+            row = self.thread_join_op(op_id)
+            if row is not None:
+                stage_badge_inherit(self.conn, row.target_session, op_id, row.source_session, now)
         self.conn.commit()
-        return cur.rowcount > 0
+        return joined
 
     def settle_thread_join(self, op_id: str, state: str, now: int) -> bool:
         """``reserved`` → *state* (``accepted`` / ``cancelled``); True if this call moved it."""

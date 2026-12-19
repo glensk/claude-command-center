@@ -52,3 +52,28 @@ class ListStore:
 
     def list_sessions(self) -> list[Session]:
         return self.sessions
+
+
+def tab_row(store: Any, session_id: str, key: str, *, badge: str = "", tty: str = TTY) -> None:
+    """Bind *session_id*'s row to the tab *key* on *tty*; with *badge*, the tab holds it
+    and the row's badge history records it (the tab showed it)."""
+    store.update_fields(session_id, term_surface=key, term_tty=tty)
+    if badge:
+        hold(key, badge)
+        store.update_fields(session_id, tab_badge=badge, tab_badge_gen=key)
+
+
+def hold(key: str, badge: str) -> None:
+    """Tab *key* holds *badge* in the badge cache (a live tab's claim)."""
+    directory = tabsymbol.cache_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / tabsymbol.slug(key)).write_text(badge, encoding="utf-8")
+
+
+def inherits(store: Any, successor: str) -> list[tuple[str, str]]:
+    """*successor*'s badge requests as ``(state, dest_gen)``, oldest first."""
+    rows = store.conn.execute(
+        "SELECT state, dest_gen FROM badge_inherit WHERE successor = ? ORDER BY created_at",
+        (successor,),
+    ).fetchall()
+    return [(str(r[0]), str(r[1])) for r in rows]

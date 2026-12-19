@@ -3452,6 +3452,7 @@ def _accept_again(store: Store, transfer: Any, as_json: bool) -> int:
         _shared_heal_accepted(store, transfer)  # a replay never reactivates the target
     store.carry_first_aim(transfer.target_session, transfer.source_session)
     store.record_thread(transfer.target_session, transfer.source_session)
+    _inherit_badge(store, transfer)  # a pending request a crash or a missing tab left
     source = _finalize_after_accept(store, transfer)
     if as_json:
         print(
@@ -3557,10 +3558,27 @@ def _after_accept(store: Store, transfer: Any) -> dict[str, Any]:
     store.record_thread(transfer.target_session, transfer.source_session)
     # …and its current AIM is the latest one the user set in the source (tp#1566).
     _reconcile_successor_aim(store, transfer)
+    # …and its tab shows the source's badge (staged by the accepted CAS).
+    _inherit_badge(store, transfer)
     _mark_retired(transfer)
     store.note_transfer(transfer.transfer_id, now_ms(), failure="")
     # accept is the primary finalizer (tp#1582): an idle source never runs it itself.
     return _finalize_after_accept(store, transfer)
+
+
+def _inherit_badge(store: Store, transfer: Any) -> None:
+    """Apply the successor's staged badge inheritance (``tabsymbol.apply_inherit``).
+
+    Never raises: the badge is cosmetic and never changes the accept's result (a
+    ``pending`` request is retried by the next tab sync)."""
+    try:
+        from . import tabsymbol  # lazy
+
+        target = store.get(transfer.target_session)
+        if target is not None:
+            tabsymbol.apply_inherit(store, target)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        pass
 
 
 def _publish_steps(  # pylint: disable=too-many-return-statements  # one exit per step
