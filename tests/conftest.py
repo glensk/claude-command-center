@@ -43,6 +43,7 @@ from seatfixture import SeatFixture, make_three_seats
 
 # Fixture modules shared by the split test families (each family's tests import its helpers).
 pytest_plugins = [
+    "codexswitchstub",
     "continuestub",
     "daemonstub",
     "debatestub",
