@@ -39,7 +39,8 @@ terminal alone (never its tab: sibling splits survive) is closed only after the 
 proven and only while it still has the recorded tty (:func:`_ghostty_target`). An
 ambiguous tty, denied Automation or a terminal that moved means no close: the debt is
 kept with a manual-close diagnostic. A Ghostty close counts only once a re-query shows the
-id gone from the tty (a reported success alone is "sent", never "closed").
+id gone from Ghostty's FULL terminal collection (tp#3397 B1: an id that moved to another
+tty is still open; a reported success alone is "sent", never "closed").
 
 The debt records whether the signal went out (:attr:`Debt.signalled`): it is bound
 ``signalled=False`` before the SIGTERM and advanced under the holder CAS once the signal
@@ -86,7 +87,7 @@ from .store import Store
 
 if TYPE_CHECKING:  # pragma: no cover
     from .adapters.claude import ClaudeAdapter
-    from .models import LiveSession
+    from .models import LiveSession, Session
 
 #: How long the source must stay idle with an unchanged transcript, and the poll interval.
 #: Module-level so tests can shrink the window instead of sleeping.
@@ -839,15 +840,27 @@ def _finish(  # pylint: disable=too-many-arguments
     )
 
 
-def _bind_ghostty(pid: int, table: dict[int, Any], tty: str) -> tuple[str, str]:
+def _bind_ghostty(
+    pid: int, table: dict[int, Any], tty: str, row: Session | None = None
+) -> tuple[str, str]:
     """``(terminal id, "")`` when *pid*'s *tty* is on exactly ONE Ghostty terminal, else
-    ``("", why not)`` (tp#3396 B9). Only a source with Ghostty in its ancestry is queried,
-    so a non-Ghostty source never touches (or launches) Ghostty. Never raises."""
+    ``("", why not)`` (tp#3396 B9). ``("", "")`` = the source is not a Ghostty one, so a
+    non-Ghostty source never touches (or launches) Ghostty; a Ghostty source that cannot be
+    bound always answers a non-empty *why*. Never raises.
+
+    The source is a Ghostty one when Ghostty is in its ancestry, or — the ancestry missing
+    (tp#3397 B1) — when *row*'s terminal registry names ``ghostty`` for this very
+    incarnation (:func:`_registry_names_ghostty`)."""
     from . import terminal
 
     try:
-        if not tty or terminal.gui_app_in_ancestry(pid, table) != terminal.BACKEND_GHOSTTY:
+        app = terminal.gui_app_in_ancestry(pid, table) if table else ""
+        if app != terminal.BACKEND_GHOSTTY and (
+            app or not _registry_names_ghostty(row, pid, table, tty)
+        ):
             return "", ""
+        if not tty:
+            return "", "no tty for the source process — no terminal bound"
         ids = terminal.ghostty_terminals_on_tty(tty)
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return "", f"Ghostty terminal lookup failed ({exc})"
@@ -856,6 +869,23 @@ def _bind_ghostty(pid: int, table: dict[int, Any], tty: str) -> tuple[str, str]:
     if len(ids) != 1:
         return "", f"{len(ids)} Ghostty terminals on {tty} — no terminal bound"
     return ids[0], ""
+
+
+def _registry_names_ghostty(row: Session | None, pid: int, table: dict[int, Any], tty: str) -> bool:
+    """Does *row*'s terminal registry name ``ghostty`` for *pid* as it runs now?
+
+    Only on the full incarnation proof (:func:`command_center.termfocus.check_incarnation`):
+    ``term_pid`` is *pid*, still a claude with the recorded start stamp, and its live tty is
+    both the recorded ``term_tty`` and *tty*. Anything less (no row, another backend, a
+    recycled pid, a moved tty) is no Ghostty selection."""
+    from . import termfocus, terminal
+
+    if row is None or (row.term_backend or "") != terminal.BACKEND_GHOSTTY:
+        return False
+    if not tty or not row.term_tty or row.term_tty != tty or int(row.term_pid or 0) != pid:
+        return False
+    check = termfocus.check_incarnation(row, table, live_pid=pid)
+    return check.ok and check.tty == tty
 
 
 def _ghostty_target(debt: Debt) -> tuple[str, str]:
@@ -875,13 +905,15 @@ def _ghostty_target(debt: Debt) -> tuple[str, str]:
 
 
 def _ghostty_closed(debt: Debt) -> bool:
-    """Confirm a reported Ghostty close: the id is gone from ``ghostty_terminals_on_tty``.
+    """Confirm a reported Ghostty close: the id is gone from Ghostty's FULL terminal
+    collection (:func:`command_center.terminal.ghostty_terminal_ids`, tp#3397 B1).
 
-    A failed query or the id still on the tty is no confirmation (never raises)."""
+    An id still present — on its old tty or moved to another — or a failed query is no
+    confirmation (never raises)."""
     from . import terminal
 
     try:
-        ids = terminal.ghostty_terminals_on_tty(debt.tty)
+        ids = terminal.ghostty_terminal_ids()
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return False
     return ids is not None and debt.ghostty not in ids

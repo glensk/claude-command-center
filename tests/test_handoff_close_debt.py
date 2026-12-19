@@ -34,7 +34,7 @@ from handoffstub import (
 )
 
 from command_center import cli, handoff_close, terminal
-from command_center.models import now_ms
+from command_center.models import LiveSession, now_ms
 from command_center.snapshot import PsRow
 from command_center.store import Store
 from command_center.transfer_store import Transfer
@@ -695,26 +695,127 @@ def _plain_stop_claim() -> argparse.Namespace:
     return _stop_claim(token)
 
 
-@pytest.mark.parametrize("terminals", [1, 2])
+def _install_close_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, barrier: bool) -> World:
+    """The faked world; barrier OFF resolves the pid from the registry (``discover``)."""
+    world = _install(tmp_path, monkeypatch, barrier=barrier)
+    if not barrier:
+        live = LiveSession(pid=PID, session_id=SRC, cwd="/repo", alive=True)
+        monkeypatch.setattr(cli.ClaudeAdapter, "discover", lambda _self: [live])
+    return world
+
+
+def _ghostty_registry(*, start: str = START, tty: str = f"/dev/{TTY}") -> None:
+    """The row's terminal registry names Ghostty for the source incarnation (pid + start +
+    tty) — the selection when the live ancestry is missing (tp#3397 B1)."""
+    with Store() as store:
+        store.update_fields(
+            SRC, term_backend="ghostty", term_pid=PID, term_pid_start=start, term_tty=tty
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "note", "closed"),
+    [
+        ("one", "terminal=ghostty-closed", [GTERM]),
+        ("registry", "terminal=ghostty-closed", [GTERM]),
+        ("timed-out", "terminal=ghostty-closed", [GTERM]),
+        ("two", "terminal=ghostty-unbound:2 Ghostty terminals on /dev/ttys009", []),
+        ("not-exited", "terminal=ghostty-unbound:source exit not proven", []),
+        ("registry-recycled", "terminal=none", []),
+    ],
+)
 def test_an_ordinary_close_now_closes_the_one_ghostty_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminals: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, note: str, closed: list[str]
 ) -> None:
-    """Regression: the Stop-chain close-now had no Ghostty branch (``terminal=none``)."""
+    """Regression: the Stop-chain close-now left a Ghostty tab open (``terminal=none``).
+
+    One bound terminal closes (also bound by a verified registry row when the ancestry is
+    missing, and when the close times out but the id left the collection); two terminals
+    on the tty, an unproven exit or a registry row of another incarnation close nothing."""
     world = _install(tmp_path, monkeypatch)
-    _ghostty_tree(world, monkeypatch)
-    if terminals == 2:
+    claim = _plain_stop_claim()
+    if case.startswith("registry"):
+        world.ghostty = {GTERM: f"/dev/{TTY}", GSPLIT: SPLIT_TTY}  # no Ghostty ancestor
+        _ghostty_registry(start=START if case == "registry" else "Sun Nov  1 08:00:00 2026")
+    else:
+        _ghostty_tree(world, monkeypatch)
+    world.ghostty_close_times_out = case == "timed-out"
+    world.exits_on_kill = case != "not-exited"
+    if case == "two":
         world.ghostty["G-OTHER"] = f"/dev/{TTY}"
-    assert cli.cmd_close_now(_plain_stop_claim()) == 0
+    assert cli.cmd_close_now(claim) == 0
     assert world.killed == [(PID, signal.SIGTERM)] and not world.closed
     assert _row().close_token == ""  # the arm is spent as before
     closes = _session_closes(tmp_path)
     assert len(closes) == 1 and "path=close-now" in closes[0]
-    if terminals == 1:
-        assert world.ghostty_closed == [GTERM] and GSPLIT in world.ghostty
-        assert "terminal=ghostty-closed" in closes[0]
-    else:
-        assert not world.ghostty_closed
-        assert "terminal=ghostty-unbound:2 Ghostty terminals on /dev/ttys009" in closes[0]
+    assert world.ghostty_closed == closed and GSPLIT in world.ghostty
+    assert note in closes[0]
+
+
+@pytest.mark.parametrize("hint", ["hook", "stored"])
+@pytest.mark.parametrize("barrier", [True, False])
+def test_an_unbound_ghostty_close_now_never_falls_back_to_a_stale_iterm_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, barrier: bool, hint: str
+) -> None:
+    """Regression: a Ghostty source whose bind failed closed by the stored (or inherited
+    ``$ITERM_SESSION_ID``) iTerm id instead — on both barrier paths the selected Ghostty
+    backend answers ``ghostty-unbound`` and iTerm is never called."""
+    world = _install_close_now(tmp_path, monkeypatch, barrier)
+    claim = _plain_stop_claim()
+    _ghostty_tree(world, monkeypatch)
+    world.ghostty_denied = True
+    with Store() as store:
+        store.update_fields(SRC, iterm_session_id=ITERM, term_backend="ghostty")
+    if hint == "hook":
+        claim.iterm = "w0t0p0:INHERITED-UUID"
+    assert cli.cmd_close_now(claim) == 0
+    assert world.killed == [(PID, signal.SIGTERM)]
+    assert not world.closed and not world.ghostty_closed
+    closes = _session_closes(tmp_path)
+    assert len(closes) == 1
+    assert "terminal=ghostty-unbound:Ghostty unreachable (Automation denied?)" in closes[0]
+
+
+@pytest.mark.parametrize("barrier", [True, False])
+def test_a_ghostty_close_now_never_signals_a_pid_that_left_its_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, barrier: bool
+) -> None:
+    """The pre-signal recheck covers the tty on both barrier paths: a pid that moved off
+    the bound tty during the Ghostty lookup is never signalled, nothing is closed."""
+    world = _install_close_now(tmp_path, monkeypatch, barrier)
+    claim = _plain_stop_claim()
+    _ghostty_tree(world, monkeypatch)
+    real_lookup = terminal.ghostty_terminals_on_tty
+
+    def _lookup_while_moved(tty: str) -> tuple[str, ...] | None:
+        world.table[PID] = PsRow(SHELL, "ttys077", "S+", "claude --resume x")
+        return real_lookup(tty)
+
+    monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", _lookup_while_moved)
+    monkeypatch.setattr(cli, "_sigterm", _no_sigterm)
+    assert cli.cmd_close_now(claim) == 1
+    assert not world.killed and not world.ghostty_closed
+    assert f"pid {PID} no longer runs on /dev/{TTY}" in _events(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("where", "confirmed"),
+    [("gone", True), ("moved", False), ("stays", False), ("denied", False)],
+)
+def test_a_ghostty_close_is_confirmed_only_by_the_full_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str, confirmed: bool
+) -> None:
+    """An id that moved to another tty is still open: only its absence from Ghostty's full
+    terminal collection confirms the close (a failed query never does)."""
+    world = _install(tmp_path, monkeypatch)
+    world.ghostty = {GTERM: f"/dev/{TTY}", GSPLIT: SPLIT_TTY}
+    if where == "gone":
+        del world.ghostty[GTERM]
+    elif where == "moved":
+        world.ghostty[GTERM] = "/dev/ttys099"
+    world.ghostty_denied = where == "denied"
+    debt = handoff_close.Debt(PID, START, tty=f"/dev/{TTY}", ghostty=GTERM)
+    assert handoff_close._ghostty_closed(debt) is confirmed
 
 
 def test_an_ordinary_close_now_never_signals_a_pid_replaced_during_the_ghostty_lookup(

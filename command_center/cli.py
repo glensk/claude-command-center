@@ -1478,9 +1478,11 @@ class _Reap:  # pylint: disable=too-many-instance-attributes  # one close decisi
 
     *verified* is the baseline ``"pid:start"`` (``""`` = none), *reaped* whether the
     SIGTERM went out, *handoff* that the row became handed off during the wait (the handoff
-    worker runs instead, nothing was signalled). *pane* / *iterm* are the tmux pane and the
-    iTerm id known BEFORE the signal; without either, *ghostty* is the ONE Ghostty terminal
-    bound to *tty* (else *unbound* says why not, ``""`` for a non-Ghostty source).
+    worker runs instead, nothing was signalled). *backend* is the terminal selected ONCE
+    before the signal (tp#3397 B1): ``tmux`` (*pane*), ``ghostty`` (*ghostty* = the ONE
+    terminal bound to *tty*, else *unbound* says why not), ``iterm`` (the hook's fresh
+    *iterm* id, else the registry-applicable *stored_iterm*) or ``""`` (none). *tty* and
+    *start* are the incarnation re-checked immediately before the signal.
     """
 
     reason: str = ""
@@ -1489,35 +1491,105 @@ class _Reap:  # pylint: disable=too-many-instance-attributes  # one close decisi
     reaped: bool = False
     handoff: bool = False
     start: str = ""
+    backend: str = ""
     pane: str = ""
     iterm: str = ""
+    stored_iterm: str = ""
     tty: str = ""
     ghostty: str = ""
     unbound: str = ""
 
 
-def _close_now_targets(
-    session_id: str, pid: int, args: argparse.Namespace, *, stored_iterm: str
-) -> _Reap:
-    """The terminal targets of an ordinary close, resolved BEFORE the signal (never raises).
+def _close_now_iterm_hints(args: argparse.Namespace, row: Session | None) -> tuple[str, str]:
+    """``(hook --iterm id, stored iTerm id)`` an ordinary close may use — each only while
+    the registry still names iTerm or nothing (:func:`command_center.termfocus.
+    iterm_uuid_applies`): a row that moved to Ghostty keeps a stale UUID, and a Ghostty
+    tab may inherit a stale ``$ITERM_SESSION_ID`` (tp#3397 B1)."""
+    from . import termfocus, terminal
 
-    The tmux pane, else the hook's fresh ``--iterm`` id or *stored_iterm*; with neither,
-    *pid*'s tty bound to exactly ONE Ghostty terminal (:func:`handoff_close._bind_ghostty`,
-    Ghostty in its ancestry only).
+    hook = (getattr(args, "iterm", "") or "").strip()
+    if row is None:
+        return hook, ""
+    if (row.term_backend or "") not in ("", terminal.BACKEND_ITERM):
+        return "", ""
+    return hook, (row.iterm_session_id or "") if termfocus.iterm_uuid_applies(row) else ""
+
+
+def _close_now_targets(
+    session_id: str,
+    pid: int,
+    row: Session | None,
+    *,
+    iterm: str,
+    stored_iterm: str,
+    start: str = "",
+) -> _Reap:
+    """The terminal backend of an ordinary close, selected ONCE before the signal (never
+    raises; tp#3397 B1, the shared close discipline).
+
+    First match wins: the positively located tmux pane; a Ghostty source (Ghostty in *pid*'s
+    ancestry, else *row*'s incarnation-checked registry naming ``ghostty``) with its tty
+    bound to exactly ONE terminal (:func:`handoff_close._bind_ghostty` — a failed bind
+    stays a Ghostty selection, never an iTerm fallback); else iTerm by *iterm* /
+    *stored_iterm* (the caller passes only registry-applicable ids,
+    :func:`_close_now_iterm_hints`). The pid's tty and start stamp (*start*, the verified
+    baseline, else probed here before the Ghostty lookup) ride along for the pre-signal
+    recheck.
     """
     from . import handoff_close, terminal
 
     pane = _tmux_pane_id(session_id)
-    iterm = (getattr(args, "iterm", "") or "").strip()
-    if pane or iterm or stored_iterm or pid <= 0:
-        return _Reap(pane=pane, iterm=iterm)
-    try:
-        table = terminal.ps_table()
-        tty = terminal.pid_tty(pid, table) if table else ""
-    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        table, tty = {}, ""
-    ghostty, unbound = handoff_close._bind_ghostty(pid, table, tty)  # pylint: disable=protected-access
-    return _Reap(tty=tty, ghostty=ghostty, unbound=unbound)
+    if pane:
+        return _Reap(backend="tmux", pane=pane)
+    table: dict[int, Any] = {}
+    tty = ""
+    if pid > 0:
+        try:
+            table = terminal.ps_table()
+            tty = terminal.pid_tty(pid, table) if table else ""
+            if not start and pid in table:
+                start = terminal.pid_start(pid)
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            table, tty = {}, ""
+        ghostty, unbound = handoff_close._bind_ghostty(pid, table, tty, row)  # pylint: disable=protected-access
+        if ghostty or unbound:
+            return _Reap(
+                backend=terminal.BACKEND_GHOSTTY,
+                tty=tty,
+                start=start,
+                ghostty=ghostty,
+                unbound=unbound,
+            )
+    backend = terminal.BACKEND_ITERM if iterm or stored_iterm else ""
+    return _Reap(backend=backend, iterm=iterm, stored_iterm=stored_iterm, tty=tty, start=start)
+
+
+def _close_now_recheck(pid: int, start: str, tty: str) -> tuple[str, str]:
+    """Immediately before the SIGTERM: is *pid* still the claude incarnation *start*, on
+    *tty* (when recorded)? ``("", "")`` = yes, else ``(reason, CLOSE_* cause)`` and the
+    caller signals nothing (tp#3397 B1: both barrier paths)."""
+    from . import terminal
+
+    table = terminal.ps_table()
+    final = terminal.probe_identity(pid, table or None)
+    if final.kind == terminal.IDENTITY_PS_UNREADABLE:
+        reason = f"pid {pid} could not be re-identified before the signal (ps unreadable)"
+        return reason, CLOSE_PS_UNREADABLE
+    if final.kind != terminal.IDENTITY_OK:
+        return f"pid {pid} is gone before the signal", CLOSE_PID_GONE
+    if not final.is_claude or (start and final.start != start):
+        return f"pid {pid} is no longer this session's claude after the Stop wait", (
+            CLOSE_PID_REPLACED
+        )
+    if tty:
+        table = table or terminal.ps_table()
+        if not table:
+            reason = f"pid {pid}'s tty could not be re-read before the signal (ps unreadable)"
+            return reason, CLOSE_PS_UNREADABLE
+        now_tty = terminal.pid_tty(pid, table)
+        if now_tty != tty:
+            return f"pid {pid} no longer runs on {tty}", CLOSE_PID_REPLACED
+    return "", ""
 
 
 def _close_now_reap(  # pylint: disable=too-many-return-statements
@@ -1573,18 +1645,14 @@ def _close_now_reap(  # pylint: disable=too-many-return-statements
         if handoff_close.keeps_close_token(store, session_id):
             return _Reap(verified=bound, handoff=True)
         row = store.get(session_id) or row
-    stored = (row.iterm_session_id or "") if row else ""
-    reap = _close_now_targets(session_id, pid, args or argparse.Namespace(), stored_iterm=stored)
-    reap.verified, reap.start = bound, first.start
-    final = terminal.probe_identity(pid)
-    if final.kind == terminal.IDENTITY_PS_UNREADABLE:
-        reason = f"pid {pid} could not be re-identified after the Stop wait (ps unreadable)"
-        return _Reap(reason, CLOSE_PS_UNREADABLE, bound)
-    if final.kind != terminal.IDENTITY_OK:
-        return _Reap(f"pid {pid} is gone after the Stop wait", CLOSE_PID_GONE, bound)
-    if not final.is_claude or final.start != first.start:
-        reason = f"pid {pid} is no longer this session's claude after the Stop wait"
-        return _Reap(reason, CLOSE_PID_REPLACED, bound)
+    hook_iterm, stored = _close_now_iterm_hints(args or argparse.Namespace(), row)
+    reap = _close_now_targets(
+        session_id, pid, row, iterm=hook_iterm, stored_iterm=stored, start=first.start
+    )
+    reap.verified = bound
+    reason, cause = _close_now_recheck(pid, first.start, reap.tty)
+    if reason:
+        return _Reap(reason, cause, bound)
     reap.reaped = _sigterm(pid)
     return reap
 
@@ -1746,12 +1814,15 @@ def cmd_close_now(args: argparse.Namespace) -> int:
     With ``stop_barrier_enabled = false`` the pre-lease behaviour is kept verbatim — a short
     settle, then reap + close — as the escape hatch on a machine whose ``ps`` cannot be read.
 
-    Never raises. The terminal close is best-effort: the hosting tmux pane (first match) or
-    the iTerm pane/tab, the latter only on fresh evidence (a hook-supplied ``--iterm`` id, or
-    a live PID reaped this run), never on stale-store-only evidence. With neither, a source
-    under Ghostty has its tty bound to ONE Ghostty terminal before the final identity probe;
-    that terminal alone is closed after a proven exit (:func:`_close_now_terminal`), and the
-    ``session-close`` line says ``terminal=ghostty-closed`` or ``ghostty-unbound:<why>``.
+    Never raises. The terminal backend is selected ONCE before the signal
+    (:func:`_close_now_targets`): the hosting tmux pane, else a Ghostty source (live
+    ancestry, else its incarnation-checked registry row) with its tty bound to ONE Ghostty
+    terminal, else the iTerm pane/tab — only on fresh evidence (a hook-supplied ``--iterm``
+    id, or a live PID reaped this run) and only while the registry names iTerm or nothing.
+    The pid's incarnation and tty are re-checked immediately before the signal. The Ghostty
+    terminal alone is closed after a proven exit (:func:`_close_now_terminal`), never an
+    iTerm id instead, and the ``session-close`` line says ``terminal=ghostty-closed`` or
+    ``ghostty-unbound:<why>``.
 
     ``--handoff-transfer <id>`` selects the token-scoped handoff closer instead
     (:func:`command_center.handoff_close.run`): it closes a FINALIZED transfer's source
@@ -1811,20 +1882,24 @@ def cmd_close_now(args: argparse.Namespace) -> int:
 
 
 def _close_now_blind_reap(session_id: str, pid: int, args: argparse.Namespace) -> _Reap:
-    """The barrier-off reap: no drain and no identity probe (the escape hatch), but a row
-    handed off meanwhile answers ``handoff`` unsignalled, and the terminal targets (a
-    Ghostty binding included) are resolved before the SIGTERM."""
+    """The barrier-off reap: no drain (the escape hatch), but a row handed off meanwhile
+    answers ``handoff`` unsignalled, and the terminal backend (a Ghostty binding included)
+    is selected before the SIGTERM. A Ghostty selection — the one that needs the pid's
+    incarnation to prove its exit — re-checks that incarnation and tty immediately before
+    the signal (:func:`_close_now_recheck`); any other keeps the blind signal."""
     from . import terminal
 
     if _close_now_handed_off(session_id):
         return _Reap(handoff=True)
     with Store() as store:
         row = store.get(session_id)
-    reap = _close_now_targets(
-        session_id, pid, args, stored_iterm=(row.iterm_session_id or "") if row else ""
-    )
+    hook_iterm, stored = _close_now_iterm_hints(args, row)
+    reap = _close_now_targets(session_id, pid, row, iterm=hook_iterm, stored_iterm=stored)
     if pid > 0:
-        reap.start = terminal.pid_start(pid) if reap.ghostty else ""
+        if reap.backend == terminal.BACKEND_GHOSTTY:
+            reason, cause = _close_now_recheck(pid, reap.start, reap.tty)
+            if reason:
+                return _Reap(reason, cause)
         reap.reaped = _sigterm(pid)
     return reap
 
@@ -1832,16 +1907,20 @@ def _close_now_blind_reap(session_id: str, pid: int, args: argparse.Namespace) -
 def _close_now_terminal(session_id: str, pid: int, reap: _Reap) -> tuple[bool, str]:
     """The ordinary close's terminal step — ``(closed, closelog terminal= value)``.
 
-    First match wins: (a) the tmux pane, (b) iTerm — the hook-supplied fresh id, else the
-    stored id ONLY when a live PID was reaped this run (stale-evidence guard — never close
-    on a store-only id), (c) the ONE Ghostty terminal bound before the signal, closed only
-    after the exit is proven, while it still has the recorded tty, and confirmed by a
-    re-query (:func:`command_center.handoff_close._close_debt_terminal`; never its tab).
-    The value is ``closed``, ``ghostty-closed``, ``ghostty-unbound:<why>`` or ``none``.
+    Only the backend selected before the signal (:attr:`_Reap.backend`) is closed: (a) the
+    tmux pane; (b) a Ghostty source's ONE bound terminal, closed only after the exit is
+    proven, while it still has the recorded tty, and confirmed by its absence from Ghostty's
+    full terminal collection (:func:`command_center.handoff_close._close_debt_terminal`;
+    never its tab) — an unbound Ghostty source closes nothing and never falls back to an
+    iTerm id (tp#3397 B1); (c) iTerm — the hook-supplied fresh id, else the stored id ONLY
+    when a live PID was reaped this run (stale-evidence guard — never close on a store-only
+    id). The value is ``closed``, ``ghostty-closed``, ``ghostty-unbound:<why>`` or ``none``.
     """
-    from . import handoff_close
+    from . import handoff_close, terminal
 
-    if reap.ghostty:
+    if reap.backend == terminal.BACKEND_GHOSTTY:
+        if not reap.ghostty:
+            return False, f"ghostty-unbound:{reap.unbound or 'no Ghostty terminal bound'}"
         start = reap.start
         exited = bool(reap.reaped and start) and handoff_close._wait_exit(  # pylint: disable=protected-access
             pid, start
@@ -1855,14 +1934,10 @@ def _close_now_terminal(session_id: str, pid: int, reap: _Reap) -> tuple[bool, s
         if not why:
             why = "close not confirmed" if exited else "source exit not proven"
         return False, f"ghostty-unbound:{why}"
-    with Store() as store:
-        session = store.get(session_id)
-    stored = session.iterm_session_id if session and session.iterm_session_id else ""
-    target = reap.iterm or (stored if reap.reaped else "")
-    closed = _close_terminal(reap.pane, "" if reap.pane else target)
-    if closed:
+    target = reap.iterm or (reap.stored_iterm if reap.reaped else "")
+    if _close_terminal(reap.pane, "" if reap.pane else target):
         return True, "closed"
-    return False, f"ghostty-unbound:{reap.unbound}" if reap.unbound else "none"
+    return False, "none"
 
 
 def _close_now_handed_off(session_id: str) -> bool:

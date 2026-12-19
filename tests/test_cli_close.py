@@ -761,19 +761,25 @@ def test_close_now_no_pid_no_iterm_leaves_stale_tab_alone(
     assert not closed  # never close on a store-only (stale) id
 
 
+@pytest.mark.parametrize("backend", ["", "iterm", "ghostty"])
 def test_close_now_iterm_flag_closes_even_without_a_pid(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
-    """Barrier OFF: a hook-supplied fresh --iterm id closes the tab even with no live PID."""
+    """Barrier OFF: a hook-supplied fresh --iterm id closes the tab even with no live PID —
+    unless the registry names another terminal (a Ghostty tab's inherited, stale
+    ``$ITERM_SESSION_ID`` never closes an iTerm tab)."""
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
     _barrier(False)
     _no_settle(monkeypatch)
+    with Store() as store:
+        store.ensure("s1", cwd="/repo")
+        store.update_fields("s1", term_backend=backend)
     monkeypatch.setattr(cli.ClaudeAdapter, "discover", lambda _self: [])
     monkeypatch.setattr("command_center.terminal.tmux_pane_for_session", lambda _sid: None)
     closed: list[str] = []
     monkeypatch.setattr("command_center.terminal.close_iterm_session", closed.append)
     assert cli.cmd_close_now(argparse.Namespace(session="s1", iterm="w0t1p0:FRESH", pid=0)) == 0
-    assert closed == ["w0t1p0:FRESH"]
+    assert closed == ([] if backend == "ghostty" else ["w0t1p0:FRESH"])
 
 
 def test_close_now_tmux_kills_only_the_matched_pane(

@@ -378,6 +378,9 @@ class _Ghostty:
         self.queries += 1
         return tuple(tid for tid, on in self.terms.items() if on == tty)
 
+    def ids(self) -> tuple[str, ...]:
+        return tuple(self.terms)
+
     def close(self, terminal_id: str, tty: str) -> bool:
         self.closed.append(terminal_id)
         if self.terms.get(terminal_id) != tty:
@@ -399,6 +402,7 @@ def _ghostty(monkeypatch: pytest.MonkeyPatch) -> _Ghostty:
     monkeypatch.setattr(terminal, "pid_start", world.pid_start)
     monkeypatch.setattr(terminal, "gui_app_in_ancestry", _GUI_APP_IN_ANCESTRY)
     monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", world.on_tty)
+    monkeypatch.setattr(terminal, "ghostty_terminal_ids", world.ids)
     monkeypatch.setattr(terminal, "close_ghostty_terminal_guarded", world.close)
     return world
 

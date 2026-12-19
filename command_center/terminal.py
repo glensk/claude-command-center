@@ -3521,6 +3521,44 @@ def ghostty_terminals_on_tty(tty: str) -> tuple[str, ...] | None:
     return tuple(lines[1:])
 
 
+#: Lists EVERY terminal id Ghostty holds, one per line after an ``ok`` line (``not-running``
+#: first, so the query never launches Ghostty).
+_APPLESCRIPT_GHOSTTY_IDS = f"""
+on run argv
+    if application id "{GHOSTTY_BUNDLE_ID}" is not running then return "not-running"
+    set found to "ok" & linefeed
+    tell application id "{GHOSTTY_BUNDLE_ID}"
+        repeat with aTerm in terminals
+            set found to found & (id of (contents of aTerm)) & linefeed
+        end repeat
+    end tell
+    return found
+end run
+"""
+
+#: The bound on :func:`ghostty_terminal_ids` (seconds): a close confirmation, never a wait.
+GHOSTTY_IDS_TIMEOUT_SEC = 5.0
+
+
+def ghostty_terminal_ids() -> tuple[str, ...] | None:
+    """Every terminal id in Ghostty's FULL terminal collection (tp#3397 B1).
+
+    The close confirmation: a closed terminal is absent from the whole collection, not only
+    from its old tty (an id that moved to another tty is still open). ``()`` when Ghostty is
+    not running (never launched by the query); ``None`` when the query failed or timed out
+    (bounded by :data:`GHOSTTY_IDS_TIMEOUT_SEC`) — never read as "closed".
+    """
+    out = _osascript(_APPLESCRIPT_GHOSTTY_IDS, timeout=GHOSTTY_IDS_TIMEOUT_SEC)
+    if out is None:
+        return None
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if lines[:1] == ["not-running"]:
+        return ()
+    if lines[:1] != ["ok"]:
+        return None
+    return tuple(lines[1:])
+
+
 def focus_ghostty_tty(tty: str) -> bool:
     """Bring the Ghostty terminal on *tty* to the front (its tab selected, its window
     activated); False when no Ghostty terminal has that tty."""

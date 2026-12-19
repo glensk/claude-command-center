@@ -74,6 +74,36 @@ def test_the_guarded_ghostty_close_matches_id_and_tty_in_one_call(
     assert "close tab" not in script and "G-1" not in script
 
 
+@pytest.mark.parametrize(
+    ("answer", "ids"),
+    [
+        ("ok\nG-1\nG-2\n", ("G-1", "G-2")),
+        ("ok\n", ()),
+        ("not-running\n", ()),
+        ("garbage\n", None),
+        (None, None),
+    ],
+)
+def test_ghostty_terminal_ids_lists_the_full_collection_or_none(
+    monkeypatch: pytest.MonkeyPatch, answer: str | None, ids: tuple[str, ...] | None
+) -> None:
+    """The close confirmation reads every terminal id (not one tty's): bounded, never
+    launches Ghostty, ``None`` on a failed query (never read as "closed")."""
+    calls: list[tuple[str, float]] = []
+
+    def fake_osascript(script: str, timeout: float = 10, args: tuple[str, ...] = ()) -> str | None:
+        assert not args
+        calls.append((script, timeout))
+        return answer
+
+    monkeypatch.setattr(terminal, "_osascript", fake_osascript)
+    assert terminal.ghostty_terminal_ids() == ids
+    script, timeout = calls[0]
+    assert timeout == terminal.GHOSTTY_IDS_TIMEOUT_SEC
+    assert script.index("is not running") < script.index("tell application")
+    assert "tty of" not in script and "close" not in script
+
+
 def test_the_guarded_ghostty_close_needs_both_needles(monkeypatch: pytest.MonkeyPatch) -> None:
     def no_osascript(*_a: object, **_k: object) -> str:
         raise AssertionError("nothing to close: osascript must not run")

@@ -155,6 +155,10 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
             return None
         return tuple(tid for tid, on in world.ghostty.items() if on == tty)
 
+    def _ghostty_ids() -> tuple[str, ...] | None:
+        """The FULL terminal collection: the close confirmation (tp#3397 B1)."""
+        return None if world.ghostty_denied else tuple(world.ghostty)
+
     def _close_ghostty(terminal_id: str, tty: str) -> bool:
         """The guarded close: id AND tty matched in the same call (tp#3469 B3)."""
         world.ghostty_closed.append(terminal_id)
@@ -188,6 +192,7 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
     monkeypatch.setattr(terminal, "tmux_pane_for_session", lambda _sid: None)
     monkeypatch.setattr(terminal, "close_iterm_session", _close)
     monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", _ghostty_on_tty)
+    monkeypatch.setattr(terminal, "ghostty_terminal_ids", _ghostty_ids)
     monkeypatch.setattr(terminal, "close_ghostty_terminal_guarded", _close_ghostty)
     monkeypatch.setattr(terminal, "close_ghostty_terminal", _unguarded)
     monkeypatch.setattr("command_center.spawn.spawn_ccc", _no_spawn)
