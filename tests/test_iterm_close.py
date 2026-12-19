@@ -6,7 +6,6 @@ the socket under the reader printed ``ConnectionClosedError: sent 1000 (OK); no 
 frame received`` on every channel probe. No real iTerm is reached.
 """
 
-# pylint: disable=protected-access  # the package's reader loop is private
 from __future__ import annotations
 
 import asyncio
@@ -15,7 +14,7 @@ from typing import Any
 
 import iterm2
 import pytest
-from conftest import _FakeIterm
+from fakeiterm import _FakeIterm
 
 from command_center import iterm_conn, terminal
 

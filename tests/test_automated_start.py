@@ -153,7 +153,7 @@ def test_enforce_refuses_resume_job(
     with Store() as store:
         store.update_fields(sid, draft=False)
 
-    class _NoLiveSessions:  # pylint: disable=too-few-public-methods
+    class _NoLiveSessions:
         def discover(self) -> list[object]:
             return []
 
@@ -277,9 +277,7 @@ def test_daemon_never_fires_a_stamped_job(repo: Path, monkeypatch: pytest.Monkey
         store.update_fields(stamped, fire_at=due, fire_window="five_hour")
         store.update_fields(plain, fire_at=due, fire_window="five_hour")
         report = daemon.DaemonReport()
-        daemon._fire_reset_jobs(  # pylint: disable=protected-access
-            store, config.load_config(), report, dry_run=False
-        )
+        daemon._fire_reset_jobs(store, config.load_config(), report, dry_run=False)
     assert launched == [plain] and report.reset_fired == [plain]
 
 
@@ -295,7 +293,7 @@ def vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[obj
 def test_launch_toggle_never_starts_a_stamped_job(
     vault: tuple[object, Store], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from command_center import accounts  # pylint: disable=import-outside-toplevel
+    from command_center import accounts
 
     fe, store = vault
     spawned: list[str] = []
@@ -311,7 +309,7 @@ def test_launch_toggle_never_starts_a_stamped_job(
     futuresync.run_sync(store, cfg)
     job = store.get(sid)
     assert job is not None and job.future_file
-    path = futuresync._abs_path(cfg, job.future_file)  # pylint: disable=protected-access
+    path = futuresync._abs_path(cfg, job.future_file)
     path.write_text(
         path.read_text(encoding="utf-8").replace("launch: false", "launch: true"),
         encoding="utf-8",

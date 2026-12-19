@@ -192,7 +192,7 @@ def test_failure_mid_way_rolls_back(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = _build(*CHAIN)
-    real = restamp._update  # pylint: disable=protected-access
+    real = restamp._update
     calls: list[int] = []
 
     def flaky(conn: sqlite3.Connection, change: restamp.Change) -> None:

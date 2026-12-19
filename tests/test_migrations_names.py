@@ -103,6 +103,6 @@ def test_concurrent_column_add_is_tolerated(tmp_path: Path) -> None:
         # Both already migrated in __init__; re-running every ALTER is the race's loser path.
         for column, decl in Store._ADDED_COLUMNS.items():  # noqa: SLF001
             if column in NEW_COLUMNS:
-                second._add_column("sessions", column, decl)  # noqa: SLF001  # pylint: disable=protected-access
-        first._ensure_columns()  # noqa: SLF001  # pylint: disable=protected-access
+                second._add_column("sessions", column, decl)  # noqa: SLF001
+        first._ensure_columns()  # noqa: SLF001
     assert NEW_COLUMNS <= _columns(db)

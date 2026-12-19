@@ -19,7 +19,7 @@ import types
 from typing import Any
 
 import pytest
-from conftest import _FakeIterm, install_fake_iterm2
+from fakeiterm import _FakeIterm, install_fake_iterm2
 
 from command_center import iterm_api, iterm_conn
 
@@ -38,13 +38,13 @@ def test_second_connection_gets_its_own_app(monkeypatch: pytest.MonkeyPatch) -> 
     for link in (iterm_api.ItermLink(), _cookie_link()):
         connect = link.reconnect if isinstance(link, iterm_api.CookieItermLink) else link.ensure
         assert asyncio.run(connect()) is True
-        first = link._app  # pylint: disable=protected-access
+        first = link._app
         asyncio.run(link.drop())
         connect = link.reconnect if isinstance(link, iterm_api.CookieItermLink) else link.ensure
         assert asyncio.run(connect()) is True
-        second = link._app  # pylint: disable=protected-access
+        second = link._app
         assert second is not first
-        assert second.connection == link._connection  # pylint: disable=protected-access
+        assert second.connection == link._connection
 
 
 def test_cookie_is_in_env_only_during_connect(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,8 +207,8 @@ def test_failing_op_closes_its_connection_once(monkeypatch: pytest.MonkeyPatch) 
 
     async def _go() -> Any:
         assert await link.ensure()
-        conn = link._connection  # pylint: disable=protected-access
-        link._app.async_refresh_focus = _raise  # pylint: disable=protected-access
+        conn = link._connection
+        link._app.async_refresh_focus = _raise
         assert await link.current_session_uuid() is None
         return conn
 
@@ -230,16 +230,16 @@ def test_late_drop_of_an_old_connection_spares_the_new_one(
 
     async def _go() -> tuple[Any, Any]:
         assert await link.ensure()
-        first = link._connection  # pylint: disable=protected-access
-        await link._drop(first)  # pylint: disable=protected-access
+        first = link._connection
+        await link._drop(first)
         assert await link.ensure()
-        second = link._connection  # pylint: disable=protected-access
-        await link._drop(first)  # pylint: disable=protected-access  # a late failure on conn-1
+        second = link._connection
+        await link._drop(first)
         return first, second
 
     first, second = asyncio.run(_go())
     assert second is not first
-    assert link.ready and link._connection is second  # pylint: disable=protected-access
+    assert link.ready and link._connection is second
     assert [c for c, _env in calls] == [first]
     assert second.websocket.closed == 0
 
@@ -251,8 +251,8 @@ def test_a_concurrent_op_degrades_instead_of_hanging(monkeypatch: pytest.MonkeyP
 
     async def _go() -> tuple[Any, Any]:
         assert await link.ensure()
-        conn = link._connection  # pylint: disable=protected-access
-        app = link._app  # pylint: disable=protected-access
+        conn = link._connection
+        app = link._app
         session = types.SimpleNamespace(async_get_variable=lambda _name: conn.rpc())
         app.get_session_by_id = lambda _uuid: session
 
@@ -310,9 +310,9 @@ def test_concurrent_ensures_connect_once(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_real_socket_closes_cleanly_after_a_failing_op(
     fake_iterm: _FakeIterm, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    import gc  # pylint: disable=import-outside-toplevel
+    import gc
 
-    import iterm2  # pylint: disable=import-outside-toplevel
+    import iterm2
 
     async def _refresh_fails() -> None:
         raise OSError("rpc failed")

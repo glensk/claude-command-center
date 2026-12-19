@@ -23,13 +23,13 @@ from pathlib import Path
 
 import pytest
 from conftest import SeatFixture
-
-# The runner suite's offline model catalog (autouse) and argv namespace.
-from test_codex_runner import _known_model  # noqa: F401  # pylint: disable=unused-import
-from test_codex_runner import _run_ns as _runner_ns
+from runnerstub import _run_ns as _runner_ns
 
 from command_center import codex_in_claude as cic
 from command_center import codex_ledger, codex_runlog
+
+# The runner suite's offline model catalog (see runnerstub).
+pytestmark = pytest.mark.usefixtures("runner_known_model")
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "codex_json"
 _MODEL = "gpt-5.6-sol"

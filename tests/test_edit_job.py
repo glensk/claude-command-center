@@ -51,7 +51,7 @@ def _vault_md(env: Env) -> list[Path]:
 def _job_path(env: Env, sid: str) -> Path:
     row = env.store.get(sid)
     assert row is not None and row.future_file
-    return futuresync._abs_path(env.cfg, row.future_file)  # pylint: disable=protected-access
+    return futuresync._abs_path(env.cfg, row.future_file)
 
 
 def _edit(*argv: str) -> int:

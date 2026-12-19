@@ -8,7 +8,7 @@ from typing import Any
 from unittest import mock
 
 import pytest
-from conftest import install_fake_iterm2
+from fakeiterm import install_fake_iterm2
 
 from command_center import colors, iterm_api, iterm_conn, repos, tabsymbol, terminal
 from command_center.models import Session
@@ -353,7 +353,7 @@ def test_rename_callback_uses_first_badged_session(tmp_path: Path) -> None:
     cache = tmp_path / "iterm-tab-symbol"
     cache.mkdir()
     (cache / "w1t2p1_SPLIT").write_text("🟢", encoding="utf-8")
-    rename = tabsymbol._rename_with_badge  # pylint: disable=protected-access
+    rename = tabsymbol._rename_with_badge
     assert rename("LuckyLuke", ["UNBADGED", "SPLIT"]) == "🟢 LuckyLuke"
     assert rename("LuckyLuke", ["UNBADGED"]) is None
 

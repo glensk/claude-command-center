@@ -180,7 +180,7 @@ def test_doctor_poller_row(
 ) -> None:
     monkeypatch.setattr(service, "poller_active", lambda cfg=None: active)
     monkeypatch.setattr(service, "poller_installed", lambda cfg=None: installed)
-    check = doctor._await_poller_check()  # noqa: SLF001  # pylint: disable=protected-access
+    check = doctor._await_poller_check()
     assert check.status == verdict and needle in check.detail
 
 
@@ -197,9 +197,9 @@ def test_daemon_backstop_runs_the_pass_and_records_fired(
     monkeypatch.setattr(await_eval, "run_pass", fake_pass)
     monkeypatch.setattr(await_eval, "config_notifier", lambda: lambda _t, _m: None)
     report = daemon.DaemonReport()
-    daemon._run_await_backstop(object(), report, dry_run=False)  # type: ignore[arg-type]  # noqa: SLF001  # pylint: disable=protected-access
+    daemon._run_await_backstop(object(), report, dry_run=False)  # type: ignore[arg-type]
     assert report.awaited == [7] and not report.is_empty()
-    daemon._run_await_backstop(object(), report, dry_run=True)  # type: ignore[arg-type]  # noqa: SLF001  # pylint: disable=protected-access
+    daemon._run_await_backstop(object(), report, dry_run=True)  # type: ignore[arg-type]
     assert seen[1]["dry_run"] is True and seen[1]["notifier"] is None
 
 
@@ -211,7 +211,7 @@ def test_daemon_backstop_contains_failures(
 
     monkeypatch.setattr(await_eval, "run_pass", boom)
     report = daemon.DaemonReport()
-    daemon._run_await_backstop(object(), report, dry_run=True)  # type: ignore[arg-type]  # noqa: SLF001  # pylint: disable=protected-access
+    daemon._run_await_backstop(object(), report, dry_run=True)  # type: ignore[arg-type]
     assert not report.awaited
     assert "await pass failed" in capsys.readouterr().err
 

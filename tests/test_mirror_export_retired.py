@@ -71,8 +71,8 @@ def test_help_lists_no_sync_mirrors(capsys: pytest.CaptureFixture[str]) -> None:
     assert "sync-mirrors" not in capsys.readouterr().out
     sub = next(
         action
-        for action in cli.build_parser()._actions  # pylint: disable=protected-access
-        if isinstance(action, argparse._SubParsersAction)  # pylint: disable=protected-access
+        for action in cli.build_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
     )
     assert "sync-mirrors" not in sub.choices
     assert not hasattr(cli, "cmd_sync_mirrors")

@@ -159,7 +159,7 @@ def test_rename_callback_prefers_the_agent_symbol(monkeypatch: pytest.MonkeyPatc
         tabsymbol, "_role_symbol_for_uuid", lambda uuid: "📧" if uuid == "R" else None
     )
     monkeypatch.setattr(tabsymbol, "badge_for_uuid", lambda uuid: "🟢")
-    rename = tabsymbol._rename_with_badge  # pylint: disable=protected-access
+    rename = tabsymbol._rename_with_badge
     assert rename("mail", ["R", "X"]) == "📧 mail"
     assert rename("mail", ["X"]) == "🟢 mail"
 
@@ -171,8 +171,8 @@ def test_role_lookup_by_tab_skips_the_store_without_bindings(
         raise AssertionError("store opened")
 
     monkeypatch.setattr("command_center.store.Store", _boom)
-    tabsymbol._role_by_uuid.clear()  # pylint: disable=protected-access
-    assert tabsymbol._role_symbol_for_uuid("UUID") is None  # pylint: disable=protected-access
+    tabsymbol._role_by_uuid.clear()
+    assert tabsymbol._role_symbol_for_uuid("UUID") is None
 
 
 def test_glyph_is_a_private_use_codepoint_and_wins_in_the_terminal_font(

@@ -496,7 +496,7 @@ def test_parity_without_capture_leaves_stdin_unread(
 
 def _seed_seats(tmp_path: Path, own_pct: float, work_pct: float) -> None:
     """Two configured seats; the session's own (default ``private``) seat at *own_pct*."""
-    from command_center import usagecache  # pylint: disable=import-outside-toplevel
+    from command_center import usagecache
 
     work = tmp_path / "claude-work"
     work.mkdir()
@@ -824,7 +824,7 @@ def test_parse_statusline_argv_accepts(argv: list[str], parsed: tuple[str | None
     [["-h"], ["--session"], ["--session", "-1"], ["--sess=s"], ["--print-glyph"], ["s"], ["--"]],
 )
 def test_parse_statusline_argv_declines(argv: list[str]) -> None:
-    with pytest.raises(entrypoint._Unsupported):  # pylint: disable=protected-access
+    with pytest.raises(entrypoint._Unsupported):
         entrypoint.parse_statusline_argv(argv)
 
 
@@ -839,9 +839,9 @@ def test_session_view_defaults_equal_session_defaults() -> None:
 
 def test_session_view_covers_every_rendered_attribute() -> None:
     """Every attribute ``slrender.SessionView`` declares (plus the status inputs) is read."""
-    import inspect  # pylint: disable=import-outside-toplevel
+    import inspect
 
-    from command_center import slrender  # pylint: disable=import-outside-toplevel
+    from command_center import slrender
 
     source = inspect.getsource(slrender)
     protocol = source.split("class SessionView(Protocol):", 1)[1].split("\n\n\n", 1)[0]
@@ -861,6 +861,6 @@ def test_config_defaults_equal_config_defaults() -> None:
 
 
 def test_view_reads_the_shared_first_aim_sql() -> None:
-    from command_center import slrender, store  # pylint: disable=import-outside-toplevel
+    from command_center import slrender, store
 
-    assert slrender.FIRST_AIM_SELECT in store._SESSION_SELECT  # pylint: disable=protected-access
+    assert slrender.FIRST_AIM_SELECT in store._SESSION_SELECT

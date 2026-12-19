@@ -432,7 +432,7 @@ def test_stray_prefix_in_a_wrapped_busy_enqueue_is_accepted(
         (CANARY3[1:], CANARY3),  # a missing first character is not a stray one
     ],
 )
-def test_loose_lookalikes_are_not_accepted(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def test_loose_lookalikes_are_not_accepted(  # pylint: disable=too-many-positional-arguments
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

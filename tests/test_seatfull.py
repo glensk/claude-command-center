@@ -15,8 +15,6 @@ from command_center import config, quota, seatfull, usagecache
 
 NOW = 1_900_000_000
 
-# pylint: disable=protected-access
-
 
 def test_constants_equal_their_sources() -> None:
     assert seatfull.FRESH_SEC == quota.PICK_FRESH_SEC
@@ -76,7 +74,7 @@ FIXTURES: list[tuple[float, int, float, dict | None]] = [
 
 @pytest.mark.parametrize(("week", "age", "five", "cooldown"), FIXTURES)
 @pytest.mark.parametrize("gate", [("seven_day",), ("seven_day", "five_hour")])
-def test_judgement_equals_quota(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def test_judgement_equals_quota(  # pylint: disable=too-many-positional-arguments
     week: float,
     age: int,
     five: float,

@@ -339,7 +339,7 @@ def test_failure_mid_append_rebuilds_from_scratch(
     cache = TranscriptCache()
     cache.get(path)
     _append(path, FIXTURES["only-prompts"])
-    real_feed = transcript_cache._feed_from  # pylint: disable=protected-access
+    real_feed = transcript_cache._feed_from
     calls = {"n": 0}
 
     def _flaky(handle: BinaryIO, collector: TranscriptCollector, nbytes: int) -> int:

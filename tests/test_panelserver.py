@@ -28,7 +28,7 @@ from command_center import panelserver as ps
 def _poke(p: ps.Paths, verb: str, nonce: str, age: float = 0.0) -> Path:
     """What the poker does: an atomic ``panel_request.<nonce>`` (optionally back-dated)."""
     path = p.request(nonce)
-    ps._atomic_write(path, f"{verb} {nonce} {int(time.time())}\n")  # pylint: disable=protected-access
+    ps._atomic_write(path, f"{verb} {nonce} {int(time.time())}\n")
     if age:
         stamp = time.time() - age
         os.utime(path, (stamp, stamp))
@@ -509,11 +509,11 @@ def test_host_frontmost_is_a_fresh_memoising_terminal_seam(
     monkeypatch.setattr(peek, "frontmost_app", _app)
     monkeypatch.setattr(peek, "_focused_tty", _tty)
     host = ps.AppKitHost(ps.Paths(tmp_path))
-    first = host._frontmost()  # pylint: disable=protected-access
+    first = host._frontmost()
     assert isinstance(first, peek.TerminalFrontmost)
     assert first.uuid() is None  # Ghostty in front: iTerm is never asked
     assert first.tty() == first.tty() == "/dev/ttys004"
     assert reads == {"app": 1, "tty": 1}
-    second = host._frontmost()  # pylint: disable=protected-access
+    second = host._frontmost()
     assert second is not first
     assert second.tty() == "/dev/ttys004" and reads["tty"] == 2

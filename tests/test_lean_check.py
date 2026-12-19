@@ -10,12 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_continue_session import SID
+from continuestub import SID
 
-# pylint: disable=unused-import  # the fixture is re-used by name from test_continue_session
-from test_continue_session import _fixture_session as fixture_session  # noqa: F401
-
-# pylint: enable=unused-import
 from command_center import cli, config, handoff_facts, inflight, relay_state
 from command_center.store import Store
 
@@ -34,7 +30,7 @@ def _recent_next_step(text: str = "land L19c", age_s: float = 60) -> None:
 
 
 def _running_agents() -> list[str]:
-    from test_continue_session import PARENT  # pylint: disable=import-outside-toplevel
+    from continuestub import PARENT
 
     items = inflight._transcript_items(PARENT)
     return [i.id for i in items if i.kind == inflight.KIND_SUBAGENT]

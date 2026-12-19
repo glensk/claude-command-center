@@ -18,7 +18,6 @@ from command_center import reboot_park as rp
 from command_center import update_window_drill as d
 
 # pylint: disable=redefined-outer-name  # pytest fixtures are injected by parameter name
-# pylint: disable=protected-access  # the tests drive the module's seams
 
 ZRH = ZoneInfo("Europe/Zurich")
 BOOT = "1765000000.1"

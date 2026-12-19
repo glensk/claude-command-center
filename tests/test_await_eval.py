@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from awaitstub import arm_sources, zoho_result
 from awaitstub import seeded_store as _store
-from awaitstub import zoho_result
 
 from command_center import await_eval
 from command_center.await_store import GRACE_SEC, SourceSpec
@@ -53,16 +53,7 @@ class Notes:
 
 
 def _arm(store: Store, *specs: SourceSpec, session_id: str = "s1", until: int = NOW + 3600) -> int:
-    return store.arm_await(
-        session_id,
-        config_dir="",
-        cwd="/repo",
-        no_codex=False,
-        prompt_template="{event}",
-        until_epoch=until,
-        sources=list(specs),
-        now=NOW,
-    )
+    return arm_sources(store, *specs, now=NOW, session_id=session_id, until=until)
 
 
 ZSRC = SourceSpec(kind="zoho-reply", spec={"exe": ZOHO, "ticket": "209"}, watermark="1:a")
@@ -332,7 +323,7 @@ def test_crash_between_publish_and_delivery_delivers_next_pass(tmp_path: Path) -
 
 @pytest.mark.parametrize("stale", [True, False])
 def test_crash_after_the_delivery_cas_is_reclaimed_when_stale(tmp_path: Path, stale: bool) -> None:
-    from command_center import await_delivery  # pylint: disable=import-outside-toplevel
+    from command_center import await_delivery
 
     store = _store(tmp_path)
     gid = _arm(store, ZSRC)

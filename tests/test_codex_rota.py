@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import SeatFixture
+from runnerstub import _envelope, _run_ns
 
 from command_center import codex_in_claude as cic
 from command_center import codex_launch, config, quota
@@ -396,43 +397,8 @@ def test_headroom_is_the_empty_pool_verdict_when_every_seat_is_off_week(
 
 
 # ── the runner: no process, and -Q does not buy the week ─────────────────────────
-def _run_ns(seats: SeatFixture, **kw: object) -> argparse.Namespace:
-    """A `run` argv namespace pointed at the fixture's workdir."""
-    base: dict[str, object] = {
-        "prompt": "reply OK",
-        "cwd": str(seats.workdir),
-        "model": "gpt-5.6-sol",
-        "effort": "low",
-        "timeout": 60,
-        "idle_timeout": 0,
-        "purpose": "test",
-        "max_attempts": 0,
-        "persist": False,
-        "ignore_quota": False,
-        "ephemeral": False,
-        "headroom": False,
-        "min_remaining": None,
-        "json": True,
-    }
-    base.update(kw)
-    return argparse.Namespace(**base)
-
-
-@pytest.fixture(autouse=True)
-def _known_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the model catalog offline — `valid_slug` must not shell out to codex."""
-    monkeypatch.setattr(
-        cic,
-        "list_models",
-        lambda **_: [
-            {"slug": "gpt-5.6-sol", "visibility": "list", "default_reasoning_level": "medium"}
-        ],
-    )
-
-
-def _envelope(capsys: pytest.CaptureFixture[str]) -> dict:
-    """The single JSON object `run -j` prints."""
-    return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+# The runner suite's offline model catalog (see runnerstub).
+pytestmark = pytest.mark.usefixtures("runner_known_model")
 
 
 def test_an_off_week_seat_is_never_launched_and_the_run_falls_through(

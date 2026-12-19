@@ -327,7 +327,7 @@ def test_providers_entries_carry_optional(world: dict[str, Any], tmp_path: Path)
 def test_the_failure_text_appears_once_in_the_document_and_the_handoff(
     world: dict[str, Any], tmp_path: Path
 ) -> None:
-    from command_center import handoff_doc  # pylint: disable=import-outside-toplevel
+    from command_center import handoff_doc
 
     argv = _provider(tmp_path, "req", "import sys; sys.exit(1)")
     spec = {"argv": argv, "name": "req", "failure_section": "tp ownership"}
@@ -812,7 +812,7 @@ def test_relayed_agent_capsule_becomes_the_result_and_relaunch_is_verbatim(
     assert fields["relaunch"] == CALL  # the record's call, never re-rendered
     assert agents["a2"]["priority"] == 0  # a relayed agent is a continuation, not history
     assert agents["a1"]["fields"]["relaunch"] == {} and agents["a1"]["fields"]["capsule_path"] == ""
-    lines = handoff_doc._agent(agents["a2"], 5, "ref")  # pylint: disable=protected-access
+    lines = handoff_doc._agent(agents["a2"], 5, "ref")
     assert f"  capsule_path: {capsule}" in lines
     assert f"  relaunch (Agent call): {json.dumps(CALL, ensure_ascii=False)}" in lines
     assert "    ## Status" in lines  # indented under result: never a section heading

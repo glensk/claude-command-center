@@ -140,7 +140,7 @@ def test_legacy_notes_still_drop_at_tier_8(tmp_path: Path) -> None:
 
 
 def _facts_only_part(doc: dict, tmp_path: Path) -> handoff_doc.ModelPart:
-    from command_center import handoff_capped  # pylint: disable=import-outside-toplevel
+    from command_center import handoff_capped
 
     transcript = tmp_path / "t.jsonl"
     texts = [f"ASSISTANT-{n}: " + "a" * 1200 for n in range(3)]
@@ -173,7 +173,7 @@ def _checked(
 
 
 def test_facts_only_always_fits(tmp_path: Path) -> None:
-    from command_center import handoff_capped  # pylint: disable=import-outside-toplevel
+    from command_center import handoff_capped
 
     for held, title in ((25, 0), (200, 200)):
         doc = bigsnap.big_snapshot(held=held, title_bytes=title)

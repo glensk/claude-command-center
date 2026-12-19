@@ -244,7 +244,7 @@ def test_json_short_options_do_not_collide(home: Path) -> None:
 # tp#1512: registration trusts the job's folder (narrowed, logged on stderr)
 # --------------------------------------------------------------------------- #
 def _trusted(folder: Path) -> bool:
-    from command_center import accounts  # pylint: disable=import-outside-toplevel
+    from command_center import accounts
 
     with Store() as store:
         (job,) = [s for s in store.list_sessions() if s.draft]
@@ -267,7 +267,7 @@ def test_new_job_retry_with_the_same_key_trusts_too(
     home: Path,  # pylint: disable=redefined-outer-name  # the pytest fixture
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from command_center import accounts  # pylint: disable=import-outside-toplevel
+    from command_center import accounts
 
     assert cli.cmd_new_job(_new_job(home, idempotency_key="kt", json=True)) == 0
     capsys.readouterr()
@@ -300,6 +300,6 @@ def test_new_job_registers_but_warns_when_the_grant_is_refused(
 
 
 def _trusted_raw(folder: Path) -> bool:
-    from command_center import accounts  # pylint: disable=import-outside-toplevel
+    from command_center import accounts
 
     return accounts.is_trusted("", folder)

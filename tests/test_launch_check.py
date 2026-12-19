@@ -25,7 +25,7 @@ def _draft(prompt: str) -> Session:
 
 
 def _features(cfg: config.Config) -> dict[str, doctor.Check]:
-    return {c.label: c for c in doctor._section_features(cfg).checks}  # pylint: disable=protected-access
+    return {c.label: c for c in doctor._section_features(cfg).checks}
 
 
 @pytest.mark.parametrize(
@@ -61,25 +61,25 @@ def test_tripwire_armed_by_key_with_all_mirrors_off(tmp_path: Path) -> None:
     cfg = config.Config(launch_secret_check=True, mirror_scrub_cmd=stub.scrub_cmd)
     assert not hasattr(cfg, "mirror_running")  # the mirror switches are gone (B10)
 
-    verdict = futuresync._credential_tripwire(cfg, _draft(f"use {DUMMY_VALUE}"))  # pylint: disable=protected-access
+    verdict = futuresync._credential_tripwire(cfg, _draft(f"use {DUMMY_VALUE}"))
 
     assert verdict is not None and verdict.state == scrub.LEAK
     assert stub.calls == ["check"]
-    clean = futuresync._credential_tripwire(cfg, _draft("nothing secret"))  # pylint: disable=protected-access
+    clean = futuresync._credential_tripwire(cfg, _draft("nothing secret"))
     assert clean is not None and clean.state == scrub.CLEAN
 
 
 def test_tripwire_disarmed_with_key_off(tmp_path: Path) -> None:
     stub = stub_scrubber(tmp_path, "check")
     cfg = config.Config(mirror_scrub_cmd=stub.scrub_cmd)  # key off, mirrors off
-    assert futuresync._credential_tripwire(cfg, _draft(f"use {DUMMY_VALUE}")) is None  # pylint: disable=protected-access
+    assert futuresync._credential_tripwire(cfg, _draft(f"use {DUMMY_VALUE}")) is None
     assert stub.calls == []  # never even resolved
 
 
 def test_tripwire_armed_key_with_unresolvable_scrubber_is_degraded() -> None:
     """Fail closed: armed but no scrubber → DEGRADED (the launch is refused)."""
     cfg = config.Config(launch_secret_check=True, mirror_scrub_cmd="/nonexistent/x scrub")
-    verdict = futuresync._credential_tripwire(cfg, _draft("harmless"))  # pylint: disable=protected-access
+    verdict = futuresync._credential_tripwire(cfg, _draft("harmless"))
     assert verdict is not None and verdict.state == scrub.DEGRADED
 
 
@@ -96,9 +96,7 @@ def test_doctor_line_armed_and_disarmed() -> None:
 def test_doctor_rendered_text_carries_the_grep_string() -> None:
     """B5's precondition greps ``ccc doctor`` for exactly this substring."""
     section = doctor.Section("Features & dependencies")
-    section.checks.append(
-        doctor._launch_secret_check_line(config.Config(launch_secret_check=True))  # pylint: disable=protected-access
-    )
+    section.checks.append(doctor._launch_secret_check_line(config.Config(launch_secret_check=True)))
     assert "launch secret check: armed" in doctor.render(doctor.Report([section]))
 
 

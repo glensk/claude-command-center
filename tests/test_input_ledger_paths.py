@@ -308,7 +308,7 @@ def _callee(call: ast.Call) -> str | None:
     return None
 
 
-class _Site:  # pylint: disable=too-few-public-methods
+class _Site:
     """One scanned call of a primitive."""
 
     def __init__(self, module: str, function: str, call: ast.Call, callee: str) -> None:
@@ -323,7 +323,7 @@ class _Site:  # pylint: disable=too-few-public-methods
         return (self.module, self.function, self.callee)
 
 
-class _Module:  # pylint: disable=too-few-public-methods
+class _Module:
     """A parsed module: its primitive call sites and the facts the verdict checks need."""
 
     def __init__(self, name: str, tree: ast.Module) -> None:

@@ -95,7 +95,7 @@ def test_off_a_fresh_state_db_reads_its_column(tmp_path: Path, off: list[object]
     with Store(tmp_path / "ccc.db") as store:
         _chain(store, "root", "s1", "s2")
         assert store.thread_of("s2") == "root"
-        rows = thread._session_rows(store.conn, ["s1", "s2"])  # pylint: disable=protected-access
+        rows = thread._session_rows(store.conn, ["s1", "s2"])
         assert {sid: r["thread_id"] for sid, r in rows.items()} == {"s1": "root", "s2": "root"}
         facts = thread.facts(store.conn, ["root", "s1", "s2"])
         assert {sid: f.thread_id for sid, f in facts.items()} == dict.fromkeys(
@@ -119,7 +119,7 @@ def test_off_an_upgraded_state_db_gains_the_column_and_reads_it(
         store.ensure("s2", cwd="/repo")
         store.update_fields("s2", handed_off_from="s1")
         assert store.record_thread("s2", "s1") is True
-        rows = thread._session_rows(store.conn, ["s2"])  # pylint: disable=protected-access
+        rows = thread._session_rows(store.conn, ["s2"])
         assert rows["s2"]["thread_id"] == "root"
         assert store.thread_of("s2") == "root"
     assert off == []

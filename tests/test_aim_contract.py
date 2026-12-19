@@ -510,7 +510,7 @@ def test_help(homes: dict[str, Path], flag: str) -> None:
         (("extra",), _ROOT_USAGE, b"ccc: error: ", (b"extra",), ()),
     ],
 )
-def test_malformed_options(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def test_malformed_options(  # pylint: disable=too-many-positional-arguments
     homes: dict[str, Path],
     args: tuple[str, ...],
     usage: bytes,

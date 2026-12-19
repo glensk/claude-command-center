@@ -108,9 +108,9 @@ def test_the_throttle_and_guards_are_the_hook_beats() -> None:
 
 
 def test_store_off_reads_no_beat_path() -> None:
-    assert entrypoint._beat_path({"shared_store_path": ""}) == ""  # pylint: disable=protected-access
-    assert entrypoint._beat_path({"shared_store_path": 3}) == ""  # pylint: disable=protected-access
-    assert entrypoint._beat_path({}) == ""  # pylint: disable=protected-access
+    assert entrypoint._beat_path({"shared_store_path": ""}) == ""
+    assert entrypoint._beat_path({"shared_store_path": 3}) == ""
+    assert entrypoint._beat_path({}) == ""
 
 
 def test_store_off_touches_no_shared_file(

@@ -23,28 +23,40 @@ purpose (``test_tabsymbol``, ``test_tui``) still point the cache at their own
 ``tmp_path`` — that simply re-overrides this default, which is fine.
 """
 
-# pylint: disable=too-many-lines  # the suite-wide isolation fixtures live in this one file
 from __future__ import annotations
 
 import asyncio
-import base64
 import importlib
-import json
 import os
 import subprocess
 import sys
-import threading
 import time
 import types
 from collections.abc import Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
 import websockets.legacy.client
-from websockets.exceptions import ConnectionClosed
-from websockets.sync.server import ServerConnection, serve
+from fakeiterm import _FakeIterm
+from seatfixture import SeatFixture, make_three_seats
+
+# Fixture modules shared by the split test families (each family's tests import its helpers).
+pytest_plugins = [
+    "continuestub",
+    "daemonstub",
+    "debatestub",
+    "delegatestub",
+    "doctorstub",
+    "futuresyncstub",
+    "launcherstub",
+    "parkstub",
+    "profilestub",
+    "runnerstub",
+    "switchstub",
+    "tuistub",
+    "windowstub",
+]
 
 # The iTerm Python API guard (tp#1793 B2) stubs this package's shared Connection class.
 _iterm2: types.ModuleType | None
@@ -105,8 +117,8 @@ def _isolate_home(
     monkeypatch.setattr(
         Path, "home", classmethod(lambda _cls: Path(os.environ.get("HOME") or home))
     )
-    from command_center import config as _config  # pylint: disable=import-outside-toplevel
-    from command_center import usage as _usage  # pylint: disable=import-outside-toplevel
+    from command_center import config as _config
+    from command_center import usage as _usage
 
     _config.invalidate_config_cache()
     _usage._codex_cache.clear()  # noqa: SLF001
@@ -137,8 +149,8 @@ def _guard_real_codex_reads(
     """
     if request.node.get_closest_marker("real_home"):
         return
-    from command_center import codex_in_claude as _cic  # pylint: disable=import-outside-toplevel
-    from command_center import usage as _usage  # pylint: disable=import-outside-toplevel
+    from command_center import codex_in_claude as _cic
+    from command_center import usage as _usage
 
     roots = (
         tmp_path_factory.getbasetemp().resolve(),
@@ -206,7 +218,7 @@ def _guard_real_signals(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
     mirror or the pid record) with ``@pytest.mark.real_signal``.
     """
     nodeid = request.node.nodeid
-    from command_center import closelog  # pylint: disable=import-outside-toplevel
+    from command_center import closelog
 
     original_log_close = closelog.log_close
 
@@ -302,7 +314,7 @@ def _guard_real_spawns(
 
     monkeypatch.setattr(subprocess.Popen, "_execute_child", guarded_execute_child)
 
-    from command_center import spawn  # pylint: disable=import-outside-toplevel
+    from command_center import spawn
 
     def refused_spawn_ccc(args: list[str], *, internal: bool = True) -> NoReturn:
         guard._audit_write(
@@ -329,7 +341,7 @@ def _guard_real_iterm_api(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     if request.node.get_closest_marker("real_iterm"):
         return
     nodeid = request.node.nodeid
-    from command_center import snapshot  # pylint: disable=import-outside-toplevel
+    from command_center import snapshot
 
     def refused_connect(*_args: object, **_kwargs: object) -> NoReturn:
         guard._audit_write(guard._refusal(nodeid, "iterm_api:snapshot._connect", target="iTerm2"))
@@ -361,7 +373,7 @@ def _guard_real_trust_writes(
     ``/repo/x`` and temp-repo entries (tp#442). This proves the pin keeps holding —
     also for ``@pytest.mark.real_home`` tests, which must never write trust either.
     """
-    from command_center import accounts as _accounts  # pylint: disable=import-outside-toplevel
+    from command_center import accounts as _accounts
 
     basetemp = tmp_path_factory.getbasetemp().resolve()
     original = _accounts.ensure_trusted
@@ -561,7 +573,7 @@ def _isolate_session_title_writers(
     """
     if request.node.get_closest_marker("real_title_writer"):
         return
-    from command_center import terminal  # pylint: disable=import-outside-toplevel
+    from command_center import terminal
 
     def _no_titles(*_args: object, **_kwargs: object) -> None:
         return None
@@ -581,7 +593,7 @@ def _isolate_relay_source_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     hook (``codex_login.push_hook()``): an ambient ``CCC_PUSH_HOOK`` is dropped, so only a
     test's own hook ever runs (``$HOME`` is pinned, so the default hook is absent).
     """
-    from command_center import codex_login, terminal  # pylint: disable=import-outside-toplevel
+    from command_center import codex_login, terminal
 
     monkeypatch.delenv(codex_login.PUSH_HOOK_ENV, raising=False)
     monkeypatch.setattr(terminal, "tmux_pane_ttys", frozenset)
@@ -600,7 +612,6 @@ def _isolate_bridge_from_iterm(monkeypatch: pytest.MonkeyPatch) -> None:
     an unreadable iTerm, a no-op title writer and bridge deps whose machine seams refuse;
     tests that drive them patch their own fakes over these (monkeypatch is last-wins).
     """
-    # pylint: disable=import-outside-toplevel
     from command_center import bridge_target, tab_titles
 
     def _no_iterm(*_args: object, **_kwargs: object) -> None:
@@ -635,7 +646,7 @@ def _isolate_claude_agents(monkeypatch: pytest.MonkeyPatch) -> None:
     binary per account. Every test sees an empty roster instead; tests of the roster
     pass their own ``runner`` / ``agents_reader`` (monkeypatch is last-wins).
     """
-    from command_center.adapters import claude_agents  # pylint: disable=import-outside-toplevel
+    from command_center.adapters import claude_agents
 
     monkeypatch.setattr(claude_agents, "_run_one", lambda *_a, **_k: "[]")
 
@@ -649,8 +660,8 @@ def _isolate_peek_focus(monkeypatch: pytest.MonkeyPatch) -> None:
     TUI running that would fire osascript per test; pin the probe to ``None`` —
     tests that exercise the fallback re-patch ``peek._focused_tty`` themselves.
     """
-    from command_center import peek as _peek  # pylint: disable=import-outside-toplevel
-    from command_center import termfocus as _termfocus  # pylint: disable=import-outside-toplevel
+    from command_center import peek as _peek
+    from command_center import termfocus as _termfocus
 
     monkeypatch.setattr(_peek, "_focused_tty", lambda: None)
     # The frontmost terminal is iTerm2 unless a test says otherwise (the uuid rung the
@@ -675,7 +686,7 @@ def _pin_single_claude_account(monkeypatch: pytest.MonkeyPatch) -> None:
     stray value in the developer's shell. Tests needing multiple accounts override this
     fixture explicitly.
     """
-    from command_center import config as _config  # pylint: disable=import-outside-toplevel
+    from command_center import config as _config
 
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CCC_HOME", raising=False)
@@ -704,7 +715,7 @@ def _isolate_vault_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     ``test_core``) would silently resolve against the developer's actual repo tree.
     Blanking it makes the ``$GIT_BASE`` monkeypatch the effective knob under test.
     """
-    from command_center import config as _config  # pylint: disable=import-outside-toplevel
+    from command_center import config as _config
 
     real_load = _config.load_config
 
@@ -777,237 +788,9 @@ def _reset_config_memo() -> None:
     pin already keeps tests apart; resetting it here makes that isolation structural
     rather than a side effect of every test getting a distinct ``tmp_path``.
     """
-    from command_center import config as _config  # pylint: disable=import-outside-toplevel
+    from command_center import config as _config
 
     _config.invalidate_config_cache()
-
-
-# --------------------------------------------------------------------------- #
-# Three Codex seats — the fixture the runner / seat-order tests share
-#
-# `quota._canonical_codex_homes()` hard-codes `default = Path.home()/".codex"`, so a
-# seat fixture can only be hermetic under a TEMP $HOME. Everything below therefore
-# builds a whole fake account (temp HOME + temp CCC_HOME) and hands back the env a
-# subprocess needs; in-process tests additionally patch `Path.home`.
-# --------------------------------------------------------------------------- #
-def _jwt(email: str) -> str:
-    """A syntactically valid, unsigned JWT whose payload carries *email*.
-
-    ``usage.codex_account_email`` decodes ``auth.json``'s ``tokens.id_token`` to name
-    the account behind a seat; without three base64url segments it reports nothing and
-    every seat renders as "unknown account".
-    """
-
-    def seg(data: dict) -> str:
-        raw = base64.urlsafe_b64encode(json.dumps(data).encode("utf-8")).decode("ascii")
-        return raw.rstrip("=")
-
-    return f"{seg({'alg': 'none'})}.{seg({'email': email})}.signature"
-
-
-@dataclass
-class SeatFixture:
-    """Three configured Codex seats plus the fake-codex control channel."""
-
-    home: Path  # the temp $HOME (default seat lives at $HOME/.codex)
-    ccc_home: Path  # the temp $CCC_HOME (config.toml + cooldowns.json)
-    seats: dict[str, Path]  # label -> CODEX_HOME
-    control: Path  # $FAKE_CODEX_CONTROL (scenario per home)
-    log: Path  # $FAKE_CODEX_LOG (one JSON line per fake-codex call)
-    cic_config: Path  # $CODEX_IN_CLAUDE_CONFIG (the account pin lives here)
-    workdir: Path  # a git-free directory to point `-C` at
-
-    def scenarios(self, **by_label: object) -> None:
-        """Script the fake codex per seat: ``fixture.scenarios(private="refuse_quota")``.
-
-        A value may be a bare scenario name or a dict (``{"scenario": …, "reply": …,
-        "resets_at": …}``); an unscripted seat answers ``ok``.
-        """
-        table = {str(self.seats[label]): value for label, value in by_label.items()}
-        self.control.write_text(json.dumps(table), encoding="utf-8")
-
-    def reorder(self, *labels: str) -> None:
-        """Rewrite ``codex_seat_order`` (and drop the config memo) for this fixture.
-
-        Write tests need ``de`` to lead: it is the only seat whose ``config.toml``
-        declares ``hardened-rw``, so a write run on any other seat is refused before
-        codex is ever launched.
-        """
-        from command_center import config as _config  # pylint: disable=import-outside-toplevel
-
-        path = self.ccc_home / "command-center" / "config.toml"
-        ranked = ", ".join(f'"{label}"' for label in labels)
-        lines = [
-            line
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if not line.startswith("codex_seat_order")
-        ]
-        path.write_text("\n".join([*lines, f"codex_seat_order = [{ranked}]"]) + "\n", "utf-8")
-        _config.invalidate_config_cache()
-
-    def measure(self, *labels: str, used_pct: float = 20.0, week_offset: int = 5 * 86400) -> None:
-        """Leave a fresh 5h + weekly reading in each named seat's rollouts (all = every seat).
-
-        A seat with no weekly window is UNMEASURED, and since the fill policy landed a
-        WRITE run refuses to start on one (plan D5) — a seat that might refuse mid-edit
-        leaves a worktree to review. Tests about write behaviour therefore need seats
-        that are measurably healthy; tests about ROUTING deliberately leave them
-        unmeasured, which is the fixture's default.
-        """
-        now = int(time.time())
-        for label in labels or tuple(self.seats):
-            day = self.seats[label] / "sessions" / "2026" / "09" / "09"
-            day.mkdir(parents=True, exist_ok=True)
-            (day / "rollout-2026-09-09T09-00-00-measure.jsonl").write_text(
-                json.dumps(
-                    {
-                        "type": "event_msg",
-                        "payload": {
-                            "type": "token_count",
-                            "rate_limits": {
-                                "primary": {
-                                    "used_percent": used_pct,
-                                    "resets_at": now + 3600,
-                                    "window_minutes": 300,
-                                },
-                                "secondary": {
-                                    "used_percent": used_pct,
-                                    "resets_at": now + week_offset,
-                                    "window_minutes": 10080,
-                                },
-                            },
-                        },
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-        from command_center import usage as _usage  # pylint: disable=import-outside-toplevel
-
-        _usage._codex_cache.clear()  # noqa: SLF001
-
-    def forget_attempts(self) -> None:
-        """Wipe the per-seat attempt ledger — the fill policy's round-robin memory.
-
-        A second PHASE in one test is a fresh scenario, but the ledger is not: an
-        attempt recorded by phase 1 moves phase 2's probe onto another seat. Clearing it
-        makes the phase start from the canonical ranking again.
-        """
-        from command_center import quota as _quota  # pylint: disable=import-outside-toplevel
-
-        _quota._seat_attempts_path().unlink(missing_ok=True)  # noqa: SLF001
-
-    def reset_log(self) -> None:
-        """Forget every recorded fake-codex call (a second phase in one test)."""
-        self.log.unlink(missing_ok=True)
-
-    def calls(self) -> list[dict]:
-        """Every fake-codex invocation so far, in order."""
-        try:
-            text = self.log.read_text(encoding="utf-8")
-        except OSError:
-            return []
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
-
-    def call_homes(self) -> list[str]:
-        """The seat LABELS the fake was invoked under, in order — the hop trace."""
-        by_path = {str(path): label for label, path in self.seats.items()}
-        return [by_path.get(call["home"], call["home"]) for call in self.calls()]
-
-    def stdin_of(self, index: int) -> str:
-        """The prompt the *index*-th (1-based) fake-codex call received on stdin."""
-        return Path(f"{self.log}.stdin.{index}").read_text(encoding="utf-8")
-
-    def env(self, **extra: str) -> dict[str, str]:
-        """A scrubbed environment for a SUBPROCESS run against this fixture."""
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in ("CODEX_HOME", "CCC_NO_CODEX", "CODEX_IN_CLAUDE_IGNORE_QUOTA")
-        }
-        env.update(
-            {
-                "HOME": str(self.home),
-                "CCC_HOME": str(self.ccc_home),
-                "CLAUDE_HOME": str(self.ccc_home),
-                "CODEX_IN_CLAUDE_CONFIG": str(self.cic_config),
-                "CODEX_IN_CLAUDE_RUNS_DIR": str(self.home / "runs"),
-                "CODEX_IN_CLAUDE_COST_LOG": str(self.home / "cost-history.jsonl"),
-                "CODEX_IN_CLAUDE_SLOT_DIR": str(self.home / "slots"),
-                "FAKE_CODEX_CONTROL": str(self.control),
-                "FAKE_CODEX_LOG": str(self.log),
-            }
-        )
-        env.update(extra)
-        return env
-
-
-_SEAT_CONFIGS = {
-    # label: (extra config.toml body, e-mail)
-    "default": ("", "team@example.org"),
-    "private": ('[mcp_servers.alpha]\ncommand = "true"\n', "private@example.org"),
-    "de": (
-        '[permissions.hardened-rw]\nextends = ":workspace"\n\n'
-        '[mcp_servers.beta]\ncommand = "true"\n\n'
-        '[mcp_servers.gamma]\ncommand = "true"\n',
-        "de@example.org",
-    ),
-}
-
-
-def make_three_seats(tmp_path: Path, order: list[str] | None = None) -> SeatFixture:
-    """Build the three-seat account under *tmp_path* (no monkeypatching).
-
-    Each seat gets a DIFFERENT ``config.toml`` on purpose: only ``de`` declares
-    ``hardened-rw`` (so a write run on another seat is refused before launch), and the
-    three declare different MCP servers — which is what proves the runner rebuilds the
-    argv per seat instead of reusing the first seat's flags.
-    """
-    home = tmp_path / "acct"
-    seats = {
-        "default": home / ".codex",
-        "private": home / "seats" / "private",
-        "de": home / "seats" / "de",
-    }
-    for label, path in seats.items():
-        path.mkdir(parents=True, exist_ok=True)
-        extra, email = _SEAT_CONFIGS[label]
-        (path / "config.toml").write_text(
-            'default_permissions = "hardened-ro"\n\n'
-            '[permissions.hardened-ro]\nextends = ":read-only"\n\n' + extra,
-            encoding="utf-8",
-        )
-        (path / "auth.json").write_text(
-            json.dumps(
-                {
-                    "auth_mode": "chatgpt",
-                    "tokens": {"id_token": _jwt(email), "access_token": "x", "account_id": "a"},
-                }
-            ),
-            encoding="utf-8",
-        )
-    ccc_home = tmp_path / "ccc"
-    (ccc_home / "command-center").mkdir(parents=True, exist_ok=True)
-    listed = order if order is not None else ["private", "de", "default"]
-    ranked = ", ".join(f'"{label}"' for label in listed)
-    (ccc_home / "command-center" / "config.toml").write_text(
-        f'codex_home_private = "{seats["private"]}"\n'
-        f'codex_homes_extra = ["de={seats["de"]}"]\n'
-        f"codex_seat_order = [{ranked}]\n"
-        "codex_usage = false\n",
-        encoding="utf-8",
-    )
-    workdir = tmp_path / "work"
-    workdir.mkdir(parents=True, exist_ok=True)
-    return SeatFixture(
-        home=home,
-        ccc_home=ccc_home,
-        seats=seats,
-        control=tmp_path / "fake-codex-control.json",
-        log=tmp_path / "fake-codex-log.jsonl",
-        cic_config=tmp_path / "codex-in-claude.json",
-        workdir=workdir,
-    )
 
 
 @pytest.fixture()
@@ -1018,7 +801,7 @@ def three_seats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SeatFixture:
     calls it directly, so an env-only pin would still resolve the developer's real
     ``~/.codex`` as the default seat and read their actual credentials.
     """
-    from command_center import (  # pylint: disable=import-outside-toplevel
+    from command_center import (
         codex_launch,
         config,
         usage,
@@ -1053,39 +836,10 @@ def three_seats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SeatFixture:
     return fixture
 
 
-# --------------------------------------------------------------------------- #
-# A fake iTerm2 websocket server for the real ``iterm2.Connection`` (tp#1875, shared since
-# tp#1876 B1). No real iTerm is reached.
-# --------------------------------------------------------------------------- #
-class _FakeIterm:
-    """A websocket server that answers nothing and records how each client left."""
-
-    def __init__(self) -> None:
-        self.closes: list[int | None] = []
-        self.done = threading.Event()
-        self._server = serve(self._handler, "127.0.0.1", 0)
-        self.port = int(self._server.socket.getsockname()[1])
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def _handler(self, ws: ServerConnection) -> None:
-        try:
-            for _message in ws:
-                pass
-        except ConnectionClosed:
-            pass
-        self.closes.append(ws.close_code)
-        self.done.set()
-
-    def stop(self) -> None:
-        self._server.shutdown()
-        self._thread.join(timeout=5)
-
-
 @pytest.fixture(name="fake_iterm")
 def fake_iterm_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeIterm]:
     """``iterm2.Connection.async_create`` connects to the fake server, as the package does."""
-    from command_center import iterm_conn  # pylint: disable=import-outside-toplevel
+    from command_center import iterm_conn
 
     assert _iterm2 is not None
     server = _FakeIterm()
@@ -1103,63 +857,3 @@ def fake_iterm_fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeIterm]:
     monkeypatch.setattr(_iterm2.Connection, "async_create", staticmethod(async_create))
     yield server
     server.stop()
-
-
-# --------------------------------------------------------------------------- #
-# A fake ``iterm2`` package (no socket) for ``iterm_api`` link tests (tp#70, shared since
-# tp#1876 B2 by test_iterm_link.py and test_tabsymbol.py).
-# --------------------------------------------------------------------------- #
-class _AuthError(Exception):
-    pass
-
-
-def install_fake_iterm2(monkeypatch: pytest.MonkeyPatch, connect: Any) -> types.SimpleNamespace:
-    """Install a minimal fake ``iterm2`` whose App singleton mimics the real one."""
-    state = types.SimpleNamespace(instance=None, connects=0, env_seen=[], auth_calls=0)
-
-    auth = types.ModuleType("iterm2.auth")
-    auth.AuthenticationException = _AuthError  # type: ignore[attr-defined]
-
-    def _authenticate(*_a: object, **_k: object) -> bool:
-        state.auth_calls += 1
-        return True
-
-    auth.authenticate = _authenticate  # type: ignore[attr-defined]
-
-    app_mod = types.ModuleType("iterm2.app")
-
-    def _invalidate() -> None:
-        state.instance = None
-
-    app_mod.invalidate_app = _invalidate  # type: ignore[attr-defined]
-
-    class _Connection:
-        @staticmethod
-        async def async_create() -> Any:
-            state.connects += 1
-            state.env_seen.append((os.environ.get("ITERM2_COOKIE"), os.environ.get("ITERM2_KEY")))
-            # The real package calls auth.authenticate() when no cookie works.
-            if os.environ.get("ITERM2_COOKIE") == "stale":
-                try:
-                    auth.authenticate(True)
-                except _AuthError as exc:
-                    raise ConnectionRefusedError("401") from exc
-            return await connect(state.connects)
-
-    async def _get_app(connection: Any, create_if_needed: bool = True) -> Any:
-        del create_if_needed
-        if state.instance is None:
-            state.instance = types.SimpleNamespace(connection=connection)
-        return state.instance
-
-    pkg = types.ModuleType("iterm2")
-    pkg.auth = auth  # type: ignore[attr-defined]
-    pkg.app = app_mod  # type: ignore[attr-defined]
-    pkg.Connection = _Connection  # type: ignore[attr-defined]
-    pkg.async_get_app = _get_app  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "iterm2", pkg)
-    monkeypatch.setitem(sys.modules, "iterm2.auth", auth)
-    monkeypatch.setitem(sys.modules, "iterm2.app", app_mod)
-    for name in ("ITERM2_COOKIE", "ITERM2_KEY"):
-        monkeypatch.delenv(name, raising=False)
-    return state

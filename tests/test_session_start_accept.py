@@ -16,14 +16,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import continuestub as tcs
 import pytest
-import test_continue_session as tcs
 
-# pylint: disable=unused-import  # fixtures re-used by name from test_continue_session
-from test_continue_session import _fixture_session as fixture_session  # noqa: F401
-from test_continue_session import _harness as _harness_fixture  # noqa: F401
-
-# pylint: enable=unused-import
 import command_center
 from command_center import accounts, cli, config, continue_session, hooks
 from command_center.store import Store
@@ -80,8 +75,8 @@ def _successor(harness: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]
     """An opened transfer and its successor session, which bills the target account."""
     monkeypatch.delenv("ITERM_SESSION_ID", raising=False)
     monkeypatch.delenv("CCC_INTERNAL", raising=False)
-    tid = tcs._opened_transfer(harness)  # pylint: disable=protected-access
-    target = tcs._as_successor(monkeypatch, harness, tid)  # pylint: disable=protected-access
+    tid = tcs._opened_transfer(harness)
+    target = tcs._as_successor(monkeypatch, harness, tid)
     # A hook process may lack the session env: the payload id is the caller.
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.delenv("CLAUDE_SESSION_ID", raising=False)
@@ -101,7 +96,7 @@ def test_prompt_accept_accepts_the_single_inbound_transfer(
     note = _note(_prompt_hook(target, capsys))
     assert note == continue_session.AUTO_ACCEPT_NOTE.format(transfer=tid)
     assert len(note.encode()) <= NOTE_CAP
-    assert tcs._state(tid) == "finalized"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "finalized"
 
 
 def test_prompt_accept_none_is_silent(
@@ -124,7 +119,7 @@ def test_prompt_accept_wrong_account_leaves_it_opened(
     assert note.startswith(f"handoff {tid} NOT accepted (auto)")
     assert note.endswith(f"run: ccc continue-session accept {tid}")
     assert len(note.encode()) <= NOTE_CAP
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
 
 
 def _insert_row(transfer_id: str, source: str, target: str, config_dir: str) -> None:
@@ -147,7 +142,7 @@ def test_prompt_accept_multiple_rows_accept_none(
     assert "none accepted (auto)" in note
     assert note.endswith(f"run: ccc continue-session status -s {target}")
     assert len(note.encode()) <= NOTE_CAP
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
 
 
 def test_prompt_accept_corrupt_row_accepts_none(
@@ -158,7 +153,7 @@ def test_prompt_accept_corrupt_row_accepts_none(
     _hooks(monkeypatch)
     note = _note(_prompt_hook(target, capsys))
     assert "unreadable" in note and "none accepted (auto)" in note
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
 
 
 def test_prompt_accept_failing_hook_then_manual_accept(
@@ -170,18 +165,18 @@ def test_prompt_accept_failing_hook_then_manual_accept(
     """One bounded attempt (no in-hook retry wait); the transfer stays opened, and the
     recovery command it names accepts it."""
     tid, target = _successor(harness, monkeypatch)
-    hook, counter = tcs._counting_hook(tmp_path, "flaky.sh", 1)  # pylint: disable=W0212
+    hook, counter = tcs._counting_hook(tmp_path, "flaky.sh", 1)
     _hooks(monkeypatch, [hook])
     clock = harness.clock
     note = _note(_prompt_hook(target, capsys))
     assert note.startswith(f"handoff {tid} NOT accepted (auto)")
     assert note.endswith(f"run: ccc continue-session accept {tid}")
     assert len(note.encode()) <= NOTE_CAP
-    assert tcs._runs(counter) == 1 and harness.clock == clock  # pylint: disable=W0212
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._runs(counter) == 1 and harness.clock == clock
+    assert tcs._state(tid) == "opened"
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", target)
     assert cli.main(["continue-session", "accept", tid]) == 0
-    assert tcs._state(tid) == "finalized"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "finalized"
 
 
 def test_prompt_accept_already_accepted_is_silent(
@@ -193,7 +188,7 @@ def test_prompt_accept_already_accepted_is_silent(
     """A manual accept first: the handoff prompt afterwards runs no hook and has no note."""
     tid, target = _successor(harness, monkeypatch)
     log = tmp_path / "ran.log"
-    _hooks(monkeypatch, [tcs._ok_hook(tmp_path, log)])  # pylint: disable=protected-access
+    _hooks(monkeypatch, [tcs._ok_hook(tmp_path, log)])
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", target)
     assert cli.main(["continue-session", "accept", tid]) == 0
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
@@ -210,12 +205,12 @@ def test_prompt_accept_second_identical_prompt_is_a_no_op(
 ) -> None:
     tid, target = _successor(harness, monkeypatch)
     log = tmp_path / "ran.log"
-    _hooks(monkeypatch, [tcs._ok_hook(tmp_path, log)])  # pylint: disable=protected-access
+    _hooks(monkeypatch, [tcs._ok_hook(tmp_path, log)])
     assert _note(_prompt_hook(target, capsys)) != ""
     assert _note(_prompt_hook(target, capsys)) == ""
     assert _note(_start_hook(target, capsys, "resume")) == ""
     assert log.read_text(encoding="utf-8").count("ran") == 1
-    assert tcs._state(tid) == "finalized"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "finalized"
 
 
 def test_prompt_accept_kill_switch_and_internal(
@@ -227,7 +222,7 @@ def test_prompt_accept_kill_switch_and_internal(
     _hooks(monkeypatch)
     monkeypatch.setenv("CCC_INTERNAL", "1")
     assert _note(_prompt_hook(target, capsys)) == ""
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
 
 
 def test_prompt_accept_note_lists_hook_next_steps_within_the_cap(
@@ -238,7 +233,7 @@ def test_prompt_accept_note_lists_hook_next_steps_within_the_cap(
 ) -> None:
     tid, target = _successor(harness, monkeypatch)
     steps = json.dumps({"ok": True, "next_steps": ["tp#1 now yours", "x" * 400]})
-    hook = tcs._script(tmp_path, "steps.sh", f"echo '{steps}'\n")  # pylint: disable=W0212
+    hook = tcs._script(tmp_path, "steps.sh", f"echo '{steps}'\n")
     _hooks(monkeypatch, [hook])
     note = _note(_prompt_hook(target, capsys))
     assert note.startswith(continue_session.AUTO_ACCEPT_NOTE.format(transfer=tid))
@@ -257,10 +252,10 @@ def test_session_start_with_an_inbound_transfer_accepts_nothing(
     """tp#2326 D1: SessionStart moves nothing for a handoff: no hook, no closer, opened."""
     tid, target = _successor(harness, monkeypatch)
     log = tmp_path / "ran.log"
-    _hooks(monkeypatch, [tcs._ok_hook(tmp_path, log)])  # pylint: disable=protected-access
+    _hooks(monkeypatch, [tcs._ok_hook(tmp_path, log)])
     spawned = len(harness.spawned)
     assert _note(_start_hook(target, capsys, source)) == ""
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
     assert not log.exists()
     assert len(harness.spawned) == spawned
 
@@ -282,7 +277,7 @@ def test_ordinary_prompt_queries_no_transfer_and_imports_no_continue_session(
     _prompt_hook(target, capsys, "please run the tests")
     assert not queried
     assert "command_center.continue_session" not in sys.modules
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
 
 
 def test_prompt_naming_another_transfer_accepts_nothing_and_says_so(
@@ -297,12 +292,12 @@ def test_prompt_naming_another_transfer_accepts_nothing_and_says_so(
         "handoff: this prompt names no inbound transfer; "
         f"run: ccc continue-session status -s {target}"
     )
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
     # a transfer id that merely starts with the inbound one is another transfer
     longer = _launch_prompt(target).replace(f"transfer {tid}", f"transfer {tid}9")
     longer = longer.replace(f"accept {tid}", f"accept {tid}9")
     assert _note(_prompt_hook(target, capsys, longer)).startswith("handoff: this prompt names")
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
 
 
 def test_prompt_with_the_orchestration_prefix_still_accepts(
@@ -313,7 +308,7 @@ def test_prompt_with_the_orchestration_prefix_still_accepts(
     _hooks(monkeypatch)
     note = _note(_prompt_hook(target, capsys, ORCHESTRATION + _launch_prompt(target)))
     assert note == continue_session.AUTO_ACCEPT_NOTE.format(transfer=tid)
-    assert tcs._state(tid) == "finalized"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "finalized"
 
 
 def test_prompt_head_past_the_window_does_not_accept(
@@ -323,7 +318,7 @@ def test_prompt_head_past_the_window_does_not_accept(
     _hooks(monkeypatch)
     pad = "x" * (hooks.HANDOFF_HEAD_WINDOW - len(hooks.HANDOFF_PROMPT_HEAD) + 1)
     assert _note(_prompt_hook(target, capsys, pad + _launch_prompt(target))) == ""
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
     edge = "x" * (hooks.HANDOFF_HEAD_WINDOW - len(hooks.HANDOFF_PROMPT_HEAD))
     note = _note(_prompt_hook(target, capsys, edge + _launch_prompt(target)))
     assert note == continue_session.AUTO_ACCEPT_NOTE.format(transfer=tid)
@@ -357,7 +352,7 @@ def test_handed_off_source_refuses_the_handoff_prompt_first(
     assert hooks.handle_user_prompt(payload) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["decision"] == "block" and "handed off" in out["reason"]
-    assert tcs._state(tid) == "opened"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "opened"
 
 
 def test_manual_accept_as_finalizes_at_once(
@@ -369,7 +364,7 @@ def test_manual_accept_as_finalizes_at_once(
     with Store() as store:
         assert continue_session.accept_as(store, tid, target, False, config.load_config()) == 0
     capsys.readouterr()
-    assert tcs._state(tid) == "finalized"  # pylint: disable=protected-access
+    assert tcs._state(tid) == "finalized"
     closers = harness.spawned[spawned:]
     assert any("close-now" in args and "--handoff-transfer" in args for args in closers)
 

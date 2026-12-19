@@ -329,7 +329,7 @@ def test_input_guard_answer_never_reads_the_screen(
 def test_input_guard_config_switch_defaults_on_and_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from command_center import config  # pylint: disable=import-outside-toplevel
+    from command_center import config
 
     assert config.DEFAULTS["bridge_input_guard"] is True
     assert config.Config().bridge_input_guard is True

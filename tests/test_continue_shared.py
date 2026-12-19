@@ -10,20 +10,15 @@ successor.
 
 from __future__ import annotations
 
-# pylint: disable=redefined-outer-name,protected-access  # pytest fixtures, module helpers
+# pylint: disable=redefined-outer-name  # pytest fixtures, module helpers
 import sqlite3
 from pathlib import Path
 from typing import Any
 
+import continuestub as tcs
 import pytest
-import test_continue_session as tcs
-
-# pylint: disable=unused-import  # fixtures re-used by name from test_continue_session
-from test_continue_session import _fixture_session as fixture_session  # noqa: F401
-from test_continue_session import _harness as _harness_fixture  # noqa: F401
 from test_shared_store import SHARED_DDL
 
-# pylint: enable=unused-import
 from command_center import config, continue_session, core, hooks, shared_store
 from command_center.await_store import AwaitConflict
 from command_center.store import Store

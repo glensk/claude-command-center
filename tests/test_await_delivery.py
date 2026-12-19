@@ -834,7 +834,7 @@ def test_await_default_paster_ledger_row(
         report=report,
         notifier=Notes(),
         discover=lambda: [world.live()],
-        paster=await_delivery._default_paster,  # pylint: disable=protected-access
+        paster=await_delivery._default_paster,
         launcher=lambda *_a: pytest.fail("a new tab for a live session"),
     )
     assert report.delivered == [gid]

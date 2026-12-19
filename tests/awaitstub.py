@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from command_center.await_store import SourceSpec
 from command_center.checks import StructuredResult
 from command_center.store import Store
 
@@ -15,6 +16,22 @@ def seeded_store(tmp_path: Path, cwd: str = "/repo") -> Store:
     store = Store(tmp_path / "state.db")
     store.ensure("s1", cwd=cwd)
     return store
+
+
+def arm_sources(
+    store: Store, *specs: SourceSpec, now: int, session_id: str = "s1", until: int = 0
+) -> int:
+    """Arm *session_id*'s await group on *specs* at *now* (deadline *until*, default +1h)."""
+    return store.arm_await(
+        session_id,
+        config_dir="",
+        cwd="/repo",
+        no_codex=False,
+        prompt_template="{event}",
+        until_epoch=until or now + 3600,
+        sources=list(specs),
+        now=now,
+    )
 
 
 def zoho_result(

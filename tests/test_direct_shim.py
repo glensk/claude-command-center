@@ -171,7 +171,7 @@ def test_direct_run_never_consults_tool_venv(
     monkeypatch.setenv("UV_TOOL_DIR", str(tools))
     repo = tmp_path / "repo"
     (repo / "command_center").mkdir(parents=True)
-    _direct._reexec_in_venv(str(repo / "command_center" / "mod.py"))  # pylint: disable=protected-access
+    _direct._reexec_in_venv(str(repo / "command_center" / "mod.py"))
     assert not execv.calls
 
 

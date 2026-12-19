@@ -1,0 +1,760 @@
+"""Codex debate seats: the weekly floor, stale seats, failover and the background refresh."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import SeatFixture
+from debatestub import (
+    _DAY,
+    _HOUR,
+    _RESERVE,
+    _assert_unmeasured_first,
+    _configure,
+    _cont,
+    _entry,
+    _live,
+    _only_seats,
+    _roles,
+    _verdict,
+    _week,
+)
+
+from command_center import codex_in_claude as cic
+from command_center import config, quota, usage
+
+_WEEKLY_FIELDS = frozenset(
+    {
+        "window",
+        "weekly_resets_at",
+        "weekly_reserve_source",
+        "weekly_reserve_percent",
+        "weekly_floor_percent",
+        "five_hour_reserve_percent",
+    }
+) | {"weekly_used_percent"}
+
+
+def test_weekly_floor_caps_a_seat_and_the_next_seat_wins(weekly: SeatFixture) -> None:
+    """(a) 5h 20 % but 7d 99 %: capped on the weekly reset; the next seat in order wins."""
+    now = int(time.time())
+    _week(weekly.seats["private"], 20.0, 99.0, now=now, week_resets_in=2 * _DAY)
+    _week(weekly.seats["de"], 30.0, 50.0, now=now)
+    verdict = _verdict()
+    assert [seat["seat"] for seat in verdict["seats"]][:2] == ["private", "de"]
+    first = _entry(verdict, "private")
+    assert first["state"] == "capped"
+    assert first["resets_at"] == now + 2 * _DAY
+    assert first["used_percent"] == 20.0
+    assert (first["weekly_used_percent"], first["weekly_resets_at"]) == (99.0, now + 2 * _DAY)
+    assert (first["weekly_floor_percent"], first["weekly_reserve_source"]) == (_RESERVE, "floor")
+    assert first["window"] == "seven_day"
+    assert first["reason"] == (
+        "5h 20 % < cap 75 %; weekly 1 % left < 16.5 % floor → capped by weekly"
+    )
+    assert (verdict["state"], verdict["seat"]) == ("allowed", "de")
+    assert verdict["weekly_used_percent"] == 50.0
+    assert verdict["window"] == ""
+
+
+def test_weekly_floor_caps_an_unmeasured_five_hour_seat(weekly: SeatFixture) -> None:
+    """(b) no fresh 5h reading but a known 7d 99 %: ``capped``, never ``unknown``."""
+    now = int(time.time())
+    _week(weekly.seats["private"], 20.0, 99.0, now=now, age=_HOUR)
+    _week(weekly.seats["de"], 20.0, 99.0, now=now, age=_HOUR)
+    verdict = _verdict()
+    entry = _entry(verdict, "private")
+    assert entry["state"] == "capped"
+    assert entry["used_percent"] is None
+    assert entry["window"] == "seven_day"
+    assert verdict["state"] == "capped"
+
+
+@pytest.mark.parametrize("week", ["missing", "stale"])
+def test_missing_or_stale_weekly_never_denies(weekly: SeatFixture, week: str) -> None:
+    """(c) no weekly window, or one past its reset: fresh stays allowed, unfresh unknown."""
+    now = int(time.time())
+    used = None if week == "missing" else 99.0
+    week_in = -60 if week == "stale" else 3 * _DAY
+    _week(weekly.seats["private"], 20.0, used, now=now, week_resets_in=week_in)
+    _week(weekly.seats["de"], 20.0, used, now=now, age=_HOUR, week_resets_in=week_in)
+    verdict = _verdict()
+    assert _entry(verdict, "private")["state"] == "allowed"
+    assert _entry(verdict, "private")["weekly_used_percent"] is None
+    assert _entry(verdict, "de")["state"] == "unknown"
+    assert verdict["seat"] == "private"
+
+
+def test_weekly_floor_has_no_reset_is_near_exception(weekly: SeatFixture) -> None:
+    """(d) 7d 99 % resetting in five minutes is still capped until the reset passes."""
+    now = int(time.time())
+    for label in ("private", "de"):
+        _week(weekly.seats[label], 20.0, 99.0, now=now, week_resets_in=300)
+    verdict = _verdict()
+    assert verdict["state"] == "capped"
+    assert verdict["resets_at"] == now + 300
+
+
+@pytest.mark.parametrize(("week", "state"), [(83.5, "allowed"), (83.6, "capped")])
+def test_weekly_floor_boundary(weekly: SeatFixture, week: float, state: str) -> None:
+    """(e) remaining == floor (16.5 %) is eligible; 16.4 % is capped."""
+    now = int(time.time())
+    _week(weekly.seats["private"], 20.0, week, now=now)
+    _week(weekly.seats["de"], 20.0, 99.0, now=now)
+    assert _entry(_verdict(), "private")["state"] == state
+
+
+@pytest.mark.parametrize("weekly_later", [True, False])
+def test_both_limits_name_both_and_take_the_later_reset(
+    weekly: SeatFixture, *, weekly_later: bool
+) -> None:
+    """(f) 5h over its cap AND 7d below the floor: both reasons, the LATER reset."""
+    now = int(time.time())
+    five_in, week_in = (2 * _HOUR, 3 * _HOUR) if weekly_later else (3 * _HOUR, 2 * _HOUR)
+    for label in ("private", "de"):
+        _week(
+            weekly.seats[label],
+            80.0,
+            99.0,
+            now=now,
+            five_resets_in=five_in,
+            week_resets_in=week_in,
+        )
+    verdict = _verdict()
+    entry = _entry(verdict, "private")
+    assert entry["state"] == "capped"
+    assert entry["window"] == "both"
+    assert "5h 80 % >= cap 75 %" in entry["reason"]
+    assert "weekly 1 % left < 16.5 % floor → capped by 5h and weekly" in entry["reason"]
+    assert entry["resets_at"] == now + 3 * _HOUR
+    assert verdict["resets_at"] == now + 3 * _HOUR
+
+
+def test_weekly_capped_first_seat_keeps_the_order_with_an_unknown_next(
+    weekly: SeatFixture,
+) -> None:
+    """(g) a weekly-capped first seat and an unmeasured second keep the routing order;
+    the unmeasured second is tried (tp#2494)."""
+    now = int(time.time())
+    _week(weekly.seats["private"], 20.0, 99.0, now=now)
+    _week(weekly.seats["de"], 20.0, 10.0, now=now, age=_HOUR)
+    verdict = _verdict()
+    assert [(seat["seat"], seat["state"]) for seat in verdict["seats"]][:2] == [
+        ("private", "capped"),
+        ("de", "unknown"),
+    ]
+    assert (verdict["state"], verdict["seat"], verdict["used_percent"]) == ("allowed", "de", None)
+
+
+def test_current_pin_uses_the_weekly_floor(weekly: SeatFixture) -> None:
+    """(h) mid-debate the current seat continues while the weekly floor (16.5 %) holds."""
+    now = int(time.time())
+    _week(weekly.seats["private"], 20.0, 80.0, now=now)
+    _week(weekly.seats["de"], 20.0, 10.0, now=now)
+    verdict = _cont()
+    assert verdict["state"] == "continue"
+    assert verdict["weekly_floor_percent"] == pytest.approx(_RESERVE)
+    assert verdict["five_hour_reserve_percent"] is None  # continue: the pause point only
+    assert verdict["weekly_used_percent"] == 80.0
+    assert "5h 20 % < pause point 90 %; weekly 20 % left ≥ 16.5 % floor" in verdict["reason"]
+    # 90 %: 10 % left < the floor → fail over to the allowed candidate
+    _week(weekly.seats["private"], 20.0, 90.0, now=now, week_resets_in=_DAY)
+    moved = _cont()
+    assert (moved["state"], moved["seat"]) == ("failover", "de")
+    cur = _entry(moved, "private")
+    assert (cur["state"], cur["window"]) == ("capped", "seven_day")
+    assert "weekly 10 % left < 16.5 % floor → capped by weekly" in cur["reason"]
+    # no candidate left → paused until the weekly reset
+    paused = _cont(exclude=["de"])
+    assert paused["state"] == "paused"
+    assert (paused["retry_at"], paused["retry_seat"]) == (now + _DAY, "private")
+    assert paused["window"] == "seven_day"
+
+
+def test_failover_candidate_below_the_weekly_floor_is_skipped(weekly: SeatFixture) -> None:
+    """(i) a candidate with 5 % of its week left (< the floor) cannot take over a debate."""
+    now = int(time.time())
+    _week(weekly.seats["private"], 95.0, 10.0, now=now, five_resets_in=4 * _HOUR)
+    _week(weekly.seats["de"], 20.0, 95.0, now=now, week_resets_in=2 * _HOUR)
+    verdict = _cont()
+    assert verdict["state"] == "paused"
+    cand = _entry(verdict, "de")
+    assert (cand["state"], cand["window"]) == ("capped", "seven_day")
+    assert cand["weekly_floor_percent"] == _RESERVE
+    assert (verdict["retry_at"], verdict["retry_seat"]) == (now + 2 * _HOUR, "de")
+
+
+def test_every_seat_below_its_floor_exits_1_with_the_weekly_reason(
+    weekly: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """(j) all seats below the weekly floor → ``debate-seat`` exit 1, the reason says so."""
+    now = int(time.time())
+    for label in ("private", "de"):
+        _week(weekly.seats[label], 20.0, 99.0, now=now)
+    assert cic.cmd_debate_seat(argparse.Namespace(json=False, tier="default", repo="")) == 1
+    out = capsys.readouterr().out
+    assert "debate seat: CAPPED" in out
+    assert "weekly 1 % left < 16.5 % floor → capped by weekly" in out
+    assert cic.main(["debate-seat", "-j"]) == 1
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["state"] == "capped"
+    assert "below its weekly floor" in verdict["reason"]
+
+
+def test_top_level_weekly_fields_on_every_result(weekly: SeatFixture) -> None:
+    """(k) start, continue, failover and paused results all carry the weekly fields."""
+    now = int(time.time())
+    _week(weekly.seats["private"], 20.0, 40.0, now=now)
+    _week(weekly.seats["de"], 20.0, 30.0, now=now)
+    start = _verdict()
+    cont = _cont()
+    _week(weekly.seats["private"], 95.0, 40.0, now=now)
+    failover = _cont()
+    paused = _cont(exclude=["de"])
+    states = [result["state"] for result in (start, cont, failover, paused)]
+    assert states == ["allowed", "continue", "failover", "paused"]
+    for result in (start, cont, failover, paused):
+        assert all(key in result for key in _WEEKLY_FIELDS)
+        assert result["weekly_reserve_source"] == "floor"
+        assert result["weekly_floor_percent"] == _RESERVE
+    assert (start["weekly_used_percent"], start["weekly_reserve_percent"]) == (40.0, _RESERVE)
+    assert start["weekly_resets_at"] == now + 3 * _DAY
+    assert failover["weekly_used_percent"] == 30.0  # the target's facts
+    assert failover["five_hour_reserve_percent"] == 0  # the fixture switched it off
+    assert paused["weekly_used_percent"] == 40.0  # the current seat's facts
+    assert paused["window"] == "five_hour"
+    # the empty shape (a refusal before any seat is judged) carries them too
+    empty = cic._debate_result("unknown", "default", "x")  # noqa: SLF001
+    assert all(key in empty for key in _WEEKLY_FIELDS)
+
+
+# --------------------------------------------------------------------------- #
+# Unmeasured seats are tried in codex order (tp#2494): the first ``allowed`` or
+# ``unknown`` seat with a home wins (the rule codex-review.py relies on, tp#2515).
+# --------------------------------------------------------------------------- #
+
+
+def _first_tryable(
+    verdict: dict, *, skip: tuple[str, ...] | list[str] = (), role: str = ""
+) -> dict:
+    """The tp#2494 rule: first ``seats[]`` entry with a label, a home, a tryable state."""
+    seats = verdict.get("seats")
+    for entry in seats if isinstance(seats, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        label = str(entry.get("seat") or "")
+        if not label or label in skip or not entry.get("home"):
+            continue
+        if role and entry.get("role") != role:
+            continue
+        if entry.get("state") in ("allowed", "unknown"):
+            return entry
+    return {}
+
+
+def test_stale_seat_ahead_of_a_measured_one_wins(weekly: SeatFixture) -> None:
+    now = int(time.time())
+    _week(weekly.seats["private"], 5.0, 10.0, now=now, age=_HOUR)
+    _week(weekly.seats["de"], 10.0, 10.0, now=now)
+    verdict = _verdict()
+    assert (verdict["state"], verdict["seat"], verdict["used_percent"]) == (
+        "allowed",
+        "private",
+        None,
+    )
+    assert verdict["reason"] == (
+        "seat private unmeasured (no fresh five-hour reading); tried in codex order"
+    )
+    assert _entry(verdict, "private")["state"] == "unknown"
+    assert _entry(verdict, "de")["state"] == "allowed"
+
+
+def test_capped_seat_ahead_of_an_unmeasured_one_gives_the_unmeasured_one(
+    weekly: SeatFixture,
+) -> None:
+    now = int(time.time())
+    _week(weekly.seats["private"], 90.0, 10.0, now=now)
+    _week(weekly.seats["de"], 10.0, 10.0, now=now, age=_HOUR)
+    verdict = _verdict()
+    assert (verdict["state"], verdict["seat"], verdict["used_percent"]) == ("allowed", "de", None)
+    assert _entry(verdict, "private")["state"] == "capped"
+
+
+def test_unmeasured_seat_below_its_weekly_floor_is_skipped(weekly: SeatFixture) -> None:
+    now = int(time.time())
+    _week(weekly.seats["private"], 5.0, 99.0, now=now, age=_HOUR)
+    _week(weekly.seats["de"], 5.0, 10.0, now=now, age=_HOUR)
+    verdict = _verdict()
+    assert _entry(verdict, "private")["state"] == "capped"
+    assert (verdict["state"], verdict["seat"]) == ("allowed", "de")
+    assert verdict["weekly_used_percent"] == 10.0  # projected through _debate_project
+
+
+def test_inherited_stale_codex_home_is_tried(
+    seats: SeatFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = int(time.time())
+    _configure(seats, 'codex_debate_seats = ["private", "de"]')
+    _live(seats.seats["de"], 5.0, now=now, age=_HOUR)
+    _live(seats.seats["private"], 5.0, now=now)
+    monkeypatch.setenv("CODEX_HOME", str(seats.seats["de"]))
+    verdict = _verdict()
+    assert [seat["seat"] for seat in verdict["seats"]] == ["de"]
+    assert (verdict["state"], verdict["seat"], verdict["used_percent"]) == ("allowed", "de", None)
+    assert cic.main(["debate-seat", "-j"]) == 0
+    assert json.loads(capsys.readouterr().out)["seat"] == "de"
+    # tp#2672 B2: an unlisted stale pin is tried too (a preference forbids nothing)
+    _live(seats.seats["default"], 5.0, now=now, age=_HOUR)
+    monkeypatch.setenv("CODEX_HOME", str(seats.seats["default"]))
+    assert (_verdict()["state"], _verdict()["seat"]) == ("allowed", "default")
+    assert cic.main(["debate-seat", "-j"]) == 0
+    capsys.readouterr()
+
+
+def test_inherited_stale_unregistered_home_stays_not_allowed(
+    seats: SeatFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adhoc = tmp_path / "adhoc"
+    adhoc.mkdir()
+    (adhoc / "auth.json").write_text("{}", encoding="utf-8")
+    _live(adhoc, 1.0, now=int(time.time()), age=_HOUR)
+    monkeypatch.setenv("CODEX_HOME", str(adhoc))
+    assert _verdict()["state"] == "not_allowed"
+    _ = seats
+
+
+def _synthetic(seat: str, state: str, home: str = "/h") -> dict:
+    return {
+        "seat": seat,
+        "home": home,
+        "email": "",
+        "state": state,
+        "cap_percent": 75.0,
+        "used_percent": 10.0 if state == "allowed" else None,
+        "resets_at": None,
+        "weekly_used_percent": None,
+        "weekly_reserve_percent": 16.5,
+        "weekly_reserve_source": "floor",
+        "weekly_floor_percent": 16.5,
+        "five_hour_reserve_percent": 30.0,
+        "weekly_resets_at": None,
+        "window": "",
+        "reason": state,
+    }
+
+
+def test_entry_without_a_home_is_never_selected() -> None:
+    seats = [_synthetic("a", "unknown", home=""), _synthetic("b", "allowed", home="")]
+    verdict = cic._debate_pick(seats, "default")  # noqa: SLF001
+    assert verdict["state"] != "allowed"
+    assert verdict["seat"] != "b"
+    seats.append(_synthetic("c", "unknown"))
+    assert cic._debate_pick(seats, "default")["seat"] == "c"  # noqa: SLF001
+
+
+def test_blocked_only_stays_blocked_exit_1(
+    seats: SeatFixture, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    _configure(seats, 'codex_debate_seats = ["private", "de"]')
+    _only_seats(monkeypatch, "private", "de")
+    for label in ("private", "de"):
+        _live(seats.seats[label], 5.0, now=now, age=_HOUR)
+        quota.record_block(
+            f"codex:{label}", blocked_until=now + _HOUR, kind=quota.KIND_HOLD, reason="h"
+        )
+    assert _verdict()["state"] == "blocked"
+    assert cic.main(["debate-seat", "-j"]) == 1
+    assert json.loads(capsys.readouterr().out)["state"] == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("case", "state", "code"),
+    [
+        ("policy", "unknown", 3),
+        ("tier", "unknown", 3),
+        ("kill", "disabled", 1),
+        ("crash", "unknown", 3),
+    ],
+)
+def test_fail_closed_verdicts_survive_unmeasured_seats(
+    seats: SeatFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    case: str,
+    state: str,
+    code: int,
+) -> None:
+    now = int(time.time())
+    for label in seats.seats:
+        _live(seats.seats[label], 5.0, now=now, age=_HOUR)  # every seat unmeasured
+    tier = "default"
+    if case == "policy":
+        _configure(seats, "codex_debate_cap_strict_pct = 101")
+    elif case == "tier":
+        tier = "nosuchtier"
+    elif case == "kill":
+        monkeypatch.setenv("CCC_NO_CODEX", "1")
+    else:
+
+        def _boom(*_a: object, **_k: object) -> dict:
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(cic, "debate_seat_verdict", _boom)
+    args = argparse.Namespace(json=True, tier=tier, repo="")
+    assert cic.cmd_debate_seat(args) == code
+    assert json.loads(capsys.readouterr().out)["state"] == state
+
+
+def test_text_output_for_an_unmeasured_winner(
+    weekly: SeatFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = int(time.time())
+    _week(weekly.seats["private"], 5.0, 10.0, now=now, age=_HOUR)
+    _week(weekly.seats["de"], 5.0, 10.0, now=now)
+    assert cic.cmd_debate_seat(argparse.Namespace(json=False, tier="default", repo="")) == 0
+    out = capsys.readouterr().out
+    assert "debate seat: private (5h unmeasured, default)" in out
+    assert "  private: unknown — no fresh five-hour reading" in out
+
+
+# One table row = (private, de) per-seat setups in routing order: a fresh reading below
+# the cap, over the cap, below the weekly floor (fresh and unmeasured 5h), unmeasured,
+# or held (blocked).
+_PARITY_STATES = ("allowed", "capped", "weekly", "weekly_stale", "unknown", "blocked")
+
+
+def _parity_setup(fixture: SeatFixture, label: str, setup: str, now: int) -> None:
+    """Give seat *label* one of the :data:`_PARITY_STATES` setups."""
+    home = fixture.seats[label]
+    if setup == "allowed":
+        _week(home, 10.0, 10.0, now=now)
+    elif setup == "capped":
+        _week(home, 90.0, 10.0, now=now)
+    elif setup == "weekly":
+        _week(home, 10.0, 99.0, now=now)
+    elif setup == "weekly_stale":
+        _week(home, 10.0, 99.0, now=now, age=_HOUR)
+    elif setup == "unknown":
+        _week(home, 10.0, 10.0, now=now, age=_HOUR)
+    else:
+        _week(home, 10.0, 10.0, now=now)
+        quota.record_block(
+            cic._seat_pid(label),  # noqa: SLF001
+            blocked_until=now + _HOUR,
+            kind=quota.KIND_HOLD,
+            reason="h",
+        )
+
+
+@pytest.mark.parametrize("first", _PARITY_STATES)
+@pytest.mark.parametrize("second", _PARITY_STATES)
+def test_verdict_is_first_tryable_seat(weekly: SeatFixture, first: str, second: str) -> None:
+    now = int(time.time())
+    for label, setup in (("private", first), ("de", second)):
+        _parity_setup(weekly, label, setup, now)
+    verdict = _verdict()
+    pick = _first_tryable(verdict)
+    if pick:
+        assert verdict["state"] == "allowed"
+        assert verdict["seat"] == pick["seat"]
+        assert verdict["used_percent"] == pick["used_percent"]
+    else:
+        assert verdict["state"] in ("capped", "blocked")
+        assert cic._DEBATE_EXIT[verdict["state"]] == 1  # noqa: SLF001
+
+
+def test_first_tryable_table_on_synthetic_entries() -> None:
+    """Homeless and label-less entries, mixed states: ccc picks the first tryable one."""
+    rows = [
+        [_synthetic("a", "capped"), _synthetic("b", "unknown"), _synthetic("c", "allowed")],
+        [_synthetic("a", "blocked"), _synthetic("b", "allowed")],
+        [_synthetic("a", "unknown", home=""), _synthetic("b", "capped")],
+        [_synthetic("", "allowed"), _synthetic("b", "unknown")],
+        [_synthetic("a", "capped"), _synthetic("b", "blocked")],
+        [],
+    ]
+    for seats in rows:
+        verdict = cic._debate_pick(seats, "default")  # noqa: SLF001
+        pick = _first_tryable(verdict)
+        assert (verdict["state"] == "allowed") == bool(pick)
+        if pick:
+            assert verdict["seat"] == pick["seat"]
+
+
+# --------------------------------------------------------------------------- #
+# Mid-debate (tp#2494 B2): an unmeasured current pin is kept, and a tool pin fails over
+# to the first TRYABLE candidate in routing order (codex-review.py relies on it, tp#2515).
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(name="trio")
+def _trio(
+    seats: SeatFixture, weekly_floor: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> SeatFixture:
+    """All three seats allowed, the weekly floor pinned, routing order private, de, default."""
+    _ = weekly_floor
+    _configure(seats, 'codex_debate_seats = ["private", "de", "default"]')
+    monkeypatch.setattr(cic, "_debate_cost_deltas", lambda *_a, **_k: [])
+    real = cic.codex_homes_in_order
+
+    def _ranked(
+        now_ts: int | None = None, *, probe: bool = True, **kw: Any
+    ) -> list[cic.SeatCandidate]:
+        cands = real(now_ts, probe=probe, **kw)
+        return sorted(cands, key=lambda cand: ["private", "de", "default"].index(cand.label))
+
+    monkeypatch.setattr(cic, "codex_homes_in_order", _ranked)
+    return seats
+
+
+def test_excluded_unknown_current_fails_over_to_the_first_unmeasured_candidate(
+    trio: SeatFixture,
+) -> None:
+    now = int(time.time())
+    _week(trio.seats["private"], 10.0, 10.0, now=now, age=_HOUR)
+    _week(trio.seats["de"], 10.0, 10.0, now=now, age=_HOUR)
+    _week(trio.seats["default"], 10.0, 10.0, now=now)
+    verdict = _cont(exclude=["private"])
+    assert (verdict["state"], verdict["seat"], verdict["used_percent"]) == (
+        "failover",
+        "de",
+        None,
+    )
+    assert _roles(verdict) == {"private": "excluded", "de": "candidate", "default": "candidate"}
+    assert _first_tryable(verdict, skip=["private"], role="candidate")["seat"] == "de"
+
+
+def test_human_pin_unknown_current_continues(
+    pair: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    _live(pair.seats["private"], 10.0, now=now, age=_HOUR)
+    _live(pair.seats["de"], 10.0, now=now)
+    monkeypatch.setenv("CODEX_HOME", str(pair.seats["private"]))
+    verdict = _cont(pin="human")
+    assert (verdict["state"], verdict["seat"], verdict["used_percent"]) == (
+        "continue",
+        "private",
+        None,
+    )
+    assert _roles(verdict) == {"private": "current"}
+
+
+def test_unmeasured_current_inside_the_one_round_floor_does_not_continue(
+    weekly: SeatFixture,
+) -> None:
+    """A known 7d 97 % leaves 3 % < the floor (16.5 %): ``capped``, even with no fresh 5h."""
+    now = int(time.time())
+    _week(weekly.seats["private"], 10.0, 97.0, now=now, age=_HOUR, week_resets_in=_DAY)
+    _week(weekly.seats["de"], 10.0, 10.0, now=now)
+    moved = _cont()
+    cur = _entry(moved, "private")
+    assert (cur["state"], cur["window"], cur["used_percent"]) == ("capped", "seven_day", None)
+    assert (moved["state"], moved["seat"]) == ("failover", "de")
+    paused = _cont(exclude=["de"])
+    assert paused["state"] == "paused"
+    assert (paused["retry_at"], paused["retry_seat"]) == (now + _DAY, "private")
+
+
+def test_all_candidates_capped_or_blocked_still_pauses_with_retry_at(trio: SeatFixture) -> None:
+    now = int(time.time())
+    _week(trio.seats["private"], 95.0, 10.0, now=now, five_resets_in=4 * _HOUR)
+    _week(trio.seats["de"], 80.0, 10.0, now=now, five_resets_in=2 * _HOUR)
+    _week(trio.seats["default"], 10.0, 10.0, now=now)
+    quota.record_block("codex", blocked_until=now + _HOUR, kind=quota.KIND_HOLD, reason="h")
+    verdict = _cont()
+    assert verdict["state"] == "paused"
+    assert [_entry(verdict, label)["state"] for label in ("private", "de", "default")] == [
+        "capped",
+        "capped",
+        "blocked",
+    ]
+    assert (verdict["retry_at"], verdict["retry_seat"]) == (now + _HOUR, "default")
+    assert _first_tryable(verdict, skip=["private"], role="candidate") == {}
+
+
+# The current seat's setups: the parity states plus an unmeasured seat the caller excluded.
+_CURRENT_STATES = ("allowed", "unknown", "unknown_excluded", "capped", "weekly_stale", "blocked")
+
+
+@pytest.mark.parametrize("current", _CURRENT_STATES)
+@pytest.mark.parametrize("second", _PARITY_STATES)
+@pytest.mark.parametrize("third", _PARITY_STATES)
+def test_continue_verdict_is_first_tryable_candidate(
+    trio: SeatFixture, current: str, second: str, third: str
+) -> None:
+    """``-c``: the pin is kept when tryable, else ccc fails over to what
+    ``_first_tryable(role="candidate")`` picks, else it pauses (exit 1)."""
+    now = int(time.time())
+    excluded = current == "unknown_excluded"
+    _parity_setup(trio, "private", "unknown" if excluded else current, now)
+    _parity_setup(trio, "de", second, now)
+    _parity_setup(trio, "default", third, now)
+    verdict = _cont(exclude=["private"] if excluded else [])
+    cur = _entry(verdict, "private")
+    if cur["role"] == "current" and cur["state"] in ("allowed", "unknown"):
+        assert (verdict["state"], verdict["seat"]) == ("continue", "private")
+        assert verdict["used_percent"] == cur["used_percent"]
+        return
+    pick = _first_tryable(verdict, skip=["private"], role="candidate")
+    if pick:
+        assert (verdict["state"], verdict["seat"]) == ("failover", pick["seat"])
+        assert verdict["used_percent"] == pick["used_percent"]
+    else:
+        assert verdict["state"] == "paused"
+        assert cic._DEBATE_CONTINUE_EXIT["paused"] == 1  # noqa: SLF001
+
+
+# --------------------------------------------------------------------------- #
+# tp#2513 B3: ``_debate_refresh`` fetches in parallel daemon threads under ONE deadline.
+# --------------------------------------------------------------------------- #
+_SHRUNK_BUDGET = 0.2
+
+
+def _opt_in(fixture: SeatFixture) -> None:
+    """Turn the live-usage opt-in (``codex_usage``) on in the fixture's config."""
+    path = fixture.ccc_home / "command-center" / "config.toml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("codex_usage = false", "codex_usage = true"),
+        encoding="utf-8",
+    )
+    config.invalidate_config_cache()
+
+
+def _thread_spy(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
+    """Record every thread ``_debate_refresh`` creates (in creation order)."""
+    created: list[threading.Thread] = []
+    real = threading.Thread
+
+    class _Spy(real):  # type: ignore[misc,valid-type]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(cic.threading, "Thread", _Spy)
+    return created
+
+
+def test_refresh_returns_at_the_deadline_and_the_seat_stays_unknown(
+    three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    for label in three_seats.seats:
+        _live(three_seats.seats[label], 5.0, now=now, age=_HOUR)
+    _opt_in(three_seats)
+    release = threading.Event()
+    daemons: list[bool] = []
+
+    def _blocked(_home: Path, _now: int | None = None, *, timeout: float | None = None) -> None:
+        daemons.append(threading.current_thread().daemon)
+        assert timeout is not None
+        release.wait(30)
+
+    monkeypatch.setattr(usage, "fetch_codex_usage", _blocked)
+    monkeypatch.setattr(cic, "_DEBATE_REFRESH_BUDGET_SEC", _SHRUNK_BUDGET)
+    created = _thread_spy(monkeypatch)
+    cands = cic.codex_homes_in_order(now)
+    try:
+        start = time.monotonic()
+        cic._debate_refresh(cands, 600, _SHRUNK_BUDGET)  # noqa: SLF001
+        assert time.monotonic() - start < _SHRUNK_BUDGET + 0.5
+        assert [worker.name for worker in created] == [
+            f"debate-refresh-{cand.label}" for cand in cands
+        ]
+        assert all(worker.daemon for worker in created)
+        assert daemons and all(daemons)
+        start = time.monotonic()
+        verdict = cic.debate_seat_verdict(tier="strict", now=now)
+        assert time.monotonic() - start < _SHRUNK_BUDGET + 2.0
+    finally:
+        release.set()
+        for worker in created:
+            worker.join(5)
+    assert not any(worker.is_alive() for worker in created)
+    _assert_unmeasured_first(verdict)
+    assert verdict["seats"][0]["state"] == "unknown"
+    assert [seat["seat"] for seat in verdict["seats"]] == [cand.label for cand in cands]
+
+
+def test_refresh_fetches_run_in_parallel(
+    three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    budget = 0.5
+    done: list[str] = []
+    never = threading.Event()
+
+    def _slow(home: Path, _now: int | None = None, *, timeout: float | None = None) -> None:
+        never.wait(0.6 * budget)  # 60 % of the budget: three in a row would overrun it
+        done.append(str(home))
+        assert timeout is not None
+
+    monkeypatch.setattr(usage, "fetch_codex_usage", _slow)
+    created = _thread_spy(monkeypatch)
+    cands = cic.codex_homes_in_order(now)
+    assert len(cands) == 3
+    cic._debate_refresh(cands, 600, budget)  # noqa: SLF001
+    for worker in created:
+        worker.join(5)
+    assert sorted(done) == sorted(str(cand.home) for cand in cands)
+    _ = three_seats
+
+
+def test_fresh_seat_starts_no_thread(
+    three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    _live(three_seats.seats["private"], 10.0, now=now)
+    _live(three_seats.seats["de"], 10.0, now=now, age=_HOUR)
+    _live(three_seats.seats["default"], 10.0, now=now, age=_HOUR)
+    fetched: list[str] = []
+
+    def _fetch(home: Path, _now: int | None = None, *, timeout: float | None = None) -> None:
+        fetched.append(str(home))
+        assert timeout is not None
+
+    monkeypatch.setattr(usage, "fetch_codex_usage", _fetch)
+    created = _thread_spy(monkeypatch)
+    cic._debate_refresh(cic.codex_homes_in_order(now), 600, 5.0)  # noqa: SLF001
+    for worker in created:
+        worker.join(5)
+    assert sorted(worker.name for worker in created) == [
+        "debate-refresh-de",
+        "debate-refresh-default",
+    ]
+    assert str(three_seats.seats["private"]) not in fetched
+    for label in three_seats.seats:
+        _live(three_seats.seats[label], 10.0, now=now)
+    created.clear()
+    cic._debate_refresh(cic.codex_homes_in_order(now), 600, 5.0)  # noqa: SLF001
+    assert not created
+
+
+def test_no_opt_in_or_kill_switch_starts_no_thread(
+    three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    for label in three_seats.seats:
+        _live(three_seats.seats[label], 10.0, now=now, age=_HOUR)
+    _configure(three_seats, 'codex_debate_seats = ["private", "de"]')
+    monkeypatch.setattr(cic, "_debate_cost_deltas", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        usage, "fetch_codex_usage", lambda *_a, **_k: pytest.fail("fetch without opt-in")
+    )
+    created = _thread_spy(monkeypatch)
+    cic.debate_seat_verdict(tier="default", now=now)
+    _cont()
+    assert not created
+    _opt_in(three_seats)
+    monkeypatch.setenv("CCC_NO_CODEX", "1")
+    assert cic.debate_seat_verdict(tier="default", now=now)["state"] == "disabled"
+    assert _cont()["state"] == "disabled"
+    assert not created

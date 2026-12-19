@@ -108,7 +108,7 @@ def test_daemon_reap_logs_a_delivered_sigterm(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(daemon.os, "kill", _kill)
     monkeypatch.setattr(daemon.time, "sleep", lambda _s: None)
-    daemon._reap(777, SID, "daemon-reap")  # pylint: disable=protected-access
+    daemon._reap(777, SID, "daemon-reap")
     assert sent[0] == (777, signal.SIGTERM)
     [row] = _lines()
     assert row[1] == SID and row[3].startswith("pid=777 path=daemon-reap caller=")
@@ -119,7 +119,7 @@ def test_daemon_reap_of_a_gone_pid_logs_nothing(monkeypatch: pytest.MonkeyPatch)
         raise ProcessLookupError
 
     monkeypatch.setattr(daemon.os, "kill", _gone)
-    daemon._reap(778, SID)  # pylint: disable=protected-access
+    daemon._reap(778, SID)
     assert not _lines()
 
 
@@ -130,7 +130,7 @@ def test_resume_reaper_names_its_path(monkeypatch: pytest.MonkeyPatch) -> None:
     live = LiveSession(session_id=SID, pid=31337, cwd="/repo", kind="interactive", alive=True)
     adapter = SimpleNamespace(discover=lambda: [live])
     with Store() as store:
-        resume._reap_fresh(adapter, store, SID)  # type: ignore[arg-type]  # pylint: disable=protected-access
+        resume._reap_fresh(adapter, store, SID)  # type: ignore[arg-type]
     assert reaped == [(31337, SID, "resume-reap")]
 
 
@@ -170,7 +170,7 @@ def test_tui_close_logs_signal_or_pane_close(
     monkeypatch.setattr(tui.terminal, "tty_close_target", _tty)
     monkeypatch.setattr(tui.terminal, "term_close", _close)
     session = SimpleNamespace(session_id=SID, last_seen_pid=pid, iterm_session_id=iterm)
-    method = tui.CommandCenterApp._signal_and_close_pane  # pylint: disable=protected-access
+    method = tui.CommandCenterApp._signal_and_close_pane
     assert method(None, session, close_pane=True) == "tab"  # type: ignore[arg-type]
     [row] = _lines()
     assert row[3].startswith(expect + " caller=") and "terminal=tab" in row[3]
@@ -182,6 +182,6 @@ def test_tui_close_with_nothing_done_logs_nothing() -> None:
     from command_center.views import tui
 
     session = SimpleNamespace(session_id=SID, last_seen_pid=0, iterm_session_id="")
-    method = tui.CommandCenterApp._signal_and_close_pane  # pylint: disable=protected-access
+    method = tui.CommandCenterApp._signal_and_close_pane
     assert method(None, session, close_pane=True) == ""  # type: ignore[arg-type]
     assert not _lines()

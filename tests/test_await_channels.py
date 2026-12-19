@@ -2,7 +2,7 @@
 the poller's rate-limited channel-health record, and where it is shown (TUI rule +
 detail pane, ``ccc ls``, ``ccc doctor``). No real iTerm: every rung is a fake."""
 
-# pylint: disable=unused-argument,protected-access  # `home` activates the fixture
+# pylint: disable=unused-argument  # `home` activates the fixture
 from __future__ import annotations
 
 import asyncio

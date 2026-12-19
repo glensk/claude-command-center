@@ -141,7 +141,7 @@ def test_anything_else_reaches_argparse(tmp_path: Path, argv: tuple[str, ...]) -
     ],
 )
 def test_parse_aim_argv_accepts(argv: list[str], parsed: tuple[str | None, str]) -> None:
-    from command_center import entrypoint  # pylint: disable=import-outside-toplevel
+    from command_center import entrypoint
 
     assert entrypoint.parse_aim_argv(argv) == parsed
 
@@ -163,9 +163,9 @@ def test_parse_aim_argv_accepts(argv: list[str], parsed: tuple[str | None, str])
     ],
 )
 def test_parse_aim_argv_declines(argv: list[str]) -> None:
-    from command_center import entrypoint  # pylint: disable=import-outside-toplevel
+    from command_center import entrypoint
 
-    with pytest.raises(entrypoint._Unsupported):  # pylint: disable=protected-access
+    with pytest.raises(entrypoint._Unsupported):
         entrypoint.parse_aim_argv(argv)
 
 

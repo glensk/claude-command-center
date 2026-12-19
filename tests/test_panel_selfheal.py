@@ -28,7 +28,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ps.Paths:
 
 def _heal(dry_run: bool) -> daemon.DaemonReport:
     report = daemon.DaemonReport()
-    daemon._restart_stale_panel_server(report, dry_run)  # pylint: disable=protected-access
+    daemon._restart_stale_panel_server(report, dry_run)
     return report
 
 

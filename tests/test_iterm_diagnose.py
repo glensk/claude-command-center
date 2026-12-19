@@ -30,7 +30,7 @@ def _good_read() -> PaneRead:
     )
 
 
-def _deps(  # pylint: disable=too-many-arguments
+def _deps(
     *,
     running: bool = True,
     version: AppleEvent | None = None,

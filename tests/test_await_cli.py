@@ -230,7 +230,7 @@ def test_arming_on_a_pending_handoffs_source_joins_it(env: dict[str, Any], capsy
         (SID, "other-session", "finalized", "transfer t1 finalized"),
     ],
 )
-def test_arming_is_refused_by_a_handoff(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def test_arming_is_refused_by_a_handoff(  # pylint: disable=too-many-positional-arguments
     env: dict[str, Any], capsys: Any, source: str, target: str, state: str, needle: str
 ) -> None:
     _transfer_row(source, target, state)
@@ -270,7 +270,7 @@ def test_usage_refusals(
 
 
 def test_missing_dependency_exits_3(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    from extdeps import MissingExternalDependency  # pylint: disable=import-outside-toplevel
+    from extdeps import MissingExternalDependency
 
     def missing(name: str, needed_for: str) -> str:
         raise MissingExternalDependency(external_deps.EXTERNAL_DEPS[name], needed_for)
@@ -403,7 +403,7 @@ def test_parse_until_forms() -> None:
 def test_an_unstamped_single_account_session_snapshots_the_default_dir(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from command_center import accounts  # pylint: disable=import-outside-toplevel
+    from command_center import accounts
 
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")  # armed from OUTSIDE the session
     assert (

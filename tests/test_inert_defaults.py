@@ -82,7 +82,7 @@ def _files_outside(root: Path, exclude: Path) -> dict[str, bytes]:
 
 def test_inert_defaults_spawn_nothing_and_write_only_under_claude_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:  # pylint: disable=too-many-locals
+) -> None:
     """Hook entry points + a daemon pass: no spawn, no write outside CLAUDE_HOME."""
     # State (SQLite, events.log, caches) lives under CLAUDE_HOME — the ONLY tree the inert
     # contract permits writing to.

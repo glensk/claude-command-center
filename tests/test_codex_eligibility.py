@@ -8,7 +8,6 @@ read-only canary after half the TTL). Several causes compose into one BLOCKED ro
 
 from __future__ import annotations
 
-import argparse
 import json
 import time
 from pathlib import Path
@@ -16,6 +15,8 @@ from typing import Any
 
 import pytest
 from conftest import SeatFixture
+from runnerstub import _CHATGPT_MODEL_REFUSAL, _delegate_ns, _run_ns
+from seatfixture import live_reading
 
 from command_center import codex_in_claude as cic
 from command_center import codex_launch, codex_ledger, config, quota, usage
@@ -128,18 +129,7 @@ def _fetch_free(monkeypatch: pytest.MonkeyPatch, home: Path, now: int) -> None:
 
 def _live_plan(home: Path, plan: str, now: int) -> None:
     """A fresh windowed live reading of *plan* for *home*."""
-    usage._write_codex_usage(  # noqa: SLF001
-        home,
-        usage.Usage(
-            captured_at=now,
-            five_hour=usage.Window(used_percentage=10.0, resets_at=now + 4 * _HOUR),
-            seven_day=usage.Window(used_percentage=10.0, resets_at=now + 3 * _DAY),
-            live=True,
-            plan_type=plan,
-        ),
-        now,
-    )
-    usage._codex_cache.clear()  # noqa: SLF001
+    live_reading(home, now=now, plan=plan)
 
 
 def _by_label(rows: list[quota.ProviderQuota]) -> dict[str, quota.ProviderQuota]:
@@ -344,69 +334,6 @@ def _hold_others(*labels: str) -> None:
         quota.record_block(
             pid, blocked_until=int(time.time()) + _DAY, kind=quota.KIND_HOLD, reason="held"
         )
-
-
-def _run_ns(seats: SeatFixture, **kw: object) -> argparse.Namespace:
-    base: dict[str, object] = {
-        "prompt": "reply OK",
-        "cwd": str(seats.workdir),
-        "model": _MODEL,
-        "effort": "low",
-        "timeout": 60,
-        "idle_timeout": 0,
-        "purpose": "test",
-        "max_attempts": 0,
-        "persist": False,
-        "ignore_quota": False,
-        "ephemeral": False,
-        "headroom": False,
-        "min_remaining": None,
-        "json": True,
-    }
-    base.update(kw)
-    return argparse.Namespace(**base)
-
-
-def _delegate_ns(seats: SeatFixture, **kw: object) -> argparse.Namespace:
-    base: dict[str, object] = {
-        "prompt": "do the thing",
-        "write": False,
-        "scout": False,
-        "cwd": str(seats.workdir),
-        "round": 1,
-        "feedback": None,
-        "model": _MODEL,
-        "purpose": "delegate",
-        "effort": "low",
-        "timeout": 60,
-        "idle_timeout": 0,
-        "max_concurrent": 0,
-        "resume": None,
-        "no_repo_map": True,
-        "repo_map": None,
-        "show_prompt": False,
-        "max_attempts": 0,
-        "ignore_quota": False,
-        "headroom": False,
-        "min_remaining": None,
-    }
-    base.update(kw)
-    return argparse.Namespace(**base)
-
-
-_CHATGPT_MODEL_REFUSAL = {
-    "scenario": "scripted",
-    "rc": 1,
-    "stdout": [
-        json.dumps(
-            {
-                "type": "error",
-                "message": f"The '{_MODEL}' model is not supported when using Codex "
-                "with a ChatGPT account.",
-            }
-        )
-    ],
-}
 
 
 def test_refusal_canary_launches_for_read_only_run(

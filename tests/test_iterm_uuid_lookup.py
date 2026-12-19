@@ -94,4 +94,4 @@ def test_peek_and_jump_both_route_through_it(tmp_path: Path, monkeypatch) -> Non
     session = peek._session_for_uuid(store, "UUID-A")  # pylint: disable=protected-access
     assert session is not None and session.session_id == "new"
     monkeypatch.setattr(jump, "Store", lambda: Store(tmp_path / "state.db"))
-    assert jump._session_for_uuid("UUID-A") == "new"  # pylint: disable=protected-access
+    assert jump._session_for_tab("UUID-A", "") == "new"  # pylint: disable=protected-access

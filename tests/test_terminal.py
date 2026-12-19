@@ -706,13 +706,13 @@ def test_gone_never_reads_an_unreadable_start_as_gone(monkeypatch: pytest.Monkey
 
     table = {7: PsRow(1, "ttys001", "S+", "claude")}
     monkeypatch.setattr(terminal, "pid_start", lambda _pid: "")  # timed out twice
-    assert handoff_close._gone(7, "Tue", table) is False  # pylint: disable=protected-access
+    assert handoff_close._gone(7, "Tue", table) is False
     monkeypatch.setattr(terminal, "pid_start", lambda _pid: "Wed")  # a recycled pid
-    assert handoff_close._gone(7, "Tue", table) is True  # pylint: disable=protected-access
+    assert handoff_close._gone(7, "Tue", table) is True
     monkeypatch.setattr(terminal, "pid_start", lambda _pid: "Tue")
-    assert handoff_close._gone(7, "Tue", table) is False  # pylint: disable=protected-access
-    assert handoff_close._gone(8, "Tue", table) is True  # pylint: disable=protected-access
-    assert handoff_close._gone(7, "Tue", {}) is False  # pylint: disable=protected-access
+    assert handoff_close._gone(7, "Tue", table) is False
+    assert handoff_close._gone(8, "Tue", table) is True
+    assert handoff_close._gone(7, "Tue", {}) is False
 
 
 # ---- tp#1868 B5: timeout vs failure, the close deadline, impatient probes --

@@ -590,8 +590,8 @@ def test_help_exits_zero(command: str, capsys: pytest.CaptureFixture[str]) -> No
 
 def _subparser(name: str) -> argparse.ArgumentParser:
     parser = cli.build_parser()
-    for action in parser._actions:  # pylint: disable=protected-access
-        if isinstance(action, argparse._SubParsersAction):  # pylint: disable=protected-access
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
             return action.choices[name]
     raise AssertionError(name)
 
@@ -599,7 +599,7 @@ def _subparser(name: str) -> argparse.ArgumentParser:
 @pytest.mark.parametrize("command", ["sent", "input-ledger"])
 def test_every_option_has_a_unique_short_form(command: str) -> None:
     shorts: list[str] = []
-    for action in _subparser(command)._actions:  # pylint: disable=protected-access
+    for action in _subparser(command)._actions:
         if not action.option_strings:
             continue
         short = [o for o in action.option_strings if len(o) == 2 and o[1] != "-"]

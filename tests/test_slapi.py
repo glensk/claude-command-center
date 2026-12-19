@@ -35,7 +35,7 @@ CWD = "/repo/slapi"
 DECOY_CLOCK = NOW + 30 * 86400
 
 
-class Seats:  # pylint: disable=too-few-public-methods,too-many-instance-attributes  # a bag
+class Seats:  # pylint: disable=too-many-instance-attributes  # a bag
     """The fixture homes: two seats sharing one app home, plus the decoy environment."""
 
     def __init__(self, tmp_path: Path) -> None:

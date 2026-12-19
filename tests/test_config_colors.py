@@ -372,7 +372,7 @@ def test_folder_style_falls_back_to_category_palette() -> None:
 
 
 def test_with_tags_preserves_text() -> None:
-    from command_center.views.tui import _with_tags  # pylint: disable=import-outside-toplevel
+    from command_center.views.tui import _with_tags
 
     rendered = _with_tags("ping @susi re @waiting", "white")
     assert rendered.plain == "ping @susi re @waiting"

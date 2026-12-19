@@ -215,7 +215,7 @@ def test_statusline_beat_alone_does_not_bump(seats: Seats) -> None:  # noqa: F81
     directory = changestamp.stamp_dir(seats.app_home)
     assert not _delta(
         directory,
-        lambda: entrypoint._statusline_beat(  # pylint: disable=protected-access
+        lambda: entrypoint._statusline_beat(
             str(seats.app_home), str(seats.shared), SID_W, (NOW + 3600) * 1000
         ),
     )

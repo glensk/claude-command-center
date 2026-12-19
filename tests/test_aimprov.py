@@ -145,7 +145,7 @@ def test_501_ids_are_read_in_two_chunks_with_one_result(
         )
     store.conn.commit()
     sizes: list[int] = []
-    real = thread._chunks  # pylint: disable=protected-access
+    real = thread._chunks
 
     def spy(batch_ids: object) -> object:
         for batch in real(batch_ids):  # type: ignore[arg-type]

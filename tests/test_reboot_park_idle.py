@@ -1,0 +1,532 @@
+"""Reboot park.
+
+Idle and mid-turn sessions, permission prompts, the registry recheck and tty tabs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import signal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from bridgestub import PID, SID, TAB, TTY, World, fixture_screen, turn_end
+from parkstub import (
+    GEN,
+    LATE_SID,
+    NOW,
+    Machine,
+    _states,
+    _stop_hook_handoff,
+    _transfer_state,
+    _turn_end_handoff,
+)
+
+from command_center import reboot_park as rp
+from command_center.store import Store
+from command_center.transfer_store import DEFERRED
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 A3: running sessions only — a cold session stays cold
+# --------------------------------------------------------------------------- #
+class _Activity:
+    """An ``activity`` seam: *running* maps a session id to its reason; others are idle."""
+
+    def __init__(self, running: dict[str, str]) -> None:
+        self.running = running
+        self.seen: list[str] = []
+
+    def __call__(self, entry: dict[str, Any]) -> str:
+        self.seen.append(str(entry["session_id"]))
+        return self.running.get(str(entry["session_id"]), "")
+
+
+def test_an_idle_session_is_skipped_never_asked_closed_or_prepared(machine: Machine) -> None:
+    deps = machine.deps()
+    deps.activity = _Activity({})
+    result = rp.park(deps, generation=GEN, idle=False)
+    assert result["counts"] == {rp.ST_IDLE_SKIPPED: 1}
+    data = machine.manifest()
+    assert data["skip_idle"] is True and data["phase"] == "parked"
+    entry = machine.entry()
+    assert entry["reason"] == rp.IDLE_REASON and _states(machine) == [rp.ST_IDLE_SKIPPED]
+    assert machine.world.texts == [] and machine.calls == []
+    assert machine.killed == [] and machine.closed == []
+    assert rp.claim_owner(machine.root, GEN, SID) == ""
+
+
+def test_a_running_session_is_parked_and_its_activity_recorded(machine: Machine) -> None:
+    deps = machine.deps()
+    deps.activity = _Activity({SID: "in flight: a background Bash task shell is running"})
+    result = rp.park(deps, generation=GEN, idle=False)
+    assert result["counts"] == {rp.ST_PANE_CLOSED: 1}
+    entry = machine.entry()
+    assert entry["activity"].startswith("in flight:") and entry["exit_receipt"]
+    assert len(machine.world.texts) == 1
+
+
+def test_a_scoped_park_parks_the_named_idle_session(machine: Machine) -> None:
+    deps = machine.deps()
+    activity = _Activity({})
+    deps.activity = activity
+    result = rp.park(deps, generation=GEN, only=(SID,), idle=False)
+    assert result["counts"] == {rp.ST_PANE_CLOSED: 1}
+    assert machine.manifest()["skip_idle"] is False and not activity.seen
+
+
+def test_dry_run_shows_the_idle_skip(machine: Machine) -> None:
+    deps = machine.deps()
+    deps.activity = _Activity({})
+    result = rp.park(deps, generation=GEN, idle=False, dry_run=True)
+    assert result["counts"] == {rp.ST_IDLE_SKIPPED: 1}
+    assert not rp.manifest_path(machine.root, GEN).exists()
+
+
+def test_cli_parks_running_only_unless_all(machine: Machine) -> None:
+    deps = machine.deps()
+    deps.activity = _Activity({})
+    args = argparse.Namespace(
+        generation=GEN, deadline=20, only=[], hold_token=None, dry_run=False, json=True, all=False
+    )
+    assert rp.run(args, deps) == 0
+    assert machine.entry()["state"] == rp.ST_IDLE_SKIPPED
+    args.generation, args.all = "gen-test-2", True
+    assert rp.run(args, deps) == 0
+    data = rp.load_manifest(rp.manifest_path(machine.root, "gen-test-2"))
+    assert data["skip_idle"] is False and data["entries"][0]["state"] != rp.ST_IDLE_SKIPPED
+
+
+def _two_sessions(machine: Machine) -> rp.ParkDeps:
+    """SID idle (skipped) beside a busy LATE_SID that keeps the park loop running."""
+    deps = machine.deps()
+    bridge = machine.world.deps()
+    busy = dataclasses.replace(
+        machine.world.live(), session_id=LATE_SID, pid=5000, raw_status="busy"
+    )
+    bridge.discover = lambda: [machine.world.live(), busy]
+    deps.bridge = lambda: bridge
+    deps.activity = _Activity({LATE_SID: "mid-turn (busy)"})
+    return deps
+
+
+def test_a_skipped_session_whose_turn_ends_is_promoted_and_parked(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    # SID wakes up: its turn boundary meets the open generation
+    replies = _turn_end_handoff(machine, deps, idle=False)
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    assert replies[0] is not None and GEN in replies[0]
+    states = _states(machine)
+    assert states[:3] == [rp.ST_IDLE_SKIPPED, rp.ST_PENDING, rp.ST_ASKED]
+    assert states[-1] == rp.ST_PANE_CLOSED and machine.entry()["exit_receipt"]
+    assert machine.entry()["activity"].startswith("woke: its turn ended")
+    assert machine.entry()["via"] == rp.OWNER_STOP_HOOK and machine.world.texts == []
+    assert machine.entry(LATE_SID)["activity"] == "mid-turn (busy)"
+
+
+def test_a_skipped_session_seen_mid_turn_is_promoted(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        machine.world.status = "busy"
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    history = machine.entry()["history"]
+    assert history[0]["state"] == rp.ST_IDLE_SKIPPED
+    assert (history[1]["state"], history[1]["reason"]) == (rp.ST_PENDING, "woke: mid-turn (busy)")
+    assert machine.entry()["state"] == rp.ST_SALVAGE_DEFERRED  # never reached a boundary
+
+
+def test_default_activity_reads_mid_turn_and_fails_closed() -> None:
+    entry = {"session_id": SID, "cwd": "/repo", "config_dir": "", "raw_status": "busy"}
+    assert rp._default_activity(entry) == "mid-turn (busy)"
+    broken = {"session_id": SID, "cwd": "/repo", "config_dir": "/none", "raw_status": "idle"}
+    assert rp._default_activity(broken).startswith("activity unknown")
+
+
+# --------------------------------------------------------------------------- #
+# A permission prompt holds an open turn: RUNNING — parked and relaunched
+# --------------------------------------------------------------------------- #
+def _no_transcript() -> bool | None:
+    raise AssertionError("only a shell status reads the transcript")
+
+
+def test_mid_turn_counts_a_permission_prompt_as_running() -> None:
+    assert rp.mid_turn("waiting", _no_transcript).startswith("mid-turn (waiting: a permission")
+    assert rp.mid_turn(" Waiting ", _no_transcript).startswith("mid-turn (waiting")
+    assert rp.mid_turn("busy", _no_transcript) == "mid-turn (busy)"
+    assert rp.mid_turn("shell", lambda: True) == "mid-turn (shell)"
+    assert rp.mid_turn("shell", lambda: None) == "mid-turn (shell)"  # unknown turn: running
+    assert rp.mid_turn("shell", lambda: False) == ""  # a background shell after the turn
+    # The turn ended and the session waits for the next message: idle, unchanged.
+    assert rp.mid_turn("idle", _no_transcript) == ""
+    assert rp.mid_turn(" Idle ", _no_transcript) == ""
+
+
+def test_default_activity_reads_a_permission_prompt_as_mid_turn() -> None:
+    entry = {"session_id": SID, "cwd": "/repo", "config_dir": "", "raw_status": "waiting"}
+    assert rp._default_activity(entry).startswith("mid-turn (waiting")
+
+
+def _registry_activity(entry: dict[str, Any]) -> str:
+    """The inventory's mid-turn rule on the recorded registry status, nothing in flight."""
+    return rp.mid_turn(str(entry["raw_status"]), lambda: False)
+
+
+def test_a_session_on_a_permission_prompt_is_not_skipped(machine: Machine) -> None:
+    machine.world.status = "waiting"
+    deps = machine.deps()
+    deps.activity = _registry_activity
+    result = rp.park(deps, generation=GEN, idle=False, dry_run=True)
+    assert result["counts"] == {rp.ST_PENDING: 1}
+    assert result["entries"][0]["activity"].startswith("mid-turn (waiting")
+
+
+def test_a_session_on_a_permission_prompt_is_parked_at_its_turn_end(machine: Machine) -> None:
+    machine.world.status = "waiting"
+    deps = machine.deps()
+    deps.activity = _registry_activity
+    # the prompt is answered, the turn runs on and ends
+    replies = _turn_end_handoff(machine, deps)
+    rp.park(deps, generation=GEN, idle=False)
+    assert replies[0] is not None and GEN in replies[0]
+    assert machine.world.texts == []  # never typed into a session holding a dialog
+    entry = machine.entry()
+    assert entry["activity"].startswith("mid-turn (waiting")
+    assert entry["via"] == rp.OWNER_STOP_HOOK and entry["state"] == rp.ST_PANE_CLOSED
+    assert rp.ST_IDLE_SKIPPED not in _states(machine)
+
+
+def test_a_skipped_session_seen_on_a_permission_prompt_is_promoted(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        machine.world.status = "waiting"
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    history = machine.entry()["history"]
+    assert history[0]["state"] == rp.ST_IDLE_SKIPPED
+    assert history[1]["state"] == rp.ST_PENDING
+    assert history[1]["reason"].startswith("woke: mid-turn (waiting")
+
+
+# --------------------------------------------------------------------------- #
+# Fail safe: only a session proven idle is skipped; blocked / unknown / missing run
+# --------------------------------------------------------------------------- #
+def test_mid_turn_counts_blocked_unknown_and_missing_as_running() -> None:
+    assert rp.mid_turn("blocked", _no_transcript).startswith("blocked (needs a person")
+    assert rp.mid_turn(" Blocked ", _no_transcript).startswith("blocked")
+    assert rp.mid_turn("compacting", _no_transcript) == (
+        "status unknown (compacting): not proven idle"
+    )
+    assert rp.mid_turn("", _no_transcript) == "status missing: not proven idle"
+    assert rp.mid_turn("   ", _no_transcript) == "status missing: not proven idle"
+
+
+def _registry(tmp_path: Path, doc: dict[str, Any] | str) -> dict[str, Any]:
+    """An inventory entry whose account registry holds *doc* as its ``<pid>.json``."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(exist_ok=True)
+    text = doc if isinstance(doc, str) else json.dumps(doc)
+    (sessions / f"{PID}.json").write_text(text, encoding="utf-8")
+    return {"session_id": SID, "config_dir": str(tmp_path), "pid": PID, "raw_status": "idle"}
+
+
+def test_registry_recheck_proves_idle_only_from_a_readable_idle_entry(tmp_path: Path) -> None:
+    entry = _registry(tmp_path, {"sessionId": SID, "pid": PID, "status": "idle"})
+    assert rp.registry_recheck(entry, _no_transcript) == ""
+    entry = _registry(tmp_path, {"sessionId": SID, "pid": PID, "status": "shell"})
+    assert rp.registry_recheck(entry, lambda: False) == ""
+    assert rp.registry_recheck(entry, lambda: None) == "mid-turn (shell)"
+    entry = _registry(tmp_path, {"sessionId": SID, "pid": PID, "status": "blocked"})
+    assert rp.registry_recheck(entry, _no_transcript).startswith("blocked")
+
+
+def test_registry_recheck_fails_safe(tmp_path: Path) -> None:
+    no_status = _registry(tmp_path, {"sessionId": SID, "pid": PID})
+    assert rp.registry_recheck(no_status, _no_transcript) == "status missing: not proven idle"
+    other = _registry(tmp_path, {"sessionId": LATE_SID, "pid": PID, "status": "idle"})
+    assert "not this session's" in rp.registry_recheck(other, _no_transcript)
+    torn = _registry(tmp_path, '{"sessionId": "')
+    assert rp.registry_recheck(torn, _no_transcript).startswith("registry entry unreadable (")
+    gone = {"session_id": SID, "config_dir": str(tmp_path / "none"), "pid": PID}
+    assert "FileNotFoundError" in rp.registry_recheck(gone, _no_transcript)
+    no_account = {"session_id": SID, "config_dir": "", "pid": PID}
+    assert "no account directory" in rp.registry_recheck(no_account, _no_transcript)
+
+
+def test_default_activity_counts_an_unconfirmed_idle_as_running() -> None:
+    entry = {"session_id": SID, "cwd": "/repo", "config_dir": "", "pid": PID, "raw_status": ""}
+    assert rp._default_activity(entry) == "status missing: not proven idle"
+    entry["raw_status"] = "idle"  # idle at the inventory, but no registry entry reads back
+    assert "registry entry unreadable" in rp._default_activity(entry)
+
+
+def test_a_blocked_session_is_not_skipped(machine: Machine) -> None:
+    machine.world.status = "blocked"
+    deps = machine.deps()
+    deps.activity = _registry_activity
+    result = rp.park(deps, generation=GEN, idle=False, dry_run=True)
+    assert result["counts"] == {rp.ST_PENDING: 1}
+    assert result["entries"][0]["activity"].startswith("blocked")
+
+
+def test_a_skipped_session_seen_in_an_unknown_status_is_promoted(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        machine.world.status = "compacting"
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    history = machine.entry()["history"]
+    assert history[0]["state"] == rp.ST_IDLE_SKIPPED
+    assert history[1]["state"] == rp.ST_PENDING
+    assert history[1]["reason"] == "woke: status unknown (compacting): not proven idle"
+
+
+def test_a_skipped_session_gone_from_the_registry_stays_skipped(machine: Machine) -> None:
+    deps = _two_sessions(machine)
+    bridge = deps.bridge()
+    busy = [live for live in bridge.discover() if live.session_id == LATE_SID]
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        bridge.discover = lambda: busy  # SID exited: the registry no longer lists it
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    assert _states(machine) == [rp.ST_IDLE_SKIPPED]
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B10b: park without terminal proof
+# --------------------------------------------------------------------------- #
+class _Snapshots:
+    """A ``snapshot`` seam that fails while ``down`` (``ccc snapshot`` unreachable)."""
+
+    def __init__(self, down: bool = True) -> None:
+        self.down = down
+        self.calls = 0
+
+    def __call__(self) -> str:
+        self.calls += 1
+        if self.down:
+            raise RuntimeError("snapshot: iTerm2 is not reachable")
+        return f"2026-12-10_0100-{self.calls}.json"
+
+
+def _unbound(machine: Machine) -> None:
+    """No iTerm pane can be resolved for SID: the inventory binds none (``no_tab``)."""
+    with Store(machine.world.db) as store:
+        store.update_fields(SID, iterm_session_id="")
+    machine.world.tab_listed = False
+
+
+def _idle_beside(machine: Machine, deps: rp.ParkDeps) -> None:
+    """An idle LATE_SID beside SID (running): skipped, never asked, never closed."""
+    bridge = machine.world.deps()
+    idle = dataclasses.replace(machine.world.live(), session_id=LATE_SID, pid=5000)
+    bridge.discover = lambda: [machine.world.live(), idle]
+    deps.bridge = lambda: bridge
+    deps.activity = _Activity({SID: "mid-turn (busy)"})
+
+
+def test_b10b_transient_outage_then_recovery_binds_and_parks(machine: Machine) -> None:
+    _unbound(machine)
+    snaps = _Snapshots()
+    deps = machine.deps()
+    deps.snapshot = snaps
+    _idle_beside(machine, deps)
+    play_sleep = machine.world.sleep
+    passes: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        passes.append(seconds)
+        if len(passes) == 2:  # iTerm answers again
+            snaps.down = False
+            machine.world.tab_listed = True
+
+    deps.sleep = sleep
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    data = machine.manifest()
+    assert data["snapshot_error"] is None and data["snapshot_recovered"]["error"]
+    assert data["snapshot"] == data["snapshot_recovered"]["snapshot"]
+    assert snaps.calls <= len(passes) + 2  # the initial try + at most one retake per pass
+    entry = machine.entry()
+    assert TAB.endswith(entry["iterm_session_id"]) and entry["tty"] == TTY and entry["pid"] == PID
+    assert entry["terminal_bound_at"]
+    states = _states(machine)
+    assert rp.ST_HARD not in states  # no_tab of a never-bound entry was transient
+    assert states[-1] == rp.ST_PANE_CLOSED and entry["exit_receipt"]
+    assert len(machine.world.texts) == 1  # asked once the pane was proven, never before
+    assert machine.entry(LATE_SID)["state"] == rp.ST_IDLE_SKIPPED
+    assert machine.closed == [entry["iterm_session_id"]]  # never the idle session's pane
+
+
+def test_b10b_stop_hook_handoff_after_a_snapshot_failure_is_prepared_from_identity(
+    machine: Machine,
+) -> None:
+    _unbound(machine)
+    snaps = _Snapshots()
+    deps = machine.deps()
+    deps.snapshot = snaps
+    replies = _stop_hook_handoff(machine, deps)
+    rp.park(deps, generation=GEN, deadline_min=1)
+    assert replies and replies[0] is not None and GEN in replies[0]
+    data = machine.manifest()
+    assert data["snapshot_error"] and data["snapshot_retake"]["ok"] is False
+    entry = machine.entry()
+    assert entry["via"] == rp.OWNER_STOP_HOOK
+    assert entry["prepared_via"] == "registry" and entry["transfer_id"] == "t000000000001"
+    assert entry["ack"]["terminal_proof"] is False
+    assert entry["ack"]["reservation_transfer"] == "t000000000001"
+    assert rp.ST_TRANSFER_DEFERRED in _states(machine)
+    assert rp.ST_CLOSE_INTENT not in _states(machine)  # never on the way to a SIGTERM
+    assert machine.killed == [] and machine.world.texts == [] and machine.closed == []
+
+
+def test_b10b_draft_after_the_handoff_voids_the_ack_no_sigterm_salvage(
+    machine: Machine,
+) -> None:
+    _unbound(machine)
+    snaps = _Snapshots()
+    deps = machine.deps()
+    deps.snapshot = snaps
+
+    def recover() -> None:  # iTerm back, and the person has typed a draft meanwhile
+        if machine.entry().get("ack", {}).get("terminal_proof") is False:
+            snaps.down = False
+            machine.world.tab_listed = True
+            machine.world.screen = fixture_screen("draft_one_line")
+
+    _stop_hook_handoff(machine, deps, recover)
+    rp.park(deps, generation=GEN, deadline_min=1)
+    entry = machine.entry()
+    assert entry["terminal_bound_at"] and entry["ack_voided"]["code"] == "input_not_empty"
+    assert "ack" not in entry and rp.EXIT_UNCONFIRMED not in entry
+    assert machine.killed == [] and machine.world.texts == [] and machine.closed == []
+    assert entry["state"] == rp.ST_SALVAGE_DEFERRED and entry["degraded"] is True
+    assert entry["transfer_revoked"] is True and machine.aborted == ["t000000000001"]
+    assert entry["salvage_transfer"] == "t000000000002"
+
+
+def test_b10b_deadline_without_terminal_proof_keeps_the_clean_transfer(
+    machine: Machine,
+) -> None:
+    machine.world.tab_reachable = False  # bound at the inventory, then iTerm stops answering
+    snaps = _Snapshots()
+    deps = machine.deps()
+    deps.snapshot = snaps
+    machine.world.status = "idle"
+    replies: list[str | None] = []
+    play_sleep = machine.world.sleep
+
+    def sleep(seconds: float) -> None:
+        play_sleep(seconds)
+        if machine.entry().get(rp.TYPING_PAUSED) and not replies:
+            replies.append(rp.stop_request(SID, root=machine.root, now=NOW))
+            machine.write_handoff()
+            machine.world.write(*turn_end("handoff written"))
+
+    deps.sleep = sleep
+    result = rp.park(deps, generation=GEN, deadline_min=1)
+    assert replies and replies[0] is not None  # the Stop hook still asked after the pause
+    entry = machine.entry()
+    assert entry[rp.TYPING_PAUSED]["code"] == "iterm_unreachable"
+    assert machine.world.texts == [] and machine.killed == [] and machine.closed == []
+    assert entry["state"] == rp.ST_SALVAGE_PENDING_RESUME and entry["degraded"] is True
+    assert result["counts"] == {rp.ST_SALVAGE_PENDING_RESUME: 1}
+    kept = entry[rp.EXIT_UNCONFIRMED]
+    assert kept["terminal_proof"] is False
+    assert kept["transcript_stamp"] == entry["ack"]["transcript_stamp"]
+    # the clean transfer stays deferred with its reservation; no salvage transfer yet
+    assert machine.aborted == [] and not entry.get("transfer_revoked")
+    assert _transfer_state(entry["transfer_id"]) == DEFERRED
+    assert machine.tp.reservations().confirmed(entry["transfer_id"]) is not None
+    assert entry["salvage_key"] == f"{GEN}:{SID}{rp.SALVAGE_SUFFIX}"
+    assert machine.starts("-F") == [] and "salvage_transfer" not in entry
+
+
+# --- tp#3467 B9a: a session in a Ghostty / Terminal.app tab (tab key tty:<backend>:<tty>) ---
+
+
+def _tty_machine(tmp_path: Path, backend: str = "ghostty", **world: Any) -> Machine:
+    return Machine(World(tmp_path, backend=backend, **world), tmp_path / "reboot-park")
+
+
+@pytest.mark.parametrize(
+    ("backend", "world"),
+    [("ghostty", {"draft_on": False}), ("ghostty", {"channel": False}), ("terminal", {})],
+)
+def test_a_tty_tab_without_a_draft_read_is_listed_close_by_hand(
+    tmp_path: Path, backend: str, world: dict[str, Any]
+) -> None:
+    """No draft read (Q7 a): the session is refused ``close by hand`` — never asked, its
+    composer never guessed empty, never signalled, its tab never closed; the Stop hook does
+    not claim it either."""
+    machine = _tty_machine(tmp_path, backend, **world)
+    machine.world.status = "busy"  # a running session: the idle skip leaves it alone
+    result = machine.park(deadline_min=1)
+    entry = machine.entry()
+    assert entry["state"] == rp.ST_REFUSED and entry["reason"].startswith(rp.CLOSE_BY_HAND)
+    assert result["close_by_hand"] == [SID] and result["counts"] == {rp.ST_REFUSED: 1}
+    assert not (machine.world.texts or machine.killed or machine.closed)
+    assert machine.starts() == [] and machine.starts("-F") == []
+    data = machine.manifest()
+    entry["state"] = rp.ST_PENDING  # even a pending one: the hook never claims it
+    rp.write_manifest(rp.manifest_path(machine.root, GEN), data)
+    rp.write_manifest(
+        rp.active_path(machine.root),
+        {"generation": GEN, "deadline_at": "2999-01-01T00:00:00+00:00"},
+    )
+    assert rp.stop_request(SID, root=machine.root, now=NOW) is None
+
+
+@pytest.mark.parametrize("identity", ["ok", "mismatch"])
+def test_a_ghostty_tab_with_a_draft_read_parks_only_its_registry_incarnation(
+    tmp_path: Path, identity: str
+) -> None:
+    """With the draft read on, the tty tab is owned through the B6 registry identity and
+    closed through the launcher's ``close`` verb by its tab key; a stale tty under a new
+    claude incarnation (``mismatch``) is never typed into, signalled or closed."""
+    machine = _tty_machine(tmp_path, identity=identity)
+    result = machine.park(deadline_min=1)
+    tab = f"tty:ghostty:{TTY}"
+    if identity == "ok":
+        assert result["counts"] == {rp.ST_PANE_CLOSED: 1}
+        assert machine.killed == [(PID, signal.SIGTERM)] and machine.closed == [tab]
+        assert machine.entry()["iterm_session_id"] == tab and machine.entry()["pane"] == ""
+        return
+    assert not (machine.world.texts or machine.killed or machine.closed)
+    assert rp.ST_PANE_CLOSED not in result["counts"]
+
+
+def test_the_default_close_of_a_tty_tab_goes_through_the_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from command_center import terminal
+
+    seen: list[tuple[str, str]] = []
+
+    def _close(backend: str, tty: str) -> bool:
+        seen.append((backend, tty))
+        return True
+
+    monkeypatch.setattr(terminal, "term_close", _close)
+    monkeypatch.setattr(terminal, "close_iterm_session", lambda _t: pytest.fail("iTerm"))
+    assert rp.ParkDeps().close_pane(f"tty:terminal:{TTY}") == "tab"
+    assert seen == [("terminal", TTY)]

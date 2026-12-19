@@ -422,7 +422,7 @@ def test_statusline_aim_of_ids_only_keeps_its_text(
     ],
 )
 def test_aim_row_text(aim: str | None, shown: str) -> None:
-    assert cli._aim_row_text(aim) == shown  # pylint: disable=protected-access
+    assert cli._aim_row_text(aim) == shown
 
 
 # --- tp#1166: the role marker on the /aim row ---------------------------------------------
@@ -531,7 +531,7 @@ def _seats(
     work_age: int = 60,
 ) -> Path:
     """Two Claude seats with cached weekly readings; the session runs on ``private``."""
-    from command_center import usagecache  # pylint: disable=import-outside-toplevel
+    from command_center import usagecache
 
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
     dirs = {"private": tmp_path / "claude-priv", "work": tmp_path / "claude-work"}
@@ -567,7 +567,7 @@ def test_capture_writes_seat_full_file_on_change_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seat_file = _seats(tmp_path, monkeypatch, 40.0, 6.0)
-    cli._capture_usage_from_payload({})  # pylint: disable=protected-access
+    cli._capture_usage_from_payload({})
     doc = json.loads(seat_file.read_text(encoding="utf-8"))
     assert doc == {
         "version": 1,
@@ -580,10 +580,10 @@ def test_capture_writes_seat_full_file_on_change_only(
     }
     # Same content 10 min on, nothing full: no rewrite (the at stays).
     monkeypatch.setattr(time, "time", lambda: float(SEAT_NOW + 600))
-    cli._capture_usage_from_payload({})  # pylint: disable=protected-access
+    cli._capture_usage_from_payload({})
     assert json.loads(seat_file.read_text(encoding="utf-8"))["at"] == SEAT_NOW
     _seats(tmp_path, monkeypatch, 98.0, 6.0)  # the clock is back at SEAT_NOW
-    cli._capture_usage_from_payload({})  # pylint: disable=protected-access
+    cli._capture_usage_from_payload({})
     doc = json.loads(seat_file.read_text(encoding="utf-8"))
     assert doc["accounts"]["private"] == {"full": True, "pct": 98.0, "room": False}
     assert doc["at"] == SEAT_NOW
@@ -593,13 +593,13 @@ def test_capture_refreshes_full_file_every_5_min(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seat_file = _seats(tmp_path, monkeypatch, 99.0, 6.0)
-    cli._capture_usage_from_payload({})  # pylint: disable=protected-access
+    cli._capture_usage_from_payload({})
     monkeypatch.setattr(time, "time", lambda: float(SEAT_NOW + 299))
-    cli._capture_usage_from_payload({})  # pylint: disable=protected-access
+    cli._capture_usage_from_payload({})
     assert json.loads(seat_file.read_text(encoding="utf-8"))["at"] == SEAT_NOW
     # 5 min on (the readings are still fresh: 60 s + 300 s < 15 min) the full file is restamped.
     monkeypatch.setattr(time, "time", lambda: float(SEAT_NOW + 300))
-    cli._capture_usage_from_payload({})  # pylint: disable=protected-access
+    cli._capture_usage_from_payload({})
     doc = json.loads(seat_file.read_text(encoding="utf-8"))
     assert doc["at"] == SEAT_NOW + 300
     assert doc["accounts"]["private"]["full"] is True

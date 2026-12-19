@@ -14,8 +14,9 @@ from pathlib import Path
 
 import pytest
 from conftest import SeatFixture
+from seatfixture import ledger_refusal, live_reading
 
-from command_center import cli, codex_ledger, quota, usage
+from command_center import cli, quota
 from command_center import codex_in_claude as cic
 
 _H = 3600
@@ -36,39 +37,12 @@ def _known_model(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _plan(home: Path, plan: str, *, age: int = 0) -> None:
     """A live windowed reading of *plan* for *home*, *age* seconds old (10 % / 10 %)."""
-    now = int(time.time())
-    at = now - age
-    usage._write_codex_usage(  # noqa: SLF001
-        home,
-        usage.Usage(
-            captured_at=at,
-            five_hour=usage.Window(used_percentage=10.0, resets_at=now + 4 * _H),
-            seven_day=usage.Window(used_percentage=10.0, resets_at=now + 72 * _H),
-            live=True,
-            plan_type=plan,
-        ),
-        at,
-    )
-    usage._codex_cache.clear()  # noqa: SLF001
+    live_reading(home, now=int(time.time()), age=age, plan=plan)
 
 
 def _refused(seat: str, age: int) -> None:
     """One ``refused:model`` attempt of :data:`_SLUG` on *seat*, *age* seconds old."""
-    row = {
-        "ts": codex_ledger._iso(time.time() - age),  # noqa: SLF001
-        "provider": "codex",
-        "seat": seat,
-        "id": "codex" if seat == "default" else f"codex:{seat}",
-        "purpose": "test",
-        "model": _SLUG,
-        "outcome": "refused:model",
-        "ok": False,
-        "ms": 10,
-    }
-    path = codex_ledger.ledger_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row) + "\n")
+    ledger_refusal(seat, _SLUG, age)
 
 
 def _line(out: str, needle: str) -> str:

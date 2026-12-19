@@ -16,9 +16,9 @@ from command_center.models import SessionEvent
 @pytest.fixture(autouse=True)
 def _clear_render_cache() -> Iterator[None]:
     """Reset the module-level render cache so tests never cross-pollute."""
-    sessionmd._RENDER_CACHE.clear()  # pylint: disable=protected-access
+    sessionmd._RENDER_CACHE.clear()
     yield
-    sessionmd._RENDER_CACHE.clear()  # pylint: disable=protected-access
+    sessionmd._RENDER_CACHE.clear()
 
 
 def _p(text: str) -> SessionEvent:

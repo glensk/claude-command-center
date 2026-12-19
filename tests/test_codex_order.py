@@ -269,7 +269,7 @@ def test_quota_json_model_rows_carry_eligible_and_skip_reason(
         "list_models",
         lambda **_: [{"slug": slug, "visibility": "list", "default_reasoning_level": "medium"}],
     )
-    from command_center import codex_ledger  # pylint: disable=import-outside-toplevel
+    from command_center import codex_ledger
 
     path = codex_ledger.ledger_path()
     path.parent.mkdir(parents=True, exist_ok=True)

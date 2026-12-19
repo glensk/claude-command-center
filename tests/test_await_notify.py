@@ -65,7 +65,7 @@ def test_config_notifier_uses_the_configured_channels(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         config, "load_config", lambda: config.Config(**{**vars(base), "notify": ["slack"]})
     )
-    from command_center import notify  # pylint: disable=import-outside-toplevel
+    from command_center import notify
 
     monkeypatch.setattr(notify, "notify", lambda t, m, c: sent.append((t, m, c)))
     await_eval.config_notifier()("ccc await", "hello")

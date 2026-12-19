@@ -166,7 +166,7 @@ def _term_open_cfg(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         (3, _reply("refused", detail="Automation denied (-1743)"), True, "", False, 0),
     ],
 )
-def test_start_job_launch_through_term_open(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def test_start_job_launch_through_term_open(  # pylint: disable=too-many-positional-arguments
     monkeypatch: pytest.MonkeyPatch,
     term_open_cfg: list[str],
     rc: int,
@@ -217,7 +217,7 @@ def test_resolve_backend_term_open(
 
 
 def _psrow(ppid: int, tty: str, command: str) -> Any:
-    from command_center.snapshot import PsRow  # pylint: disable=import-outside-toplevel
+    from command_center.snapshot import PsRow
 
     return PsRow(ppid, tty, "S", command)
 

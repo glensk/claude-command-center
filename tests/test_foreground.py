@@ -179,8 +179,8 @@ def test_a_failed_restore_still_closes_every_saved_dup(monkeypatch: pytest.Monke
     """``dup2`` fails on fd 1 while putting the fds back: the error propagates, yet all
     three saved dups are closed (none leaks) and the list is emptied."""
     here = foreground.ForegroundChild()
-    here._saved = [os.dup(fd) for fd in (0, 1, 2)]  # pylint: disable=protected-access
-    saved = list(here._saved)  # pylint: disable=protected-access
+    here._saved = [os.dup(fd) for fd in (0, 1, 2)]
+    saved = list(here._saved)
     real_dup2 = os.dup2
     failed: list[int] = []
 
@@ -192,9 +192,9 @@ def test_a_failed_restore_still_closes_every_saved_dup(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(foreground.os, "dup2", _dup2)
     with pytest.raises(OSError, match="Bad file descriptor"):
-        here._restore_fds()  # pylint: disable=protected-access
+        here._restore_fds()
     assert failed == [1]
-    assert here._saved == []  # pylint: disable=protected-access
+    assert here._saved == []
     for dup in saved:
         with pytest.raises(OSError):
             os.fstat(dup)

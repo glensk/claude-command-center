@@ -114,7 +114,7 @@ def test_running_parity_with_inflight() -> None:
 
     expected = [
         item.id
-        for item in inflight._transcript_items(PARENT)  # pylint: disable=protected-access
+        for item in inflight._transcript_items(PARENT)
         if item.kind == inflight.KIND_SUBAGENT
     ]
     agents = running_agents(PARENT)

@@ -118,7 +118,7 @@ def start_acker_fixture(poker: Poker) -> Iterator:
 
     def start(status: str | None, delay: float = 0.0, after_claim: list | None = None) -> Acker:
         acker = Acker(poker.app_home, status, delay, after_claim or [])
-        thread = threading.Thread(target=acker._loop, daemon=True)  # pylint: disable=protected-access
+        thread = threading.Thread(target=acker._loop, daemon=True)
         thread.start()
         threads.append((acker, thread))
         return acker
@@ -300,7 +300,7 @@ def test_path_with_space_and_quote_and_env_override(tmp_path: Path) -> None:
     poker.marker.unlink()
     poker.write_pidfile(os.getpid())
     acker = Acker(poker.app_home, "shown")
-    thread = threading.Thread(target=acker._loop, daemon=True)  # pylint: disable=protected-access
+    thread = threading.Thread(target=acker._loop, daemon=True)
     thread.start()
     try:
         result, _ = poker.run("peek")

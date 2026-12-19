@@ -15,6 +15,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from profilestub import _resume_in_new_tab_calls, _tabs
 
 from command_center import accounts, future_files
 from command_center.models import Session, no_codex_conflict
@@ -162,29 +163,11 @@ def flagged_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     return "nc"
 
 
-def _tab_prefixes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Capture the shell command strings ``terminal`` would type into a new tab."""
-    from command_center import terminal
-
-    seen: list[str] = []
-
-    def fake(command: str, **_: object) -> bool:
-        seen.append(command)
-        return True
-
-    monkeypatch.setattr(terminal, "_iterm", fake)
-    monkeypatch.setattr(terminal, "_launcher_mode", lambda: "iterm")
-    monkeypatch.setattr(terminal, "_iterm_api_tab", lambda *_a, **_k: False)
-    monkeypatch.setattr(terminal, "_tmux_window", lambda *_a, **_k: False)
-    return seen
-
-
 def test_resume_in_new_tab_carries_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     """`ccc resume-job` / TUI `r` / `ccc jump` all land here — the typed command must pin it."""
     from command_center import terminal
 
-    seen = _tab_prefixes(monkeypatch)
-    monkeypatch.setattr(accounts, "ensure_trusted", lambda *_a, **_k: True)
+    seen = _tabs(monkeypatch)  # also stubs accounts.ensure_trusted
     assert terminal.resume_in_new_tab("/repo", "sid", "", no_codex=True)
     assert terminal.resume_in_new_tab("/repo", "sid", "", no_codex=False)
     assert "export CCC_NO_CODEX=1; " in seen[0]
@@ -197,8 +180,7 @@ def test_resume_halted_in_new_tab_carries_the_flag(
     """Halted-session recovery (resume.apply_actions → terminal) keeps the ban."""
     from command_center import terminal
 
-    seen = _tab_prefixes(monkeypatch)
-    monkeypatch.setattr(accounts, "ensure_trusted", lambda *_a, **_k: True)
+    seen = _tabs(monkeypatch)  # also stubs accounts.ensure_trusted
     script = tmp_path / "claude-session-continue"
     script.write_text("#!/bin/sh\n", encoding="utf-8")
     assert terminal.resume_halted_in_new_tab(str(tmp_path), "sid", str(script), "", no_codex=True)
@@ -333,16 +315,11 @@ def test_no_launch_surface_bypasses_the_session_helper() -> None:
 
 def test_every_resume_in_new_tab_call_passes_the_flag() -> None:
     """Static guard: each ``resume_in_new_tab`` caller must forward the session's flag."""
-    package = Path(accounts.__file__).parent
     missing: list[str] = []
-    for module in sorted(package.rglob("*.py")):
-        if module.name == "terminal.py":  # the definition + its own docstring
-            continue
-        text = module.read_text(encoding="utf-8")
-        for call in text.split("resume_in_new_tab(")[1:]:
-            head = call[: call.index(")") + 1] if ")" in call else call
-            if "no_codex" not in head:
-                missing.append(f"{module.relative_to(package)}: resume_in_new_tab({head}")
+    for rel, call in _resume_in_new_tab_calls():
+        head = call[: call.index(")") + 1] if ")" in call else call
+        if "no_codex" not in head:
+            missing.append(f"{rel}: resume_in_new_tab({head}")
     assert missing == [], "resume surfaces dropping no_codex:\n" + "\n".join(missing)
 
 
@@ -384,8 +361,8 @@ def test_jobs_list_marks_a_no_codex_job(
 
 def test_continue_session_successor_carries_the_flag(tmp_path: Path) -> None:
     """tp#1300: the handoff's successor job keeps the source's no_codex (a launch surface)."""
-    from command_center import continue_session  # pylint: disable=import-outside-toplevel
-    from command_center.transfer_store import Transfer  # pylint: disable=import-outside-toplevel
+    from command_center import continue_session
+    from command_center.transfer_store import Transfer
 
     with Store(tmp_path / "c.db") as store:
         store.ensure("src", cwd="/repo/a")
@@ -411,7 +388,7 @@ def test_continue_session_successor_carries_the_flag(tmp_path: Path) -> None:
 
 def test_continue_session_capped_snapshot_carries_the_flag(tmp_path: Path) -> None:
     """tp#1300: the capped handoff path snapshots no_codex like the model-written one."""
-    from command_center import continue_session  # pylint: disable=import-outside-toplevel
+    from command_center import continue_session
 
     with Store(tmp_path / "c.db") as store:
         store.ensure("src", cwd="/repo/a")

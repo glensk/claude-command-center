@@ -67,7 +67,7 @@ def store_fixture(tmp_path: Path) -> Iterator[Store]:
     s.close()
 
 
-def _collect(  # pylint: disable=too-many-arguments
+def _collect(
     store: Store,
     lives: list[LiveSession],
     ps: dict[int, PsRow],
@@ -559,7 +559,7 @@ def test_thread_fields_are_null_safe_for_a_session_ccc_never_saw(store: Store) -
 def test_a_failed_thread_read_leaves_the_fields_null(
     store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from command_center import thread  # pylint: disable=import-outside-toplevel
+    from command_center import thread
 
     def boom(*_a: Any) -> Any:
         raise RuntimeError("db locked")

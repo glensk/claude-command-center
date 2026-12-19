@@ -624,7 +624,7 @@ def test_facts_only_part_reads_the_last_todowrite_from_the_transcript(tmp_path: 
 
 def _capped_spawn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[list[str]]:
     """A capped, clear source on ``work``; the detached start is captured, never run."""
-    from command_center import continue_session, spawn  # pylint: disable=C0415
+    from command_center import continue_session, spawn
 
     src = Source(
         session_id="src",

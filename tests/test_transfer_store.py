@@ -232,7 +232,7 @@ def test_ls_row_keeps_one_offset_across_statuses() -> None:
 
 
 def test_closed_status_keeps_handed_off_terminal() -> None:
-    from command_center.models import closed_status  # pylint: disable=import-outside-toplevel
+    from command_center.models import closed_status
 
     assert closed_status(Session(session_id="x", handed_off_to="y")) is Status.HANDED_OFF
     assert closed_status(Session(session_id="x", handed_off_to="y"), done=True) is Status.DONE

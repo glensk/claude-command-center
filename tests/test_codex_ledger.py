@@ -23,6 +23,9 @@ from datetime import datetime
 
 import pytest
 from conftest import SeatFixture
+from runnerstub import _debate_run_args
+from runnerstub import _run_ns as _runner_ns
+from seatfixture import debate_closed_row
 
 from command_center import codex_in_claude as cic
 from command_center import codex_ledger, quota
@@ -32,35 +35,13 @@ from command_center.cli import main as ccc_main
 _MODEL = "gpt-5.6-sol"
 
 
-@pytest.fixture(autouse=True)
-def _known_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the model catalog offline — `valid_slug` must not shell out to codex."""
-    monkeypatch.setattr(
-        cic,
-        "list_models",
-        lambda **_: [{"slug": _MODEL, "visibility": "list", "default_reasoning_level": "medium"}],
-    )
+# The runner suite's offline model catalog (see runnerstub).
+pytestmark = pytest.mark.usefixtures("runner_known_model")
 
 
 def _run_ns(seats: SeatFixture, **kw: object) -> argparse.Namespace:
-    base: dict[str, object] = {
-        "prompt": "reply OK",
-        "cwd": str(seats.workdir),
-        "model": _MODEL,
-        "effort": "low",
-        "timeout": 60,
-        "idle_timeout": 0,
-        "purpose": "checker",
-        "max_attempts": 0,
-        "persist": False,
-        "ignore_quota": False,
-        "ephemeral": False,
-        "headroom": False,
-        "min_remaining": None,
-        "json": True,
-    }
-    base.update(kw)
-    return argparse.Namespace(**base)
+    """The runner suite's `run` namespace with the ``checker`` purpose."""
+    return _runner_ns(seats, **{"purpose": "checker", **kw})
 
 
 def _ledger_rows(seats: SeatFixture) -> list[dict]:
@@ -530,16 +511,7 @@ def test_launchd_job_reads_ai_job_then_xpc(monkeypatch: pytest.MonkeyPatch) -> N
 def _marker(**kw: object) -> dict[str, object]:
     row: dict[str, object] = {
         "schema_version": 1,
-        "provider": "codex",
-        "seat": "de",
-        "purpose": "marker",
-        "outcome": "debate_closed",
-        "ok": True,
-        "ms": 0,
-        "debate_id": "0f3c",
-        "round_numbers": [2, 0, 1, 1],
-        "start_seat": "de",
-        "final_seat": "default",
+        **debate_closed_row("0f3c", [2, 0, 1, 1], "de", "default"),
     }
     row.update(kw)
     return row
@@ -658,30 +630,7 @@ def test_a_run_without_debate_id_writes_no_debate_keys(
 # ── scoped / calibration debate calls (tp#2992 B3) ───────────────────────────────────
 def _scoped_args(seats: SeatFixture, *extra: str) -> argparse.Namespace:
     """``run`` parsed by the REAL parser, a debate call with the scoped flags *extra*."""
-    return cic.build_parser().parse_args(
-        [
-            "run",
-            "-j",
-            "-C",
-            str(seats.workdir),
-            "-m",
-            _MODEL,
-            "-e",
-            "low",
-            "-t",
-            "60",
-            "-i",
-            "0",
-            "-p",
-            "debate",
-            "-D",
-            "dbg-7",
-            "-R",
-            "1",
-            *extra,
-            "reply OK",
-        ]
-    )
+    return _debate_run_args(seats, "dbg-7", 1, *extra)
 
 
 def _cost_rows() -> list[dict]:

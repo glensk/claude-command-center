@@ -12,12 +12,12 @@ Seats come from the `three_seats` fixture (order private → de → default) and
 
 from __future__ import annotations
 
-import argparse
 import json
 import time
 
 import pytest
 from conftest import SeatFixture
+from runnerstub import _run_ns
 
 from command_center import codex_in_claude as cic
 from command_center import codex_ledger, quota
@@ -25,36 +25,13 @@ from command_center import codex_ledger, quota
 _MODEL = "gpt-5.6-sol"
 
 
-@pytest.fixture(autouse=True)
-def _known_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the model catalog offline — `valid_slug` must not shell out to codex."""
-    monkeypatch.setattr(
-        cic,
-        "list_models",
-        lambda **_: [{"slug": _MODEL, "visibility": "list", "default_reasoning_level": "medium"}],
-    )
+# The runner suite's offline model catalog (see runnerstub).
+pytestmark = pytest.mark.usefixtures("runner_known_model")
 
 
 def _run(seats: SeatFixture, capsys: pytest.CaptureFixture[str], **kw: object) -> tuple[int, dict]:
-    base: dict[str, object] = {
-        "prompt": "reply OK",
-        "cwd": str(seats.workdir),
-        "model": _MODEL,
-        "effort": "low",
-        "timeout": 60,
-        "idle_timeout": 0,
-        "purpose": "cheap",
-        "max_attempts": 0,
-        "persist": False,
-        "ignore_quota": False,
-        "ephemeral": False,
-        "headroom": False,
-        "min_remaining": None,
-        "json": True,
-    }
-    base.update(kw)
     capsys.readouterr()
-    code = cic.cmd_run(argparse.Namespace(**base))
+    code = cic.cmd_run(_run_ns(seats, **{"purpose": "cheap", **kw}))
     return code, json.loads(capsys.readouterr().out.strip().splitlines()[-1])
 
 

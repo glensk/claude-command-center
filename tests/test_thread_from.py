@@ -334,8 +334,8 @@ def test_a_staff_source_keeps_taking_prompts_a_park_source_does_not(
     park_src = _source(home, status=Status.PARKED.value)
     park_new = str(_register(home, capsys, "-F", park_src)["session_id"])
     _start(park_new)
-    assert hooks._handed_off_target(staff_src) == ""  # pylint: disable=protected-access
-    assert hooks._handed_off_target(park_src) == park_new  # pylint: disable=protected-access
+    assert hooks._handed_off_target(staff_src) == ""
+    assert hooks._handed_off_target(park_src) == park_new
 
 
 # --------------------------------------------------------------------------- #

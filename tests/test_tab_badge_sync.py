@@ -140,6 +140,6 @@ def test_row_badge_of_an_adopted_session_is_its_agent_mark(
     monkeypatch.setenv("CCC_TAB_SYMBOL_DIR", str(tmp_path / "iterm-tab-symbol"))
     _adopted(tmp_path, monkeypatch, "s1", extra)
     session = Session("s1", cwd="/Users/x/s1", iterm_session_id="w0t1p0:AA")
-    assert tui._id_badge(session, live=True) == expected  # pylint: disable=protected-access
+    assert tui._id_badge(session, live=True) == expected
     other = Session("s2", cwd="/Users/x/s2", iterm_session_id="w0t2p0:BB")
-    assert tui._id_badge(other, live=False) in tabsymbol.PALETTE  # pylint: disable=protected-access
+    assert tui._id_badge(other, live=False) in tabsymbol.PALETTE

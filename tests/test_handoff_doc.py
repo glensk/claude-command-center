@@ -205,9 +205,9 @@ def test_compose_puts_code_facts_first_and_keeps_model_sections(tmp_path: Path) 
 
 def test_a_failed_required_provider_marks_tp_ownership_unknown_not_none(tmp_path: Path) -> None:
     """tp#1520: the provider that owns ``tp ownership`` failed → UNKNOWN there, never none."""
-    import sys  # pylint: disable=import-outside-toplevel
+    import sys
 
-    from command_center import handoff_facts  # pylint: disable=import-outside-toplevel
+    from command_center import handoff_facts
 
     spec = handoff_facts.ProviderSpec(
         "req", [sys.executable, "-c", "import sys; sys.exit(1)"], failure_section="tp ownership"
@@ -659,4 +659,4 @@ def test_an_empty_session_model_renders_unknown() -> None:
     """tp#1513: no observed model reads ``model unknown``, never a dangling ``model``."""
     fact = _session_fact()
     fact["fields"]["model"] = ""
-    assert "model unknown" in "\n".join(handoff_doc._session_lines(fact))  # pylint: disable=W0212
+    assert "model unknown" in "\n".join(handoff_doc._session_lines(fact))

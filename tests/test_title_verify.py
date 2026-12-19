@@ -93,9 +93,9 @@ def test_an_explicit_aim_overrides_drift_and_records_the_confirmed_title(
 
 
 def test_a_marked_read_back_still_confirms_the_core() -> None:
-    assert tabsymbol._shows("🔴 🟫 x", "🟫 x", "🔴 ")  # pylint: disable=protected-access
-    assert not tabsymbol._shows("x", "🟫 x", "🔴 ")  # pylint: disable=protected-access
-    assert not tabsymbol._shows(None, "🟫 x", "🔴 ")  # pylint: disable=protected-access
+    assert tabsymbol._shows("🔴 🟫 x", "🟫 x", "🔴 ")
+    assert not tabsymbol._shows("x", "🟫 x", "🔴 ")
+    assert not tabsymbol._shows(None, "🟫 x", "🔴 ")
 
 
 def test_the_wait_marker_is_never_a_badge() -> None:
