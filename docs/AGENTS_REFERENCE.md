@@ -289,7 +289,10 @@ thread moves to another `CODEX_HOME` in the same tab, zero tokens, via a `UserPr
 hook that pipes the payload into `ccc codex-switch`. Invariants (debated with Codex, 19
 objections, all accepted — see `docs/reference.md`): the rollout is the hook's
 `transcript_path` (never rediscovered by glob) and its `session_meta` must name the thread;
-the process is the OUTERMOST exact-name `codex` ancestor in the foreground of its tty; argv
+the process is the OUTERMOST exact-name `codex` ancestor in the foreground of its tty, or,
+when that ancestor is Codex 0.179's `codex app-server` daemon, the one foreground TUI with the
+transcript's `CODEX_HOME` and the thread's cwd (ambiguity refused, tab hints from its
+environment); the source writer lock may stay with that daemon ~60 s after `/quit`; argv
 and environ come from `snapshot.procargs_full` (`KERN_PROCARGS2`), the options from a
 COMPLETE allow-list (unknown → refuse, `--remote` → refuse, `-p` → per-home profile file
 must match); the launch is a 0600 record executed by `ccc codex-switch-exec <token>` — no

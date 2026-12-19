@@ -38,7 +38,16 @@ def test_run_switch_now_quits_ports_and_types_the_trampoline(
     Path(record.target_home).mkdir()
     fake = _FakeTerminal(_table())
     _fast(monkeypatch, fake)
+    # Codex 0.179's app-server daemon still holds the source lock a while after /quit
+    probes: list[str] = []
+
+    def _held(home: Path, _thread: str) -> bool:
+        probes.append(str(home))
+        return str(home) == record.source_home and probes.count(record.source_home) < 4
+
+    monkeypatch.setattr(cs, "writer_lock_held", _held)
     assert cs.run_switch_now(_now_args(record.token)) == 0
+    assert probes.count(record.source_home) == 4
     assert fake.typed == ["/quit<no-return>", "", "ccc codex-switch-exec 0123456789abcdef"]
     assert (Path(record.target_home) / RELATIVE).is_file()
     assert cs.pending_token(THREAD) == ""

@@ -226,6 +226,7 @@ def _fast(monkeypatch: pytest.MonkeyPatch, fake: _FakeTerminal) -> None:
     monkeypatch.setattr(cs, "_pid_gone", lambda pid: pid not in fake.table)
     monkeypatch.setattr(cs, "READY_SETTLE_SEC", 0.0)
     monkeypatch.setattr(cs, "QUIT_WAIT_SEC", 0.3)
+    monkeypatch.setattr(cs, "LOCK_RELEASE_WAIT_SEC", 0.3)
     monkeypatch.setattr(cs, "READY_WAIT_SEC", 0.3)
     monkeypatch.setattr(cs, "HOOK_EXIT_WAIT_SEC", 0.3)
     monkeypatch.setattr(cs, "POLL_SEC", 0.01)

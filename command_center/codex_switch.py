@@ -117,8 +117,12 @@ READY_WAIT_SEC = 45.0
 READY_SETTLE_SEC = 1.0
 SLASH_ENTER_DELAY_SEC = 0.4  # > the composer's 120 ms paste-Return suppression window
 POLL_SEC = 0.25
-# A second `/switch` while one is in flight must not dispatch a second relauncher.
-PENDING_TTL_SEC = 120
+# Codex 0.179's app-server daemon keeps a thread (and its writer lock) loaded for ~60 s
+# after its last TUI unsubscribed ("has no subscribers and is idle; shutting down").
+LOCK_RELEASE_WAIT_SEC = 90.0
+# A second `/switch` while one is in flight must not dispatch a second relauncher: longer
+# than the relauncher's own worst case (hook + quit + prompt + lock waits).
+PENDING_TTL_SEC = 240
 RECORD_TTL_SEC = 86_400
 
 # The TUI options of `codex` (0.153.4 `codex --help`) — the COMPLETE allow-list, valid
@@ -1447,16 +1451,23 @@ def run_switch_now(args: Any) -> int:  # pylint: disable=too-many-return-stateme
         return abort(f"codex pid {pid} did not quit within {QUIT_WAIT_SEC:.0f}s of /quit")
     # (3) The tty must be back at a shell prompt — twice, a settle apart — and the source
     # writer lock released: a launcher wrapping the TUI (tp) exits only after its own
-    # bookkeeping, and text typed before that lands in it.
+    # bookkeeping, and text typed before that lands in it. Under Codex 0.179 the lock is
+    # the app-server daemon's, held until it unloads the idle thread (~60 s), so the
+    # prompt is re-checked once the lock is gone.
     if not _wait_until(lambda: tty_free_of_codex(tty, terminal.ps_table()), READY_WAIT_SEC):
         return fall_back(f"{tty} did not return to a shell prompt within {READY_WAIT_SEC:.0f}s")
     time.sleep(READY_SETTLE_SEC)
     if not tty_free_of_codex(tty, terminal.ps_table()):
         return fall_back(f"{tty} did not stay at a shell prompt")
     if not _wait_until(
-        lambda: not writer_lock_held(Path(record.source_home), thread_id), QUIT_WAIT_SEC
+        lambda: not writer_lock_held(Path(record.source_home), thread_id), LOCK_RELEASE_WAIT_SEC
     ):
-        return fall_back("the source seat still holds the thread's writer lock")
+        return fall_back(
+            f"the source seat still holds the thread's writer lock after "
+            f"{LOCK_RELEASE_WAIT_SEC:.0f}s"
+        )
+    if not tty_free_of_codex(tty, terminal.ps_table()):
+        return fall_back(f"{tty} left its shell prompt while the writer lock was released")
     # (4) Port the rollout now that the writer is gone and the file is complete.
     try:
         ported = port_rollout(record)
