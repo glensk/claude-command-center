@@ -133,6 +133,9 @@ def test_both_accounts_kinds_status_and_names(store: Store) -> None:
         "user_aim_by",
         "user_aim_tier",
         "user_aim_at",
+        "attached",
+        "can_input",
+        "can_close",
     }
     assert out["a1"]["display_name"] == "parser" and out["a1"]["staff_agent"] is None
     assert out["b2"]["display_name"] is None  # no AIM, no hand-set name
@@ -607,7 +610,15 @@ def test_the_old_keys_are_unchanged_and_the_new_ones_follow(store: Store) -> Non
     panes = [ItermPane("UG", "/dev/ttys001", "x")]
     entry = _only(_collect(store, [_live("g1", 11, name="repo-gg")], ps, panes))
     assert {k: entry[k] for k in GOLDEN_OLD_KEYS} == GOLDEN_OLD_KEYS
-    assert set(entry) - set(GOLDEN_OLD_KEYS) == {"user_aim_by", "user_aim_tier", "user_aim_at"}
+    assert set(entry) - set(GOLDEN_OLD_KEYS) == {
+        "user_aim_by",
+        "user_aim_tier",
+        "user_aim_at",
+        "attached",
+        "can_input",
+        "can_close",
+    }
+    assert entry["attached"] and entry["can_input"] and entry["can_close"]  # validated iTerm
     assert entry["user_aim_by"] == "user" and entry["user_aim_tier"] == "user"
     assert str(entry["user_aim_at"]).endswith("Z")
 

@@ -525,6 +525,11 @@ DEFAULTS: dict[str, object] = {
     # with `input_not_empty` when it already holds text (tp#1844). A safety guard, so on by
     # default; false skips the read (the rollback switch).
     "bridge_input_guard": True,
+    # On a Ghostty tab (no iTerm screen read) that input-box guard needs a draft read:
+    # Ghostty's `write_screen_file:copy,vt`, which puts the dump's path on the clipboard
+    # for one AppleScript statement (the clipboard is saved and written back). Off = no
+    # draft read, so `ccc send` refuses every Ghostty session (`input_not_ready`).
+    "bridge_draft_read": False,
     "split_ratio": 0.6,  # TUI: left (table) fraction of the width, 0..1
     "tab_title": "!!!",  # iTerm tab title set when ccc starts ("" = leave alone)
     "tab_color": "red",  # iTerm tab color when ccc starts (name or #rrggbb; "" = none)
@@ -1540,6 +1545,7 @@ class Config:
     stop_barrier_settle_sec: int = 2
     bridge_typing_guard_sec: int = 30
     bridge_input_guard: bool = True
+    bridge_draft_read: bool = False
     split_ratio: float = 0.6
     tab_title: str = "!!!"
     tab_color: str = "red"
@@ -1708,6 +1714,8 @@ def load_config() -> Config:
     cfg.bridge_typing_guard_sec = _clamped_int(cfg.bridge_typing_guard_sec, 0, 600, 30)
     # A safety guard fails closed: only an explicit boolean false turns it off.
     cfg.bridge_input_guard = cfg.bridge_input_guard is not False
+    # The draft read touches the clipboard: only an explicit boolean true turns it on.
+    cfg.bridge_draft_read = cfg.bridge_draft_read is True
     cfg.accept_hook_timeout_sec = _clamped_int(cfg.accept_hook_timeout_sec, 10, 480, 180)
     cfg.accept_hook_retry_sec = _clamped_int(cfg.accept_hook_retry_sec, 0, 480, 420)
     # tp#3484: only the explicit integer 0 turns the relay burst guard off.

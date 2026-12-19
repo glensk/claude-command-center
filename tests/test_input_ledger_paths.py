@@ -45,6 +45,9 @@ PRIMITIVES = frozenset(
         "send_keys",
         "send_keys_via",
         "type_into_iterm_session",
+        "term_send_text",
+        "term_send_keys",
+        "term_type_line",
         "tmux_send_keys",
         "guarded_paste",
         "_exec_in",
@@ -110,6 +113,15 @@ SITES: dict[Key, tuple[int, str]] = {
     ("bridge_target", "_default_send_keys", "send_keys_via"): (
         1,
         "exempt: default of the deps.send_keys seam (P2 answer keys); its call is scanned",
+    ),
+    ("bridge_target", "_default_send_text", "term_send_text"): (
+        1,
+        "exempt: default of the deps.send_text seam (a tty tab); every deps.send_text call is"
+        " scanned",
+    ),
+    ("bridge_target", "_default_send_keys", "term_send_keys"): (
+        1,
+        "exempt: default of the deps.send_keys seam (a tty tab); its call is scanned",
     ),
     # P5/P7/P8: callers of the _exec_in(stdin_prompt=…) choke point.
     ("cli", "cmd_fire_attached", "_exec_in"): (1, "attached_resume"),
@@ -269,6 +281,14 @@ SITES: dict[Key, tuple[int, str]] = {
     ("terminal", "send_keys_via._go", "async_send_text"): (
         1,
         "exempt: " + _INNER.format("send_keys_via"),
+    ),
+    ("terminal", "term_send_keys", "send_keys"): (
+        1,
+        "exempt: " + _INNER.format("term_send_keys"),
+    ),
+    ("terminal", "term_type_line", "send_keys"): (
+        1,
+        "exempt: " + _INNER.format("term_type_line"),
     ),
 }
 

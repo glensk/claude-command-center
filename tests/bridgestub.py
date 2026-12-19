@@ -211,6 +211,21 @@ class World:  # pylint: disable=too-many-instance-attributes  # one fake machine
     ps_queue: list[dict[int, Any]] = field(default_factory=list)
     ps_reads: int = 0
     ps_cost: float = 0.0
+    #: tp#3467 B9: a session in a tty terminal (``"ghostty"`` / ``"terminal"``; ``""`` =
+    #: the iTerm tab above). Its registry row records that terminal; ``identity`` is the
+    #: recorded-identity check's kind, ``fg_pid`` the tty's foreground process, ``front``
+    #: the frontmost app, ``focused_tty`` the hosting terminal's focused tty (``None`` =
+    #: unknown), ``draft_on`` / ``draft`` the draft-read switch and what it reads,
+    #: ``channel`` whether the external launcher resolves.
+    backend: str = ""
+    identity: str = "ok"
+    fg_pid: int = PID
+    front: str | None = ""
+    focused_tty: str | None = None
+    draft_on: bool = True
+    draft: ScreenRead | None = field(default_factory=lambda: fixture_screen("empty_idle"))
+    draft_reads: int = 0
+    channel: bool = True
 
     def __post_init__(self) -> None:
         self.config_dir = self.tmp / "claude"
@@ -221,6 +236,15 @@ class World:  # pylint: disable=too-many-instance-attributes  # one fake machine
         with Store(self.db) as store:
             store.ensure(SID, cwd="/repo")
             store.update_fields(SID, iterm_session_id=TAB, config_dir=str(self.config_dir))
+            if self.backend:
+                store.update_fields(
+                    SID,
+                    iterm_session_id="",
+                    term_backend=self.backend,
+                    term_tty=TTY,
+                    term_pid=PID,
+                    term_pid_start="Mon Dec 14 09:00:00 2026",
+                )
 
     # ------------------------------------------------------------------ transcript
 
@@ -255,12 +279,30 @@ class World:  # pylint: disable=too-many-instance-attributes  # one fake machine
         return self.ps_queue.pop(0) if self.ps_queue else self.table()
 
     def table(self) -> dict[int, Any]:
+        tty = TTY.removeprefix("/dev/")
+
+        def stat(pid: int) -> str:
+            return "S+" if self.backend and pid == self.fg_pid else "S"
+
         return {
             1: PsRow(0, "", "S", "launchd"),
-            PID: PsRow(1, TTY.removeprefix("/dev/"), "S", "claude"),
-            PID + 1: PsRow(PID, TTY.removeprefix("/dev/"), "S", "node mcp-server"),
-            9999: PsRow(1, TTY.removeprefix("/dev/"), "S", "-zsh"),
+            PID: PsRow(1, tty, stat(PID), "claude"),
+            PID + 1: PsRow(PID, tty, stat(PID + 1), "node mcp-server"),
+            9999: PsRow(1, tty, stat(9999), "-zsh"),
         }
+
+    def incarnation(self, session: Any, table: dict[int, Any], live_pid: int) -> Any:
+        from command_center.termfocus import IncarnationCheck
+
+        del session, table
+        if self.identity == "ok":
+            return IncarnationCheck("ok", tty=TTY, pid=live_pid)
+        return IncarnationCheck(self.identity, reason=f"identity {self.identity}")
+
+    def draft_screen(self, tty: str) -> ScreenRead | None:
+        assert tty == TTY
+        self.draft_reads += 1
+        return self.draft
 
     def transcript_for(self, cwd: str, session_id: str, config_dir: str) -> Path | None:
         del cwd, config_dir
@@ -282,15 +324,21 @@ class World:  # pylint: disable=too-many-instance-attributes  # one fake machine
         assert uuid_of(iterm_session_id) == uuid_of(TAB)
         return {"tty": self.tab_tty, "jobPid": str(self.job_pid)}
 
+    def _assert_tab(self, tab: str) -> None:
+        if self.backend:
+            assert tab == f"tty:{self.backend}:{TTY}"
+        else:
+            assert uuid_of(tab) == uuid_of(TAB)
+
     def send_text(self, iterm_session_id: str, text: str) -> tuple[str, str]:
-        assert uuid_of(iterm_session_id) == uuid_of(TAB)
+        self._assert_tab(iterm_session_id)
         self.texts.append(text)
         if self.on_text is not None:
             self.on_text(self, text)
         return self.send_result
 
     def send_keys(self, iterm_session_id: str, keys: Sequence[str]) -> str:
-        assert uuid_of(iterm_session_id) == uuid_of(TAB)
+        self._assert_tab(iterm_session_id)
         self.keys.append(list(keys))
         if self.on_keys is not None:
             self.on_keys(self, list(keys))
@@ -346,6 +394,12 @@ class World:  # pylint: disable=too-many-instance-attributes  # one fake machine
             typing_guard_sec=lambda: self.guard_sec,
             screen=self.screen_tail,
             input_guard=lambda: self.input_guard,
+            frontmost_app=lambda: self.front,
+            focused_tty=lambda app: self.focused_tty,
+            incarnation=self.incarnation,
+            draft_read=lambda: self.draft_on,
+            draft_screen=self.draft_screen,
+            input_channel=lambda: self.channel,
         )
 
 

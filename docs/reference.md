@@ -4944,6 +4944,26 @@ the typing guard and the stray-prefix matcher cover that window. Config `bridge_
 (default `true`; `false` skips the read entirely) is the switch. `ccc answer` is not guarded:
 a pending picker replaces the input box and its keys go to the picker, so a draft survives.
 
+**Other terminals** (tp#3467 B9). A session whose recorded terminal is Ghostty is reached by
+its tty and typed into through the external launcher's `input` (text on stdin) and `keys`
+verbs (config `term_open_cmd`, default `term-open`); Terminal.app is refused
+(`no_input_channel`), and so is Ghostty when the launcher command is not found. The target
+checks are the tty forms of the iTerm ones: the registry pid runs on that tty, the recorded
+terminal identity (pid, start time, tty) still holds, and the tty's foreground process group
+is that claude or its children. The typing guard asks the frontmost app (`lsappinfo`) and
+Ghostty's focused tty; the idle time comes from `ioreg -c IOHIDSystem` `HIDIdleTime` (any HID
+event), CoreGraphics as the fallback. The input-box guard then runs the typing guard again
+(at least 5 s), refuses unless the session is `idle`, and needs a **draft read**: Ghostty's
+`write_screen_file:copy,vt` (the clipboard is saved and written back in the same AppleScript
+call, only while it still holds the dump's path; the dump file is deleted), opt-in with
+`bridge_draft_read = true` (default `false`). Without a draft read, or when it is unreadable
+or ambiguous, the guard FAILS CLOSED: `input_not_ready` with `data.draft_check` =
+`unavailable` / `not_idle` / `unreadable` / `unrecognized`; nothing is typed. A launcher reply
+`partial` or `uncertain` is the partial-delivery outcome (`delivery_unknown`), never retyped.
+`ccc sessions -j` publishes `attached`, `can_input` and `can_close` per session: all true on a
+validated iTerm tab; on Ghostty / Terminal.app `attached` and `can_close` once the recorded
+identity matches, `can_input` only on Ghostty with the draft read on and the launcher found.
+
 `data = {delivery_id, outcome, channel}` (plus `input_check` as above) — `outcome` `accepted`
 (matching record within 8 s), `unknown` (typed, no record yet; `ok: false`, code
 `delivery_unknown`) or `failed` (nothing typed; code `delivery_failed`).

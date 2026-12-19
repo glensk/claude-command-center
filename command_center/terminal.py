@@ -2431,18 +2431,51 @@ _CG_KEY_DOWN = 10
 _COREGRAPHICS = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
 
 
-def seconds_since_keystroke() -> float | None:
-    """Seconds since the last physical key-down anywhere on this Mac (``None`` = unknown).
+_IOREG = "/usr/sbin/ioreg"
+_HID_IDLE_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
 
-    CoreGraphics ``CGEventSourceSecondsSinceLastEventType(hidSystemState, keyDown)``:
-    the HID system's own idle counter for key presses. It needs no Input Monitoring or
-    Accessibility grant (it reports a duration, never a key) and counts only hardware
-    events — text typed by ``async_send_text`` / AppleScript ``write text`` goes to the
-    pty and never resets it. It cannot tell WHICH app received the key; the typing guard
-    pairs it with "iTerm2 is frontmost and the target tab is its focused tab".
+
+def hid_idle_seconds() -> float | None:
+    """Seconds since the last HID input event (``ioreg -c IOHIDSystem`` ``HIDIdleTime``,
+    nanoseconds), or ``None`` when ``ioreg`` cannot answer.
+
+    No grant needed, no Apple event; any key, mouse or trackpad event resets it, so it is
+    never LONGER than the key-only idle time (the guard errs towards holding).
+    """
+    if sys.platform != "darwin" or not os.path.exists(_IOREG):
+        return None
+    try:
+        out = subprocess.run(
+            [_IOREG, "-r", "-c", "IOHIDSystem", "-k", "HIDIdleTime", "-d", "1"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = _HID_IDLE_RE.search(out or "")
+    return int(found.group(1)) / 1e9 if found else None
+
+
+def seconds_since_keystroke() -> float | None:
+    """Seconds since the last physical input on this Mac (``None`` = unknown).
+
+    :func:`hid_idle_seconds` first (tp#3467 B9: ``ioreg`` ``HIDIdleTime``, any HID
+    event); when ``ioreg`` cannot answer, CoreGraphics
+    ``CGEventSourceSecondsSinceLastEventType(hidSystemState, keyDown)``, the HID system's
+    idle counter for key presses. Neither needs an Input Monitoring or Accessibility grant
+    (each reports a duration, never a key) and both count only hardware events — text
+    typed by ``async_send_text`` / AppleScript ``write text`` / the external launcher goes
+    to the pty and never resets them. They cannot tell WHICH app received the input; the
+    typing guard pairs the time with "the target's terminal is frontmost and the target
+    tab is its focused tab".
     """
     if sys.platform != "darwin":
         return None
+    hid = hid_idle_seconds()
+    if hid is not None:
+        return hid
     try:
         import ctypes  # pylint: disable=import-outside-toplevel
 
@@ -3803,3 +3836,243 @@ def ghostty_probe_pane(timeout: float | None = None) -> tuple[str, str, bool]:
 # reached the old `_terminal_app` fallback and opened a Terminal.app window that
 # nobody was watching (and parked on the trust dialog). iTerm2 (AppleScript,
 # then the Python API) or tmux — or a loud False — are the only outcomes.
+
+
+# --------------------------------------------------------------------------- #
+# Typing into a non-iTerm tab by its tty (tp#3467 B9)
+# --------------------------------------------------------------------------- #
+#: The channel name ``ccc send`` / ``ccc answer`` report for a delivery through the
+#: external launcher (``launcher = "term-open"``'s command, config ``term_open_cmd``).
+CHANNEL_TERM_OPEN = "term-open"
+
+
+def term_send_text(backend: str, tty: str, text: str) -> tuple[str, str]:
+    """Paste *text* into the *backend* terminal on *tty* and submit it, through the
+    external launcher's ``input`` verb (the text on its stdin).
+
+    ``(channel, sent|none|partial)`` as :func:`send_text_detailed`: ``partial`` covers the
+    launcher's ``partial`` (the paste without its Enter) AND ``uncertain`` (a timeout or an
+    unreadable reply): text may have gone out, so the caller never sends it again.
+    """
+    from . import termopen
+
+    if not tty or not text:
+        return "", _API_NONE
+    result = termopen.send_input(tty, backend, text)
+    if result.outcome == termopen.DELIVERED:
+        return CHANNEL_TERM_OPEN, _API_SENT
+    if result.outcome == termopen.REFUSED:
+        return "", _API_NONE
+    return CHANNEL_TERM_OPEN, _API_PARTIAL
+
+
+def term_send_keys(backend: str, tty: str, keys: Sequence[str], *, delay: float = KEY_DELAY) -> str:
+    """:func:`send_keys_via` for the *backend* terminal on *tty*: the launcher's ``keys``
+    verb. ``sent`` / ``none`` / ``partial`` (``uncertain`` counts as ``partial``: never
+    retried). Bad tokens raise ``ValueError`` before anything runs (:func:`key_payloads`).
+    """
+    from . import termopen
+
+    payloads = key_payloads(keys)
+    if not tty or not any(not token.startswith("wait:") for token, _ in payloads):
+        return _API_NONE
+    result = termopen.send_keys(tty, backend, [token for token, _ in payloads], delay=delay)
+    if result.outcome == termopen.DELIVERED:
+        return _API_SENT
+    return _API_NONE if result.outcome == termopen.REFUSED else _API_PARTIAL
+
+
+def term_type_line(backend: str, tty: str, text: str, *, newline: bool = True) -> bool:
+    """:func:`type_into_iterm_session` for the *backend* terminal on *tty* (a shell prompt
+    after the session's process exited): *text* through the launcher's ``input`` verb
+    (``-n`` without *newline*), a bare Return as the ``enter`` key. True only on a
+    ``delivered`` reply."""
+    from . import termopen
+
+    if not tty or (not text and not newline):
+        return False
+    if not text:
+        result = termopen.send_keys(tty, backend, ["enter"], delay=0)
+    else:
+        result = termopen.send_input(tty, backend, text, submit=newline)
+    return result.outcome == termopen.DELIVERED
+
+
+def term_close(backend: str, tty: str) -> bool:
+    """Close the *backend* terminal on *tty* through the launcher's ``close`` verb (that
+    terminal only); True on an ``ok`` reply. The caller proved the tty is the session's."""
+    from . import termopen
+
+    if not tty:
+        return False
+    return termopen.close_tab(tty, backend).outcome == termopen.DELIVERED
+
+
+def tty_foreground_is(pid: int, tty: str, table: dict[int, Any]) -> bool:
+    """True when the foreground process group of *tty* belongs to the claude *pid*.
+
+    The tty stand-in for iTerm's ``jobPid`` check: every process on *tty* whose ``ps``
+    state carries ``+`` (the terminal's foreground group) must be *pid* or descend from it,
+    and there must be at least one. A shell, an editor or another program started outside
+    the session in front means keystrokes would land there: False.
+    """
+    if pid <= 0 or not tty:
+        return False
+    front = [p for p, row in table.items() if "+" in str(row.stat) and pid_tty(p, table) == tty]
+    return bool(front) and all(pid_descends_from(p, pid, table) for p in front)
+
+
+def tty_size(tty: str) -> tuple[int, int] | None:
+    """``(rows, cols)`` of the terminal on *tty* (``TIOCGWINSZ``), or ``None``.
+
+    Opened read-only, non-blocking and without becoming its controlling terminal: no
+    byte is read or written, nothing on the screen changes.
+    """
+    import fcntl
+    import struct
+    import termios
+
+    if not _TTY_DEVICE_RE.match(tty or ""):
+        return None
+    try:
+        fd = os.open(tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        raw = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    rows, cols, _xp, _yp = struct.unpack("HHHH", raw)
+    return (rows, cols) if rows > 0 and cols > 0 else None
+
+
+#: Ghostty's screen dump of ONE terminal through ``write_screen_file:copy,vt`` (tp#3467
+#: B24): the only Ghostty 1.4 action that exports the screen without touching the prompt or
+#: the focus. ``copy`` puts the dump's path on the clipboard, so the WHOLE clipboard (every
+#: item, every type) is saved first and written back right after — but only while the
+#: clipboard still holds that path (a copy the user made in between is left alone). One
+#: invocation, no round-trip between the steps. Replies: ``not-running``, ``refused``
+#: (the action answered false), ``nopath``, or ``path:<restored|kept>:<path>``.
+_APPLESCRIPT_GHOSTTY_SCREEN_FILE = f"""
+use AppleScript version "2.4"
+use framework "Foundation"
+use framework "AppKit"
+use scripting additions
+
+on run argv
+    set wantId to item 1 of argv
+    if application id "{GHOSTTY_BUNDLE_ID}" is not running then return "not-running"
+    set pb to current application's NSPasteboard's generalPasteboard()
+    set saved to current application's NSMutableArray's array()
+    set oldItems to pb's pasteboardItems()
+    if oldItems is not missing value then
+        repeat with anItem in (oldItems as list)
+            set copyItem to current application's NSPasteboardItem's alloc()'s init()
+            repeat with aType in ((anItem's types()) as list)
+                set theData to (anItem's dataForType:aType)
+                if theData is not missing value then (copyItem's setData:theData forType:aType)
+            end repeat
+            (saved's addObject:copyItem)
+        end repeat
+    end if
+    tell application id "{GHOSTTY_BUNDLE_ID}"
+        set done to perform action "write_screen_file:copy,vt" on terminal id wantId
+    end tell
+    if done is not true then return "refused"
+    set stringType to current application's NSPasteboardTypeString
+    set thePath to (pb's stringForType:stringType)
+    if thePath is missing value then return "nopath"
+    set thePath to thePath as text
+    if thePath does not start with "/" then return "nopath"
+    set restored to "kept"
+    set nowText to (pb's stringForType:stringType)
+    if nowText is not missing value then
+        if (nowText as text) is thePath then
+            pb's clearContents()
+            if (saved's |count|()) > 0 then (pb's writeObjects:saved)
+            set restored to "restored"
+        end if
+    end if
+    return "path:" & restored & ":" & thePath
+end run
+"""
+
+#: The dump's file name inside the random directory Ghostty creates per call.
+_GHOSTTY_SCREEN_FILE = "screen.txt"
+
+
+def _temp_roots() -> list[Path]:
+    """The per-user temp directories Ghostty's dump may land in (resolved)."""
+    roots = [tempfile.gettempdir(), os.environ.get("TMPDIR", "")]
+    try:
+        roots.append(os.confstr("CS_DARWIN_USER_TEMP_DIR") or "")
+    except (ValueError, OSError):
+        pass
+    return [Path(r).resolve() for r in roots if r]
+
+
+def take_screen_file(path: str) -> str | None:
+    """Read Ghostty's screen dump at *path*, then delete it and its random directory.
+
+    Only a ``screen.txt`` directly inside a directory directly under a per-user temp
+    root (:func:`_temp_roots`) is read or deleted; anything else is ``None`` and left
+    alone. The dump can hold a draft: it is deleted even when reading it fails.
+    """
+    file = Path(path)
+    try:
+        real = file.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if real.name != _GHOSTTY_SCREEN_FILE or real.parent.parent not in _temp_roots():
+        return None
+    try:
+        return real.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        try:
+            real.unlink()
+            real.parent.rmdir()
+        except OSError:
+            pass
+
+
+def ghostty_screen_dump(terminal_id: str) -> str | None:
+    """The VT screen dump of the Ghostty terminal *terminal_id*, or ``None``.
+
+    :data:`_APPLESCRIPT_GHOSTTY_SCREEN_FILE` then :func:`take_screen_file`. A clipboard
+    the script could not give back (the user copied in between) is left as it is.
+    """
+    if not terminal_id:
+        return None
+    out = _osascript(_APPLESCRIPT_GHOSTTY_SCREEN_FILE, args=(terminal_id,))
+    reply = (out or "").strip()
+    if not reply.startswith("path:"):
+        return None
+    _state, _sep, path = reply[len("path:") :].partition(":")
+    return take_screen_file(path) if path else None
+
+
+def ghostty_draft_screen(tty: str) -> ScreenRead | None:
+    """The bottom screen of the ONE Ghostty terminal on *tty*, for the input-box guard.
+
+    ``None`` (the guard then refuses) when Ghostty lists no terminal or several on that
+    tty, the size cannot be read, the dump fails, or the parser cannot follow it.
+    """
+    from . import screenread
+
+    ids = ghostty_terminals_on_tty(tty)
+    if not ids or len(ids) != 1:
+        return None
+    size = tty_size(tty)
+    if size is None:
+        return None
+    dump = ghostty_screen_dump(ids[0])
+    if dump is None:
+        return None
+    try:
+        return screenread.from_vt(dump, *size)
+    except ValueError:
+        return None

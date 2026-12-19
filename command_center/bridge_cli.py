@@ -222,8 +222,12 @@ def session_entry(
     *,
     raw_status: str | None = None,
     thread: ThreadFacts | None = None,
+    caps: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     """One ``sessions[]`` item of the §6 contract (*status* defaults to the registry's).
+
+    *caps* (:func:`bridge_target.session_capabilities`): ``attached`` / ``can_input`` /
+    ``can_close``; default: all three = the iTerm tab validated (*tab*'s second item).
 
     ``raw_status`` is the raw word *status* was mapped from (default: the registry's).
     *thread* fills ``thread_id`` / ``user_aim`` / ``aims_n`` (tp#1989) and ``user_aim_by`` /
@@ -251,6 +255,7 @@ def session_entry(
         "aim_short": _aim_short(row),
         "done": bool(row.done) if row else False,
         "tab": {"iterm_session_id": tab[0], "validated": tab[1]},
+        **(caps if caps is not None else dict.fromkeys(bridge_target.CAPABILITIES, bool(tab[1]))),
         "thread_id": thread.thread_id if thread else None,
         "peer_name": peer or None,
         "user_aim": thread.user_aim if thread else None,
@@ -406,6 +411,8 @@ def collect_sessions(  # pylint: disable=too-many-arguments,too-many-locals
     ps = (ps_reader or terminal.ps_table)() if registry else {}
     panes = (panes_reader or tab_titles.read_panes)() if registry else None
     out: list[dict[str, Any]] = []
+    draft_read = bool(getattr(config.load_config(), "bridge_draft_read", False))
+    channel = bridge_target.channel_probe()
     own_store = store is None
     db = store if store is not None else _Store()
     try:
@@ -428,6 +435,13 @@ def collect_sessions(  # pylint: disable=too-many-arguments,too-many-locals
                 live_status(live, agent, turn),
                 raw_status=raw,
                 thread=threads.get(live.session_id),
+                caps=(
+                    dict.fromkeys(bridge_target.CAPABILITIES, False)
+                    if background
+                    else bridge_target.session_capabilities(
+                        live, row, tab, ps, draft_read=draft_read, channel=channel()
+                    )
+                ),
             )
             if background:
                 entry["kind"] = "background"

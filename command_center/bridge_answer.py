@@ -9,7 +9,8 @@ Only with exactly ONE pending AskUserQuestion whose recomputed ``decision_id`` (
 ``ccc inspect`` one) matches — else ``decision_changed``. The same target revalidation as
 ``ccc send`` runs inside the per-tab lock (typing guard included: ``user_active``); the raw
 status must be ``waiting``. Keys go
-through :func:`terminal.send_keys_via` (iTerm2 Python API only, no focus change); the
+through :func:`terminal.send_keys_via` (iTerm2 Python API only, no focus change; a Ghostty
+tab through the external launcher's ``keys`` verb, tp#3467 B9); the
 answer is verified through the pending call's ``tool_use_id`` and the top-level
 ``toolUseResult.answers`` (keyed by full question text; multi-select labels joined by
 ``", "``) within :data:`VERIFY_SEC` — every expected label must match.
@@ -38,7 +39,14 @@ from typing import TYPE_CHECKING, Any
 from .adapters import claude_bridge as cb
 from .bridge_json import BridgeError, check_fields, control_chars, usage
 from .bridge_send import inspect_transcript, transcript_of
-from .bridge_target import guard_user_active, require_live, revalidate, tab_for, tab_lock
+from .bridge_target import (
+    guard_user_active,
+    require_live,
+    revalidate,
+    tab_channel,
+    tab_for,
+    tab_lock,
+)
 
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
@@ -279,7 +287,7 @@ def run_answer(deps: BridgeDeps, session_id: str, raw: Any) -> dict[str, Any]:
             "decision_id": did,
             "tool_use_id": ins.anchor,
             "outcome": "failed",
-            "channel": "python-api" if sent != "none" else None,
+            "channel": tab_channel(tab) if sent != "none" else None,
             "keys": sum(1 for k in keys if not k.startswith("wait:")),
         }
         if sent == "none":

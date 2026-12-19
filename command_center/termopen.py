@@ -223,3 +223,120 @@ def open_tab(
     except OSError as exc:
         return OpenResult(REFUSED, request_id=rid, detail=f"cannot start the launcher: {exc}")
     return classify(done.returncode, done.stdout, done.stderr, rid)
+
+
+# --------------------------------------------------------------------------- #
+# Driving an existing tab: input / keys / close (tp#3467 B9)
+# --------------------------------------------------------------------------- #
+#: :class:`DriveResult` outcomes, the launcher's words for a verb aimed at an existing tab.
+DELIVERED = "delivered"
+PARTIAL = "partial"
+#: The launcher's success word for ``close`` (``input`` / ``keys`` say ``delivered``).
+OK = "ok"
+#: The launcher's exit code for "some of it went out" (``input``: the paste without Enter).
+_PARTIAL_EXIT = 5
+#: Bound on one ``input`` / ``close`` run (the launcher's own AppleScript bound is 10 s).
+DRIVE_TIMEOUT_S = 20.0
+
+
+@dataclass(frozen=True)
+class DriveResult:
+    """One ``input`` / ``keys`` / ``close`` run: ``outcome`` plus why, for diagnostics.
+
+    ``delivered`` (all of it went out; ``close``: the tab closed), ``partial`` (some of it
+    went out: never retransmit), ``refused`` (provably nothing went out) or ``uncertain``
+    (a timeout or an unreadable reply: something may have gone out, never retransmit).
+    """
+
+    outcome: str
+    detail: str = ""
+
+
+def classify_drive(returncode: int, stdout: str, stderr: str) -> DriveResult:
+    """The :class:`DriveResult` of one finished drive verb.
+
+    Fail-safe in one direction, as :func:`classify`: ``refused`` only on positive evidence
+    (the reply says so, or exit 2/3); ``delivered`` only on exit 0 with a ``delivered`` /
+    ``ok`` reply; exit 5 or a ``partial`` reply is ``partial``; anything else is
+    ``uncertain``.
+    """
+    doc = _last_json_line(stdout)
+    err = " ".join(str(stderr or "").split())[:300]
+    outcome = str(doc.get("outcome") or "") if doc is not None else ""
+    detail = (str(doc.get("detail") or "") if doc is not None else "") or err
+    if returncode == 0 and outcome in (DELIVERED, OK):
+        return DriveResult(DELIVERED, detail)
+    if returncode == _PARTIAL_EXIT or outcome == PARTIAL:
+        return DriveResult(PARTIAL, detail or "partial delivery")
+    if outcome == REFUSED or (returncode in _REFUSAL_EXITS and outcome in ("", "error")):
+        return DriveResult(REFUSED, detail or f"exit {returncode}")
+    return DriveResult(UNCERTAIN, detail or f"exit {returncode}, outcome {outcome!r}")
+
+
+def drive(
+    verb: str,
+    tty: str,
+    backend: str,
+    extra: Sequence[str] = (),
+    *,
+    stdin_text: str | None = None,
+    timeout: float = DRIVE_TIMEOUT_S,
+    cmd: str | None = None,
+) -> DriveResult:
+    """Run ``<cmd> <verb> -j -T <tty> [-b <backend>] <extra>…`` and classify the reply.
+
+    *stdin_text* is the only way text reaches the launcher (never argv: an argv message is
+    readable by every ``ps`` on the machine). A launcher that cannot be found or started
+    is ``refused``; a run that outlives *timeout* is ``uncertain``.
+    """
+    argv = command_argv(configured_cmd() if cmd is None else cmd)
+    if argv is None:
+        return DriveResult(REFUSED, f"launcher {cmd or configured_cmd()!r} not found")
+    full = [*argv, verb, "-j", "-T", tty]
+    if backend:
+        full += ["-b", backend]
+    full += list(extra)
+    try:
+        done = subprocess.run(
+            full,
+            input=stdin_text if stdin_text is not None else None,
+            stdin=None if stdin_text is not None else subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return DriveResult(UNCERTAIN, f"no reply within {timeout:g} s")
+    except OSError as exc:
+        return DriveResult(REFUSED, f"cannot start the launcher: {exc}")
+    return classify_drive(done.returncode, done.stdout, done.stderr)
+
+
+def send_input(
+    tty: str, backend: str, text: str, *, submit: bool = True, cmd: str | None = None
+) -> DriveResult:
+    """Paste *text* (on stdin) into the terminal on *tty*, then Enter unless not *submit*."""
+    if not text:
+        return DriveResult(REFUSED, "empty text")
+    extra = [] if submit else ["-n"]
+    return drive("input", tty, backend, extra, stdin_text=text, cmd=cmd)
+
+
+def send_keys(
+    tty: str, backend: str, keys: Sequence[str], *, delay: float, cmd: str | None = None
+) -> DriveResult:
+    """Send the key tokens *keys* (``terminal.key_payloads`` vocabulary) to *tty*.
+
+    The bound grows with the waits and the per-key *delay* so a long picker sequence is
+    not cut off as ``uncertain``.
+    """
+    waits = sum(float(k[5:]) for k in keys if k.startswith("wait:"))
+    bound = DRIVE_TIMEOUT_S + waits + delay * len(keys)
+    extra = ["-D", f"{delay:g}", "--", *keys]
+    return drive("keys", tty, backend, extra, timeout=bound, cmd=cmd)
+
+
+def close_tab(tty: str, backend: str, *, cmd: str | None = None) -> DriveResult:
+    """Close the terminal on *tty* (only that terminal: a sibling split survives)."""
+    return drive("close", tty, backend, cmd=cmd)

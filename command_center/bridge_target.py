@@ -25,6 +25,20 @@
    Code's input box already holds text, ``input_not_ready`` when a fresh or just-started
    session's box cannot be read yet. The draft itself is never logged or reported.
 
+A session in another terminal (tp#3467 B9: Ghostty; Terminal.app is refused with
+``no_input_channel``) is reached by its tty — the tab key is ``tty:<backend>:<tty>``
+(:func:`tty_tab`) — and typed into through the external launcher's ``input`` / ``keys``
+verbs (config ``term_open_cmd``). Its checks are the tty forms of the same steps: (2) the
+registry pid runs on that tty, the session's recorded terminal identity still holds
+(:func:`termfocus.check_incarnation`: same pid, start time and tty) and the tty's
+foreground process group is that claude or its children (``ps`` ``+``); (4) the typing
+guard asks the hosting terminal's focused tty; (5) the input-box guard runs the typing
+guard again with at least :data:`DRAFT_TYPING_GUARD_SEC`, refuses unless the session is
+``idle`` (waiting for input), and then needs a draft read: only Ghostty has one
+(``write_screen_file``, opt-in config ``bridge_draft_read`` while the live check is
+pending); without it, or when the read is unreadable or ambiguous, it FAILS CLOSED
+(``input_not_ready``, ``data.draft_check``).
+
 :func:`guarded_paste` (tp#1867) runs the same checks for the other paths that paste into a
 live composer (``ccc await`` live delivery, the daemon's attached-prompt fire, ``ccc park
 -g -N``): tab → lock → revalidate → typing guard → input guard → the caller's claim → send,
@@ -66,6 +80,91 @@ if TYPE_CHECKING:
     from .screenread import ScreenRead
     from .store import Store
     from .tab_titles import ItermPane
+    from .termfocus import IncarnationCheck
+
+#: The prefix of a tab key that names a terminal by its tty (:func:`tty_tab`); every other
+#: tab key is an iTerm session id (``w0t1p0:UUID``).
+TTY_TAB_PREFIX = "tty:"
+#: The terminals ccc reaches by tty (tp#3467 B9); Terminal.app is listed so a session
+#: there gets a clear refusal instead of an iTerm lookup.
+TTY_BACKENDS = frozenset({"ghostty", "terminal"})
+#: The one tty terminal with a draft read (``write_screen_file``, tp#3467 B24).
+DRAFT_READ_BACKEND = "ghostty"
+#: The input-box guard's own typing window on a tty terminal: at least this many seconds
+#: without a key, even when ``bridge_typing_guard_sec`` is lower or 0 (``## Design``).
+DRAFT_TYPING_GUARD_SEC = 5.0
+
+
+def tty_tab(backend: str, tty: str) -> str:
+    """The tab key of the *backend* terminal on *tty* (``tty:ghostty:/dev/ttys012``)."""
+    return f"{TTY_TAB_PREFIX}{backend}:{tty}"
+
+
+def parse_tty_tab(tab: str) -> tuple[str, str] | None:
+    """``(backend, tty)`` of a :func:`tty_tab` key; ``None`` for an iTerm session id."""
+    if not (tab or "").startswith(TTY_TAB_PREFIX):
+        return None
+    backend, sep, tty = tab[len(TTY_TAB_PREFIX) :].partition(":")
+    return (backend, tty) if sep and backend and tty.startswith("/dev/") else None
+
+
+def tab_channel(tab: str) -> str:
+    """The delivery channel a tab key types through (``ccc answer``'s ``data.channel``)."""
+    return "term-open" if parse_tty_tab(tab) is not None else "python-api"
+
+
+def channel_probe() -> Callable[[], bool]:
+    """``termopen.available()``, resolved at most once per listing (lazy: only a session
+    in a tty terminal asks)."""
+    memo: list[bool] = []
+
+    def probe() -> bool:
+        if not memo:
+            from . import termopen
+
+            memo.append(termopen.available())
+        return memo[0]
+
+    return probe
+
+
+#: The validated per-session capabilities ``ccc sessions -j`` publishes (tp#3467 B9).
+CAPABILITIES = ("attached", "can_input", "can_close")
+
+
+def session_capabilities(
+    live: LiveSession,
+    row: Any,
+    tab: tuple[str | None, bool],
+    ps: dict[int, Any],
+    *,
+    draft_read: bool,
+    channel: bool,
+) -> dict[str, bool]:
+    """``attached`` / ``can_input`` / ``can_close`` of one interactive session (tp#3467 B9).
+
+    A validated iTerm tab: all three. Otherwise a session whose recorded terminal
+    (``term_backend``: ``ghostty`` / ``terminal``) is still its own — the recorded pid is
+    the registry's, a ``claude`` process, on the recorded tty — is ``attached`` and
+    ``can_close``; ``can_input`` only on Ghostty with the draft read on
+    (``bridge_draft_read``) and the external launcher found (*channel*): without them
+    ``ccc send`` refuses every send there. Anything else: all false. ``ccc send`` /
+    ``ccc answer`` / ``ccc close`` revalidate fully right before acting.
+    """
+    from . import terminal
+
+    if tab[1]:
+        return dict.fromkeys(CAPABILITIES, True)
+    off = dict.fromkeys(CAPABILITIES, False)
+    backend = str(getattr(row, "term_backend", "") or "") if row is not None else ""
+    if row is None or backend not in TTY_BACKENDS or int(row.term_pid or 0) != live.pid:
+        return off
+    tty = terminal.pid_tty(live.pid, ps)
+    if not tty or tty != row.term_tty or not terminal.pid_is_claude(live.pid, ps):
+        return off
+    can_input = backend == DRAFT_READ_BACKEND and draft_read and channel
+    return {"attached": True, "can_input": can_input, "can_close": True}
+
 
 #: How long ``ccc send`` / ``ccc answer`` wait for another mutation of the same tab.
 LOCK_WAIT_SEC = 3.0
@@ -115,16 +214,59 @@ def _default_panes() -> list[ItermPane] | None:
     return tab_titles.read_panes()
 
 
-def _default_send_text(iterm_session_id: str, text: str) -> tuple[str, str]:
+def _default_send_text(tab: str, text: str) -> tuple[str, str]:
     from . import terminal
 
-    return terminal.send_text_detailed(iterm_session_id, text)
+    ref = parse_tty_tab(tab)
+    if ref is not None:
+        return terminal.term_send_text(ref[0], ref[1], text)
+    return terminal.send_text_detailed(tab, text)
 
 
-def _default_send_keys(iterm_session_id: str, keys: Sequence[str]) -> str:
+def _default_send_keys(tab: str, keys: Sequence[str]) -> str:
     from . import terminal
 
-    return terminal.send_keys_via(iterm_session_id, keys)
+    ref = parse_tty_tab(tab)
+    if ref is not None:
+        return terminal.term_send_keys(ref[0], ref[1], keys)
+    return terminal.send_keys_via(tab, keys)
+
+
+def _default_frontmost_app() -> str | None:
+    from . import terminal
+
+    bundle = terminal.frontmost_bundle_id()
+    return None if bundle is None else terminal.terminal_app_of_bundle(bundle)
+
+
+def _default_focused_tty(app: str) -> str | None:
+    from . import terminal
+
+    return terminal.focused_tty(app) or None
+
+
+def _default_incarnation(session: Any, table: dict[int, Any], live_pid: int) -> IncarnationCheck:
+    from . import termfocus
+
+    return termfocus.check_incarnation(session, table, live_pid)
+
+
+def _default_draft_read() -> bool:
+    from .config import load_config
+
+    return bool(load_config().bridge_draft_read)
+
+
+def _default_draft_screen(tty: str) -> ScreenRead | None:
+    from . import terminal
+
+    return terminal.ghostty_draft_screen(tty)
+
+
+def _default_input_channel() -> bool:
+    from . import termopen
+
+    return termopen.available()
 
 
 def _default_store() -> Store:
@@ -253,6 +395,16 @@ class BridgeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
     typing_guard_sec: Callable[[], float] = _default_typing_guard_sec
     screen: Callable[[str], ScreenRead | None] = _default_screen
     input_guard: Callable[[], bool] = _default_input_guard
+    #: tp#3467 B9, the tty terminals: the frontmost terminal app (``iterm`` / ``ghostty`` /
+    #: ``terminal``, ``""`` another app, ``None`` unknown), a terminal's focused tty
+    #: (``None`` unknown), the recorded-identity check, the draft-read switch and read, and
+    #: whether the external launcher (the typing channel) resolves.
+    frontmost_app: Callable[[], str | None] = _default_frontmost_app
+    focused_tty: Callable[[str], str | None] = _default_focused_tty
+    incarnation: Callable[[Any, dict[int, Any], int], IncarnationCheck] = _default_incarnation
+    draft_read: Callable[[], bool] = _default_draft_read
+    draft_screen: Callable[[str], ScreenRead | None] = _default_draft_screen
+    input_channel: Callable[[], bool] = _default_input_channel
     sleep: Callable[[float], None] = time.sleep
     monotonic: Callable[[], float] = time.monotonic
     now_ms: Callable[[], int] = _now_ms
@@ -355,16 +507,47 @@ def tab_for(deps: BridgeDeps, live: LiveSession) -> str:
     :func:`revalidate` would double the wait under load. A failed one keeps the stored id
     unvalidated, as before tp#1868.
     """
+    from . import terminal
+
     with deps.store() as store:
         row = store.get(live.session_id)
     stored = (row.iterm_session_id or "").strip() if row is not None else ""
     table = deps.ps_table()
     if _timed_out(table):
         raise ps_unreadable(live.session_id)
+    recorded = str(getattr(row, "term_backend", "") or "") if row is not None else ""
+    if recorded in TTY_BACKENDS:
+        return _tty_tab_for(deps, live, recorded, table)
     tab, _validated = resolve_tab(stored or None, live.pid, table, deps.panes())
     if not tab:
+        hosted = terminal.hosting_backend(live.pid, table) if live.pid > 0 else ""
+        if hosted in TTY_BACKENDS:
+            return _tty_tab_for(deps, live, hosted, table)
         raise BridgeError("no_tab", f"no iTerm tab is known for session {live.session_id}")
     return tab
+
+
+def _tty_tab_for(deps: BridgeDeps, live: LiveSession, backend: str, table: dict[int, Any]) -> str:
+    """The :func:`tty_tab` key of *live* in *backend*, or a refusal (Terminal.app, no
+    launcher command, no tty)."""
+    from . import terminal
+
+    if backend not in TTY_BACKENDS - {"terminal"}:
+        raise BridgeError(
+            "no_input_channel",
+            f"session {live.session_id} runs in a Terminal.app tab: ccc does not type into"
+            " Terminal.app — type it in the tab",
+        )
+    if not deps.input_channel():
+        raise BridgeError(
+            "no_input_channel",
+            f"session {live.session_id} runs in {backend}: typing into it needs the external"
+            " launcher (config term_open_cmd), which was not found",
+        )
+    tty = terminal.pid_tty(live.pid, table)
+    if not tty:
+        raise BridgeError("no_tab", f"no tty is known for session {live.session_id}")
+    return tty_tab(backend, tty)
 
 
 @dataclass(frozen=True)
@@ -407,6 +590,9 @@ def revalidate(
     want = terminal.pid_tty(live.pid, table)
     if not want:
         raise BridgeError("stale_tab", f"session {session_id}: no tty for pid {live.pid}")
+    ref = parse_tty_tab(iterm_session_id)
+    if ref is not None:
+        return _revalidate_tty(deps, live, iterm_session_id, tty=ref[1], want=want, table=table)
     tab = deps.tab_vars(iterm_session_id)
     if tab is None:
         raise BridgeError("iterm_unreachable", "iTerm2 is not reachable over the Python API")
@@ -428,6 +614,56 @@ def revalidate(
     return Target(live, iterm_session_id, have, contract_status(raw), raw or "unknown")
 
 
+def _revalidate_tty(
+    deps: BridgeDeps, live: LiveSession, tab: str, *, tty: str, want: str, table: dict[int, Any]
+) -> Target:
+    """:func:`revalidate`'s tty form: the pid's tty, the recorded identity, the foreground."""
+    from . import terminal
+    from .adapters.claude_agents import contract_status
+
+    sid = live.session_id
+    if tty != want:
+        raise BridgeError("stale_tab", f"the tab is {tty}, session {sid} runs on {want}")
+    with deps.store() as store:
+        row = store.get(sid)
+    check = deps.incarnation(row, table, live.pid) if row is not None else None
+    if check is None or check.kind == "none":
+        raise BridgeError("stale_tab", f"session {sid}: no terminal identity recorded yet")
+    if check.kind == "unreadable":
+        raise ps_unreadable(sid, check.reason or "start time unknown")
+    if not check.ok or check.tty != want:
+        raise BridgeError("stale_tab", f"session {sid}: {check.reason or 'identity changed'}")
+    if not terminal.tty_foreground_is(live.pid, want, table):
+        raise BridgeError(
+            "foreground_not_claude", f"the tab's foreground process is not session {sid}'s claude"
+        )
+    raw = str(live.raw_status or "")
+    return Target(live, tab, want, contract_status(raw), raw or "unknown")
+
+
+def _typing_guard_tty(deps: BridgeDeps, backend: str, tty: str, window: float) -> None:
+    """:func:`guard_user_active` for a tty terminal: *backend* frontmost, a key within
+    *window* and *tty* its focused terminal (an unknown answer counts as "maybe")."""
+    if window <= 0:
+        return
+    front = deps.frontmost_app()
+    if front is not None and front != backend:
+        return
+    idle = deps.keystroke_idle()
+    if idle is not None and idle >= window:
+        return
+    focused = deps.focused_tty(backend)
+    if focused is not None and focused != tty:
+        return
+    seen = f"input {idle:.0f} s ago" if idle is not None else "input activity unknown"
+    where = "is" if focused is not None else "may be"
+    raise BridgeError(
+        "user_active",
+        f"the target tab {where} {backend}'s focused tab and the user is typing ({seen},"
+        f" guard {window:g} s) — nothing was typed; retry later",
+    )
+
+
 def guard_user_active(deps: BridgeDeps, iterm_session_id: str) -> None:
     """Refuse (``user_active``) while the user may be typing into the target tab.
 
@@ -442,6 +678,10 @@ def guard_user_active(deps: BridgeDeps, iterm_session_id: str) -> None:
     from . import tab_titles
 
     window = deps.typing_guard_sec()
+    ref = parse_tty_tab(iterm_session_id)
+    if ref is not None:
+        _typing_guard_tty(deps, ref[0], ref[1], window)
+        return
     if window <= 0:
         return
     if deps.iterm_frontmost() is False:
@@ -504,6 +744,9 @@ def guard_input_empty(
 
     if not strict and not deps.input_guard():
         return None
+    ref = parse_tty_tab(iterm_session_id)
+    if ref is not None:
+        return _guard_input_tty(deps, ref[0], ref[1], live, strict=strict)
     try:
         box = composer.parse_screen(deps.screen(iterm_session_id))
     except Exception as exc:  # pylint: disable=broad-exception-caught  # fail typed, never leak
@@ -532,6 +775,52 @@ def guard_input_empty(
     return box.state
 
 
+def _draft_refusal(strict: bool, why: str, check: str) -> BridgeError:
+    """The fail-closed refusal of the tty input-box guard (``data.draft_check`` = *check*)."""
+    if strict:
+        return BridgeError("input_unknown", f"{why} — nothing was typed; retry shortly")
+    return BridgeError("input_not_ready", f"{why} — nothing was typed", data={"draft_check": check})
+
+
+def _guard_input_tty(
+    deps: BridgeDeps, backend: str, tty: str, live: LiveSession, *, strict: bool
+) -> str | None:
+    """:func:`guard_input_empty` on a tty terminal (``## Design``, tp#3467 B9).
+
+    (a) the typing guard with at least :data:`DRAFT_TYPING_GUARD_SEC`; (b) the session must
+    be ``idle`` (waiting for input: a busy turn may end any moment and a draft can sit
+    unsent for minutes); (c) the draft read — Ghostty only, and only with config
+    ``bridge_draft_read`` on. Only a box read EMPTY lets the send go (``None``); text is
+    ``input_not_empty`` as on iTerm; no read, an unreadable or unrecognised box refuses.
+    """
+    from . import composer
+    from .adapters.claude_agents import contract_status
+    from .bridge_json import log
+
+    _typing_guard_tty(deps, backend, tty, max(deps.typing_guard_sec(), DRAFT_TYPING_GUARD_SEC))
+    status = contract_status(str(live.raw_status or ""))
+    if status != "idle":
+        raise _draft_refusal(strict, f"the session is {status}, not waiting for input", "not_idle")
+    if backend != DRAFT_READ_BACKEND or not deps.draft_read():
+        raise _draft_refusal(strict, f"no draft check on this terminal ({backend})", "unavailable")
+    try:
+        box = composer.parse_screen(deps.draft_screen(tty))
+    except (OSError, ValueError, RuntimeError) as exc:  # fail typed, never leak
+        box = composer.Composer("unreadable", error=type(exc).__name__)
+    if box.error:
+        log(f"ccc send: input box unreadable ({box.error})")
+    if box.state == "text":
+        raise BridgeError(
+            "input_not_empty",
+            f"the target's input box holds {box.chars} character(s)"
+            " — nothing was typed; clear it in that tab or retry later",
+            data={"input_chars": box.chars, "input_mode": box.mode},
+        )
+    if box.state == "empty":
+        return None
+    raise _draft_refusal(strict, f"the draft check found the input box {box.state}", box.state)
+
+
 @contextmanager
 def tab_lock(deps: BridgeDeps, iterm_session_id: str) -> Iterator[None]:
     """The per-tab mutation lock (an ``flock`` file under ccc's state dir).
@@ -539,7 +828,9 @@ def tab_lock(deps: BridgeDeps, iterm_session_id: str) -> Iterator[None]:
     One send/answer per tab at a time across processes; waits up to
     :data:`LOCK_WAIT_SEC`, then refuses with ``tab_locked``.
     """
-    uuid = iterm_session_id.split(":")[-1].strip().upper() or "unknown"
+    ref = parse_tty_tab(iterm_session_id)
+    uuid = f"TTY-{ref[1].rsplit('/', 1)[-1]}" if ref else ""
+    uuid = uuid or iterm_session_id.split(":")[-1].strip().upper() or "unknown"
     safe = "".join(c for c in uuid if c.isalnum() or c in "-_") or "unknown"
     directory = deps.lock_dir()
     directory.mkdir(parents=True, exist_ok=True)
@@ -671,6 +962,10 @@ def held_notice(code: str, data: dict[str, Any] | None, short: str) -> str:
     if code == "input_not_empty":
         chars = int((data or {}).get("input_chars") or 0)
         return f"the input box of {short} holds {chars} chars — clear it in that tab"
+    if code == "input_not_ready" and (data or {}).get("draft_check") == "unavailable":
+        return f"{short}'s terminal has no draft check — type it in the tab"
+    if code == "input_not_ready" and (data or {}).get("draft_check"):
+        return f"the input box of {short} could not be checked for a draft"
     wording = _HELD_WORDING.get(code)
     if wording is not None:
         return wording.format(short=short)
