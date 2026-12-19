@@ -906,6 +906,11 @@ class Session:
     title_written: str | None = None
     title_generation: int = 0
     title_written_at: int = 0
+    # The palette badge this session's tab was last confirmed to show and the tab key
+    # (surface generation) that showed it (``tabsymbol.stamp_badge``). History, not tab
+    # state: releasing the tab binding keeps both. NULL = never recorded.
+    tab_badge: str | None = None
+    tab_badge_gen: str | None = None
     # Legacy: an older build's failed LLM name upgrades (unused since tp#1808).
     name_upgrade_tries: int = 0
     # DERIVED, not columns: the session's FIRST recorded AIM — revision (1) — and that

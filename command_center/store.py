@@ -239,6 +239,8 @@ _SESSION_COLUMNS = (
     "title_written",
     "title_generation",
     "title_written_at",
+    "tab_badge",
+    "tab_badge_gen",
     "name_upgrade_tries",
     "handed_off_to",
     "handed_off_from",
@@ -391,7 +393,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     handed_off_to     TEXT,
     handed_off_from   TEXT,
     handed_off_at     INTEGER,
-    thread_id         TEXT
+    thread_id         TEXT,
+    tab_badge         TEXT,
+    tab_badge_gen     TEXT
 );
 CREATE TABLE IF NOT EXISTS subgoals (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -818,6 +822,11 @@ class Store(  # pylint: disable=too-many-public-methods
         # written only by the thread-join code (``thread_join_store``), never mirrored.
         "thread_from": "TEXT",
         "thread_join": "TEXT",
+        # The tab badge history (``tabsymbol.stamp_badge``): the palette badge the
+        # session's tab was confirmed to show and that tab's key. NULL = never recorded;
+        # no backfill (``tabsymbol.recorded_badge`` recovers a pre-upgrade row once).
+        "tab_badge": "TEXT",
+        "tab_badge_gen": "TEXT",
     }
     # Same, for the subgoals table (auto-progress marks its rows source='auto').
     _ADDED_SUBGOAL_COLUMNS = {

@@ -41,6 +41,10 @@ badge — in the tab title and in its row alike (:func:`badge_for`, :func:`cell_
 keeps its palette badge claimed underneath, so the title falls back to it when the binding
 goes. :func:`known_badges` (palette + agent symbols) is what :func:`healed_title` strips, so
 an agent symbol is never stacked on a badge.
+
+The session row remembers the palette badge its tab was last confirmed to show
+(:func:`stamp_badge`, read back by :func:`recorded_badge`), so the badge is still known
+after the tab closed and its cache file was swept.
 """
 
 from __future__ import annotations
@@ -353,6 +357,18 @@ def role_symbol(session_id: str | None) -> str | None:
     return symbol if symbol and symbol not in PALETTE else None
 
 
+def _claim(session: Session, key: str | None = None) -> tuple[str, str] | None:
+    """``(palette badge claimed for the tab, symbol its title leads with)``, else None.
+
+    The palette badge is what :func:`stamp_badge` records; the lead symbol is the agent's
+    symbol of an adopted staff role, else that same badge.
+    """
+    badge = assign(key or tab_key(session), folder=session.cwd)
+    if not badge:
+        return None
+    return badge, role_symbol(session.session_id) or badge
+
+
 def badge_for(session: Session, key: str | None = None) -> str | None:
     """The symbol *session*'s tab title leads with: its agent's symbol, else the tab badge.
 
@@ -360,10 +376,8 @@ def badge_for(session: Session, key: str | None = None) -> str | None:
     session's :func:`tab_key`), so an adopted tab keeps its slot and falls back to it once
     the role binding is gone (tp#1288).
     """
-    badge = assign(key or tab_key(session), folder=session.cwd)
-    if not badge:
-        return None
-    return role_symbol(session.session_id) or badge
+    claimed = _claim(session, key)
+    return claimed[1] if claimed else None
 
 
 def known_badges() -> tuple[str, ...]:
@@ -467,10 +481,13 @@ class TitlePlan:
     key: str
     core: str
     bare: bool = False
+    # The tab's palette badge behind the title (a staff tab's title leads with its
+    # agent's symbol instead): what :func:`record_titles` stamps as badge history.
+    badge: str = ""
 
 
-def _plan(session: Session, key: str, core: str) -> TitlePlan:
-    return TitlePlan(session, key, core, bare=core == staff_title(session))
+def _plan(session: Session, key: str, core: str, badge: str = "") -> TitlePlan:
+    return TitlePlan(session, key, core, bare=core == staff_title(session), badge=badge)
 
 
 def tty_verified(session: Session) -> bool:
@@ -516,20 +533,78 @@ def record_titles(store: object, plans: Iterable[TitlePlan], shown: dict[str, st
     """Stamp ``title_written``/``title_generation`` for each plan the tab now shows.
 
     Only a title the composer reports on the tab (*shown*) is recorded (tp#1988): a vetoed
-    or failed write leaves the row's ``title_written`` as it was. Tolerates stand-in
-    stores without a connection (unit tests of the title sync).
+    or failed write leaves the row's ``title_written`` as it was. The same evidence stamps
+    the plan's palette badge as the row's badge history (:func:`stamp_badge`). Tolerates
+    stand-in stores without a connection (unit tests of the title sync).
     """
     if getattr(store, "conn", None) is None:
         return
     from . import session_names  # lazy
 
     for plan in plans:
-        if plan.core != plan.session.title_written and _shows(shown.get(plan.key), plan.core):
+        if not _shows(shown.get(plan.key), plan.core):
+            continue
+        if plan.core != plan.session.title_written:
             session_names.record_title_write(
                 store,  # type: ignore[arg-type]
                 plan.session.session_id,
                 plan.core,
             )
+        stamp_badge(store, plan.session, plan.badge, plan.key)
+
+
+def stamp_badge(store: object, session: Session, badge: str, gen: str) -> bool:
+    """Record *badge* as *session*'s tab badge history, shown on the tab keyed *gen*.
+
+    Call only once the tab's title write is confirmed (:func:`record_titles`). Writes
+    nothing for a non-palette symbol (an agent symbol, the wait marker), an empty *gen* or
+    an unchanged record, and only while the row is still bound to *gen* (its
+    ``term_surface``, or for a row without one its ``$ITERM_SESSION_ID``): a row that moved
+    to another tab since the plan was made keeps its history. The tab-release cleanup
+    never clears the record. Store errors are swallowed (bookkeeping only, the next sync
+    re-records). True when the row was written.
+    """
+    if badge not in PALETTE or not gen:
+        return False
+    if session.tab_badge == badge and session.tab_badge_gen == gen:
+        return False
+    conn = getattr(store, "conn", None)
+    if conn is None:
+        return False
+    try:
+        cur = conn.execute(
+            "UPDATE sessions SET tab_badge = ?, tab_badge_gen = ? "
+            "WHERE session_id = ? AND draft = 0 "
+            "AND (term_surface = ? OR (term_surface = '' AND iterm_session_id = ?)) "
+            "AND (tab_badge IS NOT ? OR tab_badge_gen IS NOT ?)",
+            (badge, gen, session.session_id, gen, gen, badge, gen),
+        )
+        conn.commit()
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        with contextlib.suppress(Exception):
+            conn.rollback()
+        return False
+    return bool(cur.rowcount == 1)
+
+
+def recorded_badge(session: Session, store: object | None = None) -> str | None:
+    """The palette badge *session*'s tab last showed, from its badge history, else None.
+
+    The history (``tab_badge``) outlives the tab binding and the badge cache. A row from
+    before the history existed (``tab_badge`` NULL) is recovered once: when the first token
+    of its ``title_written`` (a confirmed write) is a palette badge equal to the cache
+    entry of its current tab key, that badge is the answer and, with *store*, is stamped
+    so later reads no longer depend on the cache.
+    """
+    if session.tab_badge is not None:
+        return session.tab_badge if session.tab_badge in PALETTE else None
+    gen = tab_key(session)
+    first = (session.title_written or "").split(" ", 1)[0]
+    if not gen or first not in PALETTE or read(gen) != first:
+        return None
+    if store is not None:
+        stamp_badge(store, session, first, gen)
+    return first
 
 
 def push_title(session: Session) -> str | None:
@@ -550,10 +625,10 @@ def push_title(session: Session) -> str | None:
     if session_names.titles_frozen(session):
         return None
     cfg = config.load_config()
-    badge = badge_for(session)
-    if not badge:
+    claimed = _claim(session)
+    if not claimed:
         return None
-    plans = [_plan(session, key, _session_core(session, badge, cfg))]
+    plans = [_plan(session, key, _session_core(session, claimed[1], cfg), claimed[0])]
     shown = apply_titles(plans, force=True)
     from .store import Store  # lazy: the hook / CLI callers hold no store here
 
@@ -589,7 +664,7 @@ def seed_title(
     shown_badge = role_symbol(session.session_id) or badge  # tp#1288
     titled = session if not cwd or cwd == session.cwd else dataclasses.replace(session, cwd=cwd)
     # tp#1366: a staff tab_name, the AIM words, the name
-    plans = [_plan(session, key, _session_core(titled, shown_badge, cfg))]
+    plans = [_plan(session, key, _session_core(titled, shown_badge, cfg), badge)]
     shown = apply_titles(plans)
     if store is not None:
         record_titles(store, plans, shown)
@@ -658,10 +733,10 @@ def sync_live(store: Store, *, force: bool = False) -> list[str]:
             # claims a NEW badge. Dozens of such rows outnumbered the palette, so every
             # pass stole the oldest live tab's badge and all tab titles kept rotating.
             continue
-        badge = badge_for(session)
-        if not badge:
+        claimed = _claim(session)
+        if not claimed:
             continue
-        plans.append(_plan(session, key, _session_core(session, badge, cfg)))
+        plans.append(_plan(session, key, _session_core(session, claimed[1], cfg), claimed[0]))
         badged.append(session.session_id)
     record_titles(store, plans, apply_titles(plans, force=force))
     return badged

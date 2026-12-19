@@ -387,3 +387,29 @@ def test_watch_closes_a_timed_out_connection_and_the_last_one(
     assert [c.n for c in closed] == [1, 2]  # the timed-out conn-1, then conn-2 in finally
     assert all(c.websocket.closed == 1 for c in closed)
     assert not link.ready
+
+
+def test_recorded_badge_prefers_history_and_recovers_a_pre_upgrade_row_once(
+    tmp_path: Path,
+) -> None:
+    """History wins without any cache; a row from before the history is recovered only
+    when its last written title leads with its tab's cached badge, then stamped."""
+    from command_center.store import Store
+
+    first, other = tabsymbol.PALETTE[0], tabsymbol.PALETTE[1]
+    kept = tab_session(tab_badge=other, tab_badge_gen="gone-surface", term_surface="")
+    assert tabsymbol.recorded_badge(kept) == other  # no cache file, no binding needed
+    legacy = tab_session(title_written=f"{first} repo")
+    assert tabsymbol.recorded_badge(legacy) is None  # nothing cached for its tab
+    assert tabsymbol.assign(SURFACE) == first
+    assert tabsymbol.recorded_badge(tab_session(title_written=f"{other} repo")) is None
+    assert tabsymbol.recorded_badge(tab_session(title_written="📧 mail desk")) is None
+    with Store(tmp_path / "rec.db") as store:
+        store.ensure("s", cwd="/Users/x/repo")
+        store.update_fields("s", term_surface=SURFACE, title_written=f"{first} repo")
+        row = store.get("s")
+        assert row is not None and tabsymbol.recorded_badge(row, store) == first
+        (tabsymbol.cache_dir() / SURFACE).unlink()
+        got = store.get("s")
+        assert got is not None and (got.tab_badge, got.tab_badge_gen) == (first, SURFACE)
+        assert tabsymbol.recorded_badge(got) == first  # from the history now

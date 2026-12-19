@@ -896,6 +896,33 @@ def test_active_subagents_counter_floors_at_zero_and_resets(tmp_path: Path) -> N
     assert store.active_subagents("nosuch") == 0
 
 
+def test_tab_badge_history_columns_migrate_onto_existing_db(tmp_path: Path) -> None:
+    """A database from before the badge history gains both columns (NULL, no backfill)
+    and they round-trip through update_fields."""
+    import sqlite3
+
+    from command_center import store as store_mod
+
+    db = tmp_path / "legacy.db"
+    added = "    tab_badge         TEXT,\n    tab_badge_gen     TEXT\n"
+    assert added in store_mod._SCHEMA
+    legacy_schema = store_mod._SCHEMA.replace(
+        "thread_id         TEXT,\n" + added, "thread_id TEXT\n"
+    )
+    assert "tab_badge" not in legacy_schema
+    conn = sqlite3.connect(db)
+    conn.executescript(legacy_schema)
+    conn.execute("INSERT INTO sessions (session_id, cwd, title_written) VALUES ('old', '/r', 'x')")
+    conn.commit()
+    conn.close()
+    with Store(db) as store:
+        row = store.get("old")
+        assert row is not None and row.tab_badge is None and row.tab_badge_gen is None
+        store.update_fields("old", tab_badge="🟫", tab_badge_gen="tty-ttys001-s1")
+        got = store.get("old")
+        assert got is not None and (got.tab_badge, got.tab_badge_gen) == ("🟫", "tty-ttys001-s1")
+
+
 def test_active_subagents_column_migrates_onto_existing_db(tmp_path: Path) -> None:
     # Guards the _SESSION_COLUMNS whitelist + the ALTER-in-place migration for
     # active_subagents: a pre-migration DB gains it (default 0) and the counter works on

@@ -483,8 +483,9 @@ def _store_row(store: Store, sid: str, uuid: str, pid: int | None) -> None:
     store.ensure(sid, cwd="/repo")
     store.conn.execute(
         "UPDATE sessions SET iterm_session_id = ?, last_seen_pid = ?, status = 'parked', "
-        "title_written = 'old title', title_written_at = 123 WHERE session_id = ?",
-        (f"w0t1p0:{uuid}", pid, sid),
+        "title_written = 'old title', title_written_at = 123, tab_badge = ?, "
+        "tab_badge_gen = ? WHERE session_id = ?",
+        (f"w0t1p0:{uuid}", pid, tabsymbol.PALETTE[0], f"w0t1p0:{uuid}", sid),
     )
     store.conn.commit()
 
@@ -581,6 +582,9 @@ def test_release_starts_the_clock_then_releases_past_the_grace(
     got = store.get("dead")
     assert got is not None and got.iterm_session_id is None
     assert got.status == "parked" and got.title_written is None  # the row stays, resumable
+    # The badge history outlives the binding and the swept cache file.
+    assert got.tab_badge_gen == f"w0t1p0:{_GONE}"
+    assert tabsymbol.recorded_badge(got) == tabsymbol.PALETTE[0]
     assert _iid(store, "here") == f"w0t1p0:{_PRESENT}"
     assert {badge_uuid(n) for n in _names(directory)} >= {_PRESENT.upper()}
     third = _run(store, log, _T0 + 2 * _GRACE)
@@ -865,6 +869,9 @@ def _term_row(store: Store, sid: str, pid: int) -> None:
         term_tty=f"/dev/ttys{pid % 1000:03d}",
         term_backend="ghostty",
         term_id="req-1",
+        term_surface=f"tty-ttys{pid % 1000:03d}-s{pid}",
+        tab_badge=tabsymbol.PALETTE[1],
+        tab_badge_gen=f"tty-ttys{pid % 1000:03d}-s{pid}",
     )
 
 
@@ -894,6 +901,12 @@ def test_registry_bindings_release_only_gone_incarnations(
         ttys = {sid: row.term_tty if row else "" for sid, row in rows.items()}
         kept = {"alive", "live"} | (set() if not dry_run else {"gone", "recycled"})
         assert {sid for sid, tty in ttys.items() if tty} == kept
+        # Releasing the binding (term_surface cleared) keeps the badge history.
+        assert {sid: row.tab_badge if row else None for sid, row in rows.items()} == dict.fromkeys(
+            rows, tabsymbol.PALETTE[1]
+        )
+        gone_row = rows["gone"]
+        assert gone_row is not None and tabsymbol.recorded_badge(gone_row) == tabsymbol.PALETTE[1]
         assert tabrelease.term_report_lines(result)[-1].startswith(
             ("would release" if dry_run else "released") + " 2 terminal binding(s)"
         )
