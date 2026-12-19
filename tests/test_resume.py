@@ -11,8 +11,15 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+import reapworld
+
+from command_center import closelog, config
+from command_center import resume as resume_module
 from command_center.config import Config
 from command_center.models import LiveSession, now_ms
 from command_center.resume import (
@@ -24,6 +31,7 @@ from command_center.resume import (
     QueueState,
     _invalidate_reset,
     _is_drained,
+    _reap_fresh,
     _signal_path,
     _state_path,
     apply_actions,
@@ -753,3 +761,63 @@ def test_is_resumable_refuses_a_handed_off_session(tmp_path: Path) -> None:
     handed = Session(**base, handed_off_to="new")  # type: ignore[arg-type]
     assert not is_resumable(handed, _Adapter())  # type: ignore[arg-type]
     assert is_resumable(Session(**base), _Adapter())  # type: ignore[arg-type]
+
+
+def _close_lines() -> list[list[str]]:
+    path = config.app_home() / "events.log"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    rows = [line.split("\t") for line in lines]
+    return [row for row in rows if len(row) == 4 and row[2] == closelog.EVENT]
+
+
+@pytest.mark.parametrize("scenario", ["closed", *sorted(reapworld.DECLINES)])
+def test_resume_reap_closes_the_ghostty_terminal_only_after_the_proven_exit(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """The resume reap binds before its SIGTERM and closes the ONE Ghostty terminal only
+    after the proven exit; a stale iTerm id never wins (tp#3397 B3)."""
+    world = reapworld.install(monkeypatch)
+    if scenario != "closed":
+        reapworld.decline(world, scenario)
+    monkeypatch.setattr(resume_module.time, "sleep", lambda _s: None)
+    live = LiveSession(
+        session_id=reapworld.SID, pid=reapworld.PID, cwd="/repo", kind="interactive", alive=True
+    )
+    adapter = SimpleNamespace(discover=lambda: [live])
+    with Store() as store:
+        store.ensure(reapworld.SID, cwd="/repo")
+        store.update_fields(
+            reapworld.SID,
+            iterm_session_id=reapworld.STALE_ITERM,
+            term_backend="ghostty",
+            term_pid=reapworld.PID,
+            term_pid_start=reapworld.START,
+            term_tty=reapworld.DEV,
+        )
+        _reap_fresh(adapter, store, reapworld.SID)  # type: ignore[arg-type]
+    assert world.killed[0] == (reapworld.PID, signal.SIGTERM)
+    assert not world.iterm_closed
+    rows = _close_lines()
+    assert rows[0][3].startswith(f"pid={reapworld.PID} path=resume-reap caller=")
+    if scenario == "closed":
+        assert world.ghostty_closed == [reapworld.GTERM] and len(rows) == 1
+    else:
+        assert not world.ghostty_closed
+        assert reapworld.DECLINES[scenario] in rows[-1][3] and "ghostty-unbound:" in rows[-1][3]
+
+
+def test_resume_reap_of_an_iterm_row_closes_its_iterm_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = reapworld.install(monkeypatch)
+    reapworld.make_iterm(world)
+    monkeypatch.setattr(resume_module.time, "sleep", lambda _s: None)
+    live = LiveSession(
+        session_id=reapworld.SID, pid=reapworld.PID, cwd="/repo", kind="interactive", alive=True
+    )
+    adapter = SimpleNamespace(discover=lambda: [live])
+    with Store() as store:
+        store.ensure(reapworld.SID, cwd="/repo")
+        store.update_fields(reapworld.SID, iterm_session_id="w0t1p0:LIVE", term_backend="iterm")
+        _reap_fresh(adapter, store, reapworld.SID)  # type: ignore[arg-type]
+    assert world.iterm_closed == ["w0t1p0:LIVE"] and not world.ghostty_closed

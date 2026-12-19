@@ -8,14 +8,16 @@ TUI close.
 
 from __future__ import annotations
 
+import dataclasses
 import signal
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import reapworld
 
 from command_center import closelog, config, daemon, hooks, resume, spawn
-from command_center.models import LiveSession, SwitchClaim, now_ms
+from command_center.models import LiveSession, Session, SwitchClaim, now_ms
 from command_center.store import Store
 
 SID = "11111111-2222-3333-4444-555555555555"
@@ -127,6 +129,7 @@ def test_resume_reaper_names_its_path(monkeypatch: pytest.MonkeyPatch) -> None:
     reaped: list[tuple[int, str, str]] = []
     monkeypatch.setattr(closelog, "reap", lambda pid, sid, path: reaped.append((pid, sid, path)))
     monkeypatch.setattr(resume.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(reapworld.terminal, "ps_table", lambda *_a, **_k: {})
     live = LiveSession(session_id=SID, pid=31337, cwd="/repo", kind="interactive", alive=True)
     adapter = SimpleNamespace(discover=lambda: [live])
     with Store() as store:
@@ -134,54 +137,76 @@ def test_resume_reaper_names_its_path(monkeypatch: pytest.MonkeyPatch) -> None:
     assert reaped == [(31337, SID, "resume-reap")]
 
 
-@pytest.mark.parametrize(
-    ("pid", "kill_ok", "iterm", "expect"),
-    [
-        (4321, True, "w0t1p0:X", "pid=4321 path=tui-close"),
-        (0, False, "w0t1p0:X", "pid=0 path=tui-close"),
-        (4321, True, "", "pid=4321 path=tui-close"),
-    ],
-    ids=["signalled", "pane_only", "ghostty_by_tty"],
-)
-def test_tui_close_logs_signal_or_pane_close(
-    monkeypatch: pytest.MonkeyPatch, pid: int, kill_ok: bool, iterm: str, expect: str
-) -> None:
-    """A Ghostty tab (no iTerm id, tp#3467 B9) closes through the launcher by the tty read
-    BEFORE the SIGTERM."""
+def _tui_close(session: Session, *, close_pane: bool = True) -> str:
     from command_center.views import tui
 
-    events: list[str] = []
-
-    def _kill(_pid: int, _sig: int) -> None:
-        events.append("kill")
-        if not kill_ok:
-            raise ProcessLookupError
-
-    def _tty(_pid: int) -> tuple[str, str]:
-        events.append("tty")
-        return "ghostty", "/dev/t"
-
-    def _close(*where: str) -> bool:
-        events.append(f"close{where}")
-        return True
-
-    monkeypatch.setattr(tui.os, "kill", _kill)
-    monkeypatch.setattr(tui.terminal, "close_iterm_session", lambda _id: "tab")
-    monkeypatch.setattr(tui.terminal, "tty_close_target", _tty)
-    monkeypatch.setattr(tui.terminal, "term_close", _close)
-    session = SimpleNamespace(session_id=SID, last_seen_pid=pid, iterm_session_id=iterm)
     method = tui.CommandCenterApp._signal_and_close_pane
-    assert method(None, session, close_pane=True) == "tab"  # type: ignore[arg-type]
+    return method(None, session, close_pane=close_pane)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("stale_iterm", [True, False], ids=["stale_iterm", "no_iterm"])
+def test_tui_close_closes_the_bound_ghostty_terminal_after_the_exit(
+    monkeypatch: pytest.MonkeyPatch, stale_iterm: bool
+) -> None:
+    """A Ghostty source's ONE terminal is bound before the SIGTERM and closed after the
+    proven exit (tp#3397 B3): a stale iTerm id on the row never wins, the split survives."""
+    world = reapworld.install(monkeypatch)
+    session = reapworld.row(iterm=reapworld.STALE_ITERM if stale_iterm else "")
+    assert _tui_close(session) == "tab"
+    assert world.killed == [(reapworld.PID, signal.SIGTERM)]
+    assert world.ghostty_closed == [reapworld.GTERM] and not world.iterm_closed
+    assert world.ghostty == {"G-SPLIT": "/dev/ttys010"}
     [row] = _lines()
-    assert row[3].startswith(expect + " caller=") and "terminal=tab" in row[3]
-    if not iterm:
-        assert events == ["tty", "kill", "close('ghostty', '/dev/t')"]
+    assert row[3].startswith(f"pid={reapworld.PID} path=tui-close caller=")
+    assert row[3].endswith("signalled=yes terminal=tab")
+
+
+@pytest.mark.parametrize("scenario", sorted(reapworld.DECLINES))
+def test_tui_close_declines_the_ghostty_close(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """A withheld exit, a reassigned tty or a new foreground job on the surface: nothing
+    closed, never the stale iTerm id; the line says why."""
+    world = reapworld.install(monkeypatch)
+    reapworld.decline(world, scenario)
+    assert _tui_close(reapworld.row()) == ""
+    assert not world.ghostty_closed and not world.iterm_closed
+    [row] = _lines()
+    assert "terminal=none ghostty-unbound:" in row[3]
+    assert reapworld.DECLINES[scenario] in row[3]
+
+
+@pytest.mark.parametrize(
+    ("pid", "expect"),
+    [(reapworld.PID, "signalled=yes"), (0, "signalled=no")],
+    ids=["signalled", "pane_only"],
+)
+def test_tui_close_of_an_iterm_row_closes_its_iterm_session(
+    monkeypatch: pytest.MonkeyPatch, pid: int, expect: str
+) -> None:
+    world = reapworld.install(monkeypatch)
+    reapworld.make_iterm(world)
+    session = dataclasses.replace(
+        reapworld.row(backend="iterm", iterm="w0t1p0:LIVE"), last_seen_pid=pid
+    )
+    assert _tui_close(session) == "tab"
+    assert world.iterm_closed == ["w0t1p0:LIVE"] and not world.ghostty_closed
+    [row] = _lines()
+    assert row[3].startswith(f"pid={pid} path=tui-close") and f"{expect} terminal=tab" in row[3]
+
+
+def test_tui_park_without_a_pane_close_selects_no_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``close_pane=False`` only signals: no terminal query, nothing closed."""
+    world = reapworld.install(monkeypatch)
+    monkeypatch.setattr(
+        reapworld.terminal, "ghostty_terminals_on_tty", lambda _tty: pytest.fail("queried")
+    )
+    assert _tui_close(reapworld.row(), close_pane=False) == ""
+    assert world.killed == [(reapworld.PID, signal.SIGTERM)] and not world.ghostty_closed
 
 
 def test_tui_close_with_nothing_done_logs_nothing() -> None:
-    from command_center.views import tui
-
-    session = SimpleNamespace(session_id=SID, last_seen_pid=0, iterm_session_id="")
-    method = tui.CommandCenterApp._signal_and_close_pane
-    assert method(None, session, close_pane=True) == ""  # type: ignore[arg-type]
+    assert _tui_close(Session(session_id=SID, last_seen_pid=0)) == ""
     assert not _lines()

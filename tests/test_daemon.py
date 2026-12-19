@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import time
 import types
 from datetime import date
 from pathlib import Path
 
 import pytest
+import reapworld
 
-from command_center import config, launchd
+from command_center import closelog, config, launchd
 from command_center.daemon import (
     DaemonReport,
     _alert_reason,
     _backfill_versions,
     _label,
+    _reap,
     _refresh_claude_usage,
     _refresh_codex_usage,
     _refresh_copilot_usage,
+    _tab_closer,
     run_once,
 )
 from command_center.launchd import plist_content
@@ -591,3 +595,45 @@ def test_cmd_daemon_prints_tabs_released(
     out = capsys.readouterr().out
     assert "  tab-release: abcdef12 11111111" in out
     assert "  tab-release: fedcba98 22222222" in out
+
+
+def _close_lines() -> list[str]:
+    path = config.app_home() / "events.log"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    rows = [line.split("\t") for line in lines]
+    return [row[3] for row in rows if len(row) == 4 and row[2] == closelog.EVENT]
+
+
+@pytest.mark.parametrize("scenario", ["closed", *sorted(reapworld.DECLINES)])
+def test_daemon_reap_closes_the_ghostty_terminal_only_after_the_proven_exit(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """``kill_closes_tab``: the Ghostty terminal is bound before the reap and closed only
+    after the proven exit, never by the row's stale iTerm id (tp#3397 B3); a withheld exit,
+    a reassigned tty or a new foreground job declines with a ``session-close`` line."""
+    world = reapworld.install(monkeypatch)
+    if scenario != "closed":
+        reapworld.decline(world, scenario)
+    close = _tab_closer(reapworld.SID, reapworld.PID, reapworld.row())
+    _reap(reapworld.PID, reapworld.SID, "daemon-reap")
+    assert close() is (scenario == "closed")
+    assert world.killed[0] == (reapworld.PID, signal.SIGTERM) and not world.iterm_closed
+    lines = _close_lines()
+    if scenario == "closed":
+        assert world.ghostty_closed == [reapworld.GTERM] and len(lines) == 1
+    else:
+        assert not world.ghostty_closed
+        assert "ghostty-unbound:" in lines[-1] and reapworld.DECLINES[scenario] in lines[-1]
+
+
+def test_daemon_reap_of_an_iterm_row_closes_its_iterm_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = reapworld.install(monkeypatch)
+    reapworld.make_iterm(world)
+    close = _tab_closer(
+        reapworld.SID, reapworld.PID, reapworld.row(backend="iterm", iterm="w0t1p0:LIVE")
+    )
+    _reap(reapworld.PID, reapworld.SID, "daemon-reap")
+    assert close() is True
+    assert world.iterm_closed == ["w0t1p0:LIVE"] and not world.ghostty_closed

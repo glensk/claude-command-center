@@ -4271,41 +4271,48 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         )
 
     def _signal_and_close_pane(self, session: Session, *, close_pane: bool) -> str:
-        """SIGTERM the session's process; when *close_pane*, close its iTerm pane/tab (a
-        Ghostty tab through the launcher's ``close`` verb, by tty).
+        """SIGTERM the session's process; when *close_pane*, close its iTerm pane/tab or its
+        ONE Ghostty terminal.
 
         SIGTERM is always attempted (defensive — the row's liveness may be stale).
         The pane is only closed when *close_pane* is set (the session is live and so
-        has a tab worth closing). Returns ``"tab"`` if the whole tab closed (Claude
-        was the only pane in it), ``"session"`` if just the pane closed, else ``""``.
+        has a tab worth closing); its backend is selected ONCE before the signal
+        (:func:`command_center.handoff_close.select_reap_target`, tp#3397 B3): a Ghostty
+        source's terminal is bound now and closed only after the proven exit, never by a
+        stale iTerm id. Returns ``"tab"`` if the whole tab closed (Claude was the only pane
+        in it, or its Ghostty terminal closed), ``"session"`` if just the pane closed, else
+        ``""``.
         """
+        from .. import handoff_close  # pylint: disable=import-outside-toplevel
+
+        pid = session.last_seen_pid or 0
+        target = handoff_close.ReapTarget()
+        if close_pane:
+            target = handoff_close.recheck_reap_target(
+                handoff_close.select_reap_target(session.session_id, pid, session)
+            )
         signalled = False
-        # A Ghostty tab has no iTerm id: its tty, read while the claude still holds it,
-        # closes it through the launcher's `close` verb (tp#3467 B9).
-        tty_tab = (
-            terminal.tty_close_target(session.last_seen_pid)
-            if close_pane and not session.iterm_session_id and session.last_seen_pid
-            else ("", "")
-        )
-        if session.last_seen_pid:
+        if pid:
             try:
-                os.kill(session.last_seen_pid, signal.SIGTERM)
+                os.kill(pid, signal.SIGTERM)
                 signalled = True
             except OSError:
                 pass
-        closed = ""
-        if close_pane and session.iterm_session_id:
-            closed = terminal.close_iterm_session(session.iterm_session_id)
-        elif tty_tab[0] and terminal.term_close(*tty_tab):
-            closed = "tab"
+        closed, why = "", ""
+        if target.backend == terminal.BACKEND_GHOSTTY:
+            ok, why = handoff_close.close_reaped_ghostty(target, sid=session.session_id)
+            closed = "tab" if ok else ""
+        elif target.iterm:
+            closed = terminal.close_iterm_session(target.iterm)
         if signalled or closed:
             from .. import closelog  # pylint: disable=import-outside-toplevel
 
+            note = f"signalled={'yes' if signalled else 'no'} terminal={closed or 'none'}"
             closelog.log_close(
                 session.session_id,
-                session.last_seen_pid or 0,
+                pid,
                 "tui-close",
-                note=f"signalled={'yes' if signalled else 'no'} terminal={closed or 'none'}",
+                note=f"{note} ghostty-unbound:{why}" if why else note,
             )
         return closed
 

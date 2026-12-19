@@ -973,6 +973,165 @@ def _close_debt_terminal_counted(
     return closed, "", False
 
 
+#: How often a reap's surface check (:func:`_surface_changed`) looks before it declines: a
+#: shell's prompt helpers live for milliseconds after the source exits.
+SURFACE_CHECKS = 3
+
+
+@dataclass(frozen=True)
+class ReapTarget:  # pylint: disable=too-many-instance-attributes  # one close decision, flat
+    """The terminal of a reap outside the close token (the TUI close, the resume reap, the
+    daemon reap), selected ONCE before the signal (tp#3397 B3, the shared close discipline).
+
+    *backend*: ``tmux`` (*pane*), ``ghostty`` (*ghostty* = the ONE terminal bound to *tty*,
+    else *unbound* says why not — never an iTerm fallback), ``iterm`` (*iterm*, only while
+    the registry names iTerm or nothing) or ``""``. *pid*/*start* are the incarnation the
+    Ghostty close waits out; *skeleton* is every non-claude ``(pid, start, command)`` on
+    *tty* at the bind — any other process there after the exit (a new foreground job, a
+    reassigned tty) declines the close.
+    """
+
+    backend: str = ""
+    pane: str = ""
+    iterm: str = ""
+    pid: int = 0
+    start: str = ""
+    tty: str = ""
+    ghostty: str = ""
+    unbound: str = ""
+    skeleton: tuple[tuple[int, str, str], ...] = ()
+
+
+def select_reap_target(
+    session_id: str, pid: int, row: Session | None, *, tmux: bool = False
+) -> ReapTarget:
+    """The backend of a reap of the live claude *pid*, selected before its signal (never
+    raises). First match wins: the tmux pane hosting *session_id* (only with *tmux*); a
+    Ghostty source (:func:`_bind_ghostty`: ancestry, else *row*'s incarnation-checked
+    registry) — bound to ONE terminal or unbound with a reason, never an iTerm fallback;
+    else *row*'s stored iTerm id while :func:`command_center.termfocus.iterm_uuid_applies`.
+    Apple events only for a Ghostty source (the bind's terminal query)."""
+    from . import termfocus, terminal
+
+    if tmux:
+        try:
+            located = terminal.tmux_pane_for_session(session_id)
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            located = None
+        if located:
+            return ReapTarget(backend="tmux", pane=located[1])
+    if pid > 0:
+        target = _ghostty_reap_target(pid, row)
+        if target is not None:
+            return target
+    iterm = (row.iterm_session_id or "") if row and termfocus.iterm_uuid_applies(row) else ""
+    return ReapTarget(backend=terminal.BACKEND_ITERM if iterm else "", iterm=iterm)
+
+
+def _ghostty_reap_target(pid: int, row: Session | None) -> ReapTarget | None:
+    """The Ghostty selection of :func:`select_reap_target` (``None`` = no Ghostty source)."""
+    from . import terminal
+
+    try:
+        table = terminal.ps_table()
+        if not table or not terminal.pid_is_claude(pid, table):
+            return None
+        tty = terminal.pid_tty(pid, table)
+        ghostty, unbound = _bind_ghostty(pid, table, tty, row)
+        if not ghostty and not unbound:
+            return None
+        start = terminal.pid_start(pid) if ghostty else ""
+        skeleton = tty_skeleton(tty, table, skip_claude=True) if ghostty and start else None
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return ReapTarget(
+            backend=terminal.BACKEND_GHOSTTY, unbound=f"Ghostty selection failed ({exc})"
+        )
+    if ghostty and skeleton is None:
+        ghostty, unbound = "", f"a start time on {tty} is unreadable — no terminal bound"
+    return ReapTarget(
+        backend=terminal.BACKEND_GHOSTTY,
+        pid=pid,
+        start=start if ghostty else "",
+        tty=tty,
+        ghostty=ghostty,
+        unbound=unbound,
+        skeleton=skeleton or (),
+    )
+
+
+def recheck_reap_target(target: ReapTarget) -> ReapTarget:
+    """Immediately before the signal: a bound Ghostty target whose pid is no longer the
+    claude incarnation *start* on *tty* loses its binding (the close is declined). Every
+    other target comes back unchanged (never raises)."""
+    from . import terminal
+
+    if not target.ghostty:
+        return target
+    try:
+        table = terminal.ps_table()
+        same = (
+            bool(table)
+            and terminal.pid_is_claude(target.pid, table)
+            and terminal.pid_tty(target.pid, table) == target.tty
+            and terminal.pid_start(target.pid) == target.start
+        )
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        same = False
+    if same:
+        return target
+    why = f"pid {target.pid} is no longer this claude on {target.tty} before the signal"
+    return dataclasses.replace(target, ghostty="", skeleton=(), unbound=f"{why} — not bound")
+
+
+def close_reaped_ghostty(target: ReapTarget, *, sid: str = "") -> tuple[bool, str]:
+    """After the reap's signal: close *target*'s ONE Ghostty terminal — ``(closed, why not)``.
+
+    Only after the exit of *target*'s incarnation is proven (:func:`_wait_exit`; a withheld
+    exit declines), while every process on its tty is one recorded at the bind (else a new
+    foreground job or a reassigned tty declines), through :func:`_close_debt_terminal` (the
+    id still on the tty, the guarded close, confirmed by the id's absence from Ghostty's
+    full terminal collection; never its tab). Never raises."""
+    from . import terminal
+
+    if target.backend != terminal.BACKEND_GHOSTTY:
+        return False, "not a Ghostty target"
+    if not target.ghostty:
+        return False, target.unbound or "no Ghostty terminal bound"
+    try:
+        if not _wait_exit(target.pid, target.start):
+            return False, f"source pid {target.pid} exit not proven — not closed"
+        why = _surface_changed(target)
+        if why:
+            return False, why
+        debt = Debt(pid=target.pid, start=target.start, tty=target.tty, ghostty=target.ghostty)
+        closed, why = _close_debt_terminal(debt, exited=True, sid=sid)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return False, f"Ghostty close failed ({exc})"
+    return closed, "" if closed else (why or "close not confirmed")
+
+
+def _surface_changed(target: ReapTarget) -> str:
+    """Why *target*'s tty no longer shows only the processes recorded at the bind (``""`` =
+    it does). Re-looked :data:`SURFACE_CHECKS` times so a prompt helper does not decline."""
+    from . import terminal
+
+    recorded = set(target.skeleton)
+    why = ""
+    for attempt in range(SURFACE_CHECKS):
+        if attempt:
+            _sleep(EXIT_POLL_SEC)
+        table = terminal.ps_table()
+        now = tty_skeleton(target.tty, table, skip_claude=False) if table else None
+        if now is None:
+            why = f"the processes on {target.tty} are unreadable — not closed"
+            continue
+        new = [entry for entry in now if entry not in recorded]
+        if not new:
+            return ""
+        why = f"pid {new[0][0]} ({new[0][2]}) is new on {target.tty} — not closed"
+    return why
+
+
 def _orphan_lineage(claim: Claim) -> bool:
     """Is *claim* the orphan close of a FAILED transfer's successor? (``--orphan`` only
     counts there: a source close keeps the transcript rule.)"""

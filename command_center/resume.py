@@ -715,31 +715,35 @@ def _reap_fresh(adapter: ClaudeAdapter, store: Store, session_id: str) -> None:
     """SIGTERM the session's *fresh* live pid (never a stored one), then close its pane.
 
     Re-reads the live registry at kill time so a stale/reused stored pid is never
-    signalled (Codex O4). The pane is closed only after the process is confirmed gone.
+    signalled (Codex O4). The pane is closed only after the process is confirmed gone; its
+    backend is selected ONCE before the signal (tp#3397 B3,
+    :func:`command_center.handoff_close.select_reap_target`): a Ghostty source's ONE
+    terminal is bound now and closed only after the proven exit
+    (:func:`command_center.handoff_close.close_reaped_ghostty`), never by a stale iTerm id.
     """
     live = {ls.session_id: ls for ls in adapter.discover()}
     live_session = live.get(session_id)
     if live_session is None or not live_session.alive or live_session.pid <= 0:
         return
-    from . import closelog, terminal
+    from . import closelog, handoff_close, termfocus, terminal
 
-    # A Ghostty tab is found by its tty, read while the claude still holds it (tp#3467 B9).
-    session = store.get(session_id)
-    tty_tab = (
-        ("", "")
-        if session and session.iterm_session_id
-        else terminal.tty_close_target(live_session.pid)
+    pid = live_session.pid
+    target = handoff_close.recheck_reap_target(
+        handoff_close.select_reap_target(session_id, pid, store.get(session_id))
     )
-    closelog.reap(live_session.pid, session_id, "resume-reap")  # SIGTERM → SIGKILL
+    closelog.reap(pid, session_id, "resume-reap")  # SIGTERM → SIGKILL
     for _ in range(15):  # wait up to ~3s for the registry entry to disappear
         time.sleep(0.2)
         if not any(ls.session_id == session_id and ls.alive for ls in adapter.discover()):
             break
+    if target.backend == terminal.BACKEND_GHOSTTY:
+        closed, why = handoff_close.close_reaped_ghostty(target, sid=session_id)
+        if not closed:
+            closelog.log_close(session_id, pid, "resume-reap", note=f"ghostty-unbound:{why}")
+        return
     session = store.get(session_id)
-    if session and session.iterm_session_id:
-        terminal.close_iterm_session(session.iterm_session_id)
-    elif tty_tab[0]:
-        terminal.term_close(*tty_tab)
+    if session and termfocus.iterm_uuid_applies(session):
+        terminal.close_iterm_session(session.iterm_session_id or "")
 
 
 def _launch_resume(

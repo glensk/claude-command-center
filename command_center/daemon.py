@@ -188,27 +188,37 @@ def _reap(pid: int, session_id: str = "", path: str = "daemon-reap") -> None:
     closelog.reap(pid, session_id, path)
 
 
-def _tab_closer(session_id: str, pid: int, iterm_session_id: str) -> Callable[[], bool]:
-    """Locate the tab of the live claude *pid* BEFORE it is reaped; the returned call
-    closes that tab afterwards (True when something closed).
+def _tab_closer(session_id: str, pid: int, row: Session | None) -> Callable[[], bool]:
+    """Select the terminal of the live claude *pid* ONCE, right BEFORE it is reaped; the
+    returned call closes it afterwards (True when something closed).
 
-    The recorded iTerm session id closes through iTerm; else the tmux pane hosting the
-    session (``kill-pane``); else a Ghostty tab, by the tty read now, through the external
-    launcher's ``close`` verb (tp#3467 B9). Nothing found: a no-op.
+    The shared close discipline (tp#3397 B3,
+    :func:`command_center.handoff_close.select_reap_target`): the tmux pane hosting the
+    session (``kill-pane``); else a Ghostty source's ONE terminal, bound now and closed only
+    after the proven exit (:func:`command_center.handoff_close.close_reaped_ghostty`; a
+    declined close leaves a ``session-close`` line saying why), never a stale iTerm id; else
+    *row*'s iTerm session while the registry names iTerm or nothing. Nothing found: a no-op.
     """
-    from . import terminal
+    from . import closelog, handoff_close, terminal
 
-    if iterm_session_id:
-        return lambda: terminal.close_iterm_session(iterm_session_id) in ("tab", "session")
-    located = terminal.tmux_pane_for_session(session_id)
-    if located:
+    target = handoff_close.recheck_reap_target(
+        handoff_close.select_reap_target(session_id, pid, row, tmux=True)
+    )
+    if target.pane:
         from .cli import _close_terminal  # pylint: disable=cyclic-import  # cli owns this step
 
-        pane_id = located[1]
-        return lambda: _close_terminal(pane_id, "")
-    backend, tty = terminal.tty_close_target(pid)
-    if backend:
-        return lambda: terminal.term_close(backend, tty)
+        return lambda: _close_terminal(target.pane, "")
+    if target.backend == terminal.BACKEND_GHOSTTY:
+
+        def close_ghostty() -> bool:
+            closed, why = handoff_close.close_reaped_ghostty(target, sid=session_id)
+            if not closed:
+                closelog.log_close(session_id, pid, "daemon-reap", note=f"ghostty-unbound:{why}")
+            return closed
+
+        return close_ghostty
+    if target.iterm:
+        return lambda: terminal.close_iterm_session(target.iterm) in ("tab", "session")
     return lambda: False
 
 
@@ -325,9 +335,7 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
                 report.reaped.append(session.session_id)
                 if not dry_run:
                     close_tab = (
-                        _tab_closer(
-                            session.session_id, live_session.pid, session.iterm_session_id or ""
-                        )
+                        _tab_closer(session.session_id, live_session.pid, session)
                         if cfg.kill_closes_tab
                         else None
                     )
