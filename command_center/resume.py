@@ -227,6 +227,33 @@ def repo_of(cwd: str) -> str:
     return top
 
 
+def _repo_held(cwd: str) -> bool:
+    """True while *cwd*'s repo holds new starts (``ccc quiesce``, a cutover fence)."""
+    from . import repo_resolver, repos  # pylint: disable=import-outside-toplevel
+
+    try:
+        repos.launch_cwd(cwd)
+    except repo_resolver.RepoHeld:
+        return True
+    return False
+
+
+def _resolve_launch_cwd(action: Action, stored: str, state: QueueState) -> bool:
+    """Point *action* at the directory its repo's checkout is in now (the stored cwd is
+    never rewritten); False when the repo holds starts — the entry goes back to queued."""
+    from . import repo_resolver, repos  # pylint: disable=import-outside-toplevel
+
+    try:
+        action.cwd = repos.launch_cwd(action.cwd or stored)
+    except repo_resolver.RepoHeld as exc:
+        _log("hold", action.session_id, str(exc))  # stays queued until released
+        held = state.entries.get(action.session_id)
+        if held is not None and held.state == "launching":
+            held.state = "queued"
+        return False
+    return True
+
+
 def account_key(config_dir: str) -> str:
     """The reset-gate key for *config_dir* — ``UNATTRIBUTED`` when it cannot be resolved.
 
@@ -622,6 +649,8 @@ def plan(  # pylint: disable=too-many-branches,too-many-locals,too-many-statemen
                 continue  # this seat is still rate-limited
             if entry.retry_not_before > now:
                 continue  # barren-re-halt backoff: its own limit has not reset yet
+            if _repo_held(entry.cwd):
+                continue  # paused (ccc quiesce) or fenced: stays queued, others go first
             obs = observed.get(session_id)
             if obs and obs.alive:  # stuck live REPL: kill it before re-resuming
                 actions.append(Action("reap", session_id))
@@ -850,6 +879,10 @@ def apply_actions(
             continue
         if session_row is not None and limitswitch.hold_active(session_row):
             _log("skip", action.session_id, "a rate-limit failover owns this session")
+            continue
+        if action.kind in ("reap", "launch_resume") and not _resolve_launch_cwd(
+            action, session_row.cwd if session_row is not None else "", state
+        ):
             continue
         if session_row is not None and action.kind in ("reap", "launch_resume"):
             from .accounts import is_trusted  # pylint: disable=import-outside-toplevel

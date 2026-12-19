@@ -893,12 +893,17 @@ def resume_in_new_tab(
     never the text) is written right before the tab opens and marked ``failed`` when none
     did; no prompt, no row.
     """
-    from . import automated, launch_argv
+    from . import automated, launch_argv, repo_resolver, repos
     from .accounts import LaunchTarget, ensure_trusted
     from .config import LaunchProfileError
 
     if automated.refuse_start(session_id, "resume_in_new_tab", cwd=cwd):
         return False  # an AI_AUTOMATED caller never starts a session (tp#1698)
+    try:  # the tab runs where the repo's checkout is now; a held repo opens nothing
+        cwd = repos.launch_cwd(cwd)
+    except repo_resolver.RepoHeld as exc:
+        print(f"not resuming {session_id}: {exc}", file=sys.stderr)
+        return False
     target = LaunchTarget(config_dir, no_codex, launch_profile)
     argv = launch_argv.claude_argv(resume=session_id)
     try:
@@ -1043,6 +1048,25 @@ def resume_halted_in_new_tab(
     return bool(_open_tab(command, tmux_fallback=False, backend=mode, env=surface_env()))
 
 
+def _job_repo_held(session_id: str) -> str:
+    """Why job *session_id*'s repo holds new starts (:func:`repos.launch_cwd`), or ``""``.
+
+    Reads the row only when a code-root resolver is installed (no ids, no pauses without)."""
+    from . import repo_resolver, repos  # pylint: disable=import-outside-toplevel
+
+    if repo_resolver.registry() is None:
+        return ""
+    from .store import Store  # pylint: disable=import-outside-toplevel  # startup cost
+
+    with Store() as store:
+        row = store.get(session_id)
+    try:
+        repos.launch_cwd(row.cwd if row is not None else "")
+    except repo_resolver.RepoHeld as exc:
+        return str(exc)
+    return ""
+
+
 def start_job_in_new_tab(
     session_id: str, force: bool = False, auto: bool = False, no_grant: bool = False
 ) -> bool:
@@ -1113,6 +1137,9 @@ def start_job_launch(
 
     if automated.refuse_start(session_id, "start_job_launch"):
         return ""
+    held = _job_repo_held(session_id)
+    if held:  # no tab for a job whose repo is paused/fenced: it stays an armed draft
+        return LaunchOutcome("", reason=held)
     if iterm_only:
         tab_only, backend = True, BACKEND_ITERM
     flag = (

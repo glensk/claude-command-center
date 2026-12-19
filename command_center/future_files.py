@@ -307,7 +307,7 @@ def validate(job: ParsedJob, git_base: Path) -> list[str]:
     Checks: ``session_id`` parses as a UUID; ``aim`` is non-empty; ``job_type`` is
     one of :data:`models.JOB_TYPES`; and ``repo`` resolves to an existing directory
     — either ``<cat>/<repo>`` under *git_base*, or an absolute path to a directory
-    (the fallback for drafts whose cwd sits outside ``$GIT_BASE/<cat>/<repo>``).
+    (the fallback for drafts whose cwd sits outside ``<repo_root>/<cat>/<repo>``).
     """
     errors: list[str] = []
     try:

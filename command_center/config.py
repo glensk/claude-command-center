@@ -557,7 +557,8 @@ DEFAULTS: dict[str, object] = {
     "launch_secret_check": False,
     "vault_name": "",  # Obsidian vault name for obsidian:// URIs ("" = basename of vault_root)
     # Root of the category/repo tree (layout <repo_root>/<category>/<repo>). Resolution:
-    # this value → $GIT_BASE env → "" (no tree: every session falls into the "others" bucket).
+    # this value → the env fallback of repos.repo_root → "" (no tree: every session falls
+    # into the "others" bucket).
     "repo_root": "",
     # Optional category → colour (name or #rrggbb) overrides for the session list. Empty means
     # colours come from the tab-colour cache, with a deterministic hashed-palette fallback.

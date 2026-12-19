@@ -3105,14 +3105,14 @@ def _exec_in(
                 os.chdir(prev)
 
 
-def cmd_resume(args: argparse.Namespace) -> int:
+def cmd_resume(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-statements  # one exit per refusal
     """Resume a session in the current terminal (replaces this process).
 
     Fails closed on the multi-account billing risk (D8/R1): pins the session's own
     Claude account into the exec env, and refuses when the account is unknown, when the
     id is live under two accounts (D9), or when no transcript resolves under it.
     """
-    from . import accounts, core
+    from . import accounts, core, repo_resolver, repos
 
     with Store() as store:
         session = store.get(args.session_id)
@@ -3129,6 +3129,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
     blockers = core.resume_blockers(args.session_id, cwd, config_dir, _adapter())
     if blockers:
         print(f"error: {blockers[0]}", file=sys.stderr)
+        return 1
+    # The transcript check above used the STORED cwd; the exec runs where the repo's
+    # checkout is now (a code-root move), or nowhere while the repo is held.
+    try:
+        cwd = repos.launch_cwd(cwd)
+    except repo_resolver.RepoHeld as exc:
+        print(f"error: not resuming {args.session_id}: {exc}", file=sys.stderr)
         return 1
     resume_argv = _profile_argv(
         session,
@@ -4181,7 +4188,7 @@ def cmd_new_prompt(args: argparse.Namespace) -> int:
     repo = (args.repo or "").strip()
     root = future_root(cfg)
 
-    # Meta Bind repo options — every <cat>/<repo> under $GIT_BASE (same source the sync uses).
+    # Meta Bind repo options — every <cat>/<repo> the picker lists (same source the sync uses).
     repo_options: list[str] = []
     for category in repos.categories():
         repo_options.extend(f"{category}/{name}" for name in repos.repos_in(category))
@@ -4363,7 +4370,7 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
     ``claude --session-id <id> "<prompt>"`` first-launch path. Both paths pass an explicit
     ``--effort`` (config ``launch_effort``, default xhigh; "" omits the flag).
     """
-    from . import futuresync
+    from . import futuresync, repo_resolver, repos
 
     cfg = config.load_config()
     with Store() as store:
@@ -4402,8 +4409,13 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
         # leaves the draft and its file exactly as they were.
         from . import accounts
 
+        try:  # a held repo (ccc quiesce, a cutover fence) opens no tab and keeps the job
+            first_cwd = repos.launch_cwd(session.cwd)
+        except repo_resolver.RepoHeld as exc:
+            print(f"error: job {args.session_id} not started: {exc}", file=sys.stderr)
+            return 1
         if getattr(args, "auto", False) and not accounts.is_trusted(
-            session.config_dir, session.cwd, ancestors=True
+            session.config_dir, first_cwd, ancestors=True
         ):
             # (0-trust, tp#1512) Cheap pre-check BEFORE a tab opens: an unattended
             # dispatch into an untrusted folder would park on the trust dialog. Disarm,
@@ -4411,7 +4423,7 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
             store.update_fields(args.session_id, fire_at=0)
             print(
                 _start_job_trust_refusal(
-                    args.session_id, session.config_dir, session.cwd, session.cwd, mode="auto"
+                    args.session_id, session.config_dir, first_cwd, first_cwd, mode="auto"
                 ),
                 file=sys.stderr,
             )
@@ -4520,7 +4532,14 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
                 print("not started — the dependency is not yet satisfied", file=sys.stderr)
                 return 1
         had_file = bool(session.future_file)
-        cwd = session.cwd
+        # The job runs where its repo's checkout is now (a code-root move: an old job's
+        # stored cwd is never rewritten); a paused, fenced or ambiguous repo keeps the job
+        # a draft, still armed, until it is released.
+        try:
+            cwd = repos.launch_cwd(session.cwd)
+        except repo_resolver.RepoHeld as exc:
+            print(f"error: job {args.session_id} not started: {exc}", file=sys.stderr)
+            return 1
         config_dir = session.config_dir
         # Fail closed (D8/R1): a draft with no recorded account can't be launched safely
         # when several are configured. Refuse BEFORE any state mutation (draft flag / file
@@ -4603,7 +4622,10 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
             )
         # (decision 14) Resume-aware: check ONLY the exact project dir derived from the
         # job's CURRENT cwd (the adapter munged-path convention) — not the glob fallback.
-        resume = _cwd_transcript_exists(cwd, args.session_id, config_dir)
+        # A moved repo: the transcript is looked up through the STORED cwd first.
+        resume = _cwd_transcript_exists(session.cwd, args.session_id, config_dir) or (
+            cwd != session.cwd and _cwd_transcript_exists(cwd, args.session_id, config_dir)
+        )
         # The input ledger's origin (tp#2170 D2): a handoff successor's first prompt is
         # automation — its row links the source, or a transfer names it as the target.
         transfer_target = any(
@@ -6465,7 +6487,7 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
     args: argparse.Namespace, prompt: str | None
 ) -> dict[str, Any]:
     """The checks and the launch of :func:`cmd_resume_job`; refusals raise ``BridgeError``."""
-    from . import accounts, termfocus, terminal
+    from . import accounts, repo_resolver, repos, termfocus, terminal
     from .bridge_json import BridgeError
 
     sid = args.session_id
@@ -6518,6 +6540,12 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
         raise BridgeError("automated", automated.SKIP_MESSAGE, refused)
     if not session.cwd:
         raise BridgeError("no_transcript", f"{sid} has no working directory — cannot resume")
+    # The tab runs where the repo's checkout is now (a code-root move); the transcript is
+    # still found through the STORED cwd, account and session id below.
+    try:
+        exec_cwd = repos.launch_cwd(session.cwd)
+    except repo_resolver.RepoHeld as exc:
+        raise BridgeError("held", f"not resuming {sid}: {exc}") from exc
     source = session.config_dir or ""
     # Fail closed exactly like cmd_resume (D8/R1): this is the Obsidian parked-dashboard
     # ▶ button, so an unknown account must refuse rather than silently bill the default.
@@ -6545,11 +6573,9 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
                 "account — a resume there would fork the conversation",
             )
     if label:
-        accounts.ensure_trusted(target, session.cwd)
-        if not accounts.is_trusted(target, session.cwd, ancestors=True):
-            raise BridgeError(
-                "untrusted", f"{session.cwd} is not trusted for the {label!r} account"
-            )
+        accounts.ensure_trusted(target, exec_cwd)
+        if not accounts.is_trusted(target, exec_cwd, ancestors=True):
+            raise BridgeError("untrusted", f"{exec_cwd} is not trusted for the {label!r} account")
     if not terminal.resume_session_in_new_tab(session, config_dir=target or None, prompt=prompt):
         manual = (
             "its launch profile may no longer resolve"
@@ -7967,6 +7993,10 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
 
     p_locks = sub.add_parser("locks", help="list active cross-session file locks")
     p_locks.set_defaults(func=cmd_locks)
+
+    from . import repo_quiesce  # pylint: disable=import-outside-toplevel  # startup cost
+
+    repo_quiesce.add_parser(sub)
 
     p_sghist = sub.add_parser(
         "subgoal-history", help="show the sub-goal checklist's evolution + drift verdicts"

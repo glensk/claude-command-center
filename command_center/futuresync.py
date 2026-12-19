@@ -219,7 +219,7 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def _repo_options() -> list[str]:
-    """Injected Meta Bind ``repo`` options: every ``<cat>/<repo>`` under ``$GIT_BASE``.
+    """Injected Meta Bind ``repo`` options: every ``<cat>/<repo>`` the picker lists.
 
     Stale options are harmless (validation is the source of truth), so this is a plain
     on-disk listing — the same one the TUI picker uses.

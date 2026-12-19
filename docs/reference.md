@@ -10,6 +10,19 @@ Throughout, `repo_root` is the root of your category/repo tree (the `repo_root` 
 key, or `$GIT_BASE`); sessions are grouped by the first folder beneath it (e.g.
 `work` / `home` / `oss`).
 
+**Repos that move out of the tree (optional).** When a code-root resolver is installed at
+`~/.local/lib/coderoot/coderoot.py` (API version 1; it reads the host's repo registry), a
+repo whose checkout moved to `<code_root>/<host>/<owner>/<repo>` keeps its category in the
+dashboard and in the future-job picker. Every start (`start-job`, `resume`, `resume-job`,
+the TUI resume, the auto-resume queue) runs in the directory the repo's checkout is in
+now; the stored cwd and the transcript paths are never rewritten. A file lock is
+identified by (repo id, path below the checkout), so the old and the new spelling of one
+file contend. `ccc quiesce <repo>` pauses new starts in one repo and lists its live
+sessions, workers, file locks (also those held from another repo) and queued starts
+(exit 0 quiet, 1 busy); `-l` lists only, `-r` releases. Without the resolver nothing
+changes. `CCC_CODEROOT_MODULE` / `CCC_CODEROOT_REGISTRY` point at another resolver or
+registry file (empty: none).
+
 ### Commands — the full catalogue
 
 `ccc --help` prints the whole catalogue; `ccc <cmd> --help` documents each command's
@@ -149,6 +162,8 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 
 - `ccc handoff <file>` — commit+push a locked file, then release it for a waiting session.
 - `ccc locks` · `ccc lock-release <file>` — list / force-release active locks.
+- `ccc quiesce [<repo>] [-l] [-r] [-j]` — pause new starts in one repo and list what still
+  runs there (needs a code-root resolver; see the top of this file).
 
 **Install & housekeeping**
 

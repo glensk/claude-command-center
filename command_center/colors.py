@@ -148,6 +148,9 @@ def short_folder(cwd: str, root: str | None = None) -> str:
     rel = repos.rel_under_root(cwd, root)
     if rel is not None:
         return rel
+    moved = repos.resolved_category(cwd)  # a moved checkout keeps its tree name
+    if moved is not None:
+        return f"{moved[0]}/{moved[1]}"
     home = os.path.expanduser("~")
     return "~" + cwd[len(home) :] if cwd.startswith(home) else cwd
 

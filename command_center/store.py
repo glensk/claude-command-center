@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import aimtext, automated, changestamp, config
+from . import aimtext, automated, changestamp, config, repo_resolver
 from .aimprov import HandAim, stamp_row
 from .aimscore import score_aim_lexical
 from .await_store import AWAIT_SCHEMA, AwaitStoreMixin
@@ -114,6 +114,15 @@ _CLOSE_CLEAR = (
 def _holder_clause(holder: str | None) -> tuple[str, tuple[str, ...]]:
     """The optional ``AND close_holder = ?`` of a holder-checked close CAS (tp#1595)."""
     return ("", ()) if holder is None else (" AND close_holder = ?", (holder,))
+
+
+def lock_identity(file_path: str) -> tuple[str, str]:
+    """A file lock's repo identity ``(repo id, path below the checkout)``, through an
+    installed code-root resolver; ``("", "")`` without one or for a path no repo owns."""
+    ref = repo_resolver.lookup(file_path)
+    if ref is None or ref.rel is None:
+        return ("", "")
+    return (ref.repo_id, ref.rel)
 
 
 def _norm(text: str) -> str:
@@ -430,7 +439,9 @@ CREATE TABLE IF NOT EXISTS file_locks (
     session_id      TEXT    NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
     acquired_at     INTEGER NOT NULL DEFAULT 0,
     refreshed_at    INTEGER NOT NULL DEFAULT 0,
-    protected_until INTEGER NOT NULL DEFAULT 0
+    protected_until INTEGER NOT NULL DEFAULT 0,
+    repo_key        TEXT    NOT NULL DEFAULT '',
+    repo_rel        TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_file_locks_session ON file_locks(session_id);
 CREATE TABLE IF NOT EXISTS file_lock_waiters (
@@ -830,8 +841,12 @@ class Store(  # pylint: disable=too-many-public-methods
     }
     # Same, for the file_locks table. 0 = no Stop-time lease, which is what every row
     # written before the column existed correctly means (see :meth:`protect_locks`).
+    # repo_key/repo_rel: the lock's repo identity (:meth:`acquire_file_lock`); '' = a path
+    # no resolver owns, compared by file_path as before.
     _ADDED_FILE_LOCK_COLUMNS = {
         "protected_until": "INTEGER NOT NULL DEFAULT 0",
+        "repo_key": "TEXT NOT NULL DEFAULT ''",
+        "repo_rel": "TEXT NOT NULL DEFAULT ''",
     }
 
     # Same, for the await_sources table (await_store.AWAIT_SCHEMA). '' = no label, which
@@ -925,6 +940,9 @@ class Store(  # pylint: disable=too-many-public-methods
         for column, decl in self._ADDED_FILE_LOCK_COLUMNS.items():
             if column not in fl_existing:
                 self._add_column("file_locks", column, decl)
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_file_locks_repo ON file_locks(repo_key, repo_rel)"
+        )
         self._ensure_table_columns("mirror_vouch", self._ADDED_MIRROR_VOUCH_COLUMNS)
         self._ensure_table_columns("await_sources", self._ADDED_AWAIT_SOURCE_COLUMNS)
         self._ensure_table_columns("await_groups", self._ADDED_AWAIT_GROUP_COLUMNS)
@@ -3150,15 +3168,25 @@ class Store(  # pylint: disable=too-many-public-methods
 
         The check-then-write runs inside ``BEGIN IMMEDIATE`` so concurrent acquirers from other
         processes serialise (one wins, the rest see contention) rather than both "winning".
+
+        **Identity (repo moves):** a path an installed code-root resolver places in a repo
+        is also stored as ``(repo_key, repo_rel)`` — the repo id and the path below its
+        checkout — and every row with that identity is compared, so the same file reached
+        through its old and its new checkout path contends; taking it drops the other
+        spelling's reclaimable row. Without a resolver the identity is empty and only
+        *file_path* is compared, as before.
         """
+        repo_key, repo_rel = lock_identity(file_path)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self.conn.execute(
+            rows = self.conn.execute(
                 "SELECT session_id, refreshed_at, protected_until FROM file_locks "
-                "WHERE file_path = ?",
-                (file_path,),
-            ).fetchone()
-            if row is not None and row["session_id"] != session_id:
+                "WHERE file_path = ? OR (repo_key != '' AND repo_key = ? AND repo_rel = ?)",
+                (file_path, repo_key, repo_rel),
+            ).fetchall()
+            for row in rows:
+                if row["session_id"] == session_id:
+                    continue
                 holder = str(row["session_id"])
                 protected_until = int(row["protected_until"] or 0)
                 if protected_until > now:
@@ -3170,15 +3198,21 @@ class Store(  # pylint: disable=too-many-public-methods
                         self.conn.commit()
                         return holder
                 # branch 3 (expired lease) falls through to the upsert.
+            if repo_key:  # the same file under another spelling: mine or reclaimable now
+                self.conn.execute(
+                    "DELETE FROM file_locks WHERE repo_key = ? AND repo_rel = ? AND file_path != ?",
+                    (repo_key, repo_rel, file_path),
+                )
             # Free, mine, or reclaimable: upsert me as holder (keep acquired_at if already mine).
             self.conn.execute(
                 "INSERT INTO file_locks (file_path, session_id, acquired_at, refreshed_at, "
-                "protected_until) VALUES (?, ?, ?, ?, 0) "
+                "protected_until, repo_key, repo_rel) VALUES (?, ?, ?, ?, 0, ?, ?) "
                 "ON CONFLICT(file_path) DO UPDATE SET session_id = excluded.session_id, "
-                "refreshed_at = excluded.refreshed_at, protected_until = 0, acquired_at = CASE "
+                "refreshed_at = excluded.refreshed_at, protected_until = 0, "
+                "repo_key = excluded.repo_key, repo_rel = excluded.repo_rel, acquired_at = CASE "
                 "WHEN file_locks.session_id = excluded.session_id "
                 "THEN file_locks.acquired_at ELSE excluded.acquired_at END",
-                (file_path, session_id, now, now),
+                (file_path, session_id, now, now, repo_key, repo_rel),
             )
             self.conn.execute(
                 "DELETE FROM file_lock_waiters WHERE file_path = ? AND session_id = ?",
@@ -3191,10 +3225,13 @@ class Store(  # pylint: disable=too-many-public-methods
             raise
 
     def release_file_lock(self, session_id: str, file_path: str) -> bool:
-        """Drop *session_id*'s lock on *file_path*; return whether a row was removed."""
+        """Drop *session_id*'s lock on *file_path* (under any spelling of its repo identity,
+        see :meth:`acquire_file_lock`); return whether a row was removed."""
+        repo_key, repo_rel = lock_identity(file_path)
         cur = self.conn.execute(
-            "DELETE FROM file_locks WHERE file_path = ? AND session_id = ?",
-            (file_path, session_id),
+            "DELETE FROM file_locks WHERE session_id = ? AND (file_path = ? "
+            "OR (repo_key != '' AND repo_key = ? AND repo_rel = ?))",
+            (session_id, file_path, repo_key, repo_rel),
         )
         self.conn.commit()
         return cur.rowcount > 0
@@ -3239,8 +3276,11 @@ class Store(  # pylint: disable=too-many-public-methods
         return, and only the denial path — which must tell the refused peer how long the
         wait is bounded by — pays for this second query.
         """
+        repo_key, repo_rel = lock_identity(file_path)
         row = self.conn.execute(
-            "SELECT protected_until FROM file_locks WHERE file_path = ?", (file_path,)
+            "SELECT MAX(protected_until) AS protected_until FROM file_locks WHERE file_path = ? "
+            "OR (repo_key != '' AND repo_key = ? AND repo_rel = ?)",
+            (file_path, repo_key, repo_rel),
         ).fetchone()
         return int(row["protected_until"] or 0) if row is not None else 0
 

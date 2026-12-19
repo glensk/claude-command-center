@@ -6,11 +6,16 @@ the picker on a category header (or off-grid), we need the list of repos that
 actually exist under ``<repo_root>/<category>/`` — this module is that lookup, kept
 dependency-light so it is trivial to unit-test against a temp tree.
 
-The tree root (``repo_root``) is resolved from the ``repo_root`` config key, then the
-``$GIT_BASE`` environment variable, then ``""`` (no tree). Its immediate children are
+The tree root (``repo_root``) is resolved from the ``repo_root`` config key, then an
+environment fallback (:func:`repo_root`), then ``""`` (no tree). Its immediate children are
 the categories (e.g. ``home``, ``infra``, ``llms``, ``sdsc``), and each category's
 immediate children are the repos. With an empty root there is no category tree and
 every session falls into the catch-all ``others`` bucket.
+
+With a code-root resolver installed (:mod:`command_center.repo_resolver`), a repo moved out
+of the tree still maps to its registry id and category (:func:`category_of`,
+:func:`repo_id`), the picker lists it, and :func:`launch_cwd` gives the directory a stored
+cwd starts in now; ``ccc quiesce`` pauses new starts per repo id (:func:`set_paused`).
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from . import config
+from . import config, repo_resolver  # pylint: disable=wrong-import-position  # direct-run shim
 
 # Hidden / tooling dirs that live alongside real categories & repos but aren't either.
 _SKIP = {".git", ".vscode", ".mypy_cache", ".ruff_cache", ".pytest_cache", "__pycache__", ".venv"}
@@ -43,7 +48,7 @@ _NO_ROOT = Path("/") / ".ccc-no-repo-root"
 def repo_root(cfg: config.Config | None = None) -> str:
     """Resolved root of the category/repo tree, or ``""`` when there is no tree.
 
-    Resolution: the ``repo_root`` config key → ``$GIT_BASE`` env → ``""``. Pass an
+    Resolution: the ``repo_root`` config key → the tree's environment variable → ``""``. Pass an
     already-loaded *cfg* to avoid a config read on hot paths.
     """
     root = getattr(cfg or config.load_config(), "repo_root", "") or ""
@@ -96,11 +101,75 @@ def category_of(path: str, root: str) -> tuple[str, str] | None:
     """
     rel = rel_under_root(path, root)
     if rel is None:
-        return None
+        return resolved_category(path)
     head, sep, tail = rel.partition("/")
     if not head:
         return None
     return (head, tail if (sep and tail) else head)
+
+
+def resolved_category(path: str) -> tuple[str, str] | None:
+    """``(category, leaf)`` of a path outside the tree whose repo an installed resolver
+    knows (:mod:`command_center.repo_resolver`): the registry's category and the repo's
+    tree name plus the path's tail, so a moved checkout groups exactly as before its move.
+    ``None`` without a resolver, for an unowned path or an entry with no category."""
+    ref = repo_resolver.lookup(path) if path else None
+    if ref is None or not ref.category:
+        return None
+    return (ref.category, f"{ref.name}/{ref.rel}" if ref.rel else ref.name)
+
+
+def repo_id(path: str) -> str | None:
+    """The resolver's id of the repo owning *path* (either layout), else ``None``."""
+    return repo_resolver.repo_id(path)
+
+
+def pause_dir() -> Path:
+    """One file per repo id whose new starts ``ccc quiesce`` paused."""
+    return config.app_home() / "repo-pause"
+
+
+def paused_repos() -> list[str]:
+    """The repo ids paused now (sorted)."""
+    try:
+        return sorted(p.name for p in pause_dir().iterdir() if not p.name.startswith("."))
+    except OSError:
+        return []
+
+
+def is_paused(repo: str) -> bool:
+    """True while ``ccc quiesce`` holds new starts in *repo* (an id)."""
+    return bool(repo) and (pause_dir() / repo).exists()
+
+
+def set_paused(repo: str, on: bool) -> bool:
+    """Pause (*on*) or release new starts in *repo*; whether the state changed."""
+    if not repo or "/" in repo or repo in (".", ".."):
+        raise ValueError(f"bad repo id {repo!r}")
+    marker = pause_dir() / repo
+    if on:
+        if marker.exists():
+            return False
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("paused by ccc quiesce\n", encoding="utf-8")
+        return True
+    if not marker.exists():
+        return False
+    marker.unlink()
+    return True
+
+
+def launch_cwd(cwd: str) -> str:
+    """The directory a start recorded at *cwd* runs in now (the stored *cwd* is never
+    rewritten): the repo's checkout on this host through the resolver, else *cwd*.
+
+    Raises :class:`repo_resolver.RepoHeld` while the repo is paused (``ccc quiesce``),
+    fenced by a cutover, retired or ambiguous — a held start never falls back to the
+    stored path."""
+    ref = repo_resolver.lookup(cwd) if cwd else None
+    if ref is not None and is_paused(ref.repo_id):
+        raise repo_resolver.RepoHeld("paused", ref.repo_id, "`ccc quiesce -r` releases it")
+    return repo_resolver.exec_cwd(cwd) if cwd else cwd
 
 
 def _subdirs(path: Path) -> list[str]:
@@ -114,17 +183,29 @@ def _subdirs(path: Path) -> list[str]:
 
 
 def categories() -> list[str]:
-    """The category folders on disk (``home``, ``infra``, …); empty with no tree."""
-    return _subdirs(git_base())
+    """The category folders on disk (``home``, ``infra``, …) plus the categories of the
+    resolver's repos (a moved repo keeps its category); empty with neither."""
+    found = set(_subdirs(git_base()))
+    found.update(ref.category for ref in repo_resolver.entries() if ref.category)
+    return sorted(found)
 
 
 def repos_in(category: str) -> list[str]:
-    """Repo folder names directly under ``<repo_root>/<category>/`` (sorted)."""
-    return _subdirs(git_base() / category)
+    """Repo folder names directly under ``<repo_root>/<category>/`` plus the resolver's
+    repos of that category, wherever their checkout is now (sorted)."""
+    found = set(_subdirs(git_base() / category))
+    found.update(r.name for r in repo_resolver.entries() if r.category == category)
+    return sorted(found)
 
 
 def repo_path(category: str, repo: str) -> Path:
-    """Absolute working directory for ``<category>/<repo>``."""
+    """Absolute working directory for ``<category>/<repo>``: the checkout the resolver's
+    entry names on this host, else ``<repo_root>/<category>/<repo>``."""
+    for ref in repo_resolver.entries():
+        if (ref.category, ref.name) == (category, repo):
+            found = repo_resolver.repo_dir(ref.repo_id)
+            if found is not None:
+                return found
     return git_base() / category / repo
 
 
