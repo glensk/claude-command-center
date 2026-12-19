@@ -655,28 +655,20 @@ def test_refresh_is_concurrent_and_reaches_last_seat(
     _plan_live(three_seats.seats["private"], "free", now=now, age=stale)
     for label in ("de", "default"):
         _plan_live(three_seats.seats[label], "plus", now=now, age=stale)
-    budget = 1.0
-    gate = threading.Event()
-    running: list[int] = []
-    peak: list[int] = [0]
+    budget = 60.0  # generous: load can only slow the run, never expire this deadline
+    barrier = threading.Barrier(3)  # releases only once all three fetches run at once
     lock = threading.Lock()
     fetched: list[Path] = []
 
     def _slow(home: Path, _now: int | None = None, *, timeout: float | None = None) -> None:
         assert timeout is not None and timeout <= budget
+        barrier.wait(30)  # run in a row, the first would wait alone: the barrier breaks
         with lock:
-            running.append(1)
-            peak[0] = max(peak[0], len(running))
-        gate.wait(0.6 * budget)  # 60 % of the budget each: in a row, the third would starve
-        with lock:
-            running.pop()
             fetched.append(home)
 
     monkeypatch.setattr(usage, "fetch_codex_usage", _slow)
     cands = cic.codex_homes_in_order(now)
     assert [cand.label for cand in cands] == ["de", "default"]
-    started = time.monotonic()
     cic._pre_selection_refresh(cands, budget)  # noqa: SLF001
-    assert time.monotonic() - started < budget + 0.5
     assert sorted(map(str, fetched)) == sorted(str(home) for home in three_seats.seats.values())
-    assert peak[0] == 3  # all three overlapped
+    assert not barrier.broken  # all three overlapped
