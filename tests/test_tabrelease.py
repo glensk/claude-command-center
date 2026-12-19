@@ -851,3 +851,51 @@ def test_report_lines_formats_ages_and_reasons() -> None:
     assert "3h00m" in lines[0] and "pid unknown" in lines[0]
     assert "12m" in lines[1] and "would release" in lines[1]
     assert lines[-1].startswith("would release 1 tab binding(s)")
+
+
+_START = "Tue Nov  3 09:00:00 2026"
+
+
+def _term_row(store: Store, sid: str, pid: int) -> None:
+    store.ensure(sid, cwd="/repo")
+    store.update_fields(
+        sid,
+        term_pid=pid,
+        term_pid_start=_START,
+        term_tty=f"/dev/ttys{pid % 1000:03d}",
+        term_backend="ghostty",
+        term_id="req-1",
+    )
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_registry_bindings_release_only_gone_incarnations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    """tp#3467 B9a: under a non-iTerm launcher a row's terminal registry binding (tty +
+    launcher id) is released once its claude incarnation is gone (pid absent, or recycled
+    with another start stamp) and the session is not live; a running incarnation and a
+    live session keep theirs, and an unreadable ``ps`` judges nothing."""
+    from command_center import terminal
+    from command_center.snapshot import PsRow
+
+    monkeypatch.setattr(terminal, "iterm_launcher", lambda: False)
+    table = {1: PsRow(0, "", "S", "launchd"), 502: PsRow(1, "ttys502", "S+", "claude")}
+    table[503] = PsRow(1, "ttys503", "S", "vim")
+    monkeypatch.setattr(terminal, "ps_table", lambda: table)
+    monkeypatch.setattr(terminal, "pid_start", lambda pid: _START if pid == 502 else "Wed")
+    with Store(tmp_path / "state.db") as store:
+        for sid, pid in (("gone", 501), ("alive", 502), ("recycled", 503), ("live", 504)):
+            _term_row(store, sid, pid)
+        assert release_gone(store, {"live"}, dry_run=dry_run).skipped == tabrelease.SKIP_NOT_ITERM
+        result = tabrelease.release_terms(store, {"live"}, dry_run=dry_run)
+        assert sorted(r.session_id for r in result.released) == ["gone", "recycled"]
+        rows = {sid: store.get(sid) for sid in ("gone", "alive", "recycled", "live")}
+        ttys = {sid: row.term_tty if row else "" for sid, row in rows.items()}
+        kept = {"alive", "live"} | (set() if not dry_run else {"gone", "recycled"})
+        assert {sid for sid, tty in ttys.items() if tty} == kept
+        assert tabrelease.term_report_lines(result)[-1].startswith(
+            ("would release" if dry_run else "released") + " 2 terminal binding(s)"
+        )
+        table.clear()
+        assert tabrelease.release_terms(store, (), dry_run=dry_run).skipped == "ps unreadable"

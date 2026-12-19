@@ -467,6 +467,46 @@ def test_unvalidated_tab_is_never_closed(tmp_path: Path, monkeypatch: pytest.Mon
     assert world.killed == [(PID, signal.SIGTERM)]
 
 
+def _ghostty_row(term_pid: int = PID) -> None:
+    """The registry places the session in a Ghostty tab (a stale iTerm id kept)."""
+    with Store() as store:
+        store.update_fields(
+            SID,
+            term_pid=term_pid,
+            term_pid_start=START,
+            term_tty=f"/dev/{TTY}",
+            term_backend="ghostty",
+        )
+
+
+@pytest.mark.parametrize(("term_pid", "outcome"), [(PID, "closed"), (PID + 1, "identity_changed")])
+def test_registry_tab_closes_by_tty_only_for_its_incarnation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, term_pid: int, outcome: str
+) -> None:
+    """tp#3467 B9a: a Ghostty session closes its tab through ``term-open close -b ghostty``
+    by tty (never iTerm, never the window); a record naming an older claude on the same tty
+    (a new pid incarnation) refuses before any signal."""
+    world, deps = _install(tmp_path, monkeypatch)
+    _ghostty_row(term_pid)
+    closes: list[tuple[str, str]] = []
+
+    def _close(backend: str, tty: str) -> bool:
+        closes.append((backend, tty))
+        world.table.pop(SHELL, None)
+        return True
+
+    monkeypatch.setattr(terminal, "term_close", _close)
+    if outcome != "closed":
+        _refused(deps, outcome)
+        _nothing_signalled(world)
+        assert not closes
+        return
+    data = bridge_close.run_close(deps, SID)
+    assert data["terminal"] == "tab" and data["close_debt"] is False
+    assert closes == [("ghostty", f"/dev/{TTY}")] and not world.scripts
+    assert world.killed == [(PID, signal.SIGTERM)]
+
+
 def test_failed_terminal_close_keeps_debt_and_retry_never_resignals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

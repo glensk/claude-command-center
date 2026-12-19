@@ -62,6 +62,7 @@ from .models import (
     SubgoalRevision,
     SwitchClaim,
     TabbedRow,
+    TermBoundRow,
     TranscriptScan,
     launchable_llm_or,
     no_codex_conflict,
@@ -1196,6 +1197,57 @@ class Store(  # pylint: disable=too-many-public-methods
                     "WHERE session_id = ? AND iterm_session_id = ? AND last_seen_pid = ? "
                     "AND draft = 0",
                     (session_id, expected_iid, expected_pid),
+                )
+                released = cur.rowcount == 1
+        except sqlite3.Error:
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+        return released
+
+    def list_term_bound_sessions(self) -> list[TermBoundRow]:
+        """Every non-draft row whose terminal registry still binds a tab: a recorded claude
+        incarnation and tty (tp#3467 B9a). A narrow SELECT, like :meth:`list_tabbed_sessions`."""
+        rows = self.conn.execute(
+            "SELECT session_id, term_pid, term_pid_start, term_tty, term_backend, term_id "
+            "FROM sessions WHERE draft = 0 AND term_pid > 0 AND term_pid_start != '' "
+            "AND term_tty != '' ORDER BY session_id"
+        ).fetchall()
+        return [
+            TermBoundRow(
+                session_id=str(r[0]),
+                term_pid=int(r[1]),
+                term_pid_start=str(r[2]),
+                term_tty=str(r[3]),
+                term_backend=str(r[4] or ""),
+                term_id=str(r[5] or ""),
+            )
+            for r in rows
+        ]
+
+    def release_term_binding(self, row: TermBoundRow, gone: Callable[[int, str], bool]) -> bool:
+        """Unbind *row*'s session from the tab its dead claude incarnation ran in — a
+        compare-and-swap (tp#3467 B9a).
+
+        One ``BEGIN IMMEDIATE``: the row must still be non-draft and record exactly *row*'s
+        incarnation and tty, and ``gone(pid, start)`` must still hold (re-probed right before
+        the write). Then ``term_tty`` and ``term_id`` are cleared; the incarnation and the
+        backend stay as the last record (a resumed claude re-stamps all of them). Any
+        changed evidence → False, nothing written.
+        """
+        if row.term_pid <= 0 or not row.term_pid_start or not row.term_tty:
+            return False
+        if self.conn.in_transaction:
+            self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            released = False
+            if gone(row.term_pid, row.term_pid_start):
+                cur = self.conn.execute(
+                    "UPDATE sessions SET term_tty = '', term_id = '' "
+                    "WHERE session_id = ? AND draft = 0 AND term_pid = ? AND term_pid_start = ? "
+                    "AND term_tty = ?",
+                    (row.session_id, row.term_pid, row.term_pid_start, row.term_tty),
                 )
                 released = cur.rowcount == 1
         except sqlite3.Error:

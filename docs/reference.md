@@ -4985,6 +4985,21 @@ the update-window iTerm probe, the tab-release sweep, the `ccc await` channel pr
 the `iterm2` package (the await poller records no channel health there, so `ccc doctor`
 shows its row as not probed); `update-window -D` stays an iTerm-only diagnostic.
 
+**Lifecycle on other terminals** (tp#3467 B9a). The session lifecycle keys on the terminal
+registry (backend, tty, launcher id, Claude pid + start time), not on an iTerm session id.
+`ccc close` on a Ghostty or Terminal.app session closes its tab through `term-open close -b
+<backend>` by tty (that tab only, never a sibling split or the window), and only while the
+recorded incarnation holds: a record naming another claude on the tty (a new pid
+incarnation) refuses `identity_changed` before any signal, and a tty a live claude holds again
+is never closed. The handoff close keeps its Ghostty terminal-id close; a stored iTerm id counts
+there only while the registry names iTerm (or nothing). `ccc reboot-park` proves a tty tab's
+owner by the one registered process on the tty plus the registry incarnation, and closes it
+through the same launcher verb; a session without a draft read (Terminal.app, or Ghostty
+without `bridge_draft_read` or the launcher) is never parked: `refused` with reason `close by
+hand: …` (the Stop hook does not claim it either) and listed in the summary's `close_by_hand`.
+Under a non-iTerm launcher the tab-release sweep (`ccc tab-symbol -g/-G`, the daemon) clears
+the registry tty and launcher id of rows whose claude incarnation is provably gone.
+
 `data = {delivery_id, outcome, channel}` (plus `input_check` as above) — `outcome` `accepted`
 (matching record within 8 s), `unknown` (typed, no record yet; `ok: false`, code
 `delivery_unknown`) or `failed` (nothing typed; code `delivery_failed`).

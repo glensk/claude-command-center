@@ -1032,12 +1032,21 @@ def _run_tab_release(
 
     try:
         result = tabrelease.release_gone(store, live, dry_run=dry_run)
+        # tp#3467 B9a: a non-iTerm launcher releases the terminal registry's bindings instead
+        terms = (
+            tabrelease.release_terms(store, live, dry_run=dry_run).released
+            if result.skipped == tabrelease.SKIP_NOT_ITERM
+            else []
+        )
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         print(f"ccc daemon: tab release failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return
     report.tabs_released.extend(
         f"{short_id(row.session_id).rstrip()} {uuid_of(row.iterm_session_id)[:8]}"
         for row in result.released
+    )
+    report.tabs_released.extend(
+        f"{short_id(row.session_id).rstrip()} {row.term_tty}" for row in terms
     )
 
 

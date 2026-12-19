@@ -1695,3 +1695,74 @@ def test_b10b_deadline_without_terminal_proof_keeps_the_clean_transfer(
     assert machine.tp.reservations().confirmed(entry["transfer_id"]) is not None
     assert entry["salvage_key"] == f"{GEN}:{SID}{rp.SALVAGE_SUFFIX}"
     assert machine.starts("-F") == [] and "salvage_transfer" not in entry
+
+
+# --- tp#3467 B9a: a session in a Ghostty / Terminal.app tab (tab key tty:<backend>:<tty>) ---
+
+
+def _tty_machine(tmp_path: Path, backend: str = "ghostty", **world: Any) -> Machine:
+    return Machine(World(tmp_path, backend=backend, **world), tmp_path / "reboot-park")
+
+
+@pytest.mark.parametrize(
+    ("backend", "world"),
+    [("ghostty", {"draft_on": False}), ("ghostty", {"channel": False}), ("terminal", {})],
+)
+def test_a_tty_tab_without_a_draft_read_is_listed_close_by_hand(
+    tmp_path: Path, backend: str, world: dict[str, Any]
+) -> None:
+    """No draft read (Q7 a): the session is refused ``close by hand`` — never asked, its
+    composer never guessed empty, never signalled, its tab never closed; the Stop hook does
+    not claim it either."""
+    machine = _tty_machine(tmp_path, backend, **world)
+    machine.world.status = "busy"  # a running session: the idle skip leaves it alone
+    result = machine.park(deadline_min=1)
+    entry = machine.entry()
+    assert entry["state"] == rp.ST_REFUSED and entry["reason"].startswith(rp.CLOSE_BY_HAND)
+    assert result["close_by_hand"] == [SID] and result["counts"] == {rp.ST_REFUSED: 1}
+    assert not (machine.world.texts or machine.killed or machine.closed)
+    assert machine.starts() == [] and machine.starts("-F") == []
+    data = machine.manifest()
+    entry["state"] = rp.ST_PENDING  # even a pending one: the hook never claims it
+    rp.write_manifest(rp.manifest_path(machine.root, GEN), data)
+    rp.write_manifest(
+        rp.active_path(machine.root),
+        {"generation": GEN, "deadline_at": "2999-01-01T00:00:00+00:00"},
+    )
+    assert rp.stop_request(SID, root=machine.root, now=NOW) is None
+
+
+@pytest.mark.parametrize("identity", ["ok", "mismatch"])
+def test_a_ghostty_tab_with_a_draft_read_parks_only_its_registry_incarnation(
+    tmp_path: Path, identity: str
+) -> None:
+    """With the draft read on, the tty tab is owned through the B6 registry identity and
+    closed through the launcher's ``close`` verb by its tab key; a stale tty under a new
+    claude incarnation (``mismatch``) is never typed into, signalled or closed."""
+    machine = _tty_machine(tmp_path, identity=identity)
+    result = machine.park(deadline_min=1)
+    tab = f"tty:ghostty:{TTY}"
+    if identity == "ok":
+        assert result["counts"] == {rp.ST_PANE_CLOSED: 1}
+        assert machine.killed == [(PID, signal.SIGTERM)] and machine.closed == [tab]
+        assert machine.entry()["iterm_session_id"] == tab and machine.entry()["pane"] == ""
+        return
+    assert not (machine.world.texts or machine.killed or machine.closed)
+    assert rp.ST_PANE_CLOSED not in result["counts"]
+
+
+def test_the_default_close_of_a_tty_tab_goes_through_the_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from command_center import terminal
+
+    seen: list[tuple[str, str]] = []
+
+    def _close(backend: str, tty: str) -> bool:
+        seen.append((backend, tty))
+        return True
+
+    monkeypatch.setattr(terminal, "term_close", _close)
+    monkeypatch.setattr(terminal, "close_iterm_session", lambda _t: pytest.fail("iTerm"))
+    assert rp.ParkDeps().close_pane(f"tty:terminal:{TTY}") == "tab"
+    assert seen == [("terminal", TTY)]

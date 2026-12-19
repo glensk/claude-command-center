@@ -50,6 +50,16 @@ One run (a *generation*) does, in this order:
    other owner. Ambiguous attribution leaves the pane untouched and records the session's
    ``coverage`` outcome (``pane_untouched``, the step and why).
 
+   tp#3467 B9a, tty tabs (Ghostty, Terminal.app; tab key ``tty:<backend>:<tty>``): the
+   owner is the one registered process on the tty, no other ``claude`` there, the tty's
+   foreground that process's (:func:`tty_owner`), and the B6 terminal registry still
+   recording that claude incarnation on that tty; the close goes through ``term-open close
+   -b <backend>`` only while a process (the tab's shell) still holds the tty and no other
+   session or ``claude`` runs on it. A session whose composer has no draft read
+   (Terminal.app; Ghostty without ``bridge_draft_read`` or the launcher) is never parked:
+   it is ``refused`` with reason ``close by hand: …`` (the Stop hook does not claim it
+   either) and listed under ``close_by_hand`` in the summary (Q7 a).
+
    Any mismatch leaves the session running as ``hard`` with the reason, and its clean
    transfer is revoked (``continue-session abort``), so a stale handoff is never replayed.
 
@@ -249,6 +259,10 @@ OWNER_OTHER = "pane_owner_other"
 OWNER_AMBIGUOUS = "pane_owner_ambiguous"
 #: The coverage outcome recorded on a session whose pane was left untouched (B10d).
 COVERAGE_PANE_UNTOUCHED = "pane_untouched"
+#: tp#3467 B9a (Q7 a): a session whose composer ccc cannot read (a tty tab without a draft
+#: read) is never parked: refused with this reason prefix, and the entry key names why.
+CLOSE_BY_HAND = "close by hand"
+CLOSE_BY_HAND_KEY = "close_by_hand"
 #: Bound of the foreground-ancestry walk (a cycle or a runaway table stops it).
 _ANCESTRY_MAX = 64
 
@@ -279,8 +293,13 @@ def _default_send(bridge: BridgeDeps, session_id: str, text: str) -> dict[str, A
 
 
 def _default_close_pane(iterm_session_id: str) -> str:
-    from . import terminal
+    """Close the iTerm pane/tab, or a tty tab through ``term-open close -b <backend>``
+    (tp#3467 B9a: that tab only, never a sibling split or the window)."""
+    from . import bridge_target, terminal
 
+    ref = bridge_target.parse_tty_tab(iterm_session_id)
+    if ref is not None:
+        return "tab" if terminal.term_close(ref[0], ref[1]) else ""
     return terminal.close_iterm_session(iterm_session_id)
 
 
@@ -783,6 +802,8 @@ def stop_request(session_id: str, *, root: Path, now: datetime | None = None) ->
         return None
     if entry.get("state") not in (ST_PENDING, ST_IDLE_SKIPPED):
         return None  # an idle_skipped one ends a turn: it works again (the parker promotes it)
+    if entry.get(CLOSE_BY_HAND_KEY):
+        return None  # tp#3467 B9a: never parked (no draft read): the parker refuses it
     if not take_claim(root, generation, session_id, OWNER_STOP_HOOK, stamp):
         return None
     return park_request(
@@ -841,8 +862,10 @@ def parkable(live: LiveSession) -> bool:
 
 def _tab_parts(iterm_session_id: str) -> tuple[str, str]:
     """``("w0t1", "<UUID>")`` from ``w0t1p0:<UUID>``; ``("", UUID)`` for a bare UUID."""
-    from . import tab_titles
+    from . import bridge_target, tab_titles
 
+    if bridge_target.parse_tty_tab(iterm_session_id) is not None:
+        return "", ""  # a tty tab (tp#3467 B9a) has no iTerm tab or pane id
     head = iterm_session_id.split(":", 1)[0] if ":" in iterm_session_id else ""
     tab = head.rsplit("p", 1)[0] if "p" in head else head
     return tab, tab_titles.uuid_of(iterm_session_id)
@@ -901,6 +924,62 @@ def pane_owner(  # pylint: disable=too-many-return-statements  # one per refusal
     return None, OWNER_AMBIGUOUS, "no registered session is the pane's foreground"
 
 
+def tty_owner(
+    tty: str, table: dict[int, Any], lives: Sequence[LiveSession]
+) -> tuple[LiveSession | None, str, str]:
+    """``(owner, code, why)``: the ONE live session that owns the tty tab on *tty* (tp#3467
+    B9a: Ghostty / Terminal.app have no pane read, so the tty stands in for it).
+
+    The owner is the one registered live process on *tty*; no owner
+    (:data:`OWNER_AMBIGUOUS`) when none or several registered processes run there (a nested
+    Claude included), an unregistered ``claude`` runs there too, or the tty's foreground
+    process group is not that process or its children (:func:`terminal.tty_foreground_is`).
+    """
+    from . import terminal
+
+    if not tty:
+        return None, OWNER_AMBIGUOUS, "no tty is known for the tab"
+    alive = [s for s in lives if s.alive and s.pid > 0 and terminal.pid_tty(s.pid, table) == tty]
+    if len(alive) != 1:
+        names = ", ".join(sorted(s.session_id for s in alive)) or "no registered session"
+        return None, OWNER_AMBIGUOUS, f"{names} on {tty}: no one owner"
+    owner = alive[0]
+    stray = sorted(
+        pid
+        for pid, row in table.items()
+        if pid != owner.pid and terminal.pid_tty(pid, table) == tty and _claude_program(row)
+    )
+    if stray:
+        return None, OWNER_AMBIGUOUS, f"an unregistered claude (pid {stray[0]}) runs on {tty}"
+    if not terminal.tty_foreground_is(owner.pid, tty, table):
+        return None, OWNER_AMBIGUOUS, f"the foreground of {tty} is not pid {owner.pid}'s claude"
+    return owner, "", ""
+
+
+def no_draft_read(bridge: BridgeDeps, tab: str, refusal: BridgeError | None = None) -> str:
+    """Why ccc cannot prove the composer of *tab* empty (``""`` = it can; tp#3467 B9a).
+
+    An iTerm tab has its screen read. A tty tab has a draft read only on Ghostty with config
+    ``bridge_draft_read`` on and the external launcher found; Terminal.app never. A
+    ``no_input_channel`` *refusal* of :func:`bridge_target.tab_for` (Terminal.app, no
+    launcher) has none either. Such a session is never parked: it is listed
+    :data:`CLOSE_BY_HAND` instead of guessing its composer is empty (Q7 a)."""
+    from . import bridge_target
+
+    if refusal is not None:
+        return refusal.message if refusal.code == "no_input_channel" else ""
+    ref = bridge_target.parse_tty_tab(tab)
+    if ref is None:
+        return ""
+    if ref[0] != bridge_target.DRAFT_READ_BACKEND:
+        return f"a {ref[0]} tab on {ref[1]} has no draft read"
+    if not bridge.draft_read():
+        return f"the Ghostty tab on {ref[1]} has no draft read (config bridge_draft_read off)"
+    if not bridge.input_channel():
+        return "the external launcher (config term_open_cmd) was not found"
+    return ""
+
+
 def _account(deps: ParkDeps, live: LiveSession) -> tuple[str, str]:
     """``(label, refusal)`` of *live*'s account (a refusal records the entry ``refused``)."""
     if live.conflict:
@@ -917,12 +996,13 @@ def _entry(deps: ParkDeps, bridge: BridgeDeps, live: LiveSession, table: Any) ->
     try:
         tab_id = bridge_target.tab_for(bridge, live)
     except BridgeError as exc:
-        tab_id, note = "", exc.code
+        tab_id, note, by_hand = "", exc.code, no_draft_read(bridge, "", exc)
     else:
-        note = ""
+        note, by_hand = "", no_draft_read(bridge, tab_id)
     tab, pane = _tab_parts(tab_id)
     label, refusal = _account(deps, live)
     return {
+        **({CLOSE_BY_HAND_KEY: by_hand} if by_hand else {}),
         "session_id": live.session_id,
         "config_dir": live.config_dir,
         "account": label,
@@ -1181,8 +1261,7 @@ class Parker:
         table = self.bridge.ps_table()
         if snapshot.ps_timed_out(table):
             raise BridgeError("ps_unreadable", "the process table could not be read in time")
-        pane = self.bridge.tab_vars(str(entry["iterm_session_id"]))
-        owner, code, why = pane_owner(pane, table, self.bridge.discover())
+        owner, code, why = self._owner(str(entry["iterm_session_id"]), sid, pid, table)
         if owner is not None and (owner.session_id != sid or owner.pid != pid):
             code = OWNER_OTHER
             why = f"the pane's foreground belongs to session {owner.session_id} (pid {owner.pid})"
@@ -1200,6 +1279,29 @@ class Parker:
             self._untouched(entry, step, f"incarnation_changed: {why}")
             raise BridgeError("incarnation_changed", why)
         self._covered(entry, step)
+
+    def _owner(
+        self, tab: str, sid: str, pid: int, table: dict[int, Any], lives: Any = None
+    ) -> tuple[LiveSession | None, str, str]:
+        """:func:`pane_owner` of an iTerm *tab*; for a tty tab (tp#3467 B9a) :func:`tty_owner`
+        plus the B6 registry identity: the session's recorded claude incarnation (pid, start
+        time, tty) must still be *pid* on that tty (:func:`termfocus.check_incarnation`)."""
+        from . import bridge_target
+
+        fresh = list(self.bridge.discover()) if lives is None else lives
+        ref = bridge_target.parse_tty_tab(tab)
+        if ref is None:
+            return pane_owner(self.bridge.tab_vars(tab), table, fresh)
+        owner, code, why = tty_owner(ref[1], table, fresh)
+        if owner is None or owner.session_id != sid or owner.pid != pid:
+            return owner, code, why
+        with self.bridge.store() as store:
+            row = store.get(sid)
+        check = self.bridge.incarnation(row, table, pid) if row is not None else None
+        if check is None or not check.ok or check.tty != ref[1]:
+            reason = check.reason if check is not None else "no registry row"
+            return None, OWNER_AMBIGUOUS, f"the terminal registry does not hold: {reason}"
+        return owner, "", ""
 
     def _quiet_box(self, entry: dict[str, Any], target: Any) -> None:
         """Nobody typing into the tab and a provably empty composer (raises BridgeError)."""
@@ -1463,9 +1565,16 @@ class Parker:
             tab_id = str(entry.get("iterm_session_id") or "") or bridge_target.tab_for(
                 self.bridge, live
             )
-        except BridgeError:
+        except BridgeError as exc:
+            by_hand = no_draft_read(self.bridge, "", exc)
+            if by_hand and not entry.get(CLOSE_BY_HAND_KEY):
+                entry[CLOSE_BY_HAND_KEY] = by_hand
+                self.save()
             return
-        owner, code, why = pane_owner(self.bridge.tab_vars(tab_id), table, lives)
+        by_hand = no_draft_read(self.bridge, tab_id)
+        if by_hand:
+            entry[CLOSE_BY_HAND_KEY] = by_hand
+        owner, code, why = self._owner(tab_id, sid, live.pid, table, lives)
         if owner is None or owner.session_id != sid or owner.pid != live.pid:
             if owner is not None:
                 code, why = OWNER_OTHER, f"the pane's foreground belongs to {owner.session_id}"
@@ -1569,6 +1678,8 @@ class Parker:
     # -- steps ------------------------------------------------------------- #
     def step(self, entry: dict[str, Any]) -> None:
         """Advance *entry* as far as it can go in this pass."""
+        if entry["state"] == ST_PENDING and self._by_hand(entry):
+            return
         if entry["state"] == ST_PENDING:
             self._ask(entry)
         if entry["state"] == ST_ASKED:
@@ -1589,6 +1700,17 @@ class Parker:
             self._terminate(entry)
         if entry["state"] == ST_EXITED and not entry.get("pane_kept"):
             self._close_pane(entry)
+
+    def _by_hand(self, entry: dict[str, Any]) -> bool:
+        """Refuse a pending session without a draft read (tp#3467 B9a, Q7 a): ``refused``,
+        reason ``close by hand: …`` — never asked, never signalled, its tab never closed.
+        A request the Stop hook already claimed goes on (that channel asked it)."""
+        why = str(entry.get(CLOSE_BY_HAND_KEY) or "")
+        sid = str(entry["session_id"])
+        if not why or claim_owner(self.root, self.gen, sid) == OWNER_STOP_HOOK:
+            return False
+        self.set_state(entry, ST_REFUSED, f"{CLOSE_BY_HAND}: {why}"[:300])
+        return True
 
     def _ask(  # pylint: disable=too-many-return-statements,too-many-branches  # one per refusal
         self, entry: dict[str, Any]
@@ -1969,13 +2091,15 @@ class Parker:
         ``claude`` on the foreground ancestry and none left on that tty (tp#3247 B10d).
         *kept*: positive evidence of another owner (the pane is kept for good); else the
         attribution is merely unproven now and a later pass may look again."""
-        from . import snapshot, terminal
+        from . import bridge_target, snapshot, terminal
 
         tab = str(entry.get("iterm_session_id") or "")
         if not tab:
             return "no tab recorded", True
         if self._incarnation_runs(entry):
             return f"{OWNER_AMBIGUOUS}: the session's process {entry['pid']} still runs", False
+        if bridge_target.parse_tty_tab(tab) is not None:
+            return self._tty_owner_problem(entry, tab)
         info = self.bridge.tab_vars(tab)
         if info is None:
             return f"{OWNER_AMBIGUOUS}: the pane could not be read", False
@@ -2006,6 +2130,38 @@ class Parker:
         if on_tty:
             why = f"session {', '.join(on_tty)} still runs on the pane's tty {have}"
             return f"{OWNER_AMBIGUOUS}: {why}", True
+        return "", False
+
+    def _tty_owner_problem(self, entry: dict[str, Any], tab: str) -> tuple[str, bool]:
+        """:meth:`_pane_owner_problem` of a tty tab (tp#3467 B9a), the exited incarnation
+        already proven gone: the tab is the recorded tty, no other registered session and no
+        ``claude`` runs on it, and some process (the tab's shell) still holds it — a tty no
+        process holds is a closed tab, never closed again (another tab may take the tty)."""
+        from . import bridge_target, snapshot, terminal
+
+        ref = bridge_target.parse_tty_tab(tab)
+        tty = ref[1] if ref is not None else ""
+        if entry.get("tty") and tty != entry["tty"]:
+            return f"pane_owner_changed: the tab is {tty}, the session ran on {entry['tty']}", True
+        table = self.bridge.ps_table()
+        if not table or snapshot.ps_timed_out(table):
+            return f"{OWNER_AMBIGUOUS}: no ps table read", False
+        pid, sid = int(entry.get("pid") or 0), str(entry["session_id"])
+        others = sorted(
+            s.session_id
+            for s in self.bridge.discover()
+            if s.alive
+            and s.pid > 0
+            and not (s.session_id == sid and s.pid == pid)
+            and terminal.pid_tty(s.pid, table) == tty
+        )
+        if others:
+            return f"pane_owner_changed: session {', '.join(others)} runs on {tty}", True
+        holders = [p for p in table if p != pid and terminal.pid_tty(p, table) == tty]
+        if any(_claude_program(table[p]) for p in holders):
+            return f"pane_owner_changed: another claude runs on {tty}", True
+        if not holders:
+            return f"tab_gone: no process holds {tty} any more", True
         return "", False
 
     def _close_pane(self, entry: dict[str, Any]) -> None:
@@ -2187,6 +2343,12 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
         "degraded": sum(1 for e in data.get("entries", []) if e.get("degraded")),
         "reservation_missing": [
             e.get("session_id") for e in data.get("entries", []) if e.get("reservation_missing")
+        ],
+        # tp#3467 B9a: sessions never parked (no draft read): the user closes them by hand
+        CLOSE_BY_HAND_KEY: [
+            e.get("session_id")
+            for e in data.get("entries", [])
+            if e.get("state") == ST_REFUSED and e.get(CLOSE_BY_HAND_KEY)
         ],
         "entries": [
             {

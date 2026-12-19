@@ -183,11 +183,14 @@ class Debt:  # pylint: disable=too-many-instance-attributes  # one field per rec
     skeleton: tuple[tuple[int, str, str], ...] = ()
     #: Ghostty closes tried and not confirmed so far (:data:`GHOSTTY_MAX_ATTEMPTS` retires).
     attempts: int = 0
+    #: tp#3467 B9a: the registry backend (``ghostty`` / ``terminal``) whose tab on *tty*
+    #: ``ccc close`` closes through the launcher's ``close`` verb ("" = none).
+    backend: str = ""
 
     def encode(self) -> str:
-        """The ``close_bound`` value carrying this debt (the B3 fields only when set)."""
+        """The ``close_bound`` value carrying this debt (the B3 and B9a fields only when set)."""
         data = dataclasses.asdict(self)
-        for key in ("app", "skeleton", "attempts"):
+        for key in ("app", "skeleton", "attempts", "backend"):
             if not data[key]:
                 del data[key]
         return DEBT_PREFIX + json.dumps(data, sort_keys=True)
@@ -210,6 +213,7 @@ class Debt:  # pylint: disable=too-many-instance-attributes  # one field per rec
                 app=str(data.get("app") or ""),
                 skeleton=parse_skeleton(data.get("skeleton")),
                 attempts=int(data.get("attempts") or 0),
+                backend=str(data.get("backend") or ""),
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -960,7 +964,7 @@ def close_source(
     *turn_end_wait_sec* > 0 (the Stop worker only) first waits that long for the registry to
     leave ``busy`` (:func:`await_turn_end`), after the bind and before the stable-idle proof.
     """
-    from . import cli, hooks, terminal
+    from . import cli, hooks, termfocus, terminal
 
     adapter = cli._adapter()  # pylint: disable=protected-access
     sid = claim.session_id
@@ -993,8 +997,10 @@ def close_source(
         table = terminal.ps_table()
         tty = terminal.pid_tty(bound.pid, table)
         pane = cli._tmux_pane_id(sid)  # pylint: disable=protected-access
+        # tp#3467 B9a: a stored iTerm id counts only while the registry still names iTerm
+        # (or nothing): a row that moved to Ghostty keeps a stale UUID.
         iterm = (getattr(args, "iterm", "") or "").strip() or (
-            (row.iterm_session_id or "") if row else ""
+            (row.iterm_session_id or "") if row and termfocus.iterm_uuid_applies(row) else ""
         )
         # tp#3396 B9: no pane and no iTerm id — bind the tty to ONE Ghostty terminal now,
         # before the signal (an ambiguous tty or denied Automation binds nothing).

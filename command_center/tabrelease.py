@@ -28,6 +28,12 @@ free again instead of ``assign`` stealing a live tab's badge.
 The tab colour cache (``~/.cache/iterm-tab-rgb/``, :func:`sweep_rgb`, tp#1992) follows the
 same rule: a colour file and its ``.manual`` marker go once their UUID is gone past the
 grace and unprotected. Its shell writers take no lock, so a fresh-mtime guard replaces one.
+
+Under a non-iTerm launcher (tp#3467 B9a) there are no pane UUIDs to watch: the binding is
+the terminal registry's (``term_pid`` + start stamp, ``term_tty``, ``term_backend``,
+``term_id``): where :func:`release_gone` skips, :func:`release_terms` releases it once
+that claude incarnation is provably gone and the session is not live: the tty and the
+launcher id are cleared, so no later lifecycle step acts on a tty another tab now holds.
 """
 
 from __future__ import annotations
@@ -54,7 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .models import LiveSession, TabbedRow
+from .models import LiveSession, TabbedRow, TermBoundRow
 from .tab_titles import uuid_of
 
 if TYPE_CHECKING:
@@ -501,6 +507,18 @@ class ReleaseResult:
     removed_rgb: list[Path] = field(default_factory=list)  # colour files + markers (ditto)
 
 
+@dataclass
+class TermRelease:
+    """What one :func:`release_terms` pass (tp#3467 B9a) decided and (unless dry) did:
+    bindings released (dry: would be), refused by the CAS, or why nothing was judged
+    (``skipped``, "" = it ran)."""
+
+    dry_run: bool = False
+    released: list[TermBoundRow] = field(default_factory=list)
+    refused: list[TermBoundRow] = field(default_factory=list)
+    skipped: str = ""
+
+
 def _live_ids(live: Mapping[str, LiveSession] | Iterable[str]) -> set[str]:
     """Session ids alive in the registry (a mapping of :class:`LiveSession` or bare ids)."""
     if isinstance(live, Mapping):
@@ -530,6 +548,66 @@ def _reliable_panes() -> tuple[set[str], str]:
     if not present:
         return set(), SKIP_EMPTY_READ
     return present, ""
+
+
+#: :attr:`TermRelease.skipped`: no readable process table, nothing judged.
+SKIP_PS_UNREADABLE = "ps unreadable"
+
+
+def incarnation_gone(pid: int, start: str, table: Mapping[int, object]) -> bool:
+    """True when the readable *table* proves the claude incarnation ``pid`` + *start* gone:
+    the pid is absent, or it runs with another start stamp (a recycled pid). An unknown
+    start stamp is never proof."""
+    from . import terminal  # lazy
+
+    if not table or pid <= 0 or not start:
+        return False
+    if pid not in table:
+        return True
+    now = terminal.pid_start(pid)
+    return bool(now) and now != start
+
+
+def release_terms(
+    store: Store, live: Mapping[str, LiveSession] | Iterable[str], *, dry_run: bool
+) -> TermRelease:
+    """The registry form of the binding release (tp#3467 B9a), run where
+    :func:`release_gone` skips with :data:`SKIP_NOT_ITERM` (a non-iTerm launcher).
+
+    A Ghostty or Terminal.app tab has no UUID to watch; its binding is the registry's
+    claude incarnation on a tty. A row is released once that incarnation is provably gone
+    (:func:`incarnation_gone` on one fresh ``ps`` read) and the session is not live in the
+    registry: :meth:`Store.release_term_binding` clears its tty and launcher id under a
+    CAS that re-probes the incarnation. An unreadable ``ps`` judges nothing (fail closed).
+    *dry_run* writes nothing and reports what would be released.
+    """
+    from . import snapshot, terminal  # lazy
+
+    result = TermRelease(dry_run=dry_run)
+    table = terminal.ps_table()
+    if not table or snapshot.ps_timed_out(table):
+        result.skipped = SKIP_PS_UNREADABLE
+        return result
+    live_ids = _live_ids(live)
+    rows = [
+        row
+        for row in store.list_term_bound_sessions()
+        if row.session_id not in live_ids
+        and incarnation_gone(row.term_pid, row.term_pid_start, table)
+    ]
+    if dry_run:
+        result.released = rows
+        return result
+
+    def _gone(pid: int, start: str) -> bool:
+        return incarnation_gone(pid, start, terminal.ps_table())
+
+    for row in rows:
+        if store.release_term_binding(row, _gone):
+            result.released.append(row)
+        else:
+            result.refused.append(row)
+    return result
 
 
 def release_gone(  # pylint: disable=too-many-arguments,too-many-locals
@@ -606,6 +684,27 @@ def _age(missing_ms: int | None) -> str:
     return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
 
+def term_report_lines(result: TermRelease) -> list[str]:
+    """The human report of one :func:`release_terms` pass (tp#3467 B9a): one line per row
+    (short id, backend, tty), then a counts line."""
+    from .models import short_id  # lazy
+
+    if result.skipped:
+        return [f"skipped: {result.skipped} (fail closed: nothing judged or written)"]
+    refused = {r.session_id for r in result.refused}
+    verb = "would release" if result.dry_run else "released"
+    lines = [
+        f"{short_id(row.session_id)}  {row.term_backend or '-':<8}  {row.term_tty}  "
+        + ("refused (evidence changed)" if row.session_id in refused else verb)
+        for row in [*result.released, *result.refused]
+    ]
+    lines.append(
+        f"{verb} {len(result.released)} terminal binding(s) of gone claude processes; "
+        f"{len(result.refused)} refused"
+    )
+    return lines
+
+
 def report_lines(result: ReleaseResult) -> list[str]:
     """The human report of one :func:`release_gone` pass (short ids only, never AIM text).
 
@@ -656,6 +755,9 @@ def cli_report(*, release: bool) -> int:
     live = {ls.session_id: ls for ls in ClaudeAdapter().discover()}
     with Store() as store:
         result = release_gone(store, live, dry_run=not release, record=True)
-    for line in report_lines(result):
+        lines = report_lines(result)
+        if result.skipped == SKIP_NOT_ITERM:  # tp#3467 B9a: the registry bindings instead
+            lines += term_report_lines(release_terms(store, live, dry_run=not release))
+    for line in lines:
         print(line)
     return 0

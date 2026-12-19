@@ -190,6 +190,20 @@ class TabbedRow:
     draft: bool = False
 
 
+@dataclass(frozen=True)
+class TermBoundRow:
+    """A non-draft row whose terminal registry still binds a tab (tp#3467 B9a): the claude
+    incarnation (``term_pid`` + start stamp) and the tab's tty / backend / launcher id
+    (``Store.list_term_bound_sessions``)."""
+
+    session_id: str
+    term_pid: int
+    term_pid_start: str
+    term_tty: str
+    term_backend: str = ""
+    term_id: str = ""
+
+
 @dataclass
 class LiveSession:
     """A session currently registered in ``~/.claude/sessions/<pid>.json``."""

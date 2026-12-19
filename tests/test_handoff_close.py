@@ -1100,11 +1100,15 @@ def _ghostty_tree(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.ghostty = {GTERM: f"/dev/{TTY}", GSPLIT: SPLIT_TTY}
 
 
-def _ghostty_source(world: World, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Seed the handoff with no iTerm id and the source shell under the Ghostty app."""
+def _ghostty_source(world: World, monkeypatch: pytest.MonkeyPatch, *, stale: bool = False) -> str:
+    """Seed the handoff with no iTerm id and the source shell under the Ghostty app.
+
+    *stale*: the row keeps an old iTerm id while the registry names Ghostty (tp#3467 B9a)."""
     token = _seed()
     with Store() as store:
         store.update_fields(SRC, iterm_session_id="")
+        if stale:
+            store.update_fields(SRC, iterm_session_id="w0t0p0:OLD-UUID", term_backend="ghostty")
     _ghostty_tree(world, monkeypatch)
     return token
 
@@ -1118,12 +1122,14 @@ def test_a_legacy_debt_without_a_ghostty_key_decodes_to_no_terminal() -> None:
     assert handoff_close.Debt.decode(debt.encode()) == debt
 
 
+@pytest.mark.parametrize("stale", [False, True])
 def test_a_ghostty_source_is_bound_before_the_signal_and_its_terminal_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: bool
 ) -> None:
-    """Bind the tty to ONE terminal, record it in the debt, SIGTERM, then close that id."""
+    """Bind the tty to ONE terminal, record it in the debt, SIGTERM, then close that id —
+    also when the row keeps a stale iTerm id the registry no longer applies."""
     world = _install(tmp_path, monkeypatch)
-    _ghostty_source(world, monkeypatch)
+    _ghostty_source(world, monkeypatch, stale=stale)
     seen: list[Any] = []
     real_sigterm = cli._sigterm  # pylint: disable=protected-access
 

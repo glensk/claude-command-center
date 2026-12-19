@@ -27,9 +27,16 @@ Then the terminal closes: the hosting tmux pane (``terminal: tmux``), else the i
 tab through :func:`terminal.close_iterm_session` (AppleScript ``close`` only — no
 ``activate``, no selection) — but only a tab VALIDATED against the live pid's tty
 (``cli.cmd_close_now``'s stale-evidence guard: never close on a store-only id; else
-``terminal: none``). The store status becomes DONE when ccc's DONE flag is set, else PARKED
-(HANDED_OFF for a handed-off row, :func:`models.closed_status`); a plain close never marks a
-session done. ``ccc close -s ID --done -j`` (``-d``, tp#2375: decide's ``d``) does, through
+``terminal: none``). A session the terminal registry places in another terminal (tp#3467
+B9a: ``term_backend`` ``ghostty`` / ``terminal``) closes by its tty through the launcher's
+``close`` verb (``term-open close -b <backend>``: that tab only, never a sibling split or
+the window), and only while the recorded incarnation holds — same pid, start time and tty
+(:func:`termfocus.check_incarnation`); a stale tty under a new incarnation refuses
+``identity_changed`` before any signal, and a tty a live claude holds again is never
+closed. A row that records any identity is checked the same way. The store status becomes
+DONE when ccc's DONE flag is set, else PARKED (HANDED_OFF for a handed-off row,
+:func:`models.closed_status`); a plain close never marks a session done. ``ccc close -s ID
+--done -j`` (``-d``, tp#2375: decide's ``d``) does, through
 ``mark-done``'s own write (:func:`cli.mark_session_done`), once every check above passed and
 right before the signal (inside the tab lock); ``data`` then adds ``done: true``. A pane
 that did not close keeps the debt: a repeated call closes that pane only, never signalling
@@ -67,7 +74,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import handoff_close as hc
 from .bridge_json import BridgeError
-from .bridge_target import require_live, resolve_tab, tab_lock
+from .bridge_target import require_live, resolve_tab, tab_lock, tty_tab
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -228,19 +235,50 @@ def _give_back(claim: hc.Claim, own: bool, keep: str = "") -> None:
         hc._restore(claim, keep or claim.bound)
 
 
-def _terminal(pane: str, iterm: str) -> str:
-    """Close the tmux pane, else the validated iTerm pane/tab: ``tmux|tab|pane|none``."""
+def _terminal(debt: hc.Debt) -> str:
+    """Close the tmux pane, else the validated iTerm pane/tab, else the registry tab by its
+    tty through the launcher's ``close`` verb (tp#3467 B9a): ``tmux|tab|pane|none``."""
     from . import cli, terminal
 
-    if pane:
-        return "tmux" if cli._close_terminal(pane, "") else "none"
-    if not iterm:
+    if debt.pane:
+        return "tmux" if cli._close_terminal(debt.pane, "") else "none"
+    if debt.iterm:
+        try:
+            result = terminal.close_iterm_session(debt.iterm)
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            return "none"
+        return {"tab": "tab", "session": "pane"}.get(result, "none")
+    if not (debt.backend and debt.tty):
         return "none"
-    try:
-        result = terminal.close_iterm_session(iterm)
-    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        return "none"
-    return {"tab": "tab", "session": "pane"}.get(result, "none")
+    table = terminal.ps_table()
+    if not table or any(
+        terminal.pid_tty(pid, table) == debt.tty and terminal.pid_is_claude(pid, table)
+        for pid in table
+    ):
+        return "none"  # unreadable, or a live claude took the tty: never close its tab
+    return "tab" if terminal.term_close(debt.backend, debt.tty) else "none"
+
+
+def _registry_tab(deps: BridgeDeps, row: Any, pid: int) -> tuple[str, str]:
+    """``(backend, tty)`` of the tab the registry records for *row* (tp#3467 B9a), checked
+    against the live claude *pid*: same pid, start time and tty (:func:`termfocus.
+    check_incarnation`). ``("", "")`` when the row records no identity or an iTerm / tmux
+    one (those close through their own ids); :class:`handoff_close.Refused` when the
+    recorded incarnation no longer holds (``identity_changed``) or cannot be read
+    (``unobservable``): a reused tty is never closed."""
+    from .bridge_target import TTY_BACKENDS
+
+    if row is None:
+        return "", ""
+    check = deps.incarnation(row, deps.ps_table(), pid)
+    if check.kind == "none":
+        return "", ""
+    if check.kind == "unreadable":
+        raise hc.Refused(check.reason or "the terminal identity is unreadable", "unobservable")
+    if not check.ok:
+        raise hc.Refused(check.reason or "the terminal identity changed", "identity_changed")
+    backend = str(getattr(row, "term_backend", "") or "")
+    return (backend, check.tty) if backend in TTY_BACKENDS else ("", "")
 
 
 def _mark_done(deps: BridgeDeps, sid: str) -> None:
@@ -287,6 +325,30 @@ def _check_binding(sid: str, staff_agent: str) -> None:
         raise hc.Refused(f"the session was adopted by staff agent {role}", "staff_bound")
 
 
+def _close_debt(deps: BridgeDeps, sid: str, row: Any, pid: int, start: str) -> tuple[hc.Debt, str]:
+    """The close debt of *pid* and the tab lock key (``""`` = none): the tmux pane, else
+    the registry tab by its tty (:func:`_registry_tab`, may refuse), else the iTerm tab
+    VALIDATED against the pid's tty (never a store-only id: stale evidence)."""
+    from . import cli, terminal
+
+    backend, tty = _registry_tab(deps, row, pid)
+    pane = cli._tmux_pane_id(sid)
+    iterm = ""
+    if not backend and not pane:
+        stored = (row.iterm_session_id or "").strip() if row is not None else ""
+        tab, validated = resolve_tab(stored or None, pid, deps.ps_table(), deps.panes())
+        iterm = (tab or "") if validated else ""
+    debt = hc.Debt(
+        pid=pid,
+        start=start,
+        pane=pane,
+        iterm=iterm,
+        tty=tty or terminal.pid_tty(pid, terminal.ps_table()),
+        backend="" if pane else backend,
+    )
+    return debt, iterm or (tty_tab(backend, tty) if debt.backend else "")
+
+
 def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
     deps: BridgeDeps,
     claim: hc.Claim,
@@ -301,7 +363,7 @@ def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
     *done* (``--done``): every check has passed, so the session is marked done (ccc's own
     ``mark-done`` write, :func:`cli.mark_session_done`) right before the signal.
     """
-    from . import cli, hooks, terminal
+    from . import cli, hooks
 
     adapter = cli._adapter()
     sid = claim.session_id
@@ -322,17 +384,8 @@ def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
             )
         if work:
             raise hc.Refused(f"{work.replace('_', ' ')} still in flight", work)
-        stored = (row.iterm_session_id or "").strip() if row is not None else ""
-        tab, validated = resolve_tab(stored or None, bound.pid, deps.ps_table(), deps.panes())
-        iterm = (tab or "") if validated else ""  # never a store-only id (stale evidence)
-        debt = hc.Debt(
-            pid=bound.pid,
-            start=start,
-            pane=cli._tmux_pane_id(sid),
-            iterm=iterm,
-            tty=terminal.pid_tty(bound.pid, terminal.ps_table()),
-        )
-        lock = tab_lock(deps, iterm) if iterm else nullcontext()
+        debt, key = _close_debt(deps, sid, row, bound.pid, start)
+        lock = tab_lock(deps, key) if key else nullcontext()
         with lock:
             hc._revalidate(adapter, claim, bound, stamp, patient=False)  # no retry under the lock
             _check_binding(sid, staff_agent)
@@ -355,7 +408,7 @@ def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
     status = _set_closed_status(sid)
     try:
         hc._wait_exit(bound.pid, start)
-        kind = _terminal(debt.pane, "" if debt.pane else debt.iterm)
+        kind = _terminal(debt)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         kind = "none"
     return _settle(claim, debt, kind, status, hooks, done=done)
@@ -368,7 +421,7 @@ def _settle(  # pylint: disable=too-many-arguments
 
     *done*: the close marked the session done (``--done``): ``data`` says ``done: true``."""
     sid = claim.session_id
-    target = debt.pane or debt.iterm
+    target = debt.pane or debt.iterm or debt.backend
     debt_kept = bool(target) and kind == "none" and not hc.pane_gone(debt)
     if debt_kept:
         hc._restore(claim, debt.encode())
@@ -421,7 +474,7 @@ def _retry_debt(sid: str, holder: str) -> dict[str, Any] | None:
     ):
         hc._retire(claim)  # the tab was reused: never close it
         raise _refusal(sid, "not_running", f"a live claude holds {debt.tty} — close debt dropped")
-    kind = _terminal(debt.pane, "" if debt.pane else debt.iterm)
+    kind = _terminal(debt)
     return _settle(claim, debt, kind, _set_closed_status(sid), hooks)
 
 
