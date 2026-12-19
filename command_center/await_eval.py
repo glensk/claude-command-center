@@ -127,6 +127,13 @@ def record_channel_health(
 
     The record lives in the single-row ``await_channel_health`` table (the
     ``mirror_health`` pattern): the TUI, ``ccc ls`` and ``ccc doctor`` only read it."""
+    if probe is None:
+        from . import terminal
+
+        if not terminal.iterm_launcher():
+            # The channels are iTerm2's; a Ghostty / term-open launcher types through the
+            # launcher and never starts the iTerm2 Python-API probe child (tp#3467 B9).
+            return None
     last = store.channel_health()
     if last is not None and 0 <= now - int(last["checked_at"]) < CHANNEL_HEALTH_EVERY_SEC:
         return None

@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from leanprobe import child_pythonpath, forbidden
 
 LEAN = ("slrender", "rolemark", "livestatus", "usagecache", "seatfull")
@@ -69,3 +70,61 @@ def test_forbidden_matcher_spares_usagecache() -> None:
     assert forbidden("command_center.usage")
     assert forbidden("command_center.adapters.claude")
     assert forbidden("rich.text")
+
+
+_NOT_ITERM_PROBE = """
+import json, sys
+from command_center import await_eval, snapshot, tabrelease, tabsymbol, update_window
+from command_center.store import Store
+with Store() as store:
+    channels = await_eval.record_channel_health(store, 1_000)
+out = {
+    "channels": channels,
+    "heal": tabsymbol.heal_renamed_tabs_once(),
+    "watch": tabsymbol.watch(iterations=0),
+    "probe": update_window._default_probe()["outcome"],
+    "panes": tabrelease._reliable_panes()[1],
+    "layout": snapshot._capture()["layout"],
+    "modules": sorted(sys.modules),
+}
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(out, fh)
+"""
+
+
+@pytest.mark.slow(reason="a fresh interpreter imports the store, adapters and snapshot")
+def test_a_ghostty_launcher_never_imports_the_iterm_modules(tmp_path: Path) -> None:
+    """tp#3467 B9: under ``launcher = "ghostty"`` the badge watcher, the update-window
+    probe, the tab-release sweep, the await channel probe and the snapshot capture never
+    load ``iterm_api``,
+    ``iterm_conn``, ``iterm_diagnose`` or the ``iterm2`` package."""
+    report = tmp_path / "report.json"
+    (tmp_path / "command-center").mkdir()
+    (tmp_path / "command-center" / "config.toml").write_text(
+        'launcher = "ghostty"\n', encoding="utf-8"
+    )
+    env = {k: v for k, v in os.environ.items() if k not in {"CCC_HOME", "CLAUDE_HOME"}}
+    env.update(
+        PYTHONPATH=child_pythonpath(env),
+        HOME=str(tmp_path),
+        CCC_HOME=str(tmp_path),
+        CLAUDE_HOME=str(tmp_path / "claude"),
+    )
+    subprocess.run(
+        [sys.executable, "-c", _NOT_ITERM_PROBE, str(report)],
+        capture_output=True,
+        env=env,
+        cwd=tmp_path,
+        timeout=60,
+        check=True,
+    )
+    got = json.loads(report.read_text(encoding="utf-8"))
+    assert (got["heal"], got["watch"], got["probe"]) == (0, 0, "not_iterm")
+    assert (got["panes"], got["layout"]) == ("launcher is not iTerm", "sessions")
+    assert got["channels"] is None  # the await poller starts no iTerm2 API probe child
+    iterm = {
+        "command_center.iterm_api",
+        "command_center.iterm_conn",
+        "command_center.iterm_diagnose",
+    }
+    assert [m for m in got["modules"] if m in iterm or m.split(".")[0] == "iterm2"] == []

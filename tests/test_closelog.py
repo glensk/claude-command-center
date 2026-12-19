@@ -135,26 +135,47 @@ def test_resume_reaper_names_its_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("pid", "kill_ok", "expect"),
-    [(4321, True, "pid=4321 path=tui-close"), (0, False, "pid=0 path=tui-close")],
-    ids=["signalled", "pane_only"],
+    ("pid", "kill_ok", "iterm", "expect"),
+    [
+        (4321, True, "w0t1p0:X", "pid=4321 path=tui-close"),
+        (0, False, "w0t1p0:X", "pid=0 path=tui-close"),
+        (4321, True, "", "pid=4321 path=tui-close"),
+    ],
+    ids=["signalled", "pane_only", "ghostty_by_tty"],
 )
 def test_tui_close_logs_signal_or_pane_close(
-    monkeypatch: pytest.MonkeyPatch, pid: int, kill_ok: bool, expect: str
+    monkeypatch: pytest.MonkeyPatch, pid: int, kill_ok: bool, iterm: str, expect: str
 ) -> None:
+    """A Ghostty tab (no iTerm id, tp#3467 B9) closes through the launcher by the tty read
+    BEFORE the SIGTERM."""
     from command_center.views import tui
 
+    events: list[str] = []
+
     def _kill(_pid: int, _sig: int) -> None:
+        events.append("kill")
         if not kill_ok:
             raise ProcessLookupError
 
+    def _tty(_pid: int) -> tuple[str, str]:
+        events.append("tty")
+        return "ghostty", "/dev/t"
+
+    def _close(*where: str) -> bool:
+        events.append(f"close{where}")
+        return True
+
     monkeypatch.setattr(tui.os, "kill", _kill)
     monkeypatch.setattr(tui.terminal, "close_iterm_session", lambda _id: "tab")
-    session = SimpleNamespace(session_id=SID, last_seen_pid=pid, iterm_session_id="w0t1p0:X")
+    monkeypatch.setattr(tui.terminal, "tty_close_target", _tty)
+    monkeypatch.setattr(tui.terminal, "term_close", _close)
+    session = SimpleNamespace(session_id=SID, last_seen_pid=pid, iterm_session_id=iterm)
     method = tui.CommandCenterApp._signal_and_close_pane  # pylint: disable=protected-access
     assert method(None, session, close_pane=True) == "tab"  # type: ignore[arg-type]
     [row] = _lines()
     assert row[3].startswith(expect + " caller=") and "terminal=tab" in row[3]
+    if not iterm:
+        assert events == ["tty", "kill", "close('ghostty', '/dev/t')"]
 
 
 def test_tui_close_with_nothing_done_logs_nothing() -> None:

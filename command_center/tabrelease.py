@@ -442,6 +442,8 @@ KEEP_PID_ALIVE = "pid alive"
 SKIP_NOT_RUNNING = "iTerm not running"
 SKIP_READ_FAILED = "iTerm pane read failed"
 SKIP_EMPTY_READ = "iTerm listed no panes"
+#: The launcher is not iTerm2 (tp#3467 B9): its tabs carry no iTerm pane ids to sweep.
+SKIP_NOT_ITERM = "launcher is not iTerm"
 
 
 @dataclass(frozen=True)
@@ -513,6 +515,10 @@ def _reliable_panes() -> tuple[set[str], str]:
     would launch an absent iTerm. A failed read and an empty pane list (iTerm starting or
     restoring windows) are both unknown, never "every tab is gone".
     """
+    from . import terminal
+
+    if not terminal.iterm_launcher():
+        return set(), SKIP_NOT_ITERM
     from . import iterm_api, tab_titles  # lazy
 
     if not iterm_api.iterm_running():

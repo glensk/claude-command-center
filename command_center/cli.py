@@ -2510,10 +2510,17 @@ def cmd_switch_account(args: argparse.Namespace) -> int:  # pylint: disable=too-
     if not pane and not inside:
         located = terminal.tmux_pane_for_session(session_id)
         pane = located[1] if located else ""
-    if not iterm and not pane:
+    # A Ghostty tab carries neither id: switch-now types into it by its tty (tp#3467 B9).
+    no_tab = (
+        terminal.tty_input_target(env_pid or live.pid, terminal.ps_table())[2]
+        if not iterm and not pane
+        else ""
+    )
+    if no_tab:
         print(
-            f"error: no terminal is recorded for {session_id} (no iTerm tab id, no tmux pane) "
-            "— run the switch from inside that session (a slash command's inline expansion)",
+            f"error: no terminal is recorded for {session_id} (no iTerm tab id, no tmux pane; "
+            f"{no_tab}) — run the switch from inside that session (a slash command's inline "
+            "expansion)",
             file=sys.stderr,
         )
         return 1
@@ -2711,18 +2718,12 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     hint = int(getattr(args, "pid", 0) or 0)
     table = terminal.ps_table()
     # (1) The terminal first: its tty is what binds a registry pid and proves idleness.
-    pane_pid, tty = 0, ""
-    if pane:
-        info = terminal.tmux_pane_info(pane)
-        if info is None:
-            return fail("the tmux pane is gone")
-        pane_pid, tty = info[0], info[1]
-        if tty and not tty.startswith("/dev/"):
-            tty = f"/dev/{tty}"
-    elif iterm:
-        tty = terminal.iterm_session_tty(iterm)
-    else:
-        return fail("no terminal evidence (neither --iterm nor --tmux-pane)")
+    # With neither id, a Ghostty tab (tp#3467 B9): the hook's claude pid names it, typed
+    # into by tty through the launcher; Terminal.app and an unknown host are refused.
+    claude_pid = hint if hint > 0 and terminal.pid_is_claude(hint, table) else 0
+    pane_pid, tty, tty_backend, no_tab = terminal.relaunch_tab(pane, iterm, claude_pid, table)
+    if no_tab:
+        return fail(no_tab)
     if not tty:
         return fail("the tab's tty is unknown")
     # (2) Bind the process: the hook's own $CLAUDE_PID, verified live as claude; else the
@@ -2886,6 +2887,8 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     )
     if pane:
         delivered, rung = terminal.tmux_send_keys(pane, manual), "tmux"
+    elif tty_backend:
+        delivered, rung = terminal.term_type_line(tty_backend, tty, manual), tty_backend
     else:
         delivered, rung = terminal.type_into_iterm_session(iterm, manual), "iterm"
     if not delivered:

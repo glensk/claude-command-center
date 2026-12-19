@@ -4269,7 +4269,8 @@ class CommandCenterApp(App[None]):
         )
 
     def _signal_and_close_pane(self, session: Session, *, close_pane: bool) -> str:
-        """SIGTERM the session's process; when *close_pane*, close its iTerm pane/tab.
+        """SIGTERM the session's process; when *close_pane*, close its iTerm pane/tab (a
+        Ghostty tab through the launcher's ``close`` verb, by tty).
 
         SIGTERM is always attempted (defensive — the row's liveness may be stale).
         The pane is only closed when *close_pane* is set (the session is live and so
@@ -4277,6 +4278,13 @@ class CommandCenterApp(App[None]):
         was the only pane in it), ``"session"`` if just the pane closed, else ``""``.
         """
         signalled = False
+        # A Ghostty tab has no iTerm id: its tty, read while the claude still holds it,
+        # closes it through the launcher's `close` verb (tp#3467 B9).
+        tty_tab = (
+            terminal.tty_close_target(session.last_seen_pid)
+            if close_pane and not session.iterm_session_id and session.last_seen_pid
+            else ("", "")
+        )
         if session.last_seen_pid:
             try:
                 os.kill(session.last_seen_pid, signal.SIGTERM)
@@ -4286,6 +4294,8 @@ class CommandCenterApp(App[None]):
         closed = ""
         if close_pane and session.iterm_session_id:
             closed = terminal.close_iterm_session(session.iterm_session_id)
+        elif tty_tab[0] and terminal.term_close(*tty_tab):
+            closed = "tab"
         if signalled or closed:
             from .. import closelog  # pylint: disable=import-outside-toplevel
 

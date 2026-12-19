@@ -66,7 +66,7 @@ CODEX_DEBATE_PART_BRIEF_KIB_DEFAULT = 32
 
 DEFAULTS: dict[str, object] = {
     "idle_timeout_min": 60,  # auto-close interactive sessions idle longer than this
-    "kill_closes_tab": False,  # also close the iTerm tab / tmux pane when reaping
+    "kill_closes_tab": False,  # the daemon reap also closes the iTerm/tmux/Ghostty tab
     # Terminal launcher for resume/start-job: "iterm" | "ghostty" | "term-open" | "tmux".
     # "iterm" = iTerm2 tabs (AppleScript, macOS); "ghostty" = Ghostty tabs (AppleScript,
     # macOS); "term-open" = the external launcher command `term_open_cmd` (it picks the

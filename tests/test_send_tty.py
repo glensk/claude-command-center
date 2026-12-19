@@ -201,3 +201,25 @@ def test_session_capabilities() -> None:
         live, None, ("w0t0p0:X", True), ps, draft_read=False, channel=False
     )
     assert all(iterm.values())
+
+
+@pytest.mark.parametrize(
+    ("app", "channel", "want"),
+    [
+        ("ghostty", True, ("ghostty", TTY, "")),
+        ("terminal", True, ("", "", "Terminal.app")),
+        ("ghostty", False, ("", "", "term_open_cmd")),
+        ("iterm", True, ("", "", "no iTerm tab, tmux pane or Ghostty tab")),
+    ],
+)
+def test_tty_input_target_names_only_a_ghostty_tab(
+    monkeypatch: pytest.MonkeyPatch, app: str, channel: bool, want: tuple[str, str, str]
+) -> None:
+    """switch-now, the Codex /switch and the tab closes type into / close a Ghostty tab by
+    tty (tp#3467 B9); Terminal.app, a missing launcher and an id-less iTerm tab refuse."""
+    monkeypatch.setattr(terminal, "hosting_backend", lambda _pid, _t: app)
+    monkeypatch.setattr(terminal, "pid_tty", lambda _pid, _t: TTY)
+    monkeypatch.setattr(termopen, "available", lambda *_a: channel)
+    backend, tty, reason = terminal.tty_input_target(PID, {})
+    assert (backend, tty) == want[:2]
+    assert want[2] in reason and bool(reason) == bool(want[2])

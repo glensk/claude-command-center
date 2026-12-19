@@ -124,7 +124,9 @@ PROBE_TIMEOUT_SEC = 45.0
 #: The evening warning's once-per-night marker, beside the log.
 WARN_MARKER = "iterm-warning.json"
 #: Probe outcomes that do not degrade the park (``app_absent``: nothing to type into).
-PROBE_FINE = frozenset({"ok", "app_absent"})
+#: The probe outcome under a non-iTerm launcher (tp#3467 B9): iTerm2 is not asked at all.
+PROBE_NOT_ITERM = "not_iterm"
+PROBE_FINE = frozenset({"ok", "app_absent", PROBE_NOT_ITERM})
 WARNING_TEXT = (
     "iTerm2 is not answering Apple events; tonight's park cannot type into its tabs. "
     "Park first (`ccc reboot-park`), then restart iTerm2 — restarting it now ends every "
@@ -383,6 +385,12 @@ def probe_iterm(
 
 
 def _default_probe() -> dict[str, Any]:
+    """:func:`probe_iterm`, or :data:`PROBE_NOT_ITERM` (fine) when the launcher is not iTerm2:
+    the park then types through the launcher and never imports ``iterm_diagnose``."""
+    from . import terminal
+
+    if not terminal.iterm_launcher():
+        return {"outcome": PROBE_NOT_ITERM, "ok": True, "unresponsive": False}
     return probe_iterm()
 
 

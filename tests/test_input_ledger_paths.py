@@ -152,6 +152,7 @@ SITES: dict[Key, tuple[int, str]] = {
     ("cli", "cmd_switch_now", "relaunch_command"): (1, "switch_resume"),
     ("cli", "cmd_switch_now", "tmux_send_keys"): (1, "switch_resume"),
     ("cli", "cmd_switch_now", "type_into_iterm_session"): (1, "switch_resume"),
+    ("cli", "cmd_switch_now", "term_type_line"): (1, "switch_resume"),
     ("accounts", "relaunch_command", "claude_argv"): (
         1,
         "exempt: builder of the P9 line; every relaunch_command call is a scanned site",
@@ -168,6 +169,10 @@ SITES: dict[Key, tuple[int, str]] = {
         "exempt: /quit and the codex-switch-exec trampoline into a Codex TUI tab, not Claude",
     ),
     ("codex_switch", "run_switch_now.deliver", "type_into_iterm_session"): (
+        1,
+        "exempt: /quit and the codex-switch-exec trampoline into a Codex TUI tab, not Claude",
+    ),
+    ("codex_switch", "run_switch_now.deliver", "term_type_line"): (
         1,
         "exempt: /quit and the codex-switch-exec trampoline into a Codex TUI tab, not Claude",
     ),

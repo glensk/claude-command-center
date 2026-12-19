@@ -1094,7 +1094,17 @@ def run_switch(args: Any) -> int:  # pylint: disable=too-many-return-statements,
     iterm = os.environ.get("ITERM_SESSION_ID", "")
     pane = os.environ.get("TMUX_PANE", "")
     if not iterm and not pane:
-        reason = "no iTerm tab or tmux pane to relaunch in ($ITERM_SESSION_ID / $TMUX_PANE unset)"
+        from . import terminal
+
+        # A Ghostty tab carries neither id: switch-now types into it by tty (tp#3467 B9).
+        no_tab = terminal.tty_input_target(plan.codex_pid, terminal.ps_table())[2]
+    else:
+        no_tab = ""
+    if no_tab:
+        reason = (
+            "no iTerm tab or tmux pane to relaunch in ($ITERM_SESSION_ID / $TMUX_PANE unset; "
+            f"{no_tab})"
+        )
         _log(record.thread_id, f"refused: {reason}")
         print(block(f"switch refused: {reason}"))
         return 0
@@ -1217,9 +1227,15 @@ def run_switch_now(args: Any) -> int:  # pylint: disable=too-many-return-stateme
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             pass
 
+    # The tab's tty and, for a Ghostty tab (no iTerm id, no pane: tp#3467 B9), its backend:
+    # set by step (1) below, read by deliver() at call time.
+    pane_pid, tty, tty_backend = 0, "", ""
+
     def deliver(text: str, *, newline: bool = True) -> bool:
         if pane:
             return terminal.tmux_send_keys(pane, text, newline=newline)
+        if tty_backend:
+            return terminal.term_type_line(tty_backend, tty, text, newline=newline)
         return terminal.type_into_iterm_session(iterm, text, newline=newline)
 
     def deliver_slash(command: str) -> bool:
@@ -1253,19 +1269,13 @@ def run_switch_now(args: Any) -> int:  # pylint: disable=too-many-return-stateme
         )
         return 1
 
-    # (1) The terminal: its tty binds the pid and proves idleness later.
-    pane_pid, tty = 0, ""
-    if pane:
-        info = terminal.tmux_pane_info(pane)
-        if info is None:
-            return abort("the tmux pane is gone")
-        pane_pid, tty = info[0], info[1]
-        if tty and not tty.startswith("/dev/"):
-            tty = f"/dev/{tty}"
-    elif iterm:
-        tty = terminal.iterm_session_tty(iterm)
-    else:
-        return abort("no terminal evidence (neither --iterm nor --tmux-pane)")
+    # (1) The terminal: its tty binds the pid and proves idleness later (with neither id,
+    # the Ghostty tab hosting the codex pid).
+    pane_pid, tty, tty_backend, no_tab = terminal.relaunch_tab(
+        pane, iterm, pid, terminal.ps_table()
+    )
+    if no_tab:
+        return abort(no_tab)
     if not tty:
         return abort("the tab's tty is unknown")
 
@@ -1324,7 +1334,7 @@ def run_switch_now(args: Any) -> int:  # pylint: disable=too-many-return-stateme
     clear_pending(thread_id)
     log(
         f"relaunched on seat {record.target_label!r} ({ported.name}) via "
-        f"{'tmux' if pane else 'iterm'}: {line}"
+        f"{'tmux' if pane else tty_backend or 'iterm'}: {line}"
     )
     return 0
 

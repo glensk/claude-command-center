@@ -135,7 +135,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc archive <id>` (`-u/--undo`) — soft-hide a PARKED session (`archived=1`) so it is listed once, on tp's board (`tp import-ccc -a -z` calls this); the row keeps its cwd/account, so `ccc resume <id>` / `ccc resume-job <id>` still work, and the moment the session is seen live again it is un-archived (it parks back into ccc's list until tp re-archives it). Refuses live sessions and FUTURE drafts (`delete-job` is the draft trash).
 - `ccc rm` · `ccc prune` — drop a tracked row / delete leftovers (contentless, headless `claude -p`, and dead-launched jobs that never had a turn).
 - `ccc peek` (`--print`) · `ccc jump` — the macOS peek panel / the ccc↔session toggle.
-- `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards.
+- `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards (other launchers: the live Claude session list, reopened through the launcher without window geometry).
 - `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) · `ccc update-window-drill` (`-P`, `-F`, `-a`, `-t HH:MM`, `-s`, `-u`, `-r`, `-i UUID`, `-W N`, `-D N`, `-S KIND=LABEL`, `-j`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
 - `ccc sessions` · `ccc inspect` · `ccc send` · `ccc answer` · `ccc close` · `ccc lineage` · `ccc user-aims` · `ccc delivery` · `ccc events` · `ccc sent` · `ccc name` (all `-j`) — the voice-bridge JSON CLI: list, read, message, answer and close live sessions, list a session's predecessors, every session's hand-set AIM and done flag, what ccc itself typed into a session; see "The voice-bridge JSON CLI" below.
 - `ccc input-ledger [-S | -A [-F] | -D] [-j]` — show, arm or disarm the input ledger's coverage watermark (the read side of `ccc sent`); see "The input ledger" below.
@@ -593,7 +593,15 @@ free-text fields are never executed, only `printf`-ed.
   of a macOS update park (see "macOS update restart" below); otherwise you run it before
   the reboot. A park's sessions come back as NEW sessions through `ccc reboot-resume`, not
   through `restore-snapshot`.
-- macOS + iTerm2 Python API only; no AppleScript, Terminal.app or tmux backend.
+- The full layout needs `launcher = "iterm"` and its Python API; no AppleScript,
+  Terminal.app or tmux backend (`launcher = "tmux"` refuses: tmux keeps its own layout).
+- **Any other launcher** (`ghostty`, `term-open`) takes the *launcher path*: `ccc snapshot`
+  saves the list of live interactive Claude sessions (`"layout": "sessions"`, one tab
+  each, no frame) and `restore-snapshot` resumes each one not already live in a new tab
+  through the launcher, on its own account with its Codex opt-out and launch profile.
+  **Window geometry, splits, tab titles and non-Claude panes are dropped** (an iTerm
+  snapshot restored this way skips its non-Claude panes); live sessions are skipped, so
+  the `-y` guard does not apply. This path never imports the iTerm2 modules.
 - Split *topology* is restored, pane **sizes** are not; profiles are not; a frame that
   will not apply (multi-monitor) is skipped silently.
 - Natively-restored panes are not adopted or reused — hence the guard above; a
@@ -2371,6 +2379,9 @@ written, loaded, unloaded or removed) and `ccc install-update-window` refuses it
 Reaping is **off by default** (`reap = false` — fresh-install inert; enable it to
 auto-close). When on it is conservative: only `interactive`, only `idle` past
 `idle_timeout_min` (default 60), never `keep`/`done`, never while a child process (tool) runs.
+`kill_closes_tab = true` (default false) also closes a reaped session's tab: its recorded
+iTerm session, else the tmux pane hosting it, else its Ghostty tab by tty through the
+launcher's `close` verb (`term_open_cmd`); the tab is located before the kill.
 Each pass also prunes leftover rows three ways — *contentless* rows (zero signal of
 their own: no aim/prompts/summary/next/sub-goals), *headless one-shots* detected by
 their transcript (e.g. `ai.py`'s commit-message generation, which carries an inherited
@@ -4963,6 +4974,16 @@ or ambiguous, the guard FAILS CLOSED: `input_not_ready` with `data.draft_check` 
 `ccc sessions -j` publishes `attached`, `can_input` and `can_close` per session: all true on a
 validated iTerm tab; on Ghostty / Terminal.app `attached` and `can_close` once the recorded
 identity matches, `can_input` only on Ghostty with the draft read on and the launcher found.
+The same launcher verbs carry the other typed and closing paths in a Ghostty tab: the
+`switch-account --now` relaunch line and the Codex `/switch` (`/quit` and the trampoline)
+type through `input` once the tty is back at a shell prompt (the hook's pid names the tab;
+Terminal.app refused, `partial` never retyped), and the TUI close, the resume reap and the
+`kill_closes_tab` daemon reap close the tab through `close`, located by tty before the kill.
+Under a non-iTerm launcher the iTerm-only background paths (the renamed-tab badge watcher,
+the update-window iTerm probe, the tab-release sweep, the `ccc await` channel probe and
+`ccc snapshot`'s layout walk) never import `iterm_api` / `iterm_conn` / `iterm_diagnose` or
+the `iterm2` package (the await poller records no channel health there, so `ccc doctor`
+shows its row as not probed); `update-window -D` stays an iTerm-only diagnostic.
 
 `data = {delivery_id, outcome, channel}` (plus `input_check` as above) — `outcome` `accepted`
 (matching record within 8 s), `unknown` (typed, no record yet; `ok: false`, code

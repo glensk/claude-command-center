@@ -787,6 +787,14 @@ def gui_backend() -> str:
     return BACKEND_GHOSTTY if name == BACKEND_GHOSTTY else BACKEND_ITERM
 
 
+def iterm_launcher() -> bool:
+    """True when the configured launcher drives iTerm2: ``iterm``, or ``tmux`` (its attach
+    tab is iTerm2, :func:`gui_backend`). Only then may a background path import
+    ``iterm_api`` / ``iterm_conn`` / ``iterm_diagnose`` or the ``iterm2`` package
+    (tp#3467 B9); a Ghostty or ``term-open`` launcher never does."""
+    return _configured_launcher() in (BACKEND_ITERM, LAUNCHER_TMUX)
+
+
 def _activate_gui(backend: str) -> None:
     """Bring the *backend* app (``iterm`` / ``ghostty``) to the front; failures are ignored."""
     if backend == BACKEND_GHOSTTY:
@@ -3906,6 +3914,67 @@ def term_close(backend: str, tty: str) -> bool:
     if not tty:
         return False
     return termopen.close_tab(tty, backend).outcome == termopen.DELIVERED
+
+
+def tty_input_target(pid: int, table: dict[int, Any]) -> tuple[str, str, str]:
+    """``(backend, tty, "")`` of the non-iTerm GUI tab hosting *pid*, which ccc types into
+    and closes by its tty through the external launcher (:func:`term_type_line`,
+    :func:`term_close`); else ``("", "", reason)``.
+
+    Only Ghostty qualifies: Terminal.app is refused (ccc never types into it), an iTerm tab
+    goes through its session id and a tmux pane through ``tmux send-keys``, so either one
+    here means the caller lacked that evidence. The launcher command must resolve.
+    """
+    from . import termopen
+
+    app = hosting_backend(pid, table) if pid > 0 else ""
+    tty = pid_tty(pid, table) if pid > 0 else ""
+    if app == BACKEND_TERMINAL_APP:
+        return "", "", "the tab is a Terminal.app tab: ccc does not type into Terminal.app"
+    if app != BACKEND_GHOSTTY:
+        return "", "", f"no iTerm tab, tmux pane or Ghostty tab is known for pid {pid}"
+    if not tty:
+        return "", "", f"the Ghostty tab of pid {pid} has no known tty"
+    if not termopen.available():
+        return "", "", "typing into Ghostty needs the external launcher (config term_open_cmd)"
+    return app, tty, ""
+
+
+def relaunch_tab(
+    pane: str, iterm: str, pid: int, table: dict[int, Any]
+) -> tuple[int, str, str, str]:
+    """``(pane_pid, tty, tty_backend, refusal)`` of the tab a switch relaunch types into.
+
+    The tmux *pane* (its shell pid and tty), else the *iterm* session's tty, else the
+    Ghostty tab hosting *pid* by its tty (*tty_backend* set: typed into through the
+    launcher, :func:`tty_input_target`). *refusal* names why there is no such tab.
+    """
+    if pane:
+        info = tmux_pane_info(pane)
+        if info is None:
+            return 0, "", "", "the tmux pane is gone"
+        tty = info[1] if not info[1] or info[1].startswith("/dev/") else f"/dev/{info[1]}"
+        return info[0], tty, "", ""
+    if iterm:
+        return 0, iterm_session_tty(iterm), "", ""
+    backend, tty, refused = tty_input_target(pid, table)
+    if refused:
+        return 0, "", "", f"no terminal evidence (neither --iterm nor --tmux-pane; {refused})"
+    return 0, tty, backend, ""
+
+
+def tty_close_target(pid: int) -> tuple[str, str]:
+    """``(backend, tty)`` of the Ghostty tab hosting the live claude *pid*, for
+    :func:`term_close` once that claude is signalled; ``("", "")`` when *pid* is no live
+    claude (gone, recycled) or runs anywhere else. Read BEFORE the signal: afterwards the
+    pid no longer names its tty."""
+    if pid <= 0:
+        return "", ""
+    table = ps_table()
+    if not pid_is_claude(pid, table):
+        return "", ""
+    backend, tty, refused = tty_input_target(pid, table)
+    return ("", "") if refused else (backend, tty)
 
 
 def tty_foreground_is(pid: int, tty: str, table: dict[int, Any]) -> bool:

@@ -35,8 +35,13 @@ your own processes, re-quoted element-by-element with :func:`shlex.quote`. Free-
 fields (iTerm's ``commandLine``, ``ps``'s display string) are never executed — they only
 ever reach a ``printf`` note. Snapshot files live 0600 in ccc's own 0700 state dir.
 
-v1 is macOS + the iTerm2 Python API only: with ``launcher = "tmux"``, or with iTerm's
-"Enable Python API" off, both commands refuse with a clear message rather than guessing.
+The full layout is macOS + the iTerm2 Python API only: with iTerm's "Enable Python API"
+off both commands refuse with a clear message rather than guessing, and with
+``launcher = "tmux"`` they refuse too (tmux persists its own layout). Under any other
+launcher (Ghostty, ``term-open``; tp#3467 B9) they take the **launcher path**: the snapshot
+is the list of live Claude sessions (``layout: sessions``, one tab each) and the restore
+resumes each one in a new tab through the launcher — window geometry, splits and non-Claude
+panes are dropped, and the iTerm modules are never imported.
 """
 
 from __future__ import annotations
@@ -1942,6 +1947,132 @@ def _file_age_label(path: Path) -> str:
     return humanize_age(stamp)
 
 
+# --------------------------------------------------------------------------- #
+# The launcher path: any terminal but iTerm2 (tp#3467 B9)
+# --------------------------------------------------------------------------- #
+#: The ``layout`` mark of a snapshot taken under a non-iTerm launcher: one tab per live
+#: Claude session, no window geometry, no split topology, no other panes.
+LAYOUT_SESSIONS = "sessions"
+#: Why a non-Claude pane of an iTerm snapshot is skipped by the launcher restore.
+LAUNCHER_ONLY_CLAUDE = "the launcher restore reopens Claude sessions only — skipped"
+
+
+def uses_iterm_layout() -> bool:
+    """True when the configured launcher is iTerm2 (:func:`terminal.iterm_launcher`; the
+    ``tmux`` mode is refused before this asks): the full layout capture and rebuild over
+    its Python API. Any other launcher (Ghostty, ``term-open``) takes the launcher path,
+    which never imports the iTerm modules."""
+    from . import terminal
+
+    return terminal.iterm_launcher()
+
+
+def build_session_snapshot(
+    live: Sequence[LiveSession],
+    store: Mapping[str, StoreRow],
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """The launcher-path snapshot: every live interactive Claude session as its own tab of
+    one geometry-free window (``layout: sessions``), ordered by start time.
+
+    The account comes from the registry entry, else the ccc store row; the Codex opt-out
+    and the launch profile from the store row, so a restore pins them as the iTerm path
+    does. A headless ``claude -p`` or a background session is no tab and is left out.
+    """
+    tabs: list[SnapTab] = []
+    for session in sorted(live, key=lambda s: (s.started_at, s.session_id)):
+        if not session.alive or session.kind != "interactive" or session.entrypoint != "cli":
+            continue
+        info = store.get(session.session_id)
+        pane = SnapPane(
+            kind="claude",
+            cwd=session.cwd,
+            title=session.name or "",
+            session_id=session.session_id,
+            config_dir=session.config_dir or (info.config_dir if info else ""),
+            no_codex=info.no_codex if info else False,
+            launch_profile=info.launch_profile if info else "",
+            matched="registry",
+        )
+        tabs.append(SnapTab(tree=pane))
+    stamp = created_at or datetime.now().astimezone().isoformat(timespec="seconds")
+    data = windows_to_json([SnapWindow(tabs=tabs)] if tabs else [], stamp)
+    data["layout"] = LAYOUT_SESSIONS
+    return data
+
+
+def plan_launcher_restore(
+    snapshot: dict[str, Any],
+    live_ids: set[str],
+    blockers: Blockers,
+    *,
+    store: Mapping[str, StoreRow] | None = None,
+) -> list[tuple[SnapPane, PaneAction]]:
+    """Pair every pane of *snapshot* with its launcher-path action. Pure except ``isdir``.
+
+    A Claude pane is planned exactly as :func:`build_plan` plans it (live → skipped,
+    blocked → error, gone cwd → nothing to run, else a resume on its own account); every
+    other pane (an iTerm snapshot's shells and commands) is skipped: a launcher opens
+    tabs for sessions, it does not rebuild a layout. Window geometry is dropped.
+    """
+    rows = store or {}
+    out: list[tuple[SnapPane, PaneAction]] = []
+    for window in windows_from_json(snapshot):
+        for tab in window.tabs:
+            for raw in iter_panes(tab.tree):
+                pane = upgrade_legacy_pane(raw, rows)
+                if pane.kind != "claude":
+                    out.append((pane, _action(pane, None, LAUNCHER_ONLY_CLAUDE, skipped=True)))
+                    continue
+                out.append((pane, _pane_action(pane, live_ids, blockers, ())))
+    return out
+
+
+def describe_launcher_plan(pairs: Sequence[tuple[SnapPane, PaneAction]]) -> list[str]:
+    """Render a launcher-path restore plan, one line per pane (plus its note)."""
+    lines: list[str] = []
+    for pane, action in pairs:
+        mark = "!" if action.error else ("-" if action.skipped or not action.command else "+")
+        what = f"resume {pane.session_id[:8]}" if action.command else "(nothing to run)"
+        lines.append(f"  {mark} {pane_summary(pane)}  → {what}")
+        if action.note:
+            lines.append(f"      note: {action.note}")
+    return lines
+
+
+Opener = Callable[[SnapPane], bool]
+
+
+def _open_through_launcher(pane: SnapPane) -> bool:
+    """Resume *pane*'s session in a new tab of the configured launcher (its account, Codex
+    opt-out and launch profile pinned, the cwd trusted) — :func:`terminal.resume_in_new_tab`."""
+    from . import terminal
+
+    return terminal.resume_in_new_tab(
+        pane.cwd,
+        pane.session_id,
+        pane.config_dir,
+        no_codex=pane.no_codex,
+        launch_profile=pane.launch_profile,
+    )
+
+
+def execute_launcher_restore(
+    pairs: Sequence[tuple[SnapPane, PaneAction]], opener: Opener | None = None
+) -> list[PaneAction]:
+    """Open one tab per runnable Claude pane of *pairs* through *opener* (default: the
+    configured launcher); a tab that did not open marks its action an error. Returns the
+    actions, for :func:`report_restore`."""
+    open_tab = opener or _open_through_launcher
+    for pane, action in pairs:
+        if action.skipped or action.error or not action.command:
+            continue
+        if not open_tab(pane):
+            action.error = True
+            action.note = "the launcher opened no tab"
+    return [action for _pane, action in pairs]
+
+
 def restore_commands(cfg: Any) -> list[str]:
     """The effective restore allowlist for *cfg* (falls back to the shipped default)."""
     values = list(getattr(cfg, "snapshot_restore_commands", None) or DEFAULT_RESTORE_COMMANDS)
@@ -1952,10 +2083,18 @@ def restore_commands(cfg: Any) -> list[str]:
 # CLI entry points
 # --------------------------------------------------------------------------- #
 def _capture() -> dict[str, Any]:
-    """Do a full live capture (iTerm walk + ps + lsof + argv) into a snapshot document."""
+    """Do a full live capture (iTerm walk + ps + lsof + argv) into a snapshot document;
+    under any other launcher the session list (:func:`build_session_snapshot`)."""
     from .adapters import ClaudeAdapter  # pylint: disable=import-outside-toplevel
     from .store import Store  # pylint: disable=import-outside-toplevel
 
+    if not uses_iterm_layout():
+        live = [s for s in ClaudeAdapter().discover() if s.alive]
+        with Store() as store:
+            rows = {s.session_id: store_row(s) for s in store.list_sessions(True)}
+        data = build_session_snapshot(live, rows)
+        data["registry_live"] = len(live)
+        return data
     raw_windows = _connect(collect_raw)
     live = [s for s in ClaudeAdapter().discover() if s.alive]
     with Store() as store:
@@ -2022,7 +2161,12 @@ def run_snapshot(args: argparse.Namespace) -> int:
         return 1
     windows, tabs, panes, claude = snapshot_counts(data)
     if not windows:
-        print("error: iTerm2 reports no windows — nothing to snapshot", file=sys.stderr)
+        empty = (
+            "no live Claude session"
+            if data.get("layout") == LAYOUT_SESSIONS
+            else "iTerm2 reports no windows"
+        )
+        print(f"error: {empty} — nothing to snapshot", file=sys.stderr)
         return 1
     if getattr(args, "dry_run", False):
         for line in describe_snapshot(data):
@@ -2107,20 +2251,47 @@ def run_restore(args: argparse.Namespace) -> int:
     for entry in discovered:
         if entry.session_id not in rows and entry.config_dir and not entry.conflict:
             rows[entry.session_id] = StoreRow(entry.session_id, config_dir=entry.config_dir)
+    if not uses_iterm_layout():
+        return restore_through_launcher(
+            plan_launcher_restore(loaded[1], live_ids, core.resume_blockers, store=rows),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
     plan = build_plan(loaded[1], live_ids, core.resume_blockers, restore_commands(cfg), store=rows)
     actions = plan_actions(plan)
     if getattr(args, "dry_run", False):
         for line in describe_plan(plan):
             print(line)
         return 1 if any(a.error for a in actions) else 0
+    return _restore_and_report(plan, actions, bool(getattr(args, "yes", False)))
+
+
+def _restore_and_report(
+    plan: Sequence[WindowPlan], actions: Sequence[PaneAction], force: bool
+) -> int:
+    """Run the iTerm :func:`_restore` of *plan* and report it (1 on a refusal or error)."""
     try:
-        failures = _restore(plan, bool(getattr(args, "yes", False)))
+        failures = _restore(plan, force)
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if failures is None:  # the non-empty-iTerm guard refused (it printed the reason)
         return 1
     return report_restore(actions, failures)
+
+
+def restore_through_launcher(
+    pairs: Sequence[tuple[SnapPane, PaneAction]], *, dry_run: bool, opener: Opener | None = None
+) -> int:
+    """The launcher path of ``restore-snapshot``: one tab per session, geometry dropped.
+
+    Already-live sessions are skipped, so a re-run never duplicates one (no ``-y`` guard).
+    """
+    print("launcher restore: one tab per Claude session (window geometry is not restored)")
+    if dry_run:
+        for line in describe_launcher_plan(pairs):
+            print(line)
+        return 1 if any(action.error for _pane, action in pairs) else 0
+    return report_restore(execute_launcher_restore(pairs, opener), [])
 
 
 def _restore(plan: Sequence[WindowPlan], force: bool) -> list[str] | None:

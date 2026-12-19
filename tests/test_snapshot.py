@@ -1522,3 +1522,57 @@ def test_cmd_resume_still_reports_the_blocker_verbatim(
     monkeypatch.setattr(os, "execvp", lambda *_a: pytest.fail("must not exec"))
     assert cmd_resume(argparse.Namespace(session_id="dead-sess")) == 1
     assert "error: no recorded conversation for dead-sess" in capsys.readouterr().err
+
+
+def test_launcher_path_snapshots_sessions_and_reopens_them_through_the_launcher(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A non-iTerm launcher (tp#3467 B9) saves the live Claude session list, geometry-free,
+    and restores each session not already live through the launcher on its own account;
+    a blocked one is an error, an iTerm snapshot's non-Claude pane is skipped."""
+    repo = str(tmp_path)
+    live = [
+        _live("sess-b", 2, repo, "/acct/work"),
+        _live("sess-a", 1, repo),
+        LiveSession(pid=3, session_id="sess-h", cwd=repo, alive=True, entrypoint="sdk-cli"),
+    ]
+    live[0].started_at, live[1].started_at = 2, 1
+    store = {"sess-a": snapshot.StoreRow("sess-a", config_dir="/acct/me", no_codex=True)}
+    data = snapshot.build_session_snapshot(live, store, created_at="2026-12-19T10:00:00+01:00")
+    assert data["layout"] == snapshot.LAYOUT_SESSIONS and data["windows"][0]["frame"] is None
+    panes = _panes(data)
+    assert [(p.session_id, p.config_dir, p.no_codex) for p in panes] == [
+        ("sess-a", "/acct/me", True),
+        ("sess-b", "/acct/work", False),
+    ]
+    data["windows"].append(_window({"pane": {"kind": "shell", "cwd": repo}}))
+    blocked = {"sess-b": ["no recorded conversation"]}
+    pairs = snapshot.plan_launcher_restore(
+        data, {"sess-live"}, lambda sid, *_a: blocked.get(sid, [])
+    )
+    opened: list[str] = []
+
+    def _open(pane: snapshot.SnapPane) -> bool:
+        opened.append(pane.session_id)
+        return True
+
+    rc = snapshot.restore_through_launcher(pairs, dry_run=False, opener=_open)
+    assert opened == ["sess-a"]
+    assert rc == 1  # sess-b is blocked
+    out = capsys.readouterr().out
+    assert "window geometry is not restored" in out
+    assert "restored 1 pane(s), skipped 1, failed 1" in out
+
+
+def test_launcher_restore_skips_live_sessions_and_flags_a_tab_that_did_not_open(
+    tmp_path: Path,
+) -> None:
+    """A live session is never reopened (no duplicate), a launcher refusal is an error."""
+    data = snapshot.build_session_snapshot(
+        [_live("sess-live", 1, str(tmp_path)), _live("sess-gone", 2, str(tmp_path))], {}
+    )
+    pairs = snapshot.plan_launcher_restore(data, {"sess-live"}, lambda *_a: [])
+    actions = snapshot.execute_launcher_restore(pairs, opener=lambda _pane: False)
+    assert [(a.skipped, a.error) for a in actions] == [(False, True), (True, False)]  # by id
+    assert actions[0].note == "the launcher opened no tab"
+    assert any("resume sess-gon" in line for line in snapshot.describe_launcher_plan(pairs))

@@ -200,6 +200,30 @@ def _reap(pid: int, session_id: str = "", path: str = "daemon-reap") -> None:
         pass
 
 
+def _tab_closer(session_id: str, pid: int, iterm_session_id: str) -> Callable[[], bool]:
+    """Locate the tab of the live claude *pid* BEFORE it is reaped; the returned call
+    closes that tab afterwards (True when something closed).
+
+    The recorded iTerm session id closes through iTerm; else the tmux pane hosting the
+    session (``kill-pane``); else a Ghostty tab, by the tty read now, through the external
+    launcher's ``close`` verb (tp#3467 B9). Nothing found: a no-op.
+    """
+    from . import terminal
+
+    if iterm_session_id:
+        return lambda: terminal.close_iterm_session(iterm_session_id) in ("tab", "session")
+    located = terminal.tmux_pane_for_session(session_id)
+    if located:
+        from .cli import _close_terminal
+
+        pane_id = located[1]
+        return lambda: _close_terminal(pane_id, "")
+    backend, tty = terminal.tty_close_target(pid)
+    if backend:
+        return lambda: terminal.term_close(backend, tty)
+    return lambda: False
+
+
 def _run_check(command: str, cwd: str) -> bool:
     from . import checks
 
@@ -312,7 +336,16 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
                     continue
                 report.reaped.append(session.session_id)
                 if not dry_run:
+                    close_tab = (
+                        _tab_closer(
+                            session.session_id, live_session.pid, session.iterm_session_id or ""
+                        )
+                        if cfg.kill_closes_tab
+                        else None
+                    )
                     _reap(live_session.pid, session.session_id, "daemon-reap")
+                    if close_tab is not None:
+                        close_tab()
                     store.update_fields(
                         session.session_id, status=Status.PARKED.value, auto_closed=True
                     )

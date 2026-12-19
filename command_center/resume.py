@@ -688,8 +688,16 @@ def _reap_fresh(adapter: ClaudeAdapter, store: Store, session_id: str) -> None:
     live_session = live.get(session_id)
     if live_session is None or not live_session.alive or live_session.pid <= 0:
         return
+    from . import terminal
     from .daemon import _reap  # SIGTERM → SIGKILL; reuse the daemon's reaper
 
+    # A Ghostty tab is found by its tty, read while the claude still holds it (tp#3467 B9).
+    session = store.get(session_id)
+    tty_tab = (
+        ("", "")
+        if session and session.iterm_session_id
+        else terminal.tty_close_target(live_session.pid)
+    )
     _reap(live_session.pid, session_id, "resume-reap")
     for _ in range(15):  # wait up to ~3s for the registry entry to disappear
         time.sleep(0.2)
@@ -697,9 +705,9 @@ def _reap_fresh(adapter: ClaudeAdapter, store: Store, session_id: str) -> None:
             break
     session = store.get(session_id)
     if session and session.iterm_session_id:
-        from . import terminal
-
         terminal.close_iterm_session(session.iterm_session_id)
+    elif tty_tab[0]:
+        terminal.term_close(*tty_tab)
 
 
 def _launch_resume(

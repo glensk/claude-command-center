@@ -841,9 +841,14 @@ _WATCH_OP_TIMEOUT_SEC = 15.0
 
 
 def heal_renamed_tabs_once() -> int:
-    """One pass of :func:`watch`: badge every renamed tab now; tabs retitled (0 if offline)."""
+    """One pass of :func:`watch`: badge every renamed tab now; tabs retitled (0 if offline,
+    and 0 without touching iTerm2 under a non-iTerm launcher)."""
     import asyncio  # pylint: disable=import-outside-toplevel
 
+    from . import terminal
+
+    if not terminal.iterm_launcher():
+        return 0
     from . import iterm_api  # pylint: disable=import-outside-toplevel
 
     api_link = iterm_api.CookieItermLink()
@@ -868,10 +873,22 @@ def watch(interval: float = WATCH_INTERVAL_SEC, *, iterations: int | None = None
     "Edit Tab Title" displays its title override instead, so the badge vanished. This
     loop holds one iTerm2 Python-API connection and every *interval* seconds prefixes
     the tab's badge onto any override lacking it. iTerm not running / no cookie → retry
-    every 30 s. *iterations* bounds the loop (tests); None runs until killed.
+    every 30 s. *iterations* bounds the loop (tests); None runs until killed. Under a
+    non-iTerm launcher it never connects (nor imports the iTerm modules): it idles at the
+    retry pace, so a resident launchd agent does not respawn in a loop.
     """
     import asyncio  # pylint: disable=import-outside-toplevel
 
+    from . import terminal
+
+    if not terminal.iterm_launcher():
+        import time
+
+        done = 0
+        while iterations is None or done < iterations:
+            done += 1
+            time.sleep(_WATCH_RETRY_SEC)
+        return 0
     from . import iterm_api  # pylint: disable=import-outside-toplevel
 
     link = iterm_api.CookieItermLink()
