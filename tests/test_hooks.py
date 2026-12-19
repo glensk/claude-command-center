@@ -199,9 +199,12 @@ def test_terminal_registry_stamped_once_per_incarnation(monkeypatch: pytest.Monk
     """tp#3467 B6: the hook records pid + start stamp, tty, hosting terminal and
     ``$TERM_OPEN_ID`` together; the same process again costs no ``ps``; a new process
     replaces the whole record (a stale ``term_id`` never survives into it), its surface
-    key (tp#3467 B8) included."""
-    from command_center import surface, terminal
+    key (tp#3467 B8) included. A newly keyed tab is titled by the hook event that keys
+    it, not only at SessionStart (a session from before the key stayed untitled)."""
+    from command_center import surface, tabsymbol, terminal
 
+    seeds: list[str | None] = []
+    monkeypatch.setattr(tabsymbol, "seed_title", lambda key, *_a, **_k: seeds.append(key))
     monkeypatch.setattr(surface.os, "getsid", lambda _pid: 7)
     monkeypatch.setattr(surface, "_pid_start", lambda pid: f"lstart-{pid}")
     probes: list[int] = []
@@ -236,6 +239,8 @@ def test_terminal_registry_stamped_once_per_incarnation(monkeypatch: pytest.Monk
         "/dev/ttys202", leader=7, leader_start="lstart-7"
     )
     assert probes == [101, 202]
+    assert seeds[0] == "tty-ttys101-treq-1" and seeds[-1] == got.term_surface
+    assert len(seeds) == 3  # stamp + SessionStart seed (a repeat the composer skips), PID 202
     # A probe that cannot prove a live claude process writes nothing.
     monkeypatch.setattr(terminal, "terminal_identity", lambda _pid: None)
     monkeypatch.setenv("CLAUDE_PID", "303")

@@ -251,8 +251,17 @@ def ensure_current_session(store: Store, sid: str, cwd: str) -> tuple[Session, s
     if iterm and iterm != (session.iterm_session_id or ""):
         store.update_fields(sid, iterm_session_id=iterm)
         session = store.get(sid) or session
-    session = stamp_terminal_identity(store, sid, session)
-    return session, warning
+    stamped = stamp_terminal_identity(store, sid, session)
+    if stamped.term_surface and stamped.term_surface != session.term_surface:
+        # A tab keyed for the first time (a session from before the surface key, or one
+        # that moved to a new tab) is titled now, not only at the next SessionStart or AIM
+        # change; the composer skips the repeat when SessionStart seeds it again.
+        from . import tabsymbol  # lazy: keep the hook import light
+
+        tabsymbol.seed_title(
+            stamped.term_surface, stamped.cwd or cwd or "", session=stamped, store=store
+        )
+    return stamped, warning
 
 
 def stamp_terminal_identity(store: Store, sid: str, session: Session) -> Session:
