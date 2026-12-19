@@ -193,13 +193,13 @@ SITES: dict[Key, tuple[int, str]] = {
         "exempt: snapshot restore types the pane's shell line (cd / resume, no prompt)",
     ),
     # terminal.py: the new-tab typers type SHELL lines; prompts travel through P5/P7/P8/P10.
-    ("terminal", "resume_in_new_tab", "claude_argv"): (1, "exempt: " + _NO_PROMPT),
-    ("terminal", "resume_in_new_tab", "claude_command"): (3, "resume_prompt"),
-    ("terminal", "resume_in_new_tab", "_tmux_window"): (
+    ("terminal", "resume_in_new_tab_outcome", "claude_argv"): (1, "exempt: " + _NO_PROMPT),
+    ("terminal", "resume_in_new_tab_outcome", "claude_command"): (3, "resume_prompt"),
+    ("terminal", "resume_in_new_tab_outcome", "_tmux_window"): (
         1,
         "exempt: types the shell line built by claude_command (its row covers the prompt)",
     ),
-    ("terminal", "resume_in_new_tab", "_open_tab"): (
+    ("terminal", "resume_in_new_tab_outcome", "_open_tab"): (
         1,
         "exempt: types the shell line built by claude_command (its row covers the prompt)",
     ),

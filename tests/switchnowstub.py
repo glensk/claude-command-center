@@ -17,7 +17,7 @@ from switchstub import (
     _transcript,
 )
 
-from command_center import cli, config, terminal
+from command_center import cli, config, landing, terminal
 from command_center.models import LiveSession
 from command_center.snapshot import PsRow
 from command_center.store import Store
@@ -71,6 +71,9 @@ class _NowEnv:
         self.kill = _KillSpy()
         self.typed: dict[str, list[tuple[str, str]]] = {"iterm": [], "tmux": []}
         self.notes: list[str] = []
+        #: What the stubbed landing check answers, and every (surface, landing) it was asked.
+        self.verdict = landing.Verdict(landing.COMPOSER, "stubbed")
+        self.observed: list[tuple[landing.Surface, landing.Landing]] = []
 
 
 def _prepare_now(
@@ -131,6 +134,16 @@ def _prepare_now(
     monkeypatch.setattr(terminal, "tmux_send_keys", _type_tmux)
     monkeypatch.setattr(cli, "_notify_switch", env.notes.append)
     monkeypatch.setattr(cli.os, "kill", env.kill)
+
+    def _observe(
+        surface: landing.Surface, target: landing.Landing, *_a: Any, **_k: Any
+    ) -> landing.Verdict:
+        env.observed.append((surface, target))
+        return env.verdict
+
+    # The landing check is exercised for real in test_switch_account_now.py; the other
+    # switch-now tests read a confirmed landing.
+    monkeypatch.setattr(landing, "observe", _observe)
     return env
 
 

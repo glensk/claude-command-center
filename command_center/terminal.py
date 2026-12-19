@@ -877,6 +877,38 @@ def resume_in_new_tab(
 ) -> bool:
     """Open a new terminal tab (or tmux window) in *cwd* running ``claude --resume <id>``.
 
+    The bool view of :func:`resume_in_new_tab_outcome` (same arguments): ``True`` when a
+    tab or window opened (or may have: an uncertain launch counts as opened).
+    """
+    return bool(
+        resume_in_new_tab_outcome(
+            cwd,
+            session_id,
+            config_dir,
+            no_codex=no_codex,
+            launch_profile=launch_profile,
+            prompt=prompt,
+        )
+    )
+
+
+def resume_in_new_tab_outcome(
+    cwd: str,
+    session_id: str,
+    config_dir: str = "",
+    *,
+    no_codex: bool = False,
+    launch_profile: str = "",
+    prompt: str | None = None,
+) -> str:
+    """:func:`resume_in_new_tab` returning the launcher's outcome instead of a bool.
+
+    ``""`` when nothing opened; else the :func:`_open_tab` rung (a :class:`LaunchOutcome`
+    carrying the Ghostty / term-open terminal id, the term-open backend and tty, and
+    whether the open is :func:`launch_uncertain`) or, in tmux mode, :data:`LAUNCHER_TMUX`
+    carrying its :class:`TmuxLanding`. The landing check of ``resume-job -A`` reads the
+    terminal this outcome names, and nothing else.
+
     *config_dir* pins the Claude account and *no_codex* carries the session's Codex
     opt-out: the returned command string is prefixed with
     :func:`command_center.accounts.session_launch_env_prefix`, so the resume bills the
@@ -901,37 +933,37 @@ def resume_in_new_tab(
     from .config import LaunchProfileError
 
     if automated.refuse_start(session_id, "resume_in_new_tab", cwd=cwd):
-        return False  # an AI_AUTOMATED caller never starts a session (tp#1698)
+        return ""  # an AI_AUTOMATED caller never starts a session (tp#1698)
     try:  # the tab runs where the repo's checkout is now; a held repo opens nothing
         cwd = repos.launch_cwd(cwd)
     except repo_resolver.RepoHeld as exc:
         print(f"not resuming {session_id}: {exc}", file=sys.stderr)
-        return False
+        return ""
     target = LaunchTarget(config_dir, no_codex, launch_profile)
     argv = launch_argv.claude_argv(resume=session_id)
     try:
         launch_argv.claude_command(target, argv)  # resolves the profile: refuse BEFORE trust
     except LaunchProfileError:
-        return False
+        return ""
     ensure_trusted(config_dir, cwd)  # the tab's claude must not park on the trust dialog
     stdin_file = _write_prompt_file(prompt) if prompt is not None else ""
     input_id = _ledger_resume_prompt(session_id, config_dir, cwd, prompt)
     mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
     if mode == LAUNCHER_TMUX:
-        opened = bool(
+        landed = _tmux_outcome(
             _tmux_window(launch_argv.claude_command(target, argv, stdin_file=stdin_file), cwd=cwd)
         )
     else:
         command = launch_argv.claude_command(target, argv, cwd=cwd, stdin_file=stdin_file)
-        opened = bool(_open_tab(command, tmux_fallback=False, backend=mode, env=surface_env()))
-    if not opened and stdin_file:
+        landed = _open_tab(command, tmux_fallback=False, backend=mode, env=surface_env())
+    if not landed and stdin_file:
         Path(stdin_file).unlink(missing_ok=True)
-    if not opened and input_id:
+    if not landed and input_id:
         from . import input_ledger  # pylint: disable=import-outside-toplevel  # startup cost
         from .store import Store  # pylint: disable=import-outside-toplevel
 
         input_ledger.mark_failed(Store, input_id, input_ledger.REASON_NOT_TYPED)
-    return bool(opened)
+    return landed or ""
 
 
 def _ledger_resume_prompt(
@@ -983,6 +1015,26 @@ def resume_session_in_new_tab(
 
     extra: dict[str, Any] = {} if prompt is None else {"prompt": prompt}
     return resume_in_new_tab(
+        session.cwd,
+        session.session_id,
+        session.config_dir if config_dir is None else config_dir,
+        no_codex=bool(session.no_codex),
+        launch_profile=session_launch_profile(session),
+        **extra,
+    )
+
+
+def resume_session_in_new_tab_outcome(
+    session: Any, *, config_dir: str | None = None, prompt: str | None = None
+) -> str:
+    """:func:`resume_session_in_new_tab` returning :func:`resume_in_new_tab_outcome`'s outcome.
+
+    The ``resume-job -A`` path: its landing check reads the terminal the launcher names.
+    """
+    from .accounts import session_launch_profile
+
+    extra: dict[str, Any] = {} if prompt is None else {"prompt": prompt}
+    return resume_in_new_tab_outcome(
         session.cwd,
         session.session_id,
         session.config_dir if config_dir is None else config_dir,
@@ -3616,16 +3668,17 @@ end run
 """
 
 
-def ghostty_terminals_on_tty(tty: str) -> tuple[str, ...] | None:
+def ghostty_terminals_on_tty(tty: str, timeout: float = 10) -> tuple[str, ...] | None:
     """Every Ghostty terminal id whose device is *tty* (tp#3396 B9).
 
     ``()`` when none matches or Ghostty is not running (never launched by the query);
     ``None`` when the query itself failed (Automation denied, timeout, no ``osascript``) —
-    a caller must not read that as "no such terminal". Several ids = ambiguous.
+    a caller must not read that as "no such terminal". Several ids = ambiguous. *timeout*
+    bounds the ``osascript`` call.
     """
     if not tty:
         return ()
-    out = _osascript(_APPLESCRIPT_GHOSTTY_TTY_IDS, args=(tty,))
+    out = _osascript(_APPLESCRIPT_GHOSTTY_TTY_IDS, timeout, args=(tty,))
     if out is None:
         return None
     lines = [line.strip() for line in out.splitlines() if line.strip()]
@@ -3634,6 +3687,38 @@ def ghostty_terminals_on_tty(tty: str) -> tuple[str, ...] | None:
     if lines[:1] != ["ok"]:
         return None
     return tuple(lines[1:])
+
+
+#: The tty of ONE terminal by id: ``tty:<device>``, ``none`` (no such id) or ``not-running``
+#: (checked first, so the query never launches Ghostty). The id is an ``on run argv`` item.
+_APPLESCRIPT_GHOSTTY_ID_TTY = f"""
+on run argv
+    set wantId to item 1 of argv
+    if application id "{GHOSTTY_BUNDLE_ID}" is not running then return "not-running"
+    tell application id "{GHOSTTY_BUNDLE_ID}"
+        repeat with aTerm in terminals
+            set theTerm to contents of aTerm
+            if (id of theTerm) is wantId then return "tty:" & (tty of theTerm)
+        end repeat
+    end tell
+    return "none"
+end run
+"""
+
+
+def ghostty_terminal_tty(terminal_id: str, timeout: float = 10) -> str:
+    """The tty (``/dev/ttysNNN``) of the Ghostty terminal *terminal_id*, or ``""``.
+
+    ``""`` covers no such terminal, Ghostty not running (never launched by the query) and a
+    failed query; *timeout* bounds the ``osascript`` call. Read-only: nothing is focused.
+    """
+    if not terminal_id:
+        return ""
+    out = (_osascript(_APPLESCRIPT_GHOSTTY_ID_TTY, timeout, args=(terminal_id,)) or "").strip()
+    if not out.startswith("tty:"):
+        return ""
+    tty = out[len("tty:") :].strip()
+    return tty if tty.startswith("/dev/") else ""
 
 
 #: Lists EVERY terminal id Ghostty holds, one per line after an ``ok`` line (``not-running``
@@ -4100,40 +4185,142 @@ def take_screen_file(path: str) -> str | None:
             pass
 
 
-def ghostty_screen_dump(terminal_id: str) -> str | None:
+#: The bound (seconds) of one Ghostty screen capture's ``osascript`` and the default wait
+#: of its caller. The script runs save → dump → restore in ONE invocation, so it is never
+#: cut shorter than this: a script killed between the dump and the restore would leave the
+#: dump's path on the user's clipboard.
+SCREEN_CAPTURE_TIMEOUT_SEC = 10.0
+#: The name of the worker thread that owns one capture (save → dump → restore + unlock).
+SCREEN_CAPTURE_THREAD = "ccc-ghostty-screen-capture"
+#: Poll step of the bounded wait for :func:`screen_capture_lock_path`.
+_SCREEN_CAPTURE_LOCK_POLL_SEC = 0.05
+
+
+def screen_capture_lock_path() -> Path:
+    """The ``flock`` file that serialises every clipboard-using Ghostty screen capture.
+
+    Two captures interleaving would each save the other's dump path as "the user's
+    clipboard" and restore it; one lock across processes (the bridge's draft read, the
+    landing check) keeps save → dump → restore whole.
+    """
+    from . import config  # pylint: disable=import-outside-toplevel  # light CLI paths
+
+    return config.app_home() / "locks" / "ghostty-screen-capture.lock"
+
+
+def _flock_until(fd: int, wait_until: float) -> bool:
+    """Take an exclusive ``flock`` on *fd*, polling until the monotonic *wait_until*."""
+    import fcntl  # pylint: disable=import-outside-toplevel
+
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= wait_until:
+                return False
+            time.sleep(_SCREEN_CAPTURE_LOCK_POLL_SEC)
+
+
+def _locked_screen_capture(terminal_id: str, wait_until: float, abandoned: Any) -> str | None:
+    """One capture under the shared lock: the worker of :func:`ghostty_screen_dump`.
+
+    The lock is waited for until *wait_until* at most; once held, nothing touches the
+    clipboard when the caller already gave up (*abandoned* set). Otherwise the script runs
+    to its own bound and the dump file is taken (read + deleted) before the lock goes.
+    """
+    import fcntl  # pylint: disable=import-outside-toplevel
+
+    try:
+        path = screen_capture_lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return None
+    try:
+        if not _flock_until(fd, wait_until):
+            return None
+        try:
+            if abandoned.is_set():
+                return None
+            out = _osascript(
+                _APPLESCRIPT_GHOSTTY_SCREEN_FILE, SCREEN_CAPTURE_TIMEOUT_SEC, args=(terminal_id,)
+            )
+            reply = (out or "").strip()
+            if not reply.startswith("path:"):
+                return None
+            _state, _sep, dump_path = reply[len("path:") :].partition(":")
+            return take_screen_file(dump_path) if dump_path else None
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def ghostty_screen_dump(
+    terminal_id: str, timeout: float = SCREEN_CAPTURE_TIMEOUT_SEC
+) -> str | None:
     """The VT screen dump of the Ghostty terminal *terminal_id*, or ``None``.
 
-    :data:`_APPLESCRIPT_GHOSTTY_SCREEN_FILE` then :func:`take_screen_file`. A clipboard
-    the script could not give back (the user copied in between) is left as it is.
+    :data:`_APPLESCRIPT_GHOSTTY_SCREEN_FILE` then :func:`take_screen_file`, run by ONE
+    non-daemon worker thread under the shared capture lock (:func:`screen_capture_lock_path`,
+    waited for at most *timeout*). The caller waits *timeout* seconds for the worker and
+    then stops waiting (``None``): a contended lock or a slow capture never blocks it
+    longer, while the worker still finishes save → dump → restore and only then releases
+    the lock. A clipboard the script could not give back (the user copied in between) is
+    left as it is.
     """
+    import threading  # pylint: disable=import-outside-toplevel
+
     if not terminal_id:
         return None
-    out = _osascript(_APPLESCRIPT_GHOSTTY_SCREEN_FILE, args=(terminal_id,))
-    reply = (out or "").strip()
-    if not reply.startswith("path:"):
+    budget = max(0.0, timeout)
+    wait_until = time.monotonic() + budget
+    abandoned = threading.Event()
+    result: list[str | None] = []
+
+    def work() -> None:
+        result.append(_locked_screen_capture(terminal_id, wait_until, abandoned))
+
+    worker = threading.Thread(target=work, name=SCREEN_CAPTURE_THREAD, daemon=False)
+    worker.start()
+    worker.join(budget)
+    if worker.is_alive():
+        abandoned.set()
         return None
-    _state, _sep, path = reply[len("path:") :].partition(":")
-    return take_screen_file(path) if path else None
+    return result[0] if result else None
 
 
-def ghostty_draft_screen(tty: str) -> ScreenRead | None:
-    """The bottom screen of the ONE Ghostty terminal on *tty*, for the input-box guard.
+def ghostty_terminal_screen(
+    terminal_id: str, tty: str, timeout: float = SCREEN_CAPTURE_TIMEOUT_SEC
+) -> ScreenRead | None:
+    """The bottom screen of the Ghostty terminal *terminal_id* on *tty*, or ``None``.
 
-    ``None`` (the guard then refuses) when Ghostty lists no terminal or several on that
-    tty, the size cannot be read, the dump fails, or the parser cannot follow it.
+    ``None`` when the size of *tty* cannot be read, the dump fails or times out
+    (:func:`ghostty_screen_dump`, waited for *timeout*), or the parser cannot follow it.
     """
-    from . import screenread
+    from . import screenread  # pylint: disable=import-outside-toplevel
 
-    ids = ghostty_terminals_on_tty(tty)
-    if not ids or len(ids) != 1:
-        return None
     size = tty_size(tty)
     if size is None:
         return None
-    dump = ghostty_screen_dump(ids[0])
+    dump = ghostty_screen_dump(terminal_id, timeout)
     if dump is None:
         return None
     try:
         return screenread.from_vt(dump, *size)
     except ValueError:
         return None
+
+
+def ghostty_draft_screen(tty: str) -> ScreenRead | None:
+    """The bottom screen of the ONE Ghostty terminal on *tty*, for the input-box guard.
+
+    ``None`` (the guard then refuses) when Ghostty lists no terminal or several on that
+    tty, the size cannot be read, the dump fails, or the parser cannot follow it. The dump
+    takes the shared capture lock (:func:`ghostty_screen_dump`).
+    """
+    ids = ghostty_terminals_on_tty(tty)
+    if not ids or len(ids) != 1:
+        return None
+    return ghostty_terminal_screen(ids[0], tty)

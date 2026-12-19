@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from landingstub import (
+    NEW_PID,
+    Probes,
+    composer_screen,
+    picker_screen,
+    unknown_composer_screen,
+)
 from switchnowstub import (
     _DRAIN_TREE,
     _HOOK_SIBLING,
@@ -15,6 +22,7 @@ from switchnowstub import (
     _SHELL_PID,
     _SIBLING_PID,
     START,
+    TTY,
     _KillSpy,
     _prepare_now,
 )
@@ -26,7 +34,7 @@ from switchstub import (
     _transcript,
 )
 
-from command_center import accounts, cli, config, terminal
+from command_center import accounts, cli, config, landing, terminal
 from command_center.mem_token import TYPED_SNIPPET
 from command_center.models import LiveSession
 from command_center.snapshot import PsRow
@@ -346,3 +354,272 @@ def test_switch_now_notifies_the_manual_command_when_typing_fails(
     assert cli.cmd_switch_now(env.args) == 1
     assert env.notes and "could not type" in env.notes[0]
     assert "claude --resume" in env.notes[0]
+
+
+# --------------------------------------------------------------------------- #
+# 5. the landing check after a delivered relaunch (read-only, no keystroke)
+# --------------------------------------------------------------------------- #
+_REAL_OBSERVE = landing.observe
+
+
+class _KeySpy:
+    """Every way ccc could press a key into a tab, recorded (the relaunch line aside)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.lines: list[tuple[str, str, str]] = []
+        self.keys: list[object] = []
+        monkeypatch.setattr(terminal, "term_type_line", self._type_line)
+        monkeypatch.setattr(terminal, "term_send_keys", lambda *a, **_k: self.keys.append(a))
+        monkeypatch.setattr(terminal, "send_keys_via", lambda *a, **_k: self.keys.append(a))
+
+    def _type_line(self, backend: str, tty: str, text: str, **_kw: object) -> object:
+        from command_center import termopen
+
+        self.lines.append((backend, tty, text))
+        return termopen.DriveResult(termopen.DELIVERED)
+
+
+def _ghostty_landing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pair: tuple[Path, Path],
+    probes_for: Any,
+) -> tuple[Any, Probes, _KeySpy]:
+    """A Ghostty switch-now whose landing check runs for real against fake probes."""
+    env = _prepare_now(tmp_path, monkeypatch, pair)
+    env.args.iterm = ""
+    monkeypatch.setattr(terminal, "hosting_backend", lambda _pid, _t: terminal.BACKEND_GHOSTTY)
+    monkeypatch.setattr(terminal, "tty_input_target", lambda _p, _t: ("ghostty", TTY, ""))
+    keys = _KeySpy(monkeypatch)
+    probes = probes_for(env)
+    monkeypatch.setattr(landing, "observe", _REAL_OBSERVE)
+    monkeypatch.setattr(cli, "_landing_deps", probes.deps)
+    return env, probes, keys
+
+
+def _fresh(env: Any, work: Path) -> LiveSession:
+    return LiveSession(NEW_PID, SID, env.args.cwd, alive=True, config_dir=str(work))
+
+
+def _events() -> str:
+    return (config.app_home() / "events.log").read_text(encoding="utf-8")
+
+
+def test_switch_now_landing_confirms_the_composer_of_a_fresh_incarnation(
+    tmp_path: Path, two_accounts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fresh target-seat process on the tab's tty plus a prompt-mode composer → ``landed``."""
+    _private, work = two_accounts
+    env, probes, keys = _ghostty_landing(
+        tmp_path,
+        monkeypatch,
+        two_accounts,
+        lambda e: Probes(tty=TTY, screens=[composer_screen()], entries=[_fresh(e, work)]),
+    )
+    assert cli.cmd_switch_now(env.args) == 0
+    assert f"{SID}\tswitch-now\tlanded under 'work' via ghostty" in _events()
+    assert not env.notes
+    assert len(keys.lines) == 1 and not keys.keys and not env.typed["iterm"]
+    assert {r[:2] for r in probes.reads} == {("T-9", TTY)}
+    assert all(0 < t <= 10 for t in probes.timeouts)
+
+
+def test_switch_now_landing_on_the_picker_logs_and_notifies_the_recovery(
+    tmp_path: Path, two_accounts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The picker in the fixture's layout → exit 1, logged, the tab and recovery notified."""
+    _private, work = two_accounts
+    env, _probes, keys = _ghostty_landing(
+        tmp_path,
+        monkeypatch,
+        two_accounts,
+        lambda e: Probes(tty=TTY, screens=[picker_screen()], entries=[_fresh(e, work)]),
+    )
+    assert cli.cmd_switch_now(env.args) == 1
+    log = _events()
+    assert f"{SID}\tswitch-now\tparked on the account picker" in log
+    assert "\tlanded" not in log
+    assert len(env.notes) == 1
+    note = env.notes[0]
+    assert TTY in note and '"Exit Claude Code"' in note
+    assert f"ccc resume-job {SID} -A private" in note
+    assert len(keys.lines) == 1 and not keys.keys
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unreadable", "old_composer_killed_pid", "old_composer_started_before", "unknown_mode"],
+)
+def test_switch_now_landing_unconfirmed_without_both_proofs(
+    tmp_path: Path,
+    two_accounts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """No fresh incarnation (the killed pid, a start before the dispatch) under an OLD
+    composer, an ``unknown`` composer mode or an unreadable screen → ``landing unconfirmed``
+    at the 30 s deadline, never ``landed``; the tab and recovery are notified."""
+    import time as _time
+
+    _private, work = two_accounts
+
+    def probes_for(e: Any) -> Probes:
+        fresh = _fresh(e, work)
+        if case == "unreadable":
+            return Probes(tty=TTY, screens=[None], entries=[fresh])
+        if case == "unknown_mode":
+            return Probes(tty=TTY, screens=[unknown_composer_screen()], entries=[fresh])
+        if case == "old_composer_killed_pid":
+            killed = LiveSession(PID, SID, e.args.cwd, alive=True, config_dir=str(work))
+            return Probes(tty=TTY, screens=[composer_screen()], entries=[killed])
+        return Probes(
+            tty=TTY,
+            screens=[composer_screen()],
+            entries=[fresh],
+            started=_time.time() - 3600,
+        )
+
+    env, probes, keys = _ghostty_landing(tmp_path, monkeypatch, two_accounts, probes_for)
+    assert cli.cmd_switch_now(env.args) == 1
+    log = _events()
+    assert f"{SID}\tswitch-now\tlanding unconfirmed (" in log and "\tlanded" not in log
+    assert len(env.notes) == 1
+    note = env.notes[0]
+    assert "landing unconfirmed" in note and f"ccc resume-job {SID} -A private" in note
+    assert probes.clock.now >= 1000.0 + landing.DEADLINE_SEC
+    assert len(keys.lines) == 1 and not keys.keys
+
+
+def test_switch_now_landing_in_an_iterm_tab_is_unconfirmed_without_a_read(
+    tmp_path: Path, two_accounts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """iTerm has no screen reader: ``landing unconfirmed`` at once, nothing read or pressed."""
+    env = _prepare_now(tmp_path, monkeypatch, two_accounts)
+    probes = Probes(tty=TTY, screens=[composer_screen()])
+    keys = _KeySpy(monkeypatch)
+    monkeypatch.setattr(landing, "observe", _REAL_OBSERVE)
+    monkeypatch.setattr(cli, "_landing_deps", probes.deps)
+    assert cli.cmd_switch_now(env.args) == 1
+    assert "landing unconfirmed (no screen reader for a iterm tab)" in _events()
+    assert not probes.reads and not keys.lines and not keys.keys
+    assert len(env.typed["iterm"]) == 1
+
+
+def test_switch_now_landing_binds_the_known_tty_and_the_killed_pid(
+    tmp_path: Path, two_accounts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The observer gets the tab's own tty, the target dir and the SIGTERM'd pid."""
+    _private, work = two_accounts
+    env = _prepare_now(tmp_path, monkeypatch, two_accounts)
+    env.args.iterm = ""
+    monkeypatch.setattr(terminal, "hosting_backend", lambda _pid, _t: terminal.BACKEND_GHOSTTY)
+    monkeypatch.setattr(terminal, "tty_input_target", lambda _p, _t: ("ghostty", TTY, ""))
+    _KeySpy(monkeypatch)
+    assert cli.cmd_switch_now(env.args) == 0
+    assert len(env.observed) == 1
+    surface, target = env.observed[0]
+    assert (surface.backend, surface.tty, surface.bind_by_tty) == ("ghostty", TTY, True)
+    assert (target.session_id, target.target, target.killed_pid) == (SID, str(work), PID)
+
+
+# --------------------------------------------------------------------------- #
+# 6. the shared Ghostty screen capture: one lock, one worker that always restores
+# --------------------------------------------------------------------------- #
+def _lock_free() -> bool:
+    import fcntl
+    import os
+
+    path = terminal.screen_capture_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _capture_workers() -> list[Any]:
+    import threading
+
+    return [t for t in threading.enumerate() if t.name == terminal.SCREEN_CAPTURE_THREAD]
+
+
+def test_capture_watchdog_timeout_still_restores_the_clipboard_and_unlocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A capture that outlives its caller's wait after replacing the clipboard: the caller
+    gets ``None`` at its deadline, the worker still restores, then releases the lock."""
+    import tempfile
+    import threading
+
+    dump_dir = Path(tempfile.mkdtemp())
+    dump = dump_dir / "screen.txt"
+    clipboard = {"value": "the user's clipboard"}
+    replaced, proceed = threading.Event(), threading.Event()
+
+    def fake_osascript(script: str, timeout: float = 10, args: Any = ()) -> str | None:
+        assert script == terminal._APPLESCRIPT_GHOSTTY_SCREEN_FILE  # pylint: disable=protected-access
+        assert args == ("T-1",) and timeout == terminal.SCREEN_CAPTURE_TIMEOUT_SEC
+        saved = clipboard["value"]
+        dump.write_text("screen\r\n", encoding="utf-8")
+        clipboard["value"] = str(dump)
+        replaced.set()
+        proceed.wait(5)
+        clipboard["value"] = saved
+        return f"path:restored:{dump}"
+
+    monkeypatch.setattr(terminal, "_osascript", fake_osascript)
+    assert terminal.ghostty_screen_dump("T-1", timeout=0.2) is None
+    assert replaced.is_set() and clipboard["value"] == str(dump)
+    assert not _lock_free()  # the worker still owns the capture
+    [worker] = _capture_workers()
+    assert not worker.daemon
+    proceed.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert clipboard["value"] == "the user's clipboard"
+    assert _lock_free()
+    assert not dump.exists() and not dump_dir.exists()  # the dump (a possible draft) is gone
+
+
+def test_bridge_draft_read_waits_on_the_capture_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bridge's draft read takes the same lock: it captures only once it is free."""
+    import fcntl
+    import os
+    import threading
+
+    from command_center import bridge_target
+
+    calls: list[str] = []
+
+    def fake_osascript(script: str, timeout: float = 10, args: Any = ()) -> str | None:
+        del timeout
+        calls.append(args[0])
+        return "nopath" if script == terminal._APPLESCRIPT_GHOSTTY_SCREEN_FILE else None  # pylint: disable=protected-access
+
+    monkeypatch.setattr(terminal, "_osascript", fake_osascript)
+    monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", lambda _tty, *_a: ("T-1",))
+    monkeypatch.setattr(terminal, "tty_size", lambda _tty: (24, 80))
+    path = terminal.screen_capture_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    result: list[object] = []
+    reader = threading.Thread(
+        target=lambda: result.append(bridge_target._default_draft_screen(TTY))  # pylint: disable=protected-access
+    )
+    try:
+        reader.start()
+        reader.join(0.3)
+        assert reader.is_alive() and not calls  # waiting on the lock, nothing captured
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    reader.join(5)
+    assert not reader.is_alive() and calls == ["T-1"] and result == [None]
+    assert _lock_free()

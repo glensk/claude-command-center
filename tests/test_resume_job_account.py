@@ -18,8 +18,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from landingstub import (
+    NEW_PID,
+    Probes,
+    composer_screen,
+    picker_screen,
+    unknown_composer_screen,
+)
 
-from command_center import accounts, automated, bridge_cli, cli, config, terminal
+from command_center import accounts, automated, bridge_cli, cli, config, landing, terminal
 from command_center.models import LiveSession
 from command_center.store import Store
 
@@ -91,6 +98,10 @@ def env_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
 
     monkeypatch.setattr(terminal, "focus_iterm_session", fake_focus)
     monkeypatch.setattr(terminal, "focus_tmux_window", fake_focus)
+    # A confirmed landing unless a test runs the real check (the landing tests below).
+    monkeypatch.setattr(
+        landing, "observe", lambda *_a, **_k: landing.Verdict(landing.COMPOSER, "stubbed")
+    )
     return {
         "private": private,
         "work": work,
@@ -532,3 +543,191 @@ def test_parse_claude_accounts_disabled() -> None:
     assert config.parse_claude_accounts_disabled(["work", " x ", "Bad/1", 3]) == {"work", "x"}
     assert config.parse_claude_accounts_disabled("work") == set()
     assert not config.DEFAULTS["claude_accounts_disabled"]
+
+
+# --------------------------------------------------------------------------- #
+# the landing check of a cross-seat resume (-A): read-only, the launched terminal only
+# --------------------------------------------------------------------------- #
+_TTY = "/dev/ttys042"
+_REAL_OBSERVE = landing.observe
+
+
+def _landing(
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    screens: list[Any],
+    *,
+    rung: str | None = None,
+    started: float | None = None,
+) -> Probes:
+    """Run the real landing check against fake probes; the launcher answers *rung*."""
+    env["landed"]["rung"] = (
+        terminal.LaunchOutcome(terminal.LAUNCHER_GHOSTTY, terminal_id="T-9")
+        if rung is None
+        else rung
+    )
+    fresh = LiveSession(NEW_PID, SID, str(env["repo"]), alive=True, config_dir=str(env["work"]))
+    probes = Probes(tty=_TTY, screens=screens, entries=[fresh], started=started)
+    env["adapter"].live = []
+    monkeypatch.setattr(landing, "observe", _REAL_OBSERVE)
+    monkeypatch.setattr(cli, "_landing_deps", probes.deps)
+
+    def no_keys(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("a key was pressed into the tab")
+
+    for name in ("term_type_line", "term_send_keys", "send_keys_via", "type_into_iterm_session"):
+        monkeypatch.setattr(terminal, name, no_keys)
+    return probes
+
+
+def _events() -> str:
+    path = config.app_home() / "events.log"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def test_landing_composer_resumes_json_and_text(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fresh work-seat process on the launched terminal's tty plus a prompt-mode composer:
+    ``result: "resumed"``, ``landed`` logged; the text path keeps its line."""
+    probes = _landing(env, monkeypatch, [composer_screen()])
+    assert _run("-A", "work", "-j") == 0
+    doc = _envelope(capsys)
+    assert doc["ok"] is True and doc["data"]["result"] == "resumed"
+    assert f"{SID}\tresume-job\tlanded under 'work' via ghostty" in _events()
+    assert {r[:2] for r in probes.reads} == {("T-9", _TTY)}
+    assert all(0 < t <= 10 for t in probes.timeouts)
+    with Store() as store:
+        store.update_fields(SID, config_dir=str(env["private"]))
+    _landing(env, monkeypatch, [composer_screen()])
+    assert _run("-A", "work") == 0
+    assert f"resuming in a new tab: {SID} (account: work)" in capsys.readouterr().out
+
+
+def test_landing_on_the_picker_is_an_account_picker_error(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The picker (fixture layout) → ``ok:false`` ``account_picker`` with the tab, the
+    terminal id and the recovery; the text path warns instead of ``resuming in a new tab``."""
+    _landing(env, monkeypatch, [picker_screen()])
+    assert _run("-A", "work", "-j") == 1
+    doc = _envelope(capsys)
+    assert doc["ok"] is False and doc["error"]["code"] == "account_picker"
+    data = doc["data"]
+    assert {k: data[k] for k in ("sid", "target_seat", "source_seat", "tab", "terminal_id")} == {
+        "sid": SID,
+        "target_seat": "work",
+        "source_seat": "private",
+        "tab": "opened",
+        "terminal_id": "T-9",
+    }
+    assert '"Exit Claude Code"' in data["recovery"]
+    assert f"ccc resume-job {SID} -A private" in data["recovery"]
+    assert f"{SID}\tresume-job\tparked on the account picker" in _events()
+    with Store() as store:
+        store.update_fields(SID, config_dir=str(env["private"]))
+    _landing(env, monkeypatch, [picker_screen()])
+    assert _run("-A", "work") == 1
+    out = capsys.readouterr()
+    assert "resuming in a new tab" not in out.out
+    assert "account picker" in out.err and cli.LANDING_INSPECT_LINE in out.err
+    assert f"ccc resume-job {SID} -A private" in out.err
+
+
+@pytest.mark.parametrize("case", ["unreadable", "started_before_dispatch", "unknown_mode"])
+def test_landing_unconfirmed_json_and_text(
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """An unreadable screen, an old composer from a process started before the dispatch, or
+    an ``unknown`` composer mode → ``landing_unconfirmed`` at the deadline, never resumed."""
+    import time as _time
+
+    by_case: dict[str, list[Any]] = {
+        "unreadable": [None],
+        "started_before_dispatch": [composer_screen()],
+        "unknown_mode": [unknown_composer_screen()],
+    }
+    screens = by_case[case]
+    started = _time.time() - 3600 if case == "started_before_dispatch" else None
+    probes = _landing(env, monkeypatch, screens, started=started)
+    assert _run("-A", "work", "-j") == 1
+    doc = _envelope(capsys)
+    assert doc["ok"] is False and doc["error"]["code"] == "landing_unconfirmed"
+    assert doc["data"]["tab"] == "opened" and doc["data"]["terminal_id"] == "T-9"
+    assert probes.clock.now >= 1000.0 + landing.DEADLINE_SEC
+    assert "\tlanded" not in _events()
+    with Store() as store:
+        store.update_fields(SID, config_dir=str(env["private"]))
+    _landing(env, monkeypatch, screens, started=started)
+    assert _run("-A", "work") == 1
+    out = capsys.readouterr()
+    assert "resuming in a new tab" not in out.out
+    assert "unconfirmed" in out.err and cli.LANDING_INSPECT_LINE in out.err
+
+
+def test_landing_uncertain_launch_is_possibly_opened_and_never_read(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An uncertain open → ``landing_unconfirmed`` with ``tab: possibly_opened`` at once."""
+    probes = _landing(
+        env,
+        monkeypatch,
+        [composer_screen()],
+        rung=terminal.LaunchOutcome(terminal.LAUNCHER_GHOSTTY, uncertain=True, terminal_id="T-9"),
+    )
+    assert _run("-A", "work", "-j") == 1
+    doc = _envelope(capsys)
+    assert doc["error"]["code"] == "landing_unconfirmed"
+    assert doc["data"]["tab"] == "possibly_opened" and doc["data"]["terminal_id"] == "T-9"
+    assert not probes.reads
+
+
+@pytest.mark.parametrize(
+    ("rung", "verdict", "terminal_id"),
+    [
+        (terminal.LAUNCHER_ITERM_APPLESCRIPT, "landing_unconfirmed", None),
+        (terminal.LaunchOutcome(terminal.LAUNCHER_GHOSTTY), "landing_unconfirmed", None),
+        (
+            terminal.LaunchOutcome(
+                terminal.LAUNCHER_TERM_OPEN, backend="ghostty", terminal_id="T-9", tty=_TTY
+            ),
+            "resumed",
+            "T-9",
+        ),
+    ],
+)
+def test_landing_reads_only_the_terminal_the_launcher_names(
+    *,
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rung: str,
+    verdict: str,
+    terminal_id: str | None,
+) -> None:
+    """iTerm has no reader and a Ghostty launch without an id names no terminal: both
+    unconfirmed (tab ``opened``) with no read; a term-open launch reporting a Ghostty
+    backend counts as Ghostty and is read by its own id and tty."""
+    probes = _landing(env, monkeypatch, [composer_screen()], rung=rung)
+    assert _run("-A", "work", "-j") == (0 if verdict == "resumed" else 1)
+    doc = _envelope(capsys)
+    if verdict == "resumed":
+        assert doc["ok"] is True and doc["data"]["result"] == "resumed"
+        assert {r[:2] for r in probes.reads} == {(terminal_id, _TTY)}
+    else:
+        assert doc["error"]["code"] == verdict
+        assert doc["data"]["tab"] == "opened" and doc["data"]["terminal_id"] is terminal_id
+        assert not probes.reads
+
+
+def test_same_seat_resume_runs_no_landing_check(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only a cross-seat ``-A`` resume is checked; a plain resume answers at once."""
+    probes = _landing(env, monkeypatch, [None])
+    assert _run("-j") == 0
+    assert _envelope(capsys)["data"]["result"] == "resumed"
+    assert not probes.reads and probes.clock.now == 1000.0

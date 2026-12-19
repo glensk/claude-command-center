@@ -122,3 +122,23 @@ If a future Claude Code ignores the variable, a moved session would park at the 
 checked for a composer rather than inferred from the registry or the row's seat, and ccc never
 forges owner records, never passes `--allow-account-switch` to an interactive launch and never
 answers the picker by keystroke.
+
+### The landing check
+
+`switch-now` (after a delivered relaunch line, in the session's own tab) and
+`resume-job -A` (after a cross-seat tab opened, reading only the terminal the launcher named)
+run one read-only check (`command_center/landing.py`), polled for at most 30 s:
+
+| Verdict | Needs | Result |
+| :-- | :-- | :-- |
+| `composer` | a fresh live-registry process on the target seat (not the killed pid, started after the dispatch, on the tab's tty) **and** a prompt-mode input box read after it settled | `events.log` `landed`; `resume-job -j` `result: "resumed"` |
+| `picker` | "This session belongs to another account" **and** "Exit Claude Code" on screen | `resume-job`: error `account_picker`; `switch-now`: logged and notified |
+| `landing_unconfirmed` | anything else (unreadable screen, iTerm or tmux without a reader, an uncertain open, no fresh process) | `resume-job`: error `landing_unconfirmed`; `switch-now`: logged and notified |
+
+The `resume-job` errors carry `{sid, target_seat, source_seat, tab, terminal_id, recovery}`
+(`tab` is `opened` only for a confirmed launch, else `possibly_opened`); the text path says
+that a tab may already run the session. Recovery: pick **Exit Claude Code** in that tab, then
+`ccc resume-job <sid> -A <source label>`. The screen is read through Ghostty's screen-file
+capture, which borrows the clipboard: every capture (the bridge's draft read too) takes one
+shared lock and runs save, dump and restore in one worker thread, so a caller that stops
+waiting never leaves the clipboard replaced.

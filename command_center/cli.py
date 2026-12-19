@@ -2949,6 +2949,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     # iTerm answer a bool, read as delivered / refused as before.
     from . import termopen  # pylint: disable=import-outside-toplevel
 
+    dispatched_at = time.time()  # a relaunched process started before this is not ours
     if pane:
         rung = "tmux"
         typed = terminal.tmux_send_keys(pane, manual)
@@ -2975,7 +2976,53 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         )
         return 1
     log(f"relaunched under {label!r} via {rung}")
-    return 0
+    # (11) The landing check (read-only, no keystroke): the relaunch only counts once the
+    # tab shows the composer of a fresh incarnation on the target seat.
+    from . import landing  # pylint: disable=import-outside-toplevel
+
+    surface = (
+        landing.Surface(terminal.BACKEND_GHOSTTY, tty=tty, bind_by_tty=True)
+        if not pane and tty_backend == terminal.BACKEND_GHOSTTY
+        else landing.Surface(rung, tty=tty)
+    )
+    verdict = landing.observe(
+        surface, landing.Landing(session_id, target, pid, dispatched_at), _landing_deps()
+    )
+    if verdict.kind == landing.COMPOSER:
+        log(f"landed under {label!r} via {rung}")
+        return 0
+    source_label = accounts.account_label(source)
+    where = f"the {rung} tab on {tty}"
+    if verdict.kind == landing.PICKER:
+        log("parked on the account picker")
+        _notify_switch(
+            f"{session_id[:8]}: parked on the account picker in {where}. "
+            + _landing_recovery(session_id, source_label, verdict.kind)
+        )
+        return 1
+    log(f"landing unconfirmed ({verdict.detail})")
+    _notify_switch(
+        f"{session_id[:8]}: landing unconfirmed in {where} ({verdict.detail}). "
+        + _landing_recovery(session_id, source_label, verdict.kind)
+    )
+    return 1
+
+
+def _landing_deps() -> Any:
+    """The :class:`landing.LandingDeps` of the CLI: the registry read is the fail-closed one."""
+    from . import landing  # pylint: disable=import-outside-toplevel
+
+    return landing.LandingDeps(live_entries=_strict_live_entries)
+
+
+def _landing_recovery(session_id: str, source_label: str, kind: str) -> str:
+    """The recovery line of a landing that is not confirmed (never a keystroke of ccc's)."""
+    from . import landing  # pylint: disable=import-outside-toplevel
+
+    back = f'pick "Exit Claude Code" there, then run: ccc resume-job {session_id} -A {source_label}'
+    if kind == landing.PICKER:
+        return f"Recovery: {back}"
+    return f'Recovery: check that tab first; if it shows "{landing.PICKER_TITLE}", {back}'
 
 
 def cmd_codex_switch(args: argparse.Namespace) -> int:
@@ -6553,6 +6600,9 @@ def cmd_resume_job(args: argparse.Namespace) -> int:
     except bridge_json.BridgeError as err:
         if err.code != "automated":  # _automated_start_refused already said why
             print(f"error: {err.message}", file=sys.stderr)
+        if err.code in LANDING_ERROR_CODES.values():
+            print(LANDING_INSPECT_LINE, file=sys.stderr)
+            print(str((err.data or {}).get("recovery", "")), file=sys.stderr)
         return err.exit_code
     sid = data["session_id"]
     if data["result"] == "focused":
@@ -6575,6 +6625,8 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
     args: argparse.Namespace, prompt: str | None
 ) -> dict[str, Any]:
     """The checks and the launch of :func:`cmd_resume_job`; refusals raise ``BridgeError``."""
+    import time  # pylint: disable=import-outside-toplevel  # startup cost
+
     from . import accounts, repo_resolver, repos, termfocus, terminal
     from .bridge_json import BridgeError
 
@@ -6664,7 +6716,18 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
         accounts.ensure_trusted(target, exec_cwd)
         if not accounts.is_trusted(target, exec_cwd, ancestors=True):
             raise BridgeError("untrusted", f"{exec_cwd} is not trusted for the {label!r} account")
-    if not terminal.resume_session_in_new_tab(session, config_dir=target or None, prompt=prompt):
+    launched = ""
+    dispatched_at = time.time()  # a resumed process started before this is not ours
+    if cross:  # the landing check reads the terminal the launcher names
+        launched = terminal.resume_session_in_new_tab_outcome(
+            session, config_dir=target, prompt=prompt
+        )
+        opened = bool(launched)
+    else:
+        opened = terminal.resume_session_in_new_tab(
+            session, config_dir=target or None, prompt=prompt
+        )
+    if not opened:
         manual = (
             "its launch profile may no longer resolve"
             if accounts.session_launch_profile(session)
@@ -6674,7 +6737,61 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
     if cross:
         with Store() as store:  # the row now bills the account it was resumed on
             store.update_fields(sid, config_dir=target)
+        _confirm_resume_landing(sid, launched, target, source, dispatched_at)
     return _resumed(sid, "resumed", accounts.account_label(target or source), "")
+
+
+#: The ``resume-job`` BridgeError codes of a cross-seat resume that did not land (confirmed).
+LANDING_ERROR_CODES = {"picker": "account_picker", "landing_unconfirmed": "landing_unconfirmed"}
+#: What the text path prints after such an error, instead of ``resuming in a new tab``.
+LANDING_INSPECT_LINE = "a tab may already run this session: check it before retrying"
+
+
+def _confirm_resume_landing(
+    sid: str, launched: str, target: str, source: str, dispatched_at: float
+) -> None:
+    """The landing check of ``resume-job -A`` (read-only, no keystroke).
+
+    Reads only the terminal *launched* names (:func:`landing.surface_of_launch`). A
+    confirmed composer logs ``landed``; the picker and an unconfirmed landing raise
+    :class:`BridgeError` ``account_picker`` / ``landing_unconfirmed`` with the tab state
+    (``opened`` only for a certain launch), the terminal id and the recovery.
+    """
+    from . import accounts, hooks, landing, terminal  # pylint: disable=import-outside-toplevel
+    from .bridge_json import BridgeError  # pylint: disable=import-outside-toplevel
+
+    surface = landing.surface_of_launch(launched)
+    verdict = landing.observe(
+        surface, landing.Landing(sid, target, 0, dispatched_at), _landing_deps()
+    )
+    target_label = accounts.account_label(target)
+    via = terminal.launch_backend(launched) or str(launched)
+    if verdict.kind == landing.COMPOSER:
+        hooks._log_event(sid, "resume-job", f"landed under {target_label!r} via {via}")  # pylint: disable=protected-access
+        return
+    source_label = accounts.account_label(source)
+    recovery = _landing_recovery(sid, source_label, verdict.kind)
+    if verdict.kind == landing.PICKER:
+        hooks._log_event(sid, "resume-job", "parked on the account picker")  # pylint: disable=protected-access
+        message = (
+            f"{sid} is parked on Claude Code's account picker in the new {via} tab "
+            f'("{landing.PICKER_TITLE}") — it did not resume under {target_label!r}'
+        )
+    else:
+        hooks._log_event(sid, "resume-job", f"landing unconfirmed ({verdict.detail})")  # pylint: disable=protected-access
+        message = f"the resume of {sid} under {target_label!r} is unconfirmed ({verdict.detail})"
+    raise BridgeError(
+        LANDING_ERROR_CODES[verdict.kind],
+        message,
+        data={
+            "sid": sid,
+            "target_seat": target_label,
+            "source_seat": source_label,
+            "tab": "opened" if surface.confirmed else "possibly_opened",
+            "terminal_id": verdict.terminal_id or surface.terminal_id or None,
+            "recovery": recovery,
+        },
+    )
 
 
 def _resumed(sid: str, result: str, account: str, focused: str) -> dict[str, Any]:
