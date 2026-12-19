@@ -3616,6 +3616,11 @@ trigger.
 > place each pass — or run **`ccc tab-symbol --sync`** to do it instantly.
 > (`codex` tabs aren't tracked by `ccc` and manage their own title, so they stay
 > un-badged.)
+>
+> ccc's own launches carry that flag regardless, together with
+> `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`, so a session moved to another Claude account
+> resumes in place instead of stopping at Claude Code's "This session belongs to another
+> account" picker; see [cross-account-resume.md](cross-account-resume.md).
 
 ### Usage panels — Claude + Codex + GitHub Copilot (in the TUI)
 
