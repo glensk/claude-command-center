@@ -37,7 +37,6 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import json
 import os
-import signal
 import sys
 import time
 from collections.abc import Callable
@@ -186,18 +185,7 @@ def _reap(pid: int, session_id: str = "", path: str = "daemon-reap") -> None:
     """SIGTERM (a ``session-close`` line, tp#1785), then SIGKILL if it lingers. Transcript kept."""
     from . import closelog
 
-    if not closelog.sigterm(pid, session_id, path):
-        return
-    for _ in range(10):
-        time.sleep(0.2)
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
+    closelog.reap(pid, session_id, path)
 
 
 def _tab_closer(session_id: str, pid: int, iterm_session_id: str) -> Callable[[], bool]:
@@ -214,7 +202,7 @@ def _tab_closer(session_id: str, pid: int, iterm_session_id: str) -> Callable[[]
         return lambda: terminal.close_iterm_session(iterm_session_id) in ("tab", "session")
     located = terminal.tmux_pane_for_session(session_id)
     if located:
-        from .cli import _close_terminal
+        from .cli import _close_terminal  # pylint: disable=cyclic-import  # cli owns this step
 
         pane_id = located[1]
         return lambda: _close_terminal(pane_id, "")
@@ -750,15 +738,6 @@ def _default_still_alive(session_id: str) -> bool:
     return is_live(find_live(default_deps(), session_id))
 
 
-def hold_lease(cfg: config.Config, now: int) -> int:
-    """The retry time of a HELD attached prompt: one daemon pass ahead (tp#1867 Q4).
-
-    ``daemon_interval_sec - 60`` so launchd jitter and the strict ``fire_at <= now`` test
-    never skip the next pass; never under 60 s.
-    """
-    return now + max(60, int(cfg.daemon_interval_sec) - 60)
-
-
 def _deliver_attached_prompts(  # pylint: disable=too-many-arguments
     store: Store,
     cfg: config.Config,
@@ -785,7 +764,7 @@ def _deliver_attached_prompts(  # pylint: disable=too-many-arguments
     A session that is alive never gets a new tab (a second ``claude --resume`` of a live
     session). A HELD paste (the box holds a draft, the user is typing, the box is not
     drawn yet, another delivery holds the tab) and any other refusal or an untyped paste
-    while the session is alive keep the prompt with the hold lease (:func:`hold_lease`,
+    while the session is alive keep the prompt with the hold lease (:func:`config.hold_lease`,
     never the 900 s one), stamp ``prompt_held_since`` on the first held pass and notify
     on that pass and once more after :data:`PROMPT_HELD_NOTICE_SEC`
     (``DaemonReport.attached_held``, ``"<short>:<code>"``). A paste whose Return did not
@@ -906,7 +885,7 @@ def _hold_attached(  # pylint: disable=too-many-arguments,too-many-positional-ar
 ) -> None:
     """Keep a held attached prompt with the hold lease; notice on the first held pass and
     once more after :data:`PROMPT_HELD_NOTICE_SEC` held (never the prompt's text)."""
-    lease = hold_lease(cfg, now)
+    lease = config.hold_lease(cfg, now)
     since = job.prompt_held_since or now
     notice = not job.prompt_held_since or (
         now - since >= PROMPT_HELD_NOTICE_SEC

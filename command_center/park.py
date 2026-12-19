@@ -512,7 +512,7 @@ def run_park(args: argparse.Namespace) -> int:  # pylint: disable=too-many-retur
     # Same tab, same process family: launch through the ONE canonical path (account
     # pin, guards, atomic claim, resume-awareness). cmd_start_job execs claude and
     # never returns on success. Imported here to avoid a module-level cycle with cli.
-    from . import cli
+    from . import cli  # pylint: disable=cyclic-import  # the one canonical start-job path
 
     rc = cli.cmd_start_job(argparse.Namespace(session_id=session_id, force=False, auto=True))
     print(
@@ -846,7 +846,7 @@ def _park_now(  # pylint: disable=too-many-arguments,too-many-positional-argumen
     exit 0; ``partial`` (pasted, Return not sent) → exit 1 "press Return", NOT re-parked;
     anything else → exit 1, as before. Never the prompt's text in a message.
     """
-    from . import bridge_target, daemon
+    from . import bridge_target
     from .input_ledger import LedgerSpec
     from .models import LiveSession as _LiveSession
     from .models import short_id
@@ -866,7 +866,7 @@ def _park_now(  # pylint: disable=too-many-arguments,too-many-positional-argumen
     )
     code = result.refusal
     if result.held:
-        lease = daemon.hold_lease(cfg, now)
+        lease = config.hold_lease(cfg, now)
         with Store() as store:
             store.update_fields(
                 attach.session_id,

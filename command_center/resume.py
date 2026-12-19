@@ -28,6 +28,9 @@ Every dispatched resume and queue/gate transition is appended to
 sessions did ccc restart, and when?" is a grep.
 """
 
+# One module per auto-resume pipeline (planner + executor + watcher).
+# pylint: disable=too-many-lines
+
 from __future__ import annotations
 
 if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
@@ -40,6 +43,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import copy
 import dataclasses
 import json
@@ -94,7 +98,7 @@ class Candidate:
 
 
 @dataclass
-class Observation:
+class Observation:  # pylint: disable=too-many-instance-attributes  # a plain record
     """The live + transcript facts the planner needs for one session this tick."""
 
     alive: bool
@@ -111,7 +115,7 @@ class Observation:
 
 
 @dataclass
-class Entry:
+class Entry:  # pylint: disable=too-many-instance-attributes  # a plain persisted record
     """One session's slot in the resume queue."""
 
     session_id: str
@@ -495,7 +499,7 @@ def _fail_or_requeue(entry: Entry, cfg: config.Config, reason: str, actions: lis
         entry.state = "queued"
 
 
-def plan(  # pylint: disable=too-many-branches,too-many-locals,too-many-statements
+def plan(  # pylint: disable=too-many-branches,too-many-locals,too-many-statements,too-many-positional-arguments
     observed: dict[str, Observation],
     candidate_ids: set[str],
     state: QueueState,
@@ -717,8 +721,7 @@ def _reap_fresh(adapter: ClaudeAdapter, store: Store, session_id: str) -> None:
     live_session = live.get(session_id)
     if live_session is None or not live_session.alive or live_session.pid <= 0:
         return
-    from . import terminal
-    from .daemon import _reap  # SIGTERM → SIGKILL; reuse the daemon's reaper
+    from . import closelog, terminal
 
     # A Ghostty tab is found by its tty, read while the claude still holds it (tp#3467 B9).
     session = store.get(session_id)
@@ -727,7 +730,7 @@ def _reap_fresh(adapter: ClaudeAdapter, store: Store, session_id: str) -> None:
         if session and session.iterm_session_id
         else terminal.tty_close_target(live_session.pid)
     )
-    _reap(live_session.pid, session_id, "resume-reap")
+    closelog.reap(live_session.pid, session_id, "resume-reap")  # SIGTERM → SIGKILL
     for _ in range(15):  # wait up to ~3s for the registry entry to disappear
         time.sleep(0.2)
         if not any(ls.session_id == session_id and ls.alive for ls in adapter.discover()):
@@ -815,7 +818,7 @@ def _ensure_reset_wait(state: QueueState, cfg: config.Config, account: str) -> N
 
     try:
         config.app_home().mkdir(parents=True, exist_ok=True)
-        proc = subprocess.Popen(  # noqa: S603  # detached headless reset detector
+        proc = subprocess.Popen(  # noqa: S603  # pylint: disable=consider-using-with  # detached
             [script, "auto", "--wait-only", "--signal-file", str(signal)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -841,7 +844,7 @@ def reset_signals_present(accounts_in_play: set[str]) -> set[str]:
     return {account for account in accounts_in_play if _signal_path(account).exists()}
 
 
-def apply_actions(
+def apply_actions(  # pylint: disable=too-many-branches  # one dispatch per action kind
     actions: list[Action],
     state: QueueState,
     store: Store,
@@ -1035,7 +1038,9 @@ def watch(cfg: config.Config) -> int:
     import fcntl
 
     config.app_home().mkdir(parents=True, exist_ok=True)
-    lock_file = open(_lock_path(), "w", encoding="utf-8")  # noqa: SIM115  # held for the loop
+    lock_file = open(  # noqa: SIM115  # pylint: disable=consider-using-with  # held for the loop
+        _lock_path(), "w", encoding="utf-8"
+    )
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:

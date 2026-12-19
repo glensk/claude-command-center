@@ -58,6 +58,25 @@ def sigterm(pid: int, session_id: str, path: str) -> bool:
     return True
 
 
+def reap(pid: int, session_id: str = "", path: str = "daemon-reap") -> None:
+    """:func:`sigterm` (a ``session-close`` line, tp#1785), then SIGKILL if it lingers ~2 s.
+
+    The shared reaper of the daemon and the resume-halted path. Transcript kept.
+    """
+    if not sigterm(pid, session_id, path):
+        return
+    for _ in range(10):
+        time.sleep(0.2)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def log_close(session_id: str, pid: int, path: str, *, note: str = "", who: str = "") -> None:
     """Append one ``session-close`` line: *session_id*'s *pid* was ended via *path*.
 

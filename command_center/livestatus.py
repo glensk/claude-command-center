@@ -32,6 +32,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,32 @@ def pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def pid_gone(pid: int) -> bool:
+    """True only once *pid* provably no longer exists (signal 0 says no such process).
+
+    Stricter than ``not pid_alive``: any other probe error (e.g. EPERM) counts as still
+    there, so a waiter keeps waiting rather than act on a process it cannot see.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def wait_until(predicate: Callable[[], bool], timeout: float, poll: float) -> bool:
+    """Poll *predicate* every *poll* s until true; ``False`` once *timeout* s passed without it."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll)
 
 
 def parse_registry_entry(

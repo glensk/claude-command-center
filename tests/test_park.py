@@ -320,7 +320,7 @@ def test_paste_guard_park_now_draft_parks_with_the_hold_lease(
     assert cli.main(["park", "-g", "-N"]) == 0
     assert not world.texts
     row = _pnow_row()
-    lease = daemon.hold_lease(config.load_config(), NOW)
+    lease = config.hold_lease(config.load_config(), NOW)
     assert lease == NOW + 240
     assert (row.prompt, row.fire_at, row.fire_window) == (NOW_PROMPT, lease, "")
     assert (row.prompt_held_since, row.prompt_held_notice_at) == (NOW, NOW)
@@ -345,7 +345,7 @@ def test_paste_guard_park_now_timed_out_ps_parks_held_and_exits_0(
     assert cli.main(["park", "-g", "-N"]) == 0
     assert not world.texts
     row = _pnow_row()
-    lease = daemon.hold_lease(config.load_config(), NOW)
+    lease = config.hold_lease(config.load_config(), NOW)
     assert (row.prompt, row.fire_at, row.prompt_held_since) == (NOW_PROMPT, lease, NOW)
     [(title, message)] = pnow["notes"]
     assert title == "⏳ prompt held" and "could not be read (machine under load)" in message

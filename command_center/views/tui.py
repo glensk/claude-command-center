@@ -1290,12 +1290,12 @@ class NewJobScreen(ModalScreen[dict[str, str] | None]):
                 allow_blank=False,
                 id="job_type",
             )
-            accounts = list(config.claude_config_dirs())
-            if len(accounts) > 1:  # only worth asking when >1 Claude account is configured
+            account_labels = list(config.claude_config_dirs())
+            if len(account_labels) > 1:  # only worth asking when >1 Claude account is configured
                 yield Label("Claude account to launch (bill) under:")
                 yield Select(
-                    [(label, label) for label in accounts],
-                    value=accounts[0],
+                    [(label, label) for label in account_labels],
+                    value=account_labels[0],
                     allow_blank=False,
                     id="account",
                 )
@@ -1308,7 +1308,7 @@ class NewJobScreen(ModalScreen[dict[str, str] | None]):
     def on_mount(self) -> None:
         self.query_one("#aim").focus()
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    def on_input_submitted(self, _event: Input.Submitted) -> None:
         # Enter from any single-line field registers the job (matches "hit enter → registered").
         self.action_submit()
 
@@ -2224,7 +2224,7 @@ def _build_bindings() -> list[Binding | tuple[str, str] | tuple[str, str, str]]:
     ]
 
 
-class CommandCenterApp(App[None]):
+class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     """The terminal command center."""
 
     TITLE = "Claude Command Center"
@@ -2318,6 +2318,8 @@ class CommandCenterApp(App[None]):
         # …and the identity-corrected marker map derived from it (resolved dir → 🏠/💼/blank).
         # Empty until the first _apply_rows, which suppresses the marker (single-account rule).
         self._account_markers: dict[str, str] = {}
+        # One resume-queue snapshot per rebuild (see _apply_rows); None until the first.
+        self._resume_queue: resume.QueueState | None = None
         self._sep_seq = 0  # monotonic counter giving each header/separator row a unique key
         # Last time we spawned a detached `ccc claude-usage` warmer (monotonic seconds); an
         # in-process throttle so a failing OAuth fetch can't respawn on every render tick.
@@ -2748,7 +2750,7 @@ class CommandCenterApp(App[None]):
         # Rows AND snapshots in ONE handoff: a build that raises publishes neither.
         self.call_from_thread(self._apply_rows, rows, snapshots, awaits, channels)
 
-    def _apply_rows(
+    def _apply_rows(  # pylint: disable=too-many-branches,too-many-statements  # one table rebuild
         self,
         rows: list[Row],
         codex_usage: dict[str, usage.Usage | None] | None = None,
@@ -3716,7 +3718,7 @@ class CommandCenterApp(App[None]):
             return None
         return found.session.session_id if found.session else None
 
-    def _head_text(
+    def _head_text(  # pylint: disable=too-many-branches,too-many-statements  # one card head
         self, session: Session, status: Status, checked: int, total_subs: int, *, editing: bool
     ) -> Text:
         """The detail pane's head block (the ``Status:`` line and its context lines).
@@ -5367,8 +5369,6 @@ class CommandCenterApp(App[None]):
 
     def action_aim_history(self) -> None:
         """Show the selected session's AIM progression — the `ah` chord / /aim-history."""
-        from datetime import datetime  # pylint: disable=import-outside-toplevel
-
         if not (sid := self._current) or (store := self.store) is None:
             return
         revisions = store.list_aim_history(sid)
@@ -5389,11 +5389,7 @@ class CommandCenterApp(App[None]):
             return
         body = Text()
         for index, rev in enumerate(revisions, 1):
-            when = (
-                datetime.fromtimestamp(rev.created_at / 1000).strftime("%Y-%m-%d %H:%M")
-                if rev.created_at
-                else "—"
-            )
+            when = iso_datetime(rev.created_at) or "—"
             score = f"{rev.score}%" if rev.score >= 0 else "—"
             current = index == len(revisions)
             row_style = f"bold {_GOLD}" if current else "grey62"
@@ -5416,8 +5412,6 @@ class CommandCenterApp(App[None]):
 
     def action_subgoal_history(self) -> None:
         """Show the selected session's sub-goal evolution — the `sh` chord / /subgoal-history."""
-        from datetime import datetime  # pylint: disable=import-outside-toplevel
-
         from rich.markup import escape  # pylint: disable=import-outside-toplevel
 
         if not (sid := self._current) or (store := self.store) is None:
@@ -5428,11 +5422,7 @@ class CommandCenterApp(App[None]):
             return
         lines: list[str] = []
         for index, rev in enumerate(revisions, 1):
-            when = (
-                datetime.fromtimestamp(rev.created_at / 1000).strftime("%Y-%m-%d %H:%M")
-                if rev.created_at
-                else "—"
-            )
+            when = iso_datetime(rev.created_at) or "—"
             checked = sum(1 for _, done in rev.items if done)
             if rev.drift_severity in ("low", "medium", "high"):
                 why = f" — {escape(rev.drift_reason)}" if rev.drift_reason else ""
@@ -5648,7 +5638,9 @@ class CommandCenterApp(App[None]):
 
             spawn.spawn_ccc(["check-drift", "--session", sid])
 
-    def action_edit_session(self, focus_id: str | None = None) -> None:
+    def action_edit_session(  # pylint: disable=too-many-statements  # one form, field by field
+        self, focus_id: str | None = None
+    ) -> None:
         """Enter inline edit mode for the selected session.
 
         *focus_id* lands the cursor on a specific field (e.g. ``edit-overseer`` from a
@@ -5881,7 +5873,7 @@ class CommandCenterApp(App[None]):
         self._commit_edit(sid)
         self._finish_edit()
 
-    def _commit_edit(self, sid: str) -> None:
+    def _commit_edit(self, sid: str) -> None:  # pylint: disable=too-many-branches,too-many-statements
         """Write every changed inline-edit field for *sid* (no view changes)."""
         if (store := self.store) is None or (session := store.get(sid)) is None:
             return

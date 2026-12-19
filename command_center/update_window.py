@@ -71,6 +71,9 @@ Every run (not ``-n``) appends one JSON line to ``$CCC_HOME/command-center/updat
 (``0600``; rotated to ``.1`` past 1 MiB).
 """
 
+# One module per update-window tick (decide + park + resume + report).
+# pylint: disable=too-many-lines
+
 from __future__ import annotations
 
 if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
@@ -333,13 +336,13 @@ def _default_drain() -> dict[str, Any]:
 
 def _probe_record(record: dict[str, Any]) -> dict[str, Any]:
     """A diagnose record → ``outcome``, ``ok``, the first failing ``stage`` and its ``error``."""
-    outcome = str(record.get("outcome") or "probe_failed")
+    probe_outcome = str(record.get("outcome") or "probe_failed")
     failed: dict[str, Any] = next((s for s in record.get("stages") or [] if not s.get("ok")), {})
-    out: dict[str, Any] = {"outcome": outcome, "ok": outcome == "ok"}
+    out: dict[str, Any] = {"outcome": probe_outcome, "ok": probe_outcome == "ok"}
     if failed:
         out["stage"] = failed.get("stage")
         out["error"] = str(failed.get("error") or failed.get("meaning") or "")[:200]
-    out["unresponsive"] = outcome not in PROBE_FINE
+    out["unresponsive"] = probe_outcome not in PROBE_FINE
     return out
 
 

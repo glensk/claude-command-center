@@ -64,6 +64,9 @@ environment is the families a launcher pins (``AI_*``, ``TP_*`` …) minus Codex
 storage-routing variables and anything secret-shaped — values live only in the record.
 """
 
+# The whole seat switch (hook side + detached relauncher) lives in one module.
+# pylint: disable=too-many-lines
+
 from __future__ import annotations
 
 if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
@@ -76,6 +79,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import fcntl
 import json
 import os
@@ -223,7 +227,7 @@ class Seat:
 
 
 @dataclass(frozen=True)
-class LaunchRecord:
+class LaunchRecord:  # pylint: disable=too-many-instance-attributes  # one record
     """What ``codex-switch-exec`` execs — written 0600 by the hook side, read by the tab.
 
     ``options`` are the allow-listed TUI options of the ORIGINAL launch (verbatim),
@@ -1152,23 +1156,15 @@ def run_switch(args: Any) -> int:  # pylint: disable=too-many-return-statements,
 # The detached relauncher
 # --------------------------------------------------------------------------- #
 def _wait_until(predicate: Any, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while True:
-        if predicate():
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(POLL_SEC)
+    from .livestatus import wait_until  # pylint: disable=import-outside-toplevel
+
+    return wait_until(predicate, timeout, POLL_SEC)
 
 
 def _pid_gone(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        return False
-    return False
+    from .livestatus import pid_gone  # pylint: disable=import-outside-toplevel
+
+    return pid_gone(pid)
 
 
 def tty_free_of_codex(tty: str, table: dict[int, Any]) -> bool:

@@ -1666,6 +1666,16 @@ def vault_features_on(cfg: Config) -> bool:
     return bool(cfg.future_files or cfg.future_pad_enabled)
 
 
+def hold_lease(cfg: Config, now: int) -> int:
+    """The retry time of a HELD attached prompt: one daemon pass ahead (tp#1867 Q4).
+
+    ``daemon_interval_sec - 60`` so launchd jitter and the strict ``fire_at <= now`` test
+    never skip the next pass; never under 60 s. Read by the daemon's attached delivery and
+    the park panel's park-now path.
+    """
+    return now + max(60, int(cfg.daemon_interval_sec) - 60)
+
+
 def load_config() -> Config:
     """Load config from TOML, layered over ``DEFAULTS`` (memoized on the file's identity).
 

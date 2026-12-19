@@ -810,9 +810,7 @@ def _resolve_session_arg(store: Store, given: str) -> str | None:
 
 def cmd_aim_history(args: argparse.Namespace) -> int:
     """Print the session's AIM progression — every (re)definition, first to current."""
-    from datetime import datetime
-
-    from .models import short_id, synthesize_aim_revision
+    from .models import iso_datetime, short_id, synthesize_aim_revision
 
     session_id = resolve_session_id(_adapter(), args.session, None)
     if not session_id:
@@ -838,11 +836,7 @@ def cmd_aim_history(args: argparse.Namespace) -> int:
     plural = "s" if len(revisions) != 1 else ""
     print(f"AIM history — {short_id(session_id)}  ({len(revisions)} revision{plural})")
     for index, rev in enumerate(revisions, 1):
-        when = (
-            datetime.fromtimestamp(rev.created_at / 1000).strftime("%Y-%m-%d %H:%M")
-            if rev.created_at
-            else "—"
-        )
+        when = iso_datetime(rev.created_at) or "—"
         score = f"{rev.score}%" if rev.score >= 0 else "—"
         marker = "  ← current" if index == len(revisions) else ""
         by = rev.set_by or "-"  # who wrote it (tp#1566); "-" = a legacy, unstamped row
@@ -942,9 +936,7 @@ def cmd_strip_aim_runs(args: argparse.Namespace) -> int:
 
 def cmd_subgoal_history(args: argparse.Namespace) -> int:
     """Print the session's sub-goal evolution — each version, with the impartial drift verdict."""
-    from datetime import datetime
-
-    from .models import short_id
+    from .models import iso_datetime, short_id
 
     session_id = resolve_session_id(_adapter(), args.session, None)
     if not session_id:
@@ -958,11 +950,7 @@ def cmd_subgoal_history(args: argparse.Namespace) -> int:
     plural = "s" if len(revisions) != 1 else ""
     print(f"Sub-goal history — {short_id(session_id)}  ({len(revisions)} version{plural})")
     for index, rev in enumerate(revisions, 1):
-        when = (
-            datetime.fromtimestamp(rev.created_at / 1000).strftime("%Y-%m-%d %H:%M")
-            if rev.created_at
-            else "—"
-        )
+        when = iso_datetime(rev.created_at) or "—"
         checked = sum(1 for _, done in rev.items if done)
         if rev.drift_severity in ("low", "medium", "high"):
             why = f" — {rev.drift_reason}" if rev.drift_reason else ""
@@ -2080,15 +2068,9 @@ def _env_int(name: str) -> int:
 
 def _wait_until(predicate: Callable[[], bool], timeout: float, poll: float | None = None) -> bool:
     """Poll *predicate* until true; ``False`` once *timeout* seconds passed without it."""
-    import time
+    from .livestatus import wait_until
 
-    deadline = time.monotonic() + timeout
-    while True:
-        if predicate():
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(_SWITCH_POLL_SEC if poll is None else poll)
+    return wait_until(predicate, timeout, _SWITCH_POLL_SEC if poll is None else poll)
 
 
 def _wait_for_stop_drain(
@@ -2186,18 +2168,13 @@ def _unknown_scan_cause(pid: int, table: dict[int, Any]) -> str:
 
 
 def _wait_pid_gone(pid: int, timeout: float) -> bool:
-    """Poll until *pid* no longer exists; ``False`` if it is still alive after *timeout* s."""
+    """Poll until *pid* no longer exists; ``False`` if it is still alive after *timeout* s.
 
-    def gone() -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except OSError:
-            return False  # e.g. EPERM: exists, not ours to probe further — keep waiting
-        return False
+    EPERM and other probe errors count as still there (keep waiting).
+    """
+    from .livestatus import pid_gone
 
-    return _wait_until(gone, timeout)
+    return _wait_until(lambda: pid_gone(pid), timeout)
 
 
 def _notify_switch(message: str) -> None:

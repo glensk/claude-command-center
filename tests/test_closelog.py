@@ -125,7 +125,7 @@ def test_daemon_reap_of_a_gone_pid_logs_nothing(monkeypatch: pytest.MonkeyPatch)
 
 def test_resume_reaper_names_its_path(monkeypatch: pytest.MonkeyPatch) -> None:
     reaped: list[tuple[int, str, str]] = []
-    monkeypatch.setattr(daemon, "_reap", lambda pid, sid, path: reaped.append((pid, sid, path)))
+    monkeypatch.setattr(closelog, "reap", lambda pid, sid, path: reaped.append((pid, sid, path)))
     monkeypatch.setattr(resume.time, "sleep", lambda _s: None)
     live = LiveSession(session_id=SID, pid=31337, cwd="/repo", kind="interactive", alive=True)
     adapter = SimpleNamespace(discover=lambda: [live])

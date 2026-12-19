@@ -202,9 +202,9 @@ def test_paste_guard_attached_hold_lease_floor_at_a_60_s_interval(att: dict[str,
     att["cfg"].daemon_interval_sec = 60
     _attached_pass(att)
     assert _att_row(att).fire_at - att["now"] in (60, 61)
-    assert daemon.hold_lease(att["cfg"], 1000) == 1060
+    assert config.hold_lease(att["cfg"], 1000) == 1060
     att["cfg"].daemon_interval_sec = 300
-    assert daemon.hold_lease(att["cfg"], 1000) == 1240
+    assert config.hold_lease(att["cfg"], 1000) == 1240
 
 
 def test_paste_guard_attached_second_held_pass_within_ten_minutes_is_silent(
