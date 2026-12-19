@@ -1,0 +1,166 @@
+"""tp#3467 B8: OSC 2 tab titles through one composer, keyed by the surface generation."""
+
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+
+import pytest
+from titlestub import TTY, osc_writes, titles
+
+from command_center import cli, colors, config, surface, tabrelease, tabsymbol, termopen
+
+_START = "Mon Dec  1 10:00:00 2026"
+
+
+@pytest.mark.parametrize(
+    ("tty", "term_id", "leader", "start", "key"),
+    [
+        ("/dev/ttys004", "req-1", 0, "", "tty-ttys004-treq-1"),
+        ("/dev/ttys004", "a_b.c", 0, "", "tty-ttys004-ta-b-c"),  # badge-file-safe id
+        ("/dev/ttys004", "", 100, _START, "tty-ttys004-s100-"),
+        ("/dev/ttys004", "", 100, "", ""),  # an unprovable generation has no key
+        ("/dev/ttys004", "", 0, _START, ""),
+        ("/etc/passwd", "req-1", 100, _START, ""),  # no tty device
+        ("", "req-1", 0, "", ""),
+    ],
+)
+def test_surface_key_shapes(tty: str, term_id: str, leader: int, start: str, key: str) -> None:
+    got = surface.surface_key(tty, term_id, leader, start)
+    assert got.startswith(key) if key else got == ""
+    if key.endswith("-"):  # the leader's start time is hashed into the key
+        assert len(got) == len(key) + 8
+
+
+def test_a_reused_tty_starts_with_a_fresh_badge_and_the_gone_surface_is_forgotten() -> None:
+    """A closed tab's tty comes back for the next tab: no stale badge, colour or title."""
+    first = surface.surface_key(TTY, leader=100, leader_start=_START)
+    second = surface.surface_key(TTY, leader=230, leader_start="Mon Dec  1 11:00:00 2026")
+    pid_reused = surface.surface_key(TTY, leader=100, leader_start="Mon Dec  1 12:00:00 2026")
+    assert len({first, second, pid_reused}) == 3
+    badge = tabsymbol.assign(first, folder="/r/a")
+    assert badge
+    assert surface.apply(first, TTY, surface.Change(core=f"{badge} a")) == f"{badge} a"
+    rgb = colors.tab_rgb_dir()
+    rgb.mkdir(parents=True)
+    (rgb / tabsymbol.slug(first)).write_text("1,2,3", encoding="utf-8")
+    assert tabsymbol.read(second) is None and surface.load(second) == surface.TitleState()
+    removed = tabrelease.forget_surface(first)
+    assert len(removed) == 4  # badge, its .dir sidecar, the colour, the title state
+    assert tabsymbol.read(first) is None and surface.load(first) == surface.TitleState()
+    assert not list(rgb.iterdir())
+    assert tabsymbol.assign(second, folder="/r/a") == badge  # the freed slot is reused
+
+
+def test_a_wait_marker_racing_set_aim_keeps_both(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wait marker set while `ccc set-aim` writes waits for it, then composes both."""
+    key = "tty-ttys041-treq-race"
+    writes: list[str] = []
+    racer: list[threading.Thread] = []
+    shown: list[str | None] = []
+
+    def set_wait() -> None:
+        shown.append(surface.apply(key, TTY, surface.Change(wait="🔴 ")))
+
+    def write(_tty: str, payload: str) -> bool:
+        writes.append(payload)
+        if not racer:  # inside set-aim's write: the hook fires now
+            racer.append(threading.Thread(target=set_wait))
+            racer[0].start()
+            racer[0].join(0.2)
+            assert racer[0].is_alive()  # blocked on the title lock until set-aim is done
+        return True
+
+    monkeypatch.setattr(surface, "_write_tty", write)
+    assert surface.apply(key, TTY, surface.Change(core="🟧 new aim"), force=True) == "🟧 new aim"
+    racer[0].join(5)
+    assert not racer[0].is_alive()
+    assert shown == ["🔴 🟧 new aim"]
+    assert titles([(TTY, payload) for payload in writes]) == ["🟧 new aim", "🔴 🟧 new aim"]
+    assert surface.load(key).written == "🔴 🟧 new aim"
+
+
+def test_a_title_cannot_carry_control_characters() -> None:
+    assert surface.clean_title("🟧 a\x1b]2;evil\x07b\x9c\x7f\n") == "🟧 a]2;evilb"
+    assert surface.compose("🔴 ", "🟧 x\x07") == "🔴 🟧 x"
+    assert surface.compose("🔴 ", "zoho-agent", bare=True) == "zoho-agent"
+    assert surface.compose("🔴 ", "") == ""
+    assert surface.osc_title("a\x07b") == "\x1b]2;ab\x07"
+    assert surface.osc_title("t", "iterm") == "\x1b]2;t\x07\x1b]1;t\x07"  # + the tab label
+
+
+def test_an_unchanged_title_is_not_rewritten_unless_forced_and_a_guard_vetoes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writes = osc_writes(monkeypatch)
+    key, change = "tty-ttys041-tk", surface.Change(core="🟧 x")
+    assert surface.apply(key, TTY, change) == "🟧 x"
+    assert surface.apply(key, TTY, change) == "🟧 x"  # still shown, not written again
+    assert len(writes) == 1
+    assert surface.apply(key, TTY, change, force=True) == "🟧 x"
+    assert len(writes) == 2
+    assert surface.apply(key, TTY, surface.Change(core="🟧 y"), guard=lambda: False) is None
+    assert len(writes) == 2 and surface.load(key).written == "🟧 x"
+    assert surface.apply("", TTY, change) is None  # nothing to key on
+
+
+@pytest.mark.real_title_writer
+def test_the_real_writer_puts_osc_2_on_the_tty(tmp_path: Path) -> None:
+    master, slave = os.openpty()
+    try:
+        device = os.ttyname(slave)
+        assert surface.write_title(device, "🟧 ship\x07it")
+        got = os.read(master, 1024)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert got == "\033]2;🟧 shipit\007".encode()
+    target = tmp_path / "not-a-tty"
+    assert not surface.write_title(str(target), "x")
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("launcher", ["term-open", "ghostty"])
+def test_the_status_colour_goes_only_through_term_open(
+    monkeypatch: pytest.MonkeyPatch, launcher: str
+) -> None:
+    """Only `launcher = "term-open"` colours a tab; its exit 3 (no colour path) is ignored."""
+    monkeypatch.setattr(config, "load_config", lambda: config.Config(launcher=launcher))
+    calls: list[tuple[str, str, list[str]]] = []
+    replies = [
+        termopen.classify_drive(3, "", ""),
+        termopen.classify_drive(0, '{"outcome": "ok"}', ""),
+    ]
+
+    def drive(verb: str, tty: str, _backend: str, extra: list[str]) -> termopen.DriveResult:
+        calls.append((verb, tty, list(extra)))
+        return replies.pop(0)
+
+    monkeypatch.setattr(termopen, "drive", drive)
+    key = "tty-ttys041-tc"
+    got = [surface.set_status_color(key, TTY, "waiting") for _ in range(3)]
+    if launcher != "term-open":
+        assert got == [False, False, False] and not calls
+        return
+    assert got == [False, True, False]  # refused, coloured, unchanged (no launcher run)
+    assert calls == [("color", TTY, ["waiting"])] * 2
+    assert surface.load(key).color == "waiting"
+
+
+def test_tab_symbol_wait_flag_marks_the_named_tty(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`ccc tab-symbol -W on|off -T <tty>`: the hooks' wait marker goes through the composer."""
+    monkeypatch.delenv("CLAUDE_WAIT_MARKER", raising=False)
+    monkeypatch.setattr(surface, "tty_leader", lambda _tty: 100)
+    monkeypatch.setattr(surface, "_pid_start", lambda _pid: _START)
+    writes = osc_writes(monkeypatch)
+    key = surface.surface_key(TTY, leader=100, leader_start=_START)
+    surface.apply(key, TTY, surface.Change(core="🟧 repo"))
+    assert cli.main(["tab-symbol", "-W", "on", "-T", TTY]) == 0
+    assert cli.main(["tab-symbol", "-W", "off", "-T", TTY]) == 0
+    assert capsys.readouterr().out.splitlines() == ["🔴 🟧 repo", "🟧 repo"]
+    assert titles(writes) == ["🟧 repo", "🔴 🟧 repo", "🟧 repo"]
+    assert cli.main(["tab-symbol", "-k", "-T", TTY]) == 0
+    assert capsys.readouterr().out.strip() == key

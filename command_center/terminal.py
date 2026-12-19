@@ -148,12 +148,26 @@ def color_rgb(name: str | None) -> tuple[int, int, int] | None:
     return None
 
 
+def _in_iterm() -> bool:
+    """True when this process runs in an iTerm2 tab (the only terminal OSC 1/6 target)."""
+    return bool(os.environ.get("ITERM_SESSION_ID")) or (
+        os.environ.get("TERM_PROGRAM", "") == "iTerm.app"
+    )
+
+
 def set_tab(title: str | None, rgb: tuple[int, int, int] | None) -> None:
-    """Set the iTerm2/WezTerm tab title and/or background color via OSC escapes."""
+    """Set this process's own tab title (OSC 2) and, in iTerm2 only, its colour (OSC 6).
+
+    The title is stripped of control characters (tp#3467 B8); under iTerm2 the tab label
+    escape OSC 1 goes along. No other terminal gets an OSC 6.
+    """
+    from .surface import osc_title  # lazy: light module
+
+    iterm = _in_iterm()
     try:
         if title:
-            sys.stdout.write(f"\033]1;{title}\a")
-        if rgb:
+            sys.stdout.write(osc_title(title, BACKEND_ITERM if iterm else ""))
+        if rgb and iterm:
             red, green, blue = rgb
             sys.stdout.write(f"\033]6;1;bg;red;brightness;{red}\a")
             sys.stdout.write(f"\033]6;1;bg;green;brightness;{green}\a")
@@ -168,228 +182,15 @@ def _as_quote(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-# Field / record separators of the read-back (ASCII unit / record separators).
-_TITLE_FS = "\x1f"
-_TITLE_RS = "\x1e"
-TITLE_WRITE_TIMEOUT_SEC = 4.0
-
-
-def parse_title_readback(raw: str) -> dict[str, str]:
-    """``{UUID: name}`` from a title script's read-back (pure, for tests)."""
-    names: dict[str, str] = {}
-    for record in raw.split(_TITLE_RS):
-        record = record.strip("\r\n")
-        uuid, sep, name = record.partition(_TITLE_FS)
-        if sep and uuid.strip():
-            names[uuid.strip().upper()] = name
-    return names
-
-
-def _dispatch_title_script(
-    checks: str, *, setup: str = "", targets: Sequence[str] = ()
-) -> dict[str, str] | None:
-    """Apply *checks* (a body keyed on ``sid`` / ``s``) to each iTerm session in *targets*.
-
-    The session ids are read in ONE bulk Apple event and only the *targets* (UUIDs) are
-    addressed, then each target's resulting name is read back. Waits for the script
-    (bounded by :data:`TITLE_WRITE_TIMEOUT_SEC`) and returns ``{UUID: name after the
-    write}`` — the caller records a title only once it is really on the tab (tp#1988) —
-    or ``None`` when iTerm could not be run or read. *setup* runs once up front.
-    """
-    wanted = ", ".join(f'"{_as_quote(t)}"' for t in targets)
-    script = f"""
-    tell application "iTerm2"
-        {setup}
-        set targets to {{{wanted}}}
-        set fs to (character id 31)
-        set rs to (character id 30)
-        set out to ""
-        set ids to id of every session of every tab of every window
-        repeat with w from 1 to count of ids
-            set wi to item w of ids
-            repeat with t from 1 to count of wi
-                set ti to item t of wi
-                repeat with k from 1 to count of ti
-                    set sid to item k of ti
-                    if sid is in targets then
-                        set s to session k of tab t of window w
-                        if (id of s) is sid then
-                            {checks}
-                            set out to out & sid & fs & (name of s) & rs
-                        end if
-                    end if
-                end repeat
-            end repeat
-        end repeat
-        return out
-    end tell
-    """
-    try:
-        proc = subprocess.Popen(  # noqa: S603  # pylint: disable=consider-using-with
-            ["osascript", "-e", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except (OSError, ValueError):
-        return None
-    communicate = getattr(proc, "communicate", None)
-    if communicate is None:  # a test's stand-in Popen
-        return None
-    try:
-        out, _err = communicate(timeout=TITLE_WRITE_TIMEOUT_SEC)
-    except (subprocess.SubprocessError, OSError):
-        return None  # still running: it may land, but nothing is recorded as written
-    if getattr(proc, "returncode", 1) != 0:
-        return None
-    return parse_title_readback(out or "")
-
-
-def set_session_titles(titles: dict[str, str]) -> dict[str, str] | None:
-    """Set each iTerm session's tab name (sticky, beats claude/codex OSC titles).
-
-    *titles* maps ``$ITERM_SESSION_ID`` (e.g. ``w0t1p0:UUID``) to the desired tab
-    title. Setting the name via AppleScript persists where a shell-set OSC title is
-    clobbered by the CLI running in the tab. Only changed names are written. Returns
-    the read-back ``{UUID: name}`` (see :func:`_dispatch_title_script`). macOS / iTerm2 only.
-    """
-    pairs = [(sid.split(":")[-1].strip(), title) for sid, title in titles.items()]
-    pairs = [(uuid, title) for uuid, title in pairs if uuid]
-    if not pairs or not shutil.which("osascript"):
-        return None
-    checks = "\n".join(
-        f'if sid is "{_as_quote(uuid)}" then\n'
-        f'  if name of s is not "{_as_quote(title)}" then set name of s to "{_as_quote(title)}"\n'
-        f"end if"
-        for uuid, title in pairs
-    )
-    return _dispatch_title_script(checks, targets=[uuid for uuid, _ in pairs])
-
-
-def set_session_titles_preserving(
-    cores: dict[str, str], marker: str = "🔴 "
-) -> dict[str, str] | None:
-    """Set each tab's title to ``[marker]<core>``, preserving a leading wait marker.
-
-    Like :func:`set_session_titles`, but instead of forcing the whole title it only
-    rewrites the badge+folder **core** (e.g. ``"🟧 cscs-api"``), leaving any leading
-    *marker* — the ``set-iterm-wait-marker.sh`` "🔴 " glyph that flags a session
-    waiting on the user — in place. So a waiting tab converges to ``🔴 🟧 cscs-api``
-    rather than being reset to ``🟧 cscs-api`` (which would drop the marker). The
-    marker-strip mirrors that script's: count characters, slice past the marker.
-
-    *cores* maps ``$ITERM_SESSION_ID`` to the desired core. Idempotent — only tabs
-    whose current core differs are rewritten. Returns the read-back ``{UUID: name}``.
-    macOS / iTerm2 only.
-    """
-    pairs = [(sid.split(":")[-1].strip(), core) for sid, core in cores.items()]
-    pairs = [(uuid, core) for uuid, core in pairs if uuid]
-    if not pairs or not shutil.which("osascript"):
-        return None
-    marker_q = _as_quote(marker)
-    checks = "\n".join(
-        f'if sid is "{_as_quote(uuid)}" then\n'
-        f"  set n to name of s\n"
-        f'  if n starts with "{marker_q}" then\n'
-        f"    if (count of n) > mlen then\n"
-        f"      set body to text (mlen + 1) thru -1 of n\n"
-        f"    else\n"
-        f'      set body to ""\n'
-        f"    end if\n"
-        f'    if body is not "{_as_quote(core)}" then '
-        f'set name of s to ("{marker_q}" & "{_as_quote(core)}")\n'
-        f"  else\n"
-        f'    if n is not "{_as_quote(core)}" then set name of s to "{_as_quote(core)}"\n'
-        f"  end if\n"
-        f"end if"
-        for uuid, core in pairs
-    )
-    return _dispatch_title_script(
-        checks,
-        setup=f'set mlen to (count of "{marker_q}")',
-        targets=[uuid for uuid, _ in pairs],
-    )
-
-
+# Tab titles are OSC 2 through the title composer (:mod:`command_center.surface`,
+# tp#3467 B8); the AppleScript ``set name`` writers and the iTerm pane read-back are gone.
 _TTY_DEVICE_RE = re.compile(r"^/dev/tty[A-Za-z]*[0-9]+$")
-_TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-
-
-def read_session_pane(iterm_session_id: str) -> tuple[str, str] | None:
-    """``(tty device, window title)`` of the iTerm session *iterm_session_id*, or None.
-
-    The window title is the session's ``terminalWindowName`` (what its last OSC 2 set:
-    the title bar, not the tab label). One bounded ``osascript``; None when iTerm cannot
-    be asked or the session is gone. macOS / iTerm2 only.
-    """
-    uuid = iterm_session_id.split(":")[-1].strip()
-    if not uuid or not shutil.which("osascript"):
-        return None
-    checks = (
-        'set out to out & (tty of s) & fs & (variable s named "session.terminalWindowName") & rs'
-    )
-    script = f"""
-    tell application "iTerm2"
-        set fs to (character id 31)
-        set rs to (character id 30)
-        set out to ""
-        repeat with w in windows
-            repeat with t in tabs of w
-                repeat with s in sessions of t
-                    if (id of s) is "{_as_quote(uuid)}" then
-                        {checks}
-                        return out
-                    end if
-                end repeat
-            end repeat
-        end repeat
-        return out
-    end tell
-    """
-    try:
-        proc = subprocess.run(  # noqa: S603  (fixed argv, no shell)
-            ["osascript", "-e", script],
-            capture_output=True,
-            text=True,
-            timeout=TITLE_WRITE_TIMEOUT_SEC,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return parse_pane_readback(proc.stdout or "")
-
-
-def parse_pane_readback(raw: str) -> tuple[str, str] | None:
-    """``(tty, window title)`` from :func:`read_session_pane`'s output (pure, for tests)."""
-    record = raw.split(_TITLE_RS)[0].strip("\r\n")
-    tty, sep, name = record.partition(_TITLE_FS)
-    if not sep or not _TTY_DEVICE_RE.match(tty.strip()):
-        return None
-    return tty.strip(), name
-
-
-def write_window_title(tty_device: str, title: str) -> bool:
-    """Set the pane's window title (OSC 2) by writing to its *tty_device*; True on success.
-
-    A Claude Code subprocess (``!`` shell mode, hooks, the status line) has no controlling
-    terminal, so ``/dev/tty`` fails there; the pane's device (``/dev/ttysNNN``) is still
-    writable by the same user. Control characters are stripped from *title*.
-    """
-    if not _TTY_DEVICE_RE.match(tty_device):
-        return False
-    clean = _TITLE_CONTROL_RE.sub("", title)
-    try:
-        with open(tty_device, "w", encoding="utf-8") as handle:
-            handle.write(f"\033]2;{clean}\007")
-    except OSError:
-        return False
-    return True
 
 
 def reset_tab_color() -> None:
-    """Clear any custom iTerm2 tab color (back to the theme default)."""
+    """Clear any custom iTerm2 tab color (back to the theme default); iTerm2 only."""
+    if not _in_iterm():
+        return
     try:
         sys.stdout.write("\033]6;1;bg;*;default\a")
         sys.stdout.flush()

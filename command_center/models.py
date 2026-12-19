@@ -202,6 +202,7 @@ class TermBoundRow:
     term_tty: str
     term_backend: str = ""
     term_id: str = ""
+    term_surface: str = ""
 
 
 @dataclass
@@ -722,6 +723,9 @@ class Session:
     term_tty: str = ""
     term_backend: str = ""
     term_id: str = ""
+    # The surface-generation key of that tab (tp#3467 B8, ``surface.surface_key``): the
+    # badge, tab colour and title state of the tab are keyed by it ("" = not known).
+    term_surface: str = ""
     prompt_count: int = 0  # user prompts seen (for nag throttling)
     last_response_at: int = 0  # epoch ms
     # Epoch ms reconcile first saw the process gone after being alive (0 = alive, or

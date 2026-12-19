@@ -72,7 +72,7 @@ def pytest_configure(config: pytest.Config) -> None:
         "real_signal: opt OUT of the os.kill / os.killpg guard and the tmux/kill/ccc Popen guard",
         "real_osascript: opt OUT of the osascript Popen guard (see _guard_real_spawns)",
         "real_iterm: opt OUT of the iTerm Python API guard (see _guard_real_iterm_api)",
-        "real_title_writer: keep the real terminal.set_session_titles* (Popen guard stays on)",
+        "real_title_writer: keep the real surface._write_tty (OSC 2 to a tty; tests use a pty)",
     ):
         config.addinivalue_line("markers", line)
 
@@ -561,25 +561,22 @@ def _isolate_tab_symbol_side_effects(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 @pytest.fixture(autouse=True)
 def _isolate_session_title_writers(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """No-op ``terminal.set_session_titles`` / ``set_session_titles_preserving`` (tp#1793).
+    """Keep the OSC 2 title writer off every real tty (tp#1793, tp#3467 B8).
 
-    Both fire a detached ``osascript`` that walks every real iTerm session and renames
-    the matching ones; the TUI and hook tests reached them unfaked until the B2 Popen
-    guard refused it. Tests that patch their own fake simply re-override this
-    (monkeypatch is last-wins); tests of the writers themselves opt out with
-    ``@pytest.mark.real_title_writer`` and fake ``Popen`` — the Popen guard stays active.
+    The title composer (``surface.apply``) writes to the session's recorded tty device;
+    a fixture row naming ``/dev/ttys001`` would otherwise retitle a real tab. Every test
+    gets a writer that reports success and writes nothing, and its own title state dir;
+    tests that record writes patch their own fake (monkeypatch is last-wins); tests of
+    the real writer opt out with ``@pytest.mark.real_title_writer`` and use a pty.
     """
+    monkeypatch.setenv("CCC_TAB_TITLE_DIR", str(tmp_path / "ccc-tab-title"))
     if request.node.get_closest_marker("real_title_writer"):
         return
-    from command_center import terminal
+    from command_center import surface
 
-    def _no_titles(*_args: object, **_kwargs: object) -> None:
-        return None
-
-    monkeypatch.setattr(terminal, "set_session_titles", _no_titles)
-    monkeypatch.setattr(terminal, "set_session_titles_preserving", _no_titles)
+    monkeypatch.setattr(surface, "_write_tty", lambda _tty, _payload: True)
 
 
 @pytest.fixture(autouse=True)
@@ -605,11 +602,11 @@ def _isolate_relay_source_probes(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _isolate_bridge_from_iterm(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the voice-bridge commands and the tab-title writer off the real iTerm.
+    """Keep the voice-bridge commands off the real iTerm.
 
-    ``tab_titles.read_panes`` lists iTerm over osascript and ``set_titles_cas`` writes
-    titles; ``bridge_target.default_deps`` would type into a real tab. Every test gets
-    an unreadable iTerm, a no-op title writer and bridge deps whose machine seams refuse;
+    ``tab_titles.read_panes`` lists iTerm over osascript; ``bridge_target.default_deps``
+    would type into a real tab. Every test gets an unreadable iTerm and bridge deps whose
+    machine seams refuse;
     tests that drive them patch their own fakes over these (monkeypatch is last-wins).
     """
     from command_center import bridge_target, tab_titles
@@ -621,7 +618,6 @@ def _isolate_bridge_from_iterm(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("a test reached the real iTerm through the voice bridge")
 
     monkeypatch.setattr(tab_titles, "read_panes", _no_iterm)
-    monkeypatch.setattr(tab_titles, "set_titles_cas", _no_iterm)
     monkeypatch.setattr(
         bridge_target,
         "default_deps",

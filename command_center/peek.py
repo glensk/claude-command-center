@@ -366,6 +366,13 @@ def _leaf(cwd: str) -> str:
     return leaf or os.path.basename(cwd.rstrip("/"))
 
 
+def _tab_key(session: Session) -> str | None:
+    """*session*'s per-tab cache key (``tabsymbol.tab_key``: surface key, else iTerm id)."""
+    from . import tabsymbol  # lazy: keep module import cheap
+
+    return tabsymbol.tab_key(session)
+
+
 def _tab_badge(iterm_session_id: str | None, session_id: str | None = None) -> str:
     """The tab's coloured emoji badge (💙 / 🔵 / …) for the header, or ``""``.
 
@@ -459,8 +466,8 @@ def _peek_for_session(
         resolved=True,
         session_id=session.session_id,
         cwd=session.cwd,
-        badge=_tab_badge(session.iterm_session_id, session.session_id),
-        id_rgb=_id_rgb(session.iterm_session_id, session.cwd),
+        badge=_tab_badge(_tab_key(session), session.session_id),
+        id_rgb=_id_rgb(_tab_key(session), session.cwd),
         cache_state=cache_state,
     )
 

@@ -33,7 +33,9 @@ Under a non-iTerm launcher (tp#3467 B9a) there are no pane UUIDs to watch: the b
 the terminal registry's (``term_pid`` + start stamp, ``term_tty``, ``term_backend``,
 ``term_id``): where :func:`release_gone` skips, :func:`release_terms` releases it once
 that claude incarnation is provably gone and the session is not live: the tty and the
-launcher id are cleared, so no later lifecycle step acts on a tty another tab now holds.
+launcher id are cleared, so no later lifecycle step acts on a tty another tab now holds,
+and the gone surface generation's badge, colour and title state files go with it
+(:func:`forget_surface`, tp#3467 B8).
 """
 
 from __future__ import annotations
@@ -50,7 +52,6 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -284,26 +285,11 @@ def stale_badge_files(
     ]
 
 
-@contextlib.contextmanager
-def _badge_lock(directory: Path) -> Iterator[bool]:
+def _badge_lock(directory: Path) -> contextlib.AbstractContextManager[bool]:
     """Hold the badge cache's ``.lock`` (the one ``tabsymbol.assign`` takes); yields success."""
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        lock = (directory / ".lock").open("w", encoding="utf-8")
-    except OSError:
-        yield False
-        return
-    with lock:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        except OSError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    from .surface import dir_lock  # lazy: stdlib-only module
+
+    return dir_lock(directory)
 
 
 def sweep_badges(
@@ -511,12 +497,13 @@ class ReleaseResult:
 class TermRelease:
     """What one :func:`release_terms` pass (tp#3467 B9a) decided and (unless dry) did:
     bindings released (dry: would be), refused by the CAS, or why nothing was judged
-    (``skipped``, "" = it ran)."""
+    (``skipped``, "" = it ran), and the gone surfaces' cache files removed (tp#3467 B8)."""
 
     dry_run: bool = False
     released: list[TermBoundRow] = field(default_factory=list)
     refused: list[TermBoundRow] = field(default_factory=list)
     skipped: str = ""
+    forgotten: list[Path] = field(default_factory=list)
 
 
 def _live_ids(live: Mapping[str, LiveSession] | Iterable[str]) -> set[str]:
@@ -607,7 +594,41 @@ def release_terms(
             result.released.append(row)
         else:
             result.refused.append(row)
+    still_bound = {row.term_surface for row in store.list_term_bound_sessions()}
+    for key in {row.term_surface for row in result.released} - still_bound - {""}:
+        result.forgotten.extend(forget_surface(key))
     return result
+
+
+def forget_surface(
+    key: str, *, directory: Path | None = None, rgb_directory: Path | None = None
+) -> list[Path]:
+    """Drop every per-tab cache file of the gone surface generation *key* (tp#3467 B8):
+    its badge and ``.dir`` sidecar (under the badge ``.lock``, freeing the palette slot),
+    its colour and ``.manual`` marker, and its title state. Returns the files removed."""
+    from . import surface  # lazy
+    from .colors import tab_rgb_dir  # lazy
+    from .tabsymbol import cache_dir, slug  # lazy
+
+    name = slug(key)
+    if not name or "/" in name or name.startswith("."):
+        return []
+    removed: list[Path] = []
+    cache = cache_dir() if directory is None else directory
+    with _badge_lock(cache) as locked:
+        if locked:
+            for path in (cache / name, cache / f"{name}.dir"):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                    removed.append(path)
+    rgb_dir = tab_rgb_dir() if rgb_directory is None else rgb_directory
+    for path in (rgb_dir / name, rgb_dir / f"{name}.manual"):
+        with contextlib.suppress(OSError):
+            path.unlink()
+            removed.append(path)
+    if surface.forget(key):
+        removed.append(surface.title_dir() / f"{key}.json")
+    return removed
 
 
 def release_gone(  # pylint: disable=too-many-arguments,too-many-locals

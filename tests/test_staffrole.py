@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from titlestub import ListStore, osc_writes, tab_session, titles
 
-from command_center import colors, staffrole, tabsymbol, terminal
-from command_center.models import Session
+from command_center import colors, staffrole, surface, tabsymbol
 
 
 @pytest.fixture(autouse=True)
@@ -96,56 +96,35 @@ def test_cell_for_shows_the_agent_symbol_of_an_adopted_session(tmp_path: Path) -
     assert plain.strip() in tabsymbol.PALETTE
 
 
-class _FakeStore:
-    def __init__(self, sessions: list[Session]) -> None:
-        self._sessions = sessions
-
-    def list_sessions(self) -> list[Session]:
-        return self._sessions
+_KEY_A, _KEY_B = "tty-ttys071-tAA", "tty-ttys072-tBB"
 
 
 def test_sync_live_titles_an_adopted_tab_with_its_agent_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    captured: dict[str, dict[str, str]] = {}
-    monkeypatch.setattr(
-        terminal,
-        "set_session_titles",  # tp#1366: a staff tab is written whole, no wait marker
-        lambda cores: captured.setdefault("cores", {}).update(cores),
-    )
-    monkeypatch.setattr(
-        terminal,
-        "set_session_titles_preserving",
-        lambda cores, marker="🔴 ": captured.setdefault("cores", {}).update(cores),
-    )
+    writes = osc_writes(monkeypatch)
     _adopt(tmp_path, "a", "email-agent")
-    store = _FakeStore(
-        [
-            Session("a", cwd="/Users/x/ra", iterm_session_id="w0t1p0:AA"),
-            Session("b", cwd="/Users/x/rb", iterm_session_id="w0t2p0:BB"),
-        ]
+    store = ListStore(
+        tab_session("a", cwd="/Users/x/ra", term_tty="/dev/ttys071", term_surface=_KEY_A),
+        tab_session("b", cwd="/Users/x/rb", term_tty="/dev/ttys072", term_surface=_KEY_B),
     )
     assert set(tabsymbol.sync_live(store)) == {"a", "b"}  # type: ignore[arg-type]
-    cores = captured["cores"]
-    assert cores["w0t1p0:AA"] == "📧 email-agent"  # tp#1366: symbol + tab_name
-    assert tabsymbol.read("w0t1p0:AA") in tabsymbol.PALETTE  # the tab keeps its slot
-    badge_b = tabsymbol.read("w0t2p0:BB")
+    shown = dict(zip((tty for tty, _p in writes), titles(writes), strict=True))
+    assert shown["/dev/ttys071"] == "📧 email-agent"  # tp#1366: symbol + tab_name
+    assert tabsymbol.read(_KEY_A) in tabsymbol.PALETTE  # the tab keeps its slot
+    badge_b = tabsymbol.read(_KEY_B)
     assert badge_b in tabsymbol.PALETTE
-    assert cores["w0t2p0:BB"] == f"{badge_b} {colors.folder_split('/Users/x/rb')[1]}"
+    assert shown["/dev/ttys072"] == f"{badge_b} {colors.folder_split('/Users/x/rb')[1]}"
 
 
 def test_seed_title_uses_the_agent_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, dict[str, str]] = {}
-    monkeypatch.setattr(
-        terminal,
-        "set_session_titles",  # tp#1366: a staff tab is written whole, no wait marker
-        lambda cores: captured.update(cores=cores),
-    )
+    writes = osc_writes(monkeypatch)
     _adopt(tmp_path, "a", "email-agent")
-    session = Session("a", cwd="/Users/x/ra", iterm_session_id="w0t1p0:AA")
-    badge = tabsymbol.seed_title("w0t1p0:AA", "/Users/x/ra", session=session)
+    session = tab_session("a", cwd="/Users/x/ra", term_surface=_KEY_A)
+    surface.apply(_KEY_A, session.term_tty, surface.Change(wait="🔴 "))
+    badge = tabsymbol.seed_title(_KEY_A, "/Users/x/ra", session=session)
     assert badge in tabsymbol.PALETTE
-    assert captured["cores"]["w0t1p0:AA"] == "📧 email-agent"  # tp#1366: symbol + tab_name
+    assert titles(writes) == ["📧 email-agent"]  # tp#1366: symbol + tab_name, no marker
 
 
 def test_title_parsers_treat_an_agent_symbol_as_a_badge() -> None:

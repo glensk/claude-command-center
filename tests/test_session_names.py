@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from titlestub import SURFACE, TTY, osc_writes, titles
 
 from command_center import config, llm_pending, llmrouting, session_names, tabsymbol
 from command_center.bridge_cli import name_command
@@ -168,67 +169,51 @@ def test_ccc_name_reset_cli(
 
 
 # --------------------------------------------------------------------------- tab titles
-def _sync_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Any]:
-    from command_center import tab_titles, terminal
-
-    monkeypatch.setenv("CCC_TAB_SYMBOL_DIR", str(tmp_path / "badges"))
+def _sync_env(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     monkeypatch.setattr(config, "load_config", lambda: config.Config(aim_in_tab_title=False))
-    writes: list[Any] = []
-
-    def _plain(cores: dict[str, str], marker: str = "") -> dict[str, str]:
-        del marker
-        writes.append(("plain", cores))
-        return {tab_titles.uuid_of(iid): core for iid, core in cores.items()}  # it landed
-
-    def _cas(entries: dict[str, tuple[str, str]], marker: str = "") -> dict[str, str]:
-        del marker
-        writes.append(("cas", entries))
-        return {tab_titles.uuid_of(iid): core for iid, (_exp, core) in entries.items()}
-
-    monkeypatch.setattr(terminal, "set_session_titles_preserving", _plain)
-    monkeypatch.setattr(tab_titles, "set_titles_cas", _cas)
-
-    def _no_read() -> None:
-        raise AssertionError("the title sync reads no live titles")
-
-    monkeypatch.setattr(tab_titles, "read_panes", _no_read)
-    return writes
+    return osc_writes(monkeypatch)
 
 
-def test_sync_shows_no_name_then_compare_and_swap(
-    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_sync_shows_no_name_and_records_each_new_title(
+    store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _row(store, "s1", cwd="/r/voice", canonical_name="voice bridge", iterm_session_id="w0t0p0:U1")
-    writes = _sync_env(monkeypatch, tmp_path)
+    _row(
+        store,
+        "s1",
+        cwd="/r/voice",
+        canonical_name="voice bridge",
+        term_tty=TTY,
+        term_surface=SURFACE,
+    )
+    writes = _sync_env(monkeypatch)
     tabsymbol.sync_live(store)
-    kind, cores = writes[0]
-    core = cores["w0t0p0:U1"]
+    [core] = titles(writes)
     badge = core.split(" ", 1)[0]
-    assert kind == "plain" and core == tabsymbol.title_core(badge, "/r/voice")
+    assert core == tabsymbol.title_core(badge, "/r/voice")
     assert "bridge" not in core
     got = store.get("s1")
     assert got is not None and got.title_written == core and got.title_generation == 1
     store.update_fields("s1", cwd="/r/other")
-    writes.clear()
-    tabsymbol.sync_live(store)  # second write: conditional on the tab still showing `core`
-    assert writes and writes[0][0] == "cas" and writes[0][1]["w0t0p0:U1"][0] == core
+    tabsymbol.sync_live(store)
+    assert titles(writes)[1:] == [tabsymbol.title_core(badge, "/r/other")]
+    got = store.get("s1")
+    assert got is not None and got.title_generation == 2
 
 
-def test_a_frozen_tab_is_never_written(
-    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_frozen_tab_is_never_written(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
     _row(
         store,
         "s1",
         cwd="/r/voice",
         canonical_name="sauna talk",
         canonical_name_origin="manual-tab",
-        iterm_session_id="w0t0p0:U1",
+        term_tty=TTY,
+        term_surface=SURFACE,
     )
-    writes = _sync_env(monkeypatch, tmp_path)
+    writes = _sync_env(monkeypatch)
     tabsymbol.sync_live(store)
     got = store.get("s1")
     assert got is not None
     tabsymbol.push_title(got)
-    tabsymbol.seed_title("w0t0p0:U1", "/r/voice", session=got, store=store)
+    tabsymbol.seed_title(SURFACE, "/r/voice", session=got, store=store)
     assert not writes

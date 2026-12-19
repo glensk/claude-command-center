@@ -2113,12 +2113,9 @@ stuck bar, so the center scores every AIM for specificity (0–100):
   (`<badge> tp#7`, tp#2211). Every `ccc set-aim` re-titles the tab, even with an unchanged
   AIM (re-setting the AIM heals a drifted title), and the `SessionStart` hook stores the
   launcher's `CLAUDE_SESSION_AIM` before it seeds the title, so the first title shows it.
-- **`aim_in_window_title = true`** (default off) makes every AIM change (`ccc set-aim`,
-  `/aim`, the launcher AIM) also set the pane's window title (OSC 2, the title bar above
-  the tabs) to `<marker> <AIM>`: the AIM's first line with its ids, 80 chars, after the
-  symbol glyph the old window title started with (a shell's work/private category emoji).
-  It is written to the pane's tty device (a Claude Code subprocess has no `/dev/tty`); the
-  shell's own prompt hook takes the title back once `claude` exits.
+- **`aim_in_window_title`** no longer adds a write (tp#3467 B8): the tab title is itself the
+  OSC 2 window title (see "Tab badges"), so a second OSC 2 with the long AIM would replace
+  the badge title. The key is still read and ignored.
 - **`peer_name_from_aim = true`** (default off, inert) names each interactive session — its
   Claude Code peer name, the one `ListAgents` / `SendMessage` use — after the AIM the user
   set: the `UserPromptSubmit` hook adds `sessionTitle` to its one `hookSpecificOutput`, and
@@ -3415,7 +3412,34 @@ ccc tab-symbol --watch    # --heal every 2 s until killed (the <prefix>.ccc-tab-
 ccc tab-symbol --palette  # print the badge pool (llm-staff's lint keeps agent symbols out of it)
 ccc tab-symbol -g         # --gone: preview dead rows + cache files of gone tabs (nothing removed)
 ccc tab-symbol -G         # --release-gone: release/remove them now (what every daemon pass does)
+ccc tab-symbol -k         # print this tab's surface-generation key
+ccc tab-symbol -W on|off  # set/clear the wait marker and recompose the title (-T TTY, -C NAME)
 ```
+
+**Tab titles are OSC 2, keyed by the surface generation** (tp#3467 B8). ccc writes
+`ESC ] 2 ; <wait marker?><badge> <AIM words> BEL` to the session's tty (the terminal
+registry's `term_tty`, after the recorded claude incarnation is re-proven on it), on every
+terminal: no AppleScript `set name`, no read-back. Title text is stripped of ESC, BEL and
+every other control character. What ccc last wrote is kept per tab in
+`~/.cache/ccc-tab-title/<key>.json`, so an unchanged title is never rewritten (an explicit
+`ccc set-aim` / `/aim` rewrites it anyway). One composer builds the title from that state:
+ccc sets the badge + AIM core, hooks and the shell set the wait marker with
+`ccc tab-symbol -W on|off` instead of writing a competing OSC 2, and both change their part
+under one lock, so a wait marker set while `ccc set-aim` runs keeps both. A staff tab's
+`tab_name` is written whole (no wait marker) and a frozen tab is never written. A tab name
+set by hand in the terminal (Ghostty's "name override") wins over OSC 2; ccc does not fight
+it. Under iTerm2 the tab label escape OSC 1 goes along, and the tab colour escape OSC 6 is
+written only to iTerm2 tabs. With `launcher = "term-open"`, `-C NAME` colours the tab
+through `<term_open_cmd> color -T <tty> NAME` (best effort: exit 3, no colour path on that
+terminal, is ignored); other launchers get no status colour from ccc.
+
+The cache key of a tab (badge, `iterm-tab-rgb` colour, title state) is its
+**surface-generation key**: `tty-<ttysNNN>-t<TERM_OPEN_ID>` for a tab `term-open` opened,
+else `tty-<ttysNNN>-s<session-leader pid>-<start-time hash>`. TTYs are reused; a new tab on
+an old tty is a new generation, so it never inherits a stale badge. The hook stamps the key
+on the row (`term_surface`); rows from before it keep their `$ITERM_SESSION_ID` key. When the
+registry release drops a dead incarnation's binding, that generation's badge, colour and
+title state files go too.
 
 **Dead rows on gone tabs release their tab** (tp#1990). A row keeps its tab id after the tab
 closes, so parked rows used to hold tab ids and, through them, badge files (palette slots).

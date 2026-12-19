@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
-"""Read every iTerm2 session's tty + title in one pass, and write titles compare-and-swap.
+"""Read every iTerm2 session's tty + title in one pass (the iTerm2 adapter's pane read).
 
-Two primitives the session-name feature needs on top of :mod:`command_center.terminal`'s
-fire-and-forget title writers:
+:func:`read_panes` — ONE synchronous ``osascript`` run listing ``(uuid, tty, name)`` for
+every iTerm session. ``ccc sessions -j`` validates a session's tab with the tty (the
+registry pid's tty must equal the tab's tty, S-IDENT), and the dead-tab release
+(:mod:`command_center.tabrelease`) uses it as its reliable pane read.
 
-* :func:`read_panes` — ONE synchronous ``osascript`` run listing ``(uuid, tty, name)`` for
-  every iTerm session. ``ccc sessions -j`` validates a session's tab with the tty (the
-  registry pid's tty must equal the tab's tty, S-IDENT); the title sync compares the live
-  name with the one ccc last wrote to spot a title the user typed by hand (D3).
-* :func:`set_titles_cas` — rewrite a tab's title only while it still shows what ccc last
-  wrote (or nothing ccc knows of yet). A title the user changed in the meantime is left
-  alone even before the detector has adopted it, so ccc can never overwrite a hand-set
-  title in the window between the user's edit and the next detection pass.
+Tab titles are no longer written here: ccc titles every terminal with OSC 2 through the
+title composer (:mod:`command_center.surface`, tp#3467 B8); the AppleScript
+compare-and-swap writer is gone.
 
-macOS / iTerm2 only; both degrade to a no-op (``None`` / nothing written) elsewhere.
+macOS / iTerm2 only; degrades to ``None`` elsewhere.
 """
 
 from __future__ import annotations
@@ -114,64 +111,3 @@ def read_panes(timeout: float = READ_TIMEOUT_SEC) -> list[ItermPane] | None:
     if result.returncode != 0:
         return None
     return parse_panes(result.stdout)
-
-
-def cas_script_checks(entries: dict[str, tuple[str, str]], marker: str) -> str:
-    """The per-session AppleScript body of :func:`set_titles_cas` (pure, for tests).
-
-    *entries* maps ``$ITERM_SESSION_ID`` → ``(expected, core)``: the title body is set to
-    *core* (keeping a leading wait *marker*) only when the current body is *expected*.
-    """
-    from .terminal import _as_quote  # pylint: disable=import-outside-toplevel,protected-access
-
-    marker_q = _as_quote(marker)
-    blocks = []
-    for iid, (expected, core) in entries.items():
-        uuid = iid.split(":")[-1].strip()
-        if not uuid:
-            continue
-        core_q, exp_q = _as_quote(core), _as_quote(expected)
-        blocks.append(
-            f'if sid is "{_as_quote(uuid)}" then\n'
-            f"  set n to name of s\n"
-            f'  set pre to ""\n'
-            f'  if n starts with "{marker_q}" then set pre to "{marker_q}"\n'
-            f"  set body to n\n"
-            f'  if pre is not "" then\n'
-            f"    try\n"
-            f"      set body to text (mlen + 1) thru -1 of n\n"
-            f"    on error\n"
-            f'      set body to ""\n'
-            f"    end try\n"
-            f"  end if\n"
-            f"  considering case\n"
-            f'    if body is not "{core_q}" and body is "{exp_q}" then '
-            f'set name of s to (pre & "{core_q}")\n'
-            f"  end considering\n"
-            f"end if"
-        )
-    return "\n".join(blocks)
-
-
-def set_titles_cas(
-    entries: dict[str, tuple[str, str]], marker: str = "🔴 "
-) -> dict[str, str] | None:
-    """Compare-and-swap tab titles: write *core* only where the body still is *expected*.
-
-    Waits for the write and returns the read-back ``{UUID: name}`` (``None`` when iTerm
-    could not be run), so the caller records only a title that is really on the tab.
-    """
-    if not entries or not shutil.which("osascript"):
-        return None
-    checks = cas_script_checks(entries, marker)
-    if not checks:
-        return None
-    from .terminal import (  # pylint: disable=import-outside-toplevel,protected-access
-        _as_quote,
-        _dispatch_title_script,
-    )
-
-    targets = [uuid_of(iid) for iid in entries if uuid_of(iid)]
-    return _dispatch_title_script(
-        checks, setup=f'set mlen to (count of "{_as_quote(marker)}")', targets=targets
-    )

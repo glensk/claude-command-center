@@ -23,8 +23,13 @@ so a badge assigned *mid-session* would show in the TUI row but never reach the
 tab title. :func:`seed_title` (called from the ``SessionStart`` hook) and
 :func:`sync_live` (called from the daemon every pass and by ``ccc tab-symbol
 --sync``) close that gap: they assign a badge if missing and push ``"<badge>
-<leaf>"`` to the running tab's title via AppleScript, **preserving** any leading
-``set-iterm-wait-marker.sh`` "🔴 " marker so a waiting tab is not reset.
+<leaf>"`` to the running tab's title as OSC 2 through the title composer
+(:mod:`command_center.surface`, tp#3467 B8), which **keeps** the wait marker (state set by
+``ccc tab-symbol -W on|off``) so a waiting tab is not reset.
+
+Since tp#3467 B8 the cache key is the tab's surface-generation key (:func:`tab_key`: the
+tty plus ``TERM_OPEN_ID`` or its session leader + start time), so a reused tty never
+inherits a stale badge; rows from before it keep their ``$ITERM_SESSION_ID`` key.
 
 Colored emoji are used (not ANSI-styled glyphs) so the *exact same character*
 renders identically in the terminal table and the iTerm tab title — no separate
@@ -348,14 +353,14 @@ def role_symbol(session_id: str | None) -> str | None:
     return symbol if symbol and symbol not in PALETTE else None
 
 
-def badge_for(session: Session, iterm_session_id: str | None = None) -> str | None:
+def badge_for(session: Session, key: str | None = None) -> str | None:
     """The symbol *session*'s tab title leads with: its agent's symbol, else the tab badge.
 
-    The tab's palette badge is claimed either way (:func:`assign`), so an adopted tab keeps
-    its slot and falls back to it once the role binding is gone (tp#1288).
+    The tab's palette badge is claimed either way (:func:`assign`, keyed by *key* or the
+    session's :func:`tab_key`), so an adopted tab keeps its slot and falls back to it once
+    the role binding is gone (tp#1288).
     """
-    iid = iterm_session_id or session.iterm_session_id
-    badge = assign(iid, folder=session.cwd)
+    badge = assign(key or tab_key(session), folder=session.cwd)
     if not badge:
         return None
     return role_symbol(session.session_id) or badge
@@ -425,62 +430,15 @@ def aim_title_words(aim: str | None) -> str:
     return aimtext.clip(aim.strip(), _TAB_AIM_W).strip()
 
 
-_WINDOW_AIM_W = 80  # chars of the AIM a window title (OSC 2) shows
+def tab_key(session: Session) -> str | None:
+    """The key of *session*'s tab in every per-tab cache (badge, tab colour, title state).
 
-
-def _title_marker(title: str) -> str:
-    """The leading marker glyph of *title* (``🟧 user@host | ~`` → ``🟧``), else ``""``.
-
-    A marker is a first word of at most three characters that are all symbols (no letter,
-    digit or ASCII punctuation), followed by a space — a shell's work/private category
-    emoji, kept when the window title is replaced by the AIM.
+    The surface-generation key the hook stamped (``term_surface``, tp#3467 B8: tty plus
+    ``TERM_OPEN_ID`` or the tty's session leader + start time), so a reused tty never
+    inherits a stale badge; a row from before it falls back to its ``$ITERM_SESSION_ID``
+    (a UUID iTerm never reuses).
     """
-    head, sep, _rest = title.partition(" ")
-    if not sep or not head or len(head) > 3:
-        return ""
-    if any(ord(ch) < 0x2000 or ch.isalnum() for ch in head):
-        return ""
-    return head
-
-
-def window_title(current: str | None, aim: str | None) -> str | None:
-    """The window title for *aim*: ``"<marker> <AIM first line>"`` (tp#2211), else None.
-
-    The marker is the one *current* starts with (:func:`_title_marker`); the AIM keeps its
-    work-item ids (the title bar has room) and is clipped to 80 chars.
-    """
-    from . import aimtext  # lazy
-
-    if not aim or not aim.strip():
-        return None
-    line = aimtext.clip(aim.strip(), _WINDOW_AIM_W).strip()
-    marker = _title_marker(current or "")
-    return f"{marker} {line}" if marker else line
-
-
-def push_window_title(session: Session) -> bool:
-    """Set *session*'s window title (OSC 2 to its pane's tty) to its AIM; True if written.
-
-    The tab label is the session name ccc sets via AppleScript; the title bar above the
-    tabs shows the pane's OSC 2 window title, which a shell prompt set before ``claude``
-    started (``user@host | dir``) and nothing refreshes while it runs. Best-effort: no
-    iTerm, no tab or no AIM leaves it alone.
-    """
-    iid = session.iterm_session_id
-    if not iid or not session.aim:
-        return False
-    from . import terminal  # lazy: AppleScript layer
-
-    pane = terminal.read_session_pane(iid)
-    if pane is None:
-        return False
-    tty, current = pane
-    title = window_title(current, session.aim)
-    if not title:
-        return False
-    if title == current:
-        return True
-    return terminal.write_window_title(tty, title)
+    return session.term_surface or session.iterm_session_id or None
 
 
 def _session_core(session: Session, badge: str, cfg: Config) -> str:
@@ -500,194 +458,155 @@ def _session_core(session: Session, badge: str, cfg: Config) -> str:
     return title_core(badge, session.cwd)
 
 
-def _write_titles(
-    plain: dict[str, str],
-    cas: dict[str, tuple[str, str]],
-    marker: str,
-    bare: dict[str, str] | None = None,
-) -> dict[str, str]:
-    """Run one batch of title writes: unconditional *plain* cores, compare-and-swap *cas*.
+@dataclasses.dataclass(frozen=True)
+class TitlePlan:
+    """One tab title to write: the session, its tab key, the core and whether it is bare
+    (a staff tab's ``tab_name``, written without the wait marker, tp#1366)."""
 
-    *bare* holds staff tabs (tp#1366): their whole title is forced to the agent's
-    ``tab_name``, which also drops the red wait *marker* the hooks put in front.
-    Returns ``{UUID: name read back after the write}`` for every tab iTerm answered for
-    (empty when it could not be run) — the only evidence :func:`_record_writes` accepts.
+    session: Session
+    key: str
+    core: str
+    bare: bool = False
+
+
+def _plan(session: Session, key: str, core: str) -> TitlePlan:
+    return TitlePlan(session, key, core, bare=core == staff_title(session))
+
+
+def tty_verified(session: Session) -> bool:
+    """The registry identity check before a title reaches a tty (Codex r1 O7): the
+    recorded claude incarnation still runs on the recorded tty (``termfocus``)."""
+    from . import termfocus, terminal  # lazy: ps layer, only when a write is due
+
+    return termfocus.check_incarnation(session, terminal.ps_table()).ok
+
+
+def apply_titles(plans: Iterable[TitlePlan], *, force: bool = False) -> dict[str, str]:
+    """Write each plan's core through the title composer (:func:`surface.apply`).
+
+    The composer keeps the surface's wait marker, skips an unchanged title (unless
+    *force*) and writes OSC 2 to the session's recorded tty only after
+    :func:`tty_verified`. Returns ``{tab key: title the tab now shows}`` for every tab
+    whose title is known to be on it — the only evidence :func:`record_titles` accepts.
     """
-    from . import tab_titles, terminal  # lazy: AppleScript layer, not needed on the read path
+    from . import surface  # lazy
 
-    seen: dict[str, str] = {}
-    if bare:
-        seen.update(terminal.set_session_titles(bare) or {})
-    if plain:
-        seen.update(terminal.set_session_titles_preserving(plain, marker=marker) or {})
-    if cas:
-        seen.update(tab_titles.set_titles_cas(cas, marker=marker) or {})
-    return seen
-
-
-def _shows(name: str | None, core: str, marker: str) -> bool:
-    """True when the tab *name* read back is *core*, a leading wait *marker* aside."""
-    if name is None:
-        return False
-    if name == core:
-        return True
-    return bool(marker) and name.startswith(marker) and name[len(marker) :] == core
+    shown: dict[str, str] = {}
+    for plan in plans:
+        session = plan.session
+        title = surface.apply(
+            plan.key,
+            session.term_tty,
+            surface.Change(core=plan.core, bare=plan.bare),
+            backend=session.term_backend,
+            force=force,
+            guard=lambda s=session: tty_verified(s),  # type: ignore[misc]
+        )
+        if title:
+            shown[plan.key] = title
+    return shown
 
 
-def _record_writes(
-    store: object,
-    writes: list[tuple[str, str, str]],
-    seen: dict[str, str] | None = None,
-    marker: str = "",
-) -> None:
-    """Stamp ``title_written``/``title_generation`` for each ``(session_id, core, iid)``.
+def _shows(title: str | None, core: str) -> bool:
+    """True when the tab *title* is *core*, a leading wait marker aside."""
+    return bool(title) and bool(core) and str(title).endswith(core)
 
-    Only a write the read-back *seen* (``{UUID: name}``) confirms is recorded (tp#1988):
-    a compare-and-swap that did not fire, a timed-out or failed osascript leave the row's
-    ``title_written`` as it was, so it never claims a title the tab does not show.
-    Tolerates stand-in stores without a connection (unit tests of the title sync).
+
+def record_titles(store: object, plans: Iterable[TitlePlan], shown: dict[str, str]) -> None:
+    """Stamp ``title_written``/``title_generation`` for each plan the tab now shows.
+
+    Only a title the composer reports on the tab (*shown*) is recorded (tp#1988): a vetoed
+    or failed write leaves the row's ``title_written`` as it was. Tolerates stand-in
+    stores without a connection (unit tests of the title sync).
     """
-    if not writes or getattr(store, "conn", None) is None:
+    if getattr(store, "conn", None) is None:
         return
-    from . import session_names, tab_titles  # lazy
+    from . import session_names  # lazy
 
-    names = seen or {}
-    for session_id, core, iid in writes:
-        if not _shows(names.get(tab_titles.uuid_of(iid)), core, marker):
-            continue
-        session_names.record_title_write(store, session_id, core)  # type: ignore[arg-type]
-
-
-def _plan_write(
-    session: Session,
-    core: str,
-    plain: dict[str, str],
-    cas: dict[str, tuple[str, str]],
-    writes: list[tuple[str, str, str]],
-    *,
-    bare: dict[str, str] | None = None,
-    force: bool = False,
-) -> None:
-    """File *session*'s *core* as an unconditional first write or a compare-and-swap.
-
-    Once ccc has written a title (``title_written``) every later write is conditional on
-    the tab still showing it — a title the user typed meanwhile is never replaced.
-    *force* (an explicit AIM change by the user, tp#1988) writes unconditionally: the
-    new AIM is the user's own intent, so it re-titles even a drifted tab.
-    *bare*: when given, a staff session's core (exactly its ``tab_name``) goes there instead
-    — written whole, wait marker included, so a staff tab never shows one (tp#1366).
-    """
-    iid = session.iterm_session_id or ""
-    if bare is not None and core == staff_title(session):
-        bare[iid] = core
-    elif session.title_written and not force:
-        cas[iid] = (session.title_written, core)
-    else:
-        plain[iid] = core
-    if core != session.title_written:
-        writes.append((session.session_id, core, iid))
+    for plan in plans:
+        if plan.core != plan.session.title_written and _shows(shown.get(plan.key), plan.core):
+            session_names.record_title_write(
+                store,  # type: ignore[arg-type]
+                plan.session.session_id,
+                plan.core,
+            )
 
 
-def push_title(session: Session, *, marker: str | None = None) -> str | None:
+def push_title(session: Session) -> str | None:
     """Re-title ONE session's tab now (after its AIM changed). No-op without a tab/badge.
 
-    The user just changed the AIM (``ccc set-aim`` / ``/aim``), so the write is
-    unconditional (tp#1988): a tab whose title drifted from ``title_written`` is
-    re-titled too. Never touches a frozen tab (``session_names.titles_frozen``).
-    With ``aim_in_window_title`` the pane's window title follows the AIM too
-    (:func:`push_window_title`, tp#2211).
-    Returns the title core iTerm read back after the write, else None (done session, no
-    tab, frozen tab, no badge, or the write was not confirmed) — so ``ccc set-aim`` can
-    tell its caller whether the tab really shows the AIM (tp#2211).
+    The user just changed the AIM (``ccc set-aim`` / ``/aim``), so the title is written
+    even when the composer last wrote the same one (tp#1988: re-setting the AIM heals a
+    drifted tab). Never touches a frozen tab (``session_names.titles_frozen``).
+    Returns the title core the tab shows after the write, else None (done session, no
+    tab, frozen tab, no badge, or the write did not happen) — so ``ccc set-aim`` can tell
+    its caller whether the tab really shows the AIM (tp#2211).
     """
-    iid = session.iterm_session_id
-    if session.done or not iid:
+    key = tab_key(session)
+    if session.done or not key:
         return None
-    from . import config, session_names, tab_titles  # lazy
+    from . import config, session_names  # lazy
 
     if session_names.titles_frozen(session):
         return None
     cfg = config.load_config()
-    if cfg.aim_in_window_title:
-        try:
-            push_window_title(session)
-        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            pass  # the title bar is cosmetic: never fail an AIM change over it
     badge = badge_for(session)
     if not badge:
         return None
-    core = _session_core(session, badge, cfg)
-    plain: dict[str, str] = {}
-    cas: dict[str, tuple[str, str]] = {}
-    writes: list[tuple[str, str, str]] = []
-    bare: dict[str, str] = {}
-    _plan_write(session, core, plain, cas, writes, bare=bare, force=True)
-    wait_marker = _wait_marker(marker)
-    seen = _write_titles(plain, cas, wait_marker, bare)
-    if writes:
-        from .store import Store  # lazy: the hook / CLI callers hold no store here
+    plans = [_plan(session, key, _session_core(session, badge, cfg))]
+    shown = apply_titles(plans, force=True)
+    from .store import Store  # lazy: the hook / CLI callers hold no store here
 
-        try:
-            with Store() as store:
-                _record_writes(store, writes, seen, wait_marker)
-        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            pass  # bookkeeping only: the next sync re-records
-    return core if _shows(seen.get(tab_titles.uuid_of(iid)), core, wait_marker) else None
+    try:
+        with Store() as store:
+            record_titles(store, plans, shown)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        pass  # bookkeeping only: the next sync re-records
+    return plans[0].core if _shows(shown.get(key), plans[0].core) else None
 
 
 def seed_title(
-    iterm_session_id: str | None,
+    key: str | None,
     cwd: str,
     *,
-    marker: str | None = None,
-    session: Session | None = None,
+    session: Session,
     store: Store | None = None,
 ) -> str | None:
-    """Claim this tab's badge (if unassigned) and seed its iTerm title with it.
+    """Claim this tab's badge (if unassigned) and seed its title with it (SessionStart).
 
-    Marker-preserving, so a tab already flagged "waiting" keeps its marker. Called at
-    session start so a freshly-launched session's tab shows its badge immediately —
-    without waiting for the next ``cd`` (the zsh hook) or the next daemon pass.
-    With *session* the title is :func:`_session_core`'s, a frozen tab is left alone, and
-    the write is recorded in *store*. Returns the badge, or ``None`` when there is
-    nothing to key on. Fail-safe: the title push is detached and swallows
-    its own errors.
+    The title goes through the composer, so a tab already flagged "waiting" keeps its
+    marker; a frozen tab is left alone and the write is recorded in *store*. Returns the
+    badge, or ``None`` when there is nothing to key on.
     """
-    badge = assign(iterm_session_id, folder=cwd)
-    if not badge or not iterm_session_id:
+    badge = assign(key, folder=cwd)
+    if not badge or not key:
         return None
-    if session is None:
-        _write_titles({iterm_session_id: title_core(badge, cwd)}, {}, _wait_marker(marker))
-        return badge
     from . import config, session_names  # lazy
 
     if session_names.titles_frozen(session):
         return badge
     cfg = config.load_config()
-    shown = role_symbol(session.session_id) or badge  # tp#1288
+    shown_badge = role_symbol(session.session_id) or badge  # tp#1288
     titled = session if not cwd or cwd == session.cwd else dataclasses.replace(session, cwd=cwd)
-    core = _session_core(titled, shown, cfg)  # tp#1366: a staff tab_name, the AIM words, the name
-    plain: dict[str, str] = {}
-    cas: dict[str, tuple[str, str]] = {}
-    writes: list[tuple[str, str, str]] = []
-    seeded = (
-        session
-        if session.iterm_session_id == iterm_session_id
-        else dataclasses.replace(session, iterm_session_id=iterm_session_id)
-    )
-    bare: dict[str, str] = {}
-    _plan_write(seeded, core, plain, cas, writes, bare=bare)
-    wait_marker = _wait_marker(marker)
-    seen = _write_titles(plain, cas, wait_marker, bare)
+    # tp#1366: a staff tab_name, the AIM words, the name
+    plans = [_plan(session, key, _session_core(titled, shown_badge, cfg))]
+    shown = apply_titles(plans)
     if store is not None:
-        _record_writes(store, writes, seen, wait_marker)
+        record_titles(store, plans, shown)
     return badge
 
 
-def tab_owners(sessions: Iterable[Session]) -> list[Session]:
-    """ONE session per iTerm tab — the one the tab is really showing.
+def _owner_key(session: Session) -> str:
+    """The tab a row belongs to: its surface key, else its iTerm UUID (upper-cased)."""
+    if session.term_surface:
+        return session.term_surface
+    return (session.iterm_session_id or "").split(":")[-1].strip().upper()
 
-    A tab outlives its sessions, so several rows may carry the same tab id; the owner is
+
+def tab_owners(sessions: Iterable[Session]) -> list[Session]:
+    """ONE session per tab — the one the tab is really showing.
+
+    A tab outlives its sessions, so several rows may carry the same tab key; the owner is
     the row whose ``last_seen_pid`` is still running, then the most recently active.
     Writing a title per row instead made the tab flip between the rows' titles.
     """
@@ -695,9 +614,9 @@ def tab_owners(sessions: Iterable[Session]) -> list[Session]:
 
     by_tab: dict[str, list[Session]] = {}
     for session in sessions:
-        uuid = (session.iterm_session_id or "").split(":")[-1].strip().upper()
-        if uuid:
-            by_tab.setdefault(uuid, []).append(session)
+        owner = _owner_key(session)
+        if owner:
+            by_tab.setdefault(owner, []).append(session)
     owners = []
     for rows in by_tab.values():
         rows.sort(
@@ -707,38 +626,31 @@ def tab_owners(sessions: Iterable[Session]) -> list[Session]:
     return owners
 
 
-def sync_live(store: Store, *, marker: str | None = None) -> list[str]:
-    """Ensure every non-done tracked session has a badge AND its iTerm tab shows it.
+def sync_live(store: Store) -> list[str]:
+    """Ensure every non-done tracked session has a badge AND its tab shows it.
 
-    For each tab carrying a session's ``iterm_session_id`` (its owner, see
-    :func:`tab_owners`): claim a badge if missing (so *every* session gets a symbol) and
-    push ``"<badge> <AIM words or leaf>"`` to its tab title, preserving any leading wait
-    marker. This is the single convergence point the daemon runs every pass, ``ccc
-    tab-symbol --sync`` runs on demand, and the TUI runs on each refresh — it heals tabs
-    whose badge was assigned (or reshuffled by palette recycling) after the title was
+    For each tab carrying a session's tab key (its owner, see :func:`tab_owners`): claim
+    a badge if missing (so *every* session gets a symbol) and push ``"<badge> <AIM words
+    or leaf>"`` through the title composer, which keeps the wait marker and skips an
+    unchanged title. This is the single convergence point the daemon runs every pass,
+    ``ccc tab-symbol --sync`` runs on demand, and the TUI runs on each refresh — it heals
+    tabs whose badge was assigned (or reshuffled by palette recycling) after the title was
     last set, which the ``cd``-driven zsh hook can never reach while a CLI holds the
-    foreground. With no daemon loaded the TUI refresh is what keeps open tabs in sync
-    with their rows.
-
-    Every write after the first is compare-and-swap (:func:`_plan_write`); a frozen tab
-    is never written. Returns the session ids that were badged.
+    foreground. A frozen tab is never written. Returns the session ids that were badged.
     """
     from . import config, session_names  # lazy
     from .store import pid_alive  # lazy
 
     cfg = config.load_config()
-    owners = tab_owners(s for s in store.list_sessions() if not s.done and s.iterm_session_id)
-    wait_marker = _wait_marker(marker)
-    plain: dict[str, str] = {}
-    cas: dict[str, tuple[str, str]] = {}
-    writes: list[tuple[str, str, str]] = []
-    bare: dict[str, str] = {}
+    owners = tab_owners(s for s in store.list_sessions() if not s.done and tab_key(s))
+    plans: list[TitlePlan] = []
     badged: list[str] = []
     for session in owners:
+        key = tab_key(session) or ""
         if session_names.titles_frozen(session):
             continue
         dead = bool(session.last_seen_pid) and not pid_alive(session.last_seen_pid)
-        if dead and not read(session.iterm_session_id):
+        if dead and not read(key):
             # tp#1988: a row whose process is gone (its tab most likely closed) never
             # claims a NEW badge. Dozens of such rows outnumbered the palette, so every
             # pass stole the oldest live tab's badge and all tab titles kept rotating.
@@ -746,12 +658,30 @@ def sync_live(store: Store, *, marker: str | None = None) -> list[str]:
         badge = badge_for(session)
         if not badge:
             continue
-        core = _session_core(session, badge, cfg)
-        _plan_write(session, core, plain, cas, writes, bare=bare)
+        plans.append(_plan(session, key, _session_core(session, badge, cfg)))
         badged.append(session.session_id)
-    seen = _write_titles(plain, cas, wait_marker, bare)
-    _record_writes(store, writes, seen, wait_marker)
+    record_titles(store, plans, apply_titles(plans))
     return badged
+
+
+def set_wait(tty: str, on: bool, *, marker: str | None = None, color: str = "") -> str | None:
+    """Set (or clear) the wait marker of the tab on *tty* and recompose its title.
+
+    The hooks and the shell call this (``ccc tab-symbol -W on|off``) instead of writing a
+    competing OSC 2: the marker is state of the title composer, so a wait marker racing
+    ``ccc set-aim`` keeps both. *color* (a status colour name) goes to the launcher's
+    ``color`` verb when ``launcher = "term-open"`` (best effort). Returns the title now
+    shown, else None.
+    """
+    from . import surface  # lazy
+
+    key = surface.key_for_tty(tty)
+    if not key:
+        return None
+    title = surface.apply(key, tty, surface.Change(wait=_wait_marker(marker) if on else ""))
+    if color:
+        surface.set_status_color(key, tty, color)
+    return title
 
 
 def badge_for_uuid(uuid: str) -> str | None:

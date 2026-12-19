@@ -97,68 +97,6 @@ def test_gui_app_pid_names_the_app_process_in_the_ancestry() -> None:
     assert terminal.gui_app_pid(7000, table) == ("", 0)
 
 
-@pytest.mark.real_title_writer
-def test_set_session_titles_builds_script(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[list[str]] = []
-
-    monkeypatch.setattr(terminal.shutil, "which", lambda _name: "/usr/bin/osascript")
-    monkeypatch.setattr(terminal.subprocess, "Popen", lambda cmd, **_kw: calls.append(cmd))
-    terminal.set_session_titles({"w0t1p0:ABC-123": '🔴 my"repo'})
-    assert len(calls) == 1
-    script = calls[0][-1]
-    assert "ABC-123" in script  # keyed on the UUID after the colon
-    assert '🔴 my\\"repo' in script  # title embedded with the quote escaped
-
-
-@pytest.mark.real_title_writer
-def test_set_session_titles_skips_when_empty_or_no_osascript(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[list[str]] = []
-    monkeypatch.setattr(terminal.subprocess, "Popen", lambda cmd, **_kw: calls.append(cmd))
-
-    # Nothing to set -> no subprocess, even if osascript exists.
-    monkeypatch.setattr(terminal.shutil, "which", lambda _name: "/usr/bin/osascript")
-    terminal.set_session_titles({})
-    # osascript missing -> no subprocess, even with titles to set.
-    monkeypatch.setattr(terminal.shutil, "which", lambda _name: None)
-    terminal.set_session_titles({"w0t1p0:UUID": "🔴 repo"})
-    assert not calls
-
-
-@pytest.mark.real_title_writer
-def test_set_session_titles_preserving_builds_marker_aware_script(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[list[str]] = []
-    monkeypatch.setattr(terminal.shutil, "which", lambda _name: "/usr/bin/osascript")
-    monkeypatch.setattr(terminal.subprocess, "Popen", lambda cmd, **_kw: calls.append(cmd))
-
-    terminal.set_session_titles_preserving({"w0t1p0:ABC-123": "🟧 cscs-api"}, marker="🔴 ")
-    assert len(calls) == 1
-    script = calls[0][-1]
-    assert "ABC-123" in script  # keyed on the UUID after the colon
-    assert "🟧 cscs-api" in script  # the desired core is embedded
-    # Marker preserved: it measures the marker length and slices the title past it,
-    # so a "waiting" tab keeps its 🔴 while only the badge+leaf core is rewritten.
-    assert 'set mlen to (count of "🔴 ")' in script
-    assert "starts with" in script and "text (mlen + 1) thru -1 of n" in script
-
-
-@pytest.mark.real_title_writer
-def test_set_session_titles_preserving_skips_when_empty_or_no_osascript(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[list[str]] = []
-    monkeypatch.setattr(terminal.subprocess, "Popen", lambda cmd, **_kw: calls.append(cmd))
-
-    monkeypatch.setattr(terminal.shutil, "which", lambda _name: "/usr/bin/osascript")
-    terminal.set_session_titles_preserving({})
-    monkeypatch.setattr(terminal.shutil, "which", lambda _name: None)
-    terminal.set_session_titles_preserving({"w0t1p0:UUID": "🟧 repo"})
-    assert not calls
-
-
 # --------------------------------------------------------------------------- #
 # The Stop-chain drain predicate (tp#225)
 #

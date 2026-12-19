@@ -198,9 +198,12 @@ def test_iterm_session_not_cleared_when_env_absent(
 def test_terminal_registry_stamped_once_per_incarnation(monkeypatch: pytest.MonkeyPatch) -> None:
     """tp#3467 B6: the hook records pid + start stamp, tty, hosting terminal and
     ``$TERM_OPEN_ID`` together; the same process again costs no ``ps``; a new process
-    replaces the whole record (a stale ``term_id`` never survives into it)."""
-    from command_center import terminal
+    replaces the whole record (a stale ``term_id`` never survives into it), its surface
+    key (tp#3467 B8) included."""
+    from command_center import surface, terminal
 
+    monkeypatch.setattr(surface.os, "getsid", lambda _pid: 7)
+    monkeypatch.setattr(surface, "_pid_start", lambda pid: f"lstart-{pid}")
     probes: list[int] = []
 
     def identity(pid: int) -> terminal.TerminalIdentity:
@@ -221,6 +224,7 @@ def test_terminal_registry_stamped_once_per_incarnation(monkeypatch: pytest.Monk
         "ghostty",
         "req-1",
     )
+    assert got.term_surface == "tty-ttys101-treq-1"
     assert probes == [101]
     monkeypatch.setenv("CLAUDE_PID", "202")
     monkeypatch.delenv("TERM_OPEN_ID")
@@ -228,6 +232,9 @@ def test_terminal_registry_stamped_once_per_incarnation(monkeypatch: pytest.Monk
     got = Store().get("s1")
     assert got is not None
     assert (got.term_pid, got.term_tty, got.term_id) == (202, "/dev/ttys202", "")
+    assert got.term_surface == surface.surface_key(
+        "/dev/ttys202", leader=7, leader_start="lstart-7"
+    )
     assert probes == [101, 202]
     # A probe that cannot prove a live claude process writes nothing.
     monkeypatch.setattr(terminal, "terminal_identity", lambda _pid: None)

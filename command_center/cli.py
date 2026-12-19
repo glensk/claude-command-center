@@ -295,9 +295,10 @@ def _retitle_after_aim(session_id: str) -> None:
     On every call, an unchanged AIM included: setting the AIM is the user's statement of
     what the tab must show, so a drifted title is healed by re-setting the same AIM. Not
     gated on ``aim_in_tab_title`` (the ``/aim`` intercept never was): that key decides
-    only what the title core shows (:func:`tabsymbol._session_core`). When iTerm read the
-    tab back showing the AIM words, prints ``tab titled: <core>`` — the machine-readable
-    confirmation ``iterm-set-tabtitle.py`` waits for before it skips its own title write.
+    only what the title core shows (:func:`tabsymbol._session_core`). When the title
+    composer wrote a title showing the AIM words, prints ``tab titled: <core>`` — the
+    machine-readable confirmation ``iterm-set-tabtitle.py`` waits for before it skips its
+    own title write.
     """
     from . import tabsymbol
 
@@ -7359,15 +7360,19 @@ def cmd_tab_symbol(args: argparse.Namespace) -> int:  # pylint: disable=too-many
       (``ccc install-shell``) consumes on Linux and any plain terminal. ``--color``
       also prints the folder's colour (hex/name).
     * ``--sync`` — re-apply every tracked live session's ``<emoji> repo`` title to its
-      iTerm tab via AppleScript (badge tabs already open before the hook landed).
+      tab (OSC 2 to its tty; badge tabs already open before the hook landed).
     * ``--heal`` / ``--watch`` — prefix the badge onto tab titles renamed in iTerm (whose
       title override hides the session name ccc sets); once, or every 2 s.
     * ``--palette`` — print the per-tab badge pool, space-separated (llm-staff's lint keeps
       agent symbols out of it, tp#1288).
     * ``--gone`` / ``--release-gone`` — preview / run the dead-tab release
       (:mod:`command_center.tabrelease`, tp#1990).
-    * default — claim (or ``--read``) this iTerm tab's unique badge keyed by
-      ``$ITERM_SESSION_ID`` and print it (the macOS zsh ``chpwd`` hook path).
+    * ``--wait on|off`` [``--tty``] — set the tab's wait marker in the title composer and
+      rewrite its OSC 2 title (tp#3467 B8; ``--status-color`` colours it through
+      ``term-open color``); ``--key`` prints the tab's surface-generation key.
+    * default — claim (or ``--read``) this tab's unique badge keyed by its
+      surface-generation key (``$ITERM_SESSION_ID`` without a tty) and print it (the
+      zsh ``chpwd`` hook path).
 
     With nothing to key on it prints nothing and exits 0.
     """
@@ -7406,12 +7411,34 @@ def cmd_tab_symbol(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     if getattr(args, "heal", False):
         print(f"badged {tabsymbol.heal_renamed_tabs_once()} renamed tab title(s)")
         return 0
+    return _tab_symbol_this_tab(args)
 
-    iterm = args.session_id or os.environ.get("ITERM_SESSION_ID")
+
+def _tab_symbol_this_tab(args: argparse.Namespace) -> int:
+    """``ccc tab-symbol`` on this tab: ``--wait``, ``--status-color``, ``--key``, else claim."""
+    from . import surface, tabsymbol  # light: stdlib only
+
+    tty = getattr(args, "tty", None) or surface.own_tty()
+    wait = getattr(args, "wait", None)
+    if wait:
+        title = tabsymbol.set_wait(tty, wait == "on", color=getattr(args, "status_color", "") or "")
+        if title:
+            print(title)
+        return 0
+    if getattr(args, "status_color", None):
+        surface.set_status_color(surface.key_for_tty(tty), tty, args.status_color)
+        return 0
+    # The tab key: an explicit -i, else this tty's surface-generation key (tp#3467 B8),
+    # else $ITERM_SESSION_ID (a shell without a tty).
+    key = args.session_id or surface.key_for_tty(tty) or os.environ.get("ITERM_SESSION_ID")
+    if getattr(args, "key", False):
+        if key:
+            print(key)
+        return 0
     if args.read:
-        symbol = tabsymbol.read(iterm)
+        symbol = tabsymbol.read(key)
     else:
-        symbol = tabsymbol.assign(iterm, folder=os.getcwd())
+        symbol = tabsymbol.assign(key, folder=os.getcwd())
     if symbol:
         print(symbol)
     return 0
@@ -7476,7 +7503,7 @@ def _add_tab_symbol(sub: Any) -> None:
     """`ccc tab-symbol` — spawned by the shell integration on every `cd`."""
     p_sym = sub.add_parser(
         "tab-symbol",
-        help="print a repo's deterministic badge, or claim this iTerm tab's badge",
+        help="print a repo's deterministic badge, or claim this tab's badge",
         description=(
             "Prints a distinct colored emoji for a repo. With --print [PATH] it prints "
             "the DETERMINISTIC per-repo symbol for PATH (or the cwd) — no iTerm needed, so "
@@ -7501,7 +7528,29 @@ def _add_tab_symbol(sub: Any) -> None:
         action="store_true",
         help="with --print, also print the repo's colour (hex/name)",
     )
-    p_sym.add_argument("-i", "--session-id", help="override $ITERM_SESSION_ID (the tab key)")
+    p_sym.add_argument(
+        "-i", "--session-id", help="the tab key to use (default: this tty's surface key)"
+    )
+    p_sym.add_argument(
+        "-T", "--tty", help="the tab's tty device (default: this process's terminal)"
+    )
+    p_sym.add_argument(
+        "-k", "--key", action="store_true", help="print the tab's surface-generation key"
+    )
+    p_sym.add_argument(
+        "-W",
+        "--wait",
+        choices=("on", "off"),
+        help="set or clear the tab's wait marker and recompose its OSC 2 title (hooks and "
+        "the shell call this instead of writing their own title)",
+    )
+    p_sym.add_argument(
+        "-C",
+        "--status-color",
+        metavar="NAME",
+        help="tab status colour through the launcher's `color` verb (launcher = term-open "
+        "only; ignored when the terminal has no colour path)",
+    )
     p_sym.add_argument(
         "-r", "--read", action="store_true", help="print the existing badge only; do not assign"
     )
@@ -7509,8 +7558,8 @@ def _add_tab_symbol(sub: Any) -> None:
         "-S",
         "--sync",
         action="store_true",
-        help="re-apply every tracked live tab's '<emoji> repo' title via AppleScript "
-        "(badge tabs that were already open before the hook landed)",
+        help="re-apply every tracked live tab's '<emoji> repo' title (OSC 2 to its tty; "
+        "badge tabs that were already open before the hook landed)",
     )
     p_sym.add_argument(
         "-H",

@@ -120,7 +120,7 @@ DEFAULTS: dict[str, object] = {
     "switch_intercept": True,
     "aim_on_main_line": False,  # `ccc aim --format bar` prefixes "🎯 <aim>" (status-line row 1)
     "aim_in_tab_title": False,  # iTerm tab title "<badge> <AIM words>" (no tp#N run)
-    # an AIM change also sets the session's window title (OSC 2): "<marker> <AIM>"
+    # retired (tp#3467 B8): the tab title IS the OSC 2 window title; read and ignored
     "aim_in_window_title": False,
     # UserPromptSubmit asks Claude Code to name the session (its peer name) after the
     # user's AIM words (hook `sessionTitle`; INERT: off, renames running sessions)

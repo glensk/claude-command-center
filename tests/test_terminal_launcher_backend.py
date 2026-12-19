@@ -434,7 +434,6 @@ def test_iterm_only_helpers_are_inert_without_an_iterm_session(
     assert terminal.type_into_iterm_session("", "hi") is False
     assert terminal.iterm_screen_tail("") is None
     assert terminal.iterm_session_vars("") is None
-    assert terminal.read_session_pane("") is None
     assert terminal.iterm_session_tty("") == ""
     assert terminal.close_iterm_session("") == ""
 

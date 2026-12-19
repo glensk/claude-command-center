@@ -293,15 +293,6 @@ def test_spawn_guard_lets_other_binaries_through(audit: Path) -> None:
     assert not _events(audit)
 
 
-def test_osascript_guard_terminal_raw_popen(audit: Path, no_exec: _NoExec) -> None:
-    from command_center import terminal
-
-    with pytest.raises(AssertionError, match="real osascript"):
-        terminal._dispatch_title_script("set name of s to sid")
-    assert _refused(audit, "popen:osascript")["argv"][:2] == ["osascript", "-e"]
-    assert not no_exec.argv
-
-
 def test_osascript_guard_terminal_osascript(
     audit: Path, no_exec: _NoExec, monkeypatch: pytest.MonkeyPatch
 ) -> None:

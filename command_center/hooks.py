@@ -261,9 +261,11 @@ def stamp_terminal_identity(store: Store, sid: str, session: Session) -> Session
     ``$CLAUDE_PID`` names the process; a NEW pid (or a new ``$TERM_OPEN_ID``) costs one
     ``ps`` pass (:func:`terminal.terminal_identity`) and stamps ``term_pid`` + its start
     stamp, ``term_tty``, ``term_backend`` and ``term_id`` together, so the row always
-    describes ONE incarnation. The same pid and id again — every later hook event — is
-    two string compares and no ``ps``. Without ``$CLAUDE_PID``, or when the probe cannot
-    prove a live claude process, nothing is written (the next event retries).
+    describes ONE incarnation, plus its tab's surface-generation key ``term_surface``
+    (tp#3467 B8; a row stamped before it is re-probed once). The same pid and id again —
+    every later hook event — is a few string compares and no ``ps``. Without
+    ``$CLAUDE_PID``, or when the probe cannot prove a live claude process, nothing is
+    written (the next event retries).
     """
     raw_pid = os.environ.get("CLAUDE_PID", "").strip()
     if not raw_pid.isdigit() or int(raw_pid) <= 0:
@@ -274,9 +276,14 @@ def stamp_terminal_identity(store: Store, sid: str, session: Session) -> Session
 
     if not termopen.valid_request_id(term_id):
         term_id = ""
-    if pid == session.term_pid and term_id == session.term_id and session.term_pid_start:
+    if (
+        pid == session.term_pid
+        and term_id == session.term_id
+        and session.term_pid_start
+        and (session.term_surface or not session.term_tty)
+    ):
         return session
-    from . import terminal  # lazy: only a new incarnation probes
+    from . import surface, terminal  # lazy: only a new incarnation probes
 
     seen = terminal.terminal_identity(pid)
     if seen is None:
@@ -288,6 +295,7 @@ def stamp_terminal_identity(store: Store, sid: str, session: Session) -> Session
         term_tty=seen.tty,
         term_backend=seen.backend,
         term_id=term_id,
+        term_surface=surface.key_for_pid(seen.pid, seen.tty, term_id),
     )
     return store.get(sid) or session
 
@@ -620,25 +628,20 @@ def handle_session_start(payload: dict[str, Any]) -> int:
 
                 spawn.spawn_ccc(["score-aim", "--session", sid])
             session = store.get(sid) or session
-        # The iTerm tab id itself is stamped inside ensure_current_session (every
-        # hook event, self-healing) — here we only need the env value for the badge.
-        iterm = os.environ.get("ITERM_SESSION_ID")
-        # Seed this tab's distinctness badge into its title now, so a freshly-launched
-        # (or resumed) session's tab shows the same emoji as its command-center row
-        # without waiting for the next `cd` (zsh hook) or daemon pass. Marker-preserving
-        # and fail-safe (detached AppleScript that swallows its own errors). It runs
-        # AFTER the launcher's AIM is stored (tp#2211), so the first title shows it.
-        if iterm:
-            from . import tabsymbol  # lazy: keep the hook import light
+        # The tab's surface key (and the iTerm tab id) is stamped inside
+        # ensure_current_session (every hook event, self-healing). Seed this tab's
+        # distinctness badge into its title now (OSC 2 through the title composer, which
+        # keeps a wait marker; tp#3467 B8), so a freshly-launched (or resumed) session's
+        # tab shows the same emoji as its command-center row without waiting for the next
+        # `cd` (zsh hook) or daemon pass. It runs AFTER the launcher's AIM is stored
+        # (tp#2211), so the first title shows it.
+        from . import tabsymbol  # lazy: keep the hook import light
 
+        key = tabsymbol.tab_key(session)
+        if key:
             tabsymbol.seed_title(
-                iterm, session.cwd or payload.get("cwd", ""), session=session, store=store
+                key, session.cwd or payload.get("cwd", ""), session=session, store=store
             )
-            if seeded and config.load_config().aim_in_window_title:
-                try:
-                    tabsymbol.push_window_title(session)
-                except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-                    pass  # cosmetic: never fail SessionStart over the title bar
         if not session.aim:
             context = _ASK_AIM.format(sid=sid)
         else:

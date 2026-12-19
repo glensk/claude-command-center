@@ -9,8 +9,9 @@ from unittest import mock
 
 import pytest
 from fakeiterm import install_fake_iterm2
+from titlestub import SURFACE, TTY, ListStore, osc_writes, tab_session
 
-from command_center import colors, iterm_api, iterm_conn, repos, tabsymbol, terminal
+from command_center import colors, iterm_api, iterm_conn, repos, surface, tabsymbol
 from command_center.models import Session
 
 
@@ -242,85 +243,58 @@ def test_wait_marker_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_seed_title_assigns_badge_and_pushes_core(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("CLAUDE_WAIT_MARKER", raising=False)
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(
-        terminal,
-        "set_session_titles_preserving",
-        lambda cores, marker="🔴 ": captured.update(cores=cores, marker=marker),
-    )
-    badge = tabsymbol.seed_title("w0t1p0:UUID", "/Users/x/repo")
+    writes = osc_writes(monkeypatch)
+    surface.apply(SURFACE, TTY, surface.Change(wait="🔴 "))  # the tab already waits
+    badge = tabsymbol.seed_title(SURFACE, "/Users/x/repo", session=tab_session())
     assert badge in tabsymbol.PALETTE
-    assert tabsymbol.read("w0t1p0:UUID") == badge  # persisted for the TUI row to read
+    assert tabsymbol.read(SURFACE) == badge  # persisted for the TUI row to read
     _cat, leaf = colors.folder_split("/Users/x/repo")
-    assert captured["cores"] == {"w0t1p0:UUID": f"{badge} {leaf}"}
-    assert captured["marker"] == "🔴 "  # default marker preserved on the push
+    assert writes == [(TTY, f"\033]2;🔴 {badge} {leaf}\007")]  # the marker is kept
 
 
-def test_seed_title_noop_without_iterm_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    called = False
-
-    def _fail(*_a: object, **_k: object) -> None:
-        nonlocal called
-        called = True
-
-    monkeypatch.setattr(terminal, "set_session_titles_preserving", _fail)
-    assert tabsymbol.seed_title(None, "/Users/x/repo") is None
-    assert tabsymbol.seed_title("", "/Users/x/repo") is None
-    assert called is False  # nothing to key on -> no AppleScript push
+def test_seed_title_noop_without_a_tab_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    writes = osc_writes(monkeypatch)
+    assert tabsymbol.seed_title(None, "/Users/x/repo", session=tab_session()) is None
+    assert tabsymbol.seed_title("", "/Users/x/repo", session=tab_session()) is None
+    assert not writes  # nothing to key on -> no write
 
 
-class _FakeStore:
-    """Minimal store stand-in exposing only what sync_live iterates."""
+def _row(sid: str, n: int, **kw: Any) -> Session:
+    return tab_session(
+        sid,
+        cwd=f"/Users/x/r{sid}",
+        term_tty=f"/dev/ttys06{n}",
+        term_surface=f"tty-ttys06{n}-t{sid}",
+        **kw,
+    )
 
-    def __init__(self, sessions: list[Session]) -> None:
-        self._sessions = sessions
 
-    def list_sessions(self) -> list[Session]:
-        return self._sessions
-
-
-def test_sync_live_badges_every_live_session_and_skips_done_and_idless(
+def test_sync_live_badges_every_live_session_and_skips_done_and_keyless(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(
-        terminal,
-        "set_session_titles_preserving",
-        lambda cores, marker="🔴 ": captured.update(cores=cores, marker=marker),
-    )
-    store = _FakeStore(
-        [
-            Session("a", cwd="/Users/x/ra", iterm_session_id="w0t1p0:AA"),
-            Session("b", cwd="/Users/x/rb", iterm_session_id="w0t2p0:BB"),
-            Session("c", cwd="/Users/x/rc", iterm_session_id="w0t3p0:CC", done=True),  # skipped
-            Session("d", cwd="/Users/x/rd"),  # no iterm id -> skipped
-        ]
+    writes = osc_writes(monkeypatch)
+    store = ListStore(
+        _row("a", 1),
+        _row("b", 2),
+        _row("c", 3, done=True),  # skipped
+        Session("d", cwd="/Users/x/rd"),  # no tab key -> skipped
     )
     badged = tabsymbol.sync_live(store)  # type: ignore[arg-type]
-    assert set(badged) == {"a", "b"}  # only live sessions with a tab id
-    cores = captured["cores"]
-    assert isinstance(cores, dict)
-    assert set(cores) == {"w0t1p0:AA", "w0t2p0:BB"}
-    # Each session now has a persisted badge that its core title is built from.
-    for sid, iid in (("a", "w0t1p0:AA"), ("b", "w0t2p0:BB")):
-        badge = tabsymbol.read(iid)
+    assert set(badged) == {"a", "b"}  # only live sessions with a tab key
+    # Each session now has a persisted badge that its title is built from.
+    for sid, n in (("a", 1), ("b", 2)):
+        badge = tabsymbol.read(f"tty-ttys06{n}-t{sid}")
         assert badge in tabsymbol.PALETTE
         _cat, leaf = colors.folder_split(f"/Users/x/r{sid}")
-        assert cores[iid] == f"{badge} {leaf}"
+        assert (f"/dev/ttys06{n}", f"\033]2;{badge} {leaf}\007") in writes
+    assert len(writes) == 2
 
 
-def test_sync_live_no_push_when_nothing_to_badge(monkeypatch: pytest.MonkeyPatch) -> None:
-    called = False
-
-    def _fail(*_a: object, **_k: object) -> None:
-        nonlocal called
-        called = True
-
-    monkeypatch.setattr(terminal, "set_session_titles_preserving", _fail)
-    store = _FakeStore([Session("d", cwd="/Users/x/rd")])  # no tab ids at all
+def test_sync_live_no_write_when_nothing_to_badge(monkeypatch: pytest.MonkeyPatch) -> None:
+    writes = osc_writes(monkeypatch)
+    store = ListStore(Session("d", cwd="/Users/x/rd"))  # no tab keys at all
     assert not tabsymbol.sync_live(store)  # type: ignore[arg-type]
-    assert called is False
+    assert not writes
 
 
 def test_title_core_appends_clipped_aim() -> None:

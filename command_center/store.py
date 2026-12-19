@@ -154,6 +154,7 @@ _SESSION_COLUMNS = (
     "term_tty",
     "term_backend",
     "term_id",
+    "term_surface",
     "prompt_count",
     "last_response_at",
     "closed_at",
@@ -299,6 +300,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     term_tty          TEXT    NOT NULL DEFAULT '',
     term_backend      TEXT    NOT NULL DEFAULT '',
     term_id           TEXT    NOT NULL DEFAULT '',
+    term_surface      TEXT    NOT NULL DEFAULT '',
     prompt_count      INTEGER NOT NULL DEFAULT 0,
     last_response_at  INTEGER NOT NULL DEFAULT 0,
     closed_at         INTEGER NOT NULL DEFAULT 0,
@@ -665,6 +667,9 @@ class Store(  # pylint: disable=too-many-public-methods
         "term_tty": "TEXT NOT NULL DEFAULT ''",
         "term_backend": "TEXT NOT NULL DEFAULT ''",
         "term_id": "TEXT NOT NULL DEFAULT ''",
+        # tp#3467 B8: the surface-generation key (``surface.surface_key``) every per-tab
+        # cache (badge, tab colour, title state) of this incarnation's tab is keyed by.
+        "term_surface": "TEXT NOT NULL DEFAULT ''",
         "prompt_count": "INTEGER NOT NULL DEFAULT 0",
         "context_offset": "INTEGER NOT NULL DEFAULT 0",
         "done_at": "INTEGER NOT NULL DEFAULT 0",
@@ -1209,8 +1214,8 @@ class Store(  # pylint: disable=too-many-public-methods
         """Every non-draft row whose terminal registry still binds a tab: a recorded claude
         incarnation and tty (tp#3467 B9a). A narrow SELECT, like :meth:`list_tabbed_sessions`."""
         rows = self.conn.execute(
-            "SELECT session_id, term_pid, term_pid_start, term_tty, term_backend, term_id "
-            "FROM sessions WHERE draft = 0 AND term_pid > 0 AND term_pid_start != '' "
+            "SELECT session_id, term_pid, term_pid_start, term_tty, term_backend, term_id, "
+            "term_surface FROM sessions WHERE draft = 0 AND term_pid > 0 AND term_pid_start != '' "
             "AND term_tty != '' ORDER BY session_id"
         ).fetchall()
         return [
@@ -1221,6 +1226,7 @@ class Store(  # pylint: disable=too-many-public-methods
                 term_tty=str(r[3]),
                 term_backend=str(r[4] or ""),
                 term_id=str(r[5] or ""),
+                term_surface=str(r[6] or ""),
             )
             for r in rows
         ]
@@ -1231,9 +1237,9 @@ class Store(  # pylint: disable=too-many-public-methods
 
         One ``BEGIN IMMEDIATE``: the row must still be non-draft and record exactly *row*'s
         incarnation and tty, and ``gone(pid, start)`` must still hold (re-probed right before
-        the write). Then ``term_tty`` and ``term_id`` are cleared; the incarnation and the
-        backend stay as the last record (a resumed claude re-stamps all of them). Any
-        changed evidence → False, nothing written.
+        the write). Then ``term_tty``, ``term_id`` and ``term_surface`` are cleared; the
+        incarnation and the backend stay as the last record (a resumed claude re-stamps all
+        of them). Any changed evidence → False, nothing written.
         """
         if row.term_pid <= 0 or not row.term_pid_start or not row.term_tty:
             return False
@@ -1244,7 +1250,7 @@ class Store(  # pylint: disable=too-many-public-methods
             released = False
             if gone(row.term_pid, row.term_pid_start):
                 cur = self.conn.execute(
-                    "UPDATE sessions SET term_tty = '', term_id = '' "
+                    "UPDATE sessions SET term_tty = '', term_id = '', term_surface = '' "
                     "WHERE session_id = ? AND draft = 0 AND term_pid = ? AND term_pid_start = ? "
                     "AND term_tty = ?",
                     (row.session_id, row.term_pid, row.term_pid_start, row.term_tty),

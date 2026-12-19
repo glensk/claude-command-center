@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""One terminal surface's title: the generation key, the title composer, the OSC 2 write.
+
+ccc titles a session's tab with the xterm window-title escape ``ESC ] 2 ; <title> BEL``
+written to the session's tty (tp#3467 B8): every terminal honours it (Ghostty shows it as
+the tab title, Terminal.app and iTerm2 too), no Apple event is needed, and nothing reads
+the title back. What ccc last wrote is kept here instead, in one small state file per
+surface, so an unchanged title is never rewritten and a later writer knows what is shown.
+
+**Surface-generation key** (:func:`surface_key`). TTYs are reused: a closed tab's
+``/dev/ttys004`` comes back for the next tab. Every per-tab cache (the badge, the tab
+colour, this title state) is keyed by the tty slug PLUS the generation of the surface on
+it: the launcher's ``TERM_OPEN_ID`` when the tab was opened by ``term-open``, else the
+tty's session-leader pid and its start time. A reused tty therefore starts with no badge,
+no colour and no title state, never a stale one.
+
+**Title composer** (:func:`apply`). The title is ``<wait marker?><core>``, the core being
+``"<badge> <AIM words>"`` (``tabsymbol``). The parts come from different writers: ccc sets
+the core (``ccc set-aim``, the SessionStart hook, the daemon's sync), hooks and the shell
+set the wait marker (``ccc tab-symbol -W on|off``). Each writer changes ITS part of the
+state under one lock and the composer writes the whole title, so a wait marker set while
+``ccc set-aim`` runs keeps both. A *bare* core (a staff tab's ``tab_name``) is written
+whole, without the wait marker.
+
+**Status colour** (:func:`set_status_color`): only through the external launcher's
+``color`` verb when ``launcher = "term-open"`` (best effort: exit 3 = no colour path on
+that terminal, ignored); no other launcher gets a status colour from here. OSC 6 (iTerm2's
+tab colour escape) is written by the iTerm adapter paths only (:mod:`command_center.tabcolor`).
+
+A terminal's own hand-set tab name (Ghostty's "name override") wins over OSC 2; ccc does
+not fight it. Stdlib only and import-light: the shell hook path runs this per ``cd``.
+"""
+
+from __future__ import annotations
+
+if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
+    import os as _os
+    import sys as _sys
+
+    _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+    from command_center._direct import run as _direct_run
+
+    _direct_run(__file__)
+
+
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+#: Env override of the title state directory (tests, ``ccc demo``).
+TITLE_DIR_ENV = "CCC_TAB_TITLE_DIR"
+#: The iTerm2 backend name (``terminal.BACKEND_ITERM``; not imported: keep this module light).
+_ITERM = "iterm"
+
+_TTY_DEVICE_RE = re.compile(r"^/dev/(tty[A-Za-z]*[0-9]+)$")
+#: Every C0 control (ESC and BEL included), DEL and every C1 control: a title carrying one
+#: could end the escape early or start another one.
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+#: What a ``TERM_OPEN_ID`` may hold in a key (the launcher's request-id alphabet minus
+#: ``_`` and ``.``, which the iTerm badge-file names and the ``.dir`` sidecars use).
+_ID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9-]")
+
+
+def title_dir() -> Path:
+    """The directory of the per-surface title state files (env-overridable)."""
+    env = os.environ.get(TITLE_DIR_ENV)
+    return Path(env) if env else Path.home() / ".cache" / "ccc-tab-title"
+
+
+def tty_slug(tty: str) -> str:
+    """``/dev/ttys004`` → ``ttys004``; ``""`` for anything that is not a tty device."""
+    match = _TTY_DEVICE_RE.match(tty or "")
+    return match.group(1) if match else ""
+
+
+def surface_key(tty: str, term_id: str = "", leader: int = 0, leader_start: str = "") -> str:
+    """The surface-generation cache key of *tty*, or ``""`` when it cannot be proven.
+
+    ``tty-<slug>-t<TERM_OPEN_ID>`` for a tab the launcher opened, else
+    ``tty-<slug>-s<leader pid>-<hash of its start time>``. Pure.
+    """
+    slug = tty_slug(tty)
+    if not slug:
+        return ""
+    clean_id = _ID_UNSAFE_RE.sub("-", term_id or "").strip("-")
+    if clean_id:
+        return f"tty-{slug}-t{clean_id}"
+    if leader > 0 and leader_start:
+        stamp = hashlib.md5(leader_start.encode("utf-8")).hexdigest()[:8]  # noqa: S324
+        return f"tty-{slug}-s{leader}-{stamp}"
+    return ""
+
+
+def _pid_start(pid: int) -> str:
+    """``ps``'s start stamp of *pid* (``""`` when gone or unreadable). Its own ``ps`` run,
+    not ``terminal.pid_start``: the shell hook path must not import the terminal layer."""
+    if pid <= 0:
+        return ""
+    try:
+        out = subprocess.run(  # noqa: S603  (fixed argv, no shell)
+            ["/bin/ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def key_for_pid(pid: int, tty: str, term_id: str = "") -> str:
+    """The surface key of the tab *pid* runs in on *tty*: its session leader is
+    ``getsid(pid)`` (the shell's login session the tab started). ``""`` when unknown."""
+    if not tty_slug(tty):
+        return ""
+    if term_id:
+        return surface_key(tty, term_id)
+    try:
+        leader = os.getsid(pid) if pid > 0 else 0
+    except OSError:
+        return ""
+    return surface_key(tty, leader=leader, leader_start=_pid_start(leader) if leader else "")
+
+
+def tty_leader(tty: str) -> int:
+    """The session-leader pid on *tty* (``ps -t``, stat flag ``s``), 0 when none is found."""
+    slug = tty_slug(tty)
+    if not slug:
+        return 0
+    try:
+        out = subprocess.run(  # noqa: S603  (fixed argv, no shell)
+            ["/bin/ps", "-t", slug, "-o", "pid=,stat="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    leaders = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit() and "s" in parts[1]:
+            leaders.append(int(parts[0]))
+    return min(leaders) if leaders else 0
+
+
+def own_tty() -> str:
+    """This process's terminal device (stdin, stderr, then stdout), ``""`` without one."""
+    for fd in (0, 2, 1):
+        with contextlib.suppress(OSError):
+            name = os.ttyname(fd)
+            if tty_slug(name):
+                return name
+    return ""
+
+
+def own_term_id() -> str:
+    """``$TERM_OPEN_ID`` when it is a request id the launcher could have set, else ``""``."""
+    from .termopen import valid_request_id  # pylint: disable=import-outside-toplevel
+
+    value = os.environ.get("TERM_OPEN_ID", "").strip()
+    return value if valid_request_id(value) else ""
+
+
+def key_for_tty(tty: str) -> str:
+    """The surface key of *tty* as seen from a process running on it (the shell hook) or
+    naming it (``-T``): ``$TERM_OPEN_ID``, else the tty's session leader."""
+    if not tty_slug(tty):
+        return ""
+    term_id = own_term_id()
+    if term_id:
+        return surface_key(tty, term_id)
+    if tty == own_tty():
+        return key_for_pid(os.getpid(), tty)
+    leader = tty_leader(tty)
+    return surface_key(tty, leader=leader, leader_start=_pid_start(leader) if leader else "")
+
+
+def clean_title(text: str) -> str:
+    """*text* without ESC, BEL or any other C0/C1 control character."""
+    return _CONTROL_RE.sub("", text or "")
+
+
+def compose(wait: str, core: str, *, bare: bool = False) -> str:
+    """The whole title: ``<wait marker><core>`` (a *bare* core is never marked)."""
+    if not core:
+        return ""
+    return clean_title(core if bare or not wait else f"{wait}{core}")
+
+
+@dataclass
+class TitleState:
+    """What one surface's title is made of, and what ccc last wrote to it."""
+
+    tty: str = ""
+    core: str = ""
+    wait: str = ""
+    bare: bool = False
+    written: str = ""
+    color: str = ""
+
+
+def _state_path(key: str) -> Path:
+    return title_dir() / f"{key}.json"
+
+
+def load(key: str) -> TitleState:
+    """The state of surface *key* (an empty one when absent or unreadable)."""
+    try:
+        raw = json.loads(_state_path(key).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return TitleState()
+    if not isinstance(raw, dict):
+        return TitleState()
+    blank = asdict(TitleState())
+    return TitleState(
+        **{k: v for k, v in raw.items() if k in blank and isinstance(v, type(blank[k]))}
+    )
+
+
+def _save(key: str, state: TitleState) -> None:
+    path = _state_path(key)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with contextlib.suppress(OSError):
+        tmp.write_text(json.dumps(asdict(state), ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def last_written(key: str) -> str:
+    """The title ccc last wrote to surface *key* (``""`` when none)."""
+    return load(key).written if key else ""
+
+
+def _locked() -> contextlib.AbstractContextManager[bool]:
+    """Hold the title directory's ``.lock`` (every surface's state changes under it)."""
+    return dir_lock(title_dir())
+
+
+@contextlib.contextmanager
+def dir_lock(directory: Path) -> Iterator[bool]:
+    """Hold *directory*'s ``.lock`` (``flock``, exclusive); yields whether it is held."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        handle = (directory / ".lock").open("w", encoding="utf-8")
+    except OSError:
+        yield False
+        return
+    with handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def write_tty_raw(tty: str, payload: str) -> bool:
+    """Write *payload* to the tty device *tty*; True on success (never raises).
+
+    A Claude Code hook has no controlling terminal, so ``/dev/tty`` fails there; the pane's
+    device is still writable by the same user.
+    """
+    if not tty_slug(tty):
+        return False
+    try:
+        with open(tty, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+    except OSError:
+        return False
+    return True
+
+
+#: The tty writer :func:`write_title` uses (the test suite swaps in a recorder).
+_write_tty: Callable[[str, str], bool] = write_tty_raw
+
+
+def osc_title(title: str, backend: str = "") -> str:
+    """The escape(s) that set *title*: OSC 2, plus OSC 1 (the tab label) under iTerm2."""
+    clean = clean_title(title)
+    seq = f"\033]2;{clean}\007"
+    if backend == _ITERM:
+        seq += f"\033]1;{clean}\007"
+    return seq
+
+
+def write_title(tty: str, title: str, backend: str = "") -> bool:
+    """Write *title* (controls stripped) to *tty* as OSC 2; True on success."""
+    return _write_tty(tty, osc_title(title, backend))
+
+
+@dataclass(frozen=True)
+class Change:
+    """One :func:`apply` request: the parts to change (``None`` = keep)."""
+
+    core: str | None = None
+    wait: str | None = None
+    bare: bool | None = None
+
+
+def apply(  # pylint: disable=too-many-arguments
+    key: str,
+    tty: str,
+    change: Change,
+    *,
+    backend: str = "",
+    force: bool = False,
+    guard: Callable[[], bool] | None = None,
+) -> str | None:
+    """Update surface *key*'s state with *change*, then compose and write its title.
+
+    Under the title lock: load the state, apply *change*, compose. An unchanged title is
+    not rewritten unless *force*; *guard* (the registry identity check) runs only when a
+    write is due and vetoes it. Returns the title the surface now shows as far as ccc
+    knows (its last written title), or ``None`` when nothing could be written or the
+    state has no core yet (a wait marker alone is recorded, never written).
+    """
+    if not key:
+        return None
+    with _locked() as locked:
+        if not locked:
+            return None
+        state = load(key)
+        if tty and tty_slug(tty):
+            state.tty = tty
+        if change.core is not None:
+            state.core = clean_title(change.core)
+        if change.wait is not None:
+            state.wait = clean_title(change.wait)
+        if change.bare is not None:
+            state.bare = change.bare
+        title = compose(state.wait, state.core, bare=state.bare)
+        if title and state.tty and (force or title != state.written):
+            if (guard is None or guard()) and write_title(state.tty, title, backend):
+                state.written = title
+        _save(key, state)
+        return state.written if title and state.written == title else None
+
+
+def set_status_color(key: str, tty: str, name: str, *, backend: str = "") -> bool:
+    """Colour the tab through ``<term_open_cmd> color`` (``launcher = "term-open"`` only).
+
+    Best effort: any other launcher, a refusal (exit 3: no colour path on that terminal)
+    or an unchanged colour does nothing. True when the launcher coloured the tab.
+    """
+    if not key or not name or not tty_slug(tty):
+        return False
+    from . import config, termopen  # pylint: disable=import-outside-toplevel
+
+    if str(getattr(config.load_config(), "launcher", "") or "") != termopen.LAUNCHER:
+        return False
+    with _locked() as locked:
+        if not locked:
+            return False
+        state = load(key)
+        if state.color == name:
+            return False
+        result = termopen.drive("color", tty, backend, [name])
+        if result.outcome != termopen.DELIVERED:
+            return False
+        state.color = name
+        if not state.tty:
+            state.tty = tty
+        _save(key, state)
+    return True
+
+
+def forget(key: str) -> bool:
+    """Drop surface *key*'s title state (its surface is gone); True when a file went."""
+    if not key:
+        return False
+    with _locked():
+        try:
+            _state_path(key).unlink()
+        except OSError:
+            return False
+    return True

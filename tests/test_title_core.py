@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
 
 import pytest
+from titlestub import ListStore, osc_writes, tab_session, titles
 
-from command_center import config, tab_titles, tabsymbol, terminal
+from command_center import config, surface, tab_titles, tabsymbol
 from command_center.models import Session
 
 LEAF = tabsymbol.title_core("🟧", "/Users/x/repo").split(" ", 1)[1]
@@ -31,51 +31,19 @@ def test_name_replaces_the_leaf_and_precedes_the_aim() -> None:
 
 
 @pytest.fixture(name="writes")
-def writes_fixture(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Any]:
-    monkeypatch.setenv("CCC_TAB_SYMBOL_DIR", str(tmp_path / "badges"))
+def writes_fixture(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     monkeypatch.setattr(config, "load_config", lambda: config.Config(aim_in_tab_title=True))
-    seen: list[Any] = []
-
-    def plain(cores: dict[str, str], marker: str = "") -> None:
-        del marker
-        seen.append(("plain", cores))
-
-    def cas(entries: dict[str, tuple[str, str]], marker: str = "") -> None:
-        del marker
-        seen.append(("cas", entries))
-
-    monkeypatch.setattr(terminal, "set_session_titles_preserving", plain)
-    monkeypatch.setattr(tab_titles, "set_titles_cas", cas)
-    return seen
+    return osc_writes(monkeypatch)
 
 
-def test_push_title_shows_the_aim_words(writes: list[Any]) -> None:
-    session = Session(
-        session_id="s",
-        cwd="/Users/x/repo",
-        aim="ship X",
-        canonical_name="voice bridge",
-        iterm_session_id="w0t0p0:U",
-    )
-    tabsymbol.push_title(session)
-    [(kind, cores)] = writes
-    assert kind == "plain" and cores["w0t0p0:U"].endswith(" ship X")
-    assert "voice bridge" not in cores["w0t0p0:U"] and "🎯" not in cores["w0t0p0:U"]
-
-
-def test_hand_set_name_is_not_shown_either(writes: list[Any]) -> None:
-    session = Session(
-        session_id="s",
-        cwd="/Users/x/repo",
-        aim="answer the open tickets",
-        canonical_name="zoho ticket solver",
-        canonical_name_origin="manual",
-        iterm_session_id="w0t0p0:U",
-    )
-    tabsymbol.push_title(session)
-    [(kind, cores)] = writes
-    assert kind == "plain" and cores["w0t0p0:U"].endswith(" answer the open tickets")
-    assert "zoho" not in cores["w0t0p0:U"] and "🎯" not in cores["w0t0p0:U"]  # tp#1808
+@pytest.mark.parametrize("origin", ["", "manual"])
+def test_push_title_shows_the_aim_words(writes: list[tuple[str, str]], origin: str) -> None:
+    """A name, hand-set or generated, is never shown (tp#1808): the AIM words are."""
+    session = tab_session(aim="ship X", canonical_name="voice bridge", canonical_name_origin=origin)
+    core = tabsymbol.push_title(session)
+    [title] = titles(writes)
+    assert core == title and title.endswith(" ship X")
+    assert "voice bridge" not in title and "🎯" not in title
 
 
 @pytest.mark.parametrize("origin", ["llm", "fallback", ""])
@@ -121,75 +89,42 @@ def test_manual_name_with_names_off_shows_the_aim_words() -> None:
     assert tabsymbol._session_core(session, "🟧", cfg) == "🟧 ship X"
 
 
-def test_names_off_keeps_the_leaf(writes: list[Any], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_names_off_keeps_the_leaf(
+    writes: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(config, "load_config", config.Config)
-    session = Session(
-        session_id="s",
-        cwd="/Users/x/repo",
-        canonical_name="voice bridge",
-        iterm_session_id="w0t0p0:U",
+    tabsymbol.push_title(tab_session(canonical_name="voice bridge"))
+    assert titles(writes)[0].endswith(f" {LEAF}")
+
+
+def test_manual_tab_is_never_overwritten(writes: list[tuple[str, str]]) -> None:
+    session = tab_session(
+        canonical_name="sauna talk", canonical_name_origin="manual-tab", title_written="🟧 old"
     )
+    assert tabsymbol.push_title(session) is None
+    tabsymbol.seed_title(session.term_surface, "/Users/x/repo", session=session)
+    tabsymbol.sync_live(ListStore(session))  # type: ignore[arg-type]
+    assert not writes
+
+
+def test_an_unchanged_title_is_written_once_but_an_aim_change_forces_it(
+    writes: list[tuple[str, str]],
+) -> None:
+    """tp#1988: the sync skips a title it already wrote; `ccc set-aim` re-writes it anyway."""
+    session = tab_session(aim="decide history improvements")
+    tabsymbol.sync_live(ListStore(session))  # type: ignore[arg-type]
+    tabsymbol.sync_live(ListStore(session))  # type: ignore[arg-type]
+    assert len(titles(writes)) == 1
     tabsymbol.push_title(session)
-    assert writes[0][1]["w0t0p0:U"].endswith(f" {LEAF}")
+    first, again = titles(writes)
+    assert first == again and again.endswith(" decide history improvements")
 
 
-def test_manual_tab_is_never_overwritten(writes: list[Any]) -> None:
-    session = Session(
-        session_id="s",
-        cwd="/Users/x/repo",
-        canonical_name="sauna talk",
-        canonical_name_origin="manual-tab",
-        iterm_session_id="w0t0p0:U",
-        title_written="🟧 old",
-    )
-    tabsymbol.push_title(session)
-    tabsymbol.seed_title("w0t0p0:U", "/Users/x/repo", session=session)
-
-    class _Store:
-        def list_sessions(self) -> list[Session]:
-            return [session]
-
-    tabsymbol.sync_live(_Store())  # type: ignore[arg-type]
-    assert writes == []
-
-
-def test_a_later_sync_write_is_compare_and_swap(writes: list[Any]) -> None:
-    session = Session(
-        session_id="s",
-        cwd="/Users/x/repo",
-        canonical_name="voice bridge",
-        iterm_session_id="w0t0p0:U",
-        title_written="🟧 old core",
-    )
-
-    class _Store:
-        def list_sessions(self) -> list[Session]:
-            return [session]
-
-    tabsymbol.sync_live(_Store())  # type: ignore[arg-type]
-    [(kind, entries)] = writes
-    assert kind == "cas" and entries["w0t0p0:U"][0] == "🟧 old core"
-
-
-def test_an_explicit_aim_change_rewrites_a_drifted_tab(writes: list[Any]) -> None:
-    """tp#1988: `ccc set-aim` / `/aim` re-titles even when the tab drifted from title_written."""
-    session = Session(
-        session_id="s",
-        cwd="/Users/x/repo",
-        aim="decide history improvements",
-        iterm_session_id="w0t0p0:U",
-        title_written="🟫 decide history improvements",  # the tab shows "random" instead
-    )
-    tabsymbol.push_title(session)
-    [(kind, cores)] = writes
-    assert kind == "plain" and cores["w0t0p0:U"].endswith(" decide history improvements")
-
-
-def test_cas_script_only_replaces_the_expected_body() -> None:
-    script = tab_titles.cas_script_checks({"w0t0p0:U-1": ('🟧 "old"', "🟧 new")}, "🔴 ")
-    assert 'if sid is "U-1" then' in script
-    assert 'body is "🟧 \\"old\\""' in script and "considering case" in script
-    assert 'set name of s to (pre & "🟧 new")' in script
+def test_an_unverified_tty_gets_no_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The registry identity check vetoes a write to a tty the session no longer runs on."""
+    writes = osc_writes(monkeypatch, verified=False)
+    assert tabsymbol.push_title(tab_session(aim="ship X")) is None
+    assert not writes
 
 
 def test_reader_parses_records() -> None:
@@ -260,7 +195,7 @@ def test_a_staff_session_title_is_its_agent_symbol_and_name(
 def test_a_staff_tab_is_written_whole_so_no_wait_marker_survives(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """tp#1366: a staff tab is forced to its tab_name (dropping `🔴 `); others keep the marker."""
+    """tp#1366: a staff tab is written bare (no `🔴 `); others keep the wait marker."""
     staff = tmp_path / "staff" / "zoho-solver"
     staff.mkdir(parents=True)
     (staff / "agent.yaml").write_text('name: zoho-solver\ntab_name: "zoho-agent"\n')
@@ -269,20 +204,15 @@ def test_a_staff_tab_is_written_whole_so_no_wait_marker_survives(
     (roles / "staff-sid").write_text("zoho-solver\n")
     monkeypatch.setenv("TP_STAFF_ROOT", str(tmp_path / "staff"))
     monkeypatch.setenv("TP_CACHE_DIR", str(tmp_path / "tp"))
-    forced: list[dict[str, str]] = []
-    preserved: list[dict[str, str]] = []
-    monkeypatch.setattr(terminal, "set_session_titles", forced.append)
-    monkeypatch.setattr(
-        terminal, "set_session_titles_preserving", lambda cores, marker="": preserved.append(cores)
-    )
-    plain: dict[str, str] = {}
-    cas: dict[str, tuple[str, str]] = {}
-    writes: list[tuple[str, str, str]] = []
-    bare: dict[str, str] = {}
-    for sid, iid in (("staff-sid", "w0t0p0:AAA"), ("other", "w0t1p0:BBB")):
-        session = Session(session_id=sid, cwd="/Users/x/repo", iterm_session_id=iid)
-        core = tabsymbol._session_core(session, "🟧", config.Config())
-        tabsymbol._plan_write(session, core, plain, cas, writes, bare=bare)
-    tabsymbol._write_titles(plain, cas, "🔴 ", bare)
-    assert forced == [{"w0t0p0:AAA": "zoho-agent"}]
-    assert list(preserved[0]) == ["w0t1p0:BBB"] and len(preserved) == 1
+    writes = osc_writes(monkeypatch)
+    plans = []
+    for sid, tty in (("staff-sid", "/dev/ttys042"), ("other", "/dev/ttys043")):
+        key = f"tty-{tty[5:]}-s1-00000000"
+        session = tab_session(sid, term_tty=tty, term_surface=key)
+        surface.apply(key, tty, surface.Change(wait="🔴 "))  # the marker alone: no write
+        plans.append(
+            tabsymbol._plan(session, key, tabsymbol._session_core(session, "🟧", config.Config()))
+        )
+    assert not writes
+    tabsymbol.apply_titles(plans)
+    assert titles(writes) == ["zoho-agent", f"🔴 🟧 {LEAF}"]

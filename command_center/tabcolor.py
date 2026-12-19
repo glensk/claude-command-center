@@ -126,27 +126,39 @@ def _repaint(tty_device: str, rgb: tuple[int, int, int]) -> None:
         pass
 
 
+def _iterm_tab(session: Session) -> bool:
+    """True when *session*'s tab is an iTerm2 tab: the only terminal OSC 6 colours."""
+    from .terminal import BACKEND_ITERM  # lazy
+
+    if session.term_backend:
+        return session.term_backend == BACKEND_ITERM
+    return bool(session.iterm_session_id)
+
+
 def _resolved_tabs(
     sessions: Iterable[Session],
-) -> list[tuple[str, tuple[int, int, int], int | None]]:
-    """``(slug, rgb, pid)`` per distinct TAB, oldest session first; unresolvable ones dropped.
+) -> list[tuple[str, tuple[int, int, int], Session]]:
+    """``(slug, rgb, session)`` per distinct TAB, oldest session first; unresolvable ones dropped.
 
-    Keyed by tab, not by session: two sessions sharing one ``$ITERM_SESSION_ID`` (a nested
-    ``claude``, a resume that re-used the tab) are ONE tab wearing ONE colour — counting
-    them twice would make them collide with themselves and churn the cache every pass.
+    Keyed by tab (``tabsymbol.tab_key``: the surface-generation key, else the iTerm id),
+    not by session: two sessions sharing one tab (a nested ``claude``, a resume that
+    re-used the tab) are ONE tab wearing ONE colour — counting them twice would make them
+    collide with themselves and churn the cache every pass.
     """
+    from .tabsymbol import tab_key  # lazy
+
     order = sorted(sessions, key=lambda s: (s.created_at, s.session_id))
-    tabs: list[tuple[str, tuple[int, int, int], int | None]] = []
+    tabs: list[tuple[str, tuple[int, int, int], Session]] = []
     seen: set[str] = set()
     for session in order:
-        iid = session.iterm_session_id
-        if not iid or slug(iid) in seen:
+        key = tab_key(session)
+        if not key or slug(key) in seen:
             continue  # no tab to key the colour cache on, or the same tab again
-        rgb = colors.tab_rgb(iid) or colors.folder_rgb(session.cwd)
+        rgb = colors.tab_rgb(key) or colors.folder_rgb(session.cwd)
         if rgb is None:
             continue  # unmapped folder and no cached colour — nothing to collide with
-        seen.add(slug(iid))
-        tabs.append((slug(iid), rgb, session.last_seen_pid))
+        seen.add(slug(key))
+        tabs.append((slug(key), rgb, session))
     return tabs
 
 
@@ -161,26 +173,28 @@ def dedupe_live(sessions: Iterable[Session]) -> list[str]:
     Idempotent: a recoloured tab resolves to its own cached colour on the next pass, so the
     group no longer collides and nothing is written.
 
-    A rewritten tab is also repainted at once through its pane's tty device (resolved
-    from the session's pid): an idle session's status line may not re-render for a long
-    time, and it would otherwise keep wearing the stale colour until it does.
+    A rewritten iTerm2 tab is also repainted at once through its pane's tty device (the
+    registry's ``term_tty``, else resolved from the session's pid): an idle session's
+    status line may not re-render for a long time, and it would otherwise keep wearing the
+    stale colour until it does. OSC 6 is iTerm2's escape: no other terminal gets it
+    (tp#3467 B8); there the reassigned colour shows in the ccc row only.
     """
     tabs = _resolved_tabs(sessions)
-    groups: dict[tuple[int, int, int], list[tuple[str, int | None]]] = {}
-    for tab_slug, rgb, pid in tabs:
-        groups.setdefault(rgb, []).append((tab_slug, pid))
+    groups: dict[tuple[int, int, int], list[tuple[str, Session]]] = {}
+    for tab_slug, rgb, session in tabs:
+        groups.setdefault(rgb, []).append((tab_slug, session))
     used = set(groups)
     recoloured: list[str] = []
     for group in groups.values():
-        for tab_slug, pid in group[1:]:  # group[0] is the oldest tab — it keeps the colour
+        for tab_slug, session in group[1:]:  # group[0] is the oldest tab — it keeps the colour
             free = next((rgb for rgb in PALETTE if rgb not in used), None)
             if free is None:
                 break  # palette exhausted: the rest keep the shared colour
             if _assign(tab_slug, free):
                 used.add(free)
                 recoloured.append(tab_slug)
-                if _repaint_enabled():
-                    tty_device = _pane_tty(pid)
+                if _repaint_enabled() and _iterm_tab(session):
+                    tty_device = session.term_tty or _pane_tty(session.last_seen_pid)
                     if tty_device:
                         _repaint(tty_device, free)
     return recoloured

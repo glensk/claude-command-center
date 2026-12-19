@@ -575,7 +575,7 @@ def _id_bg_rgb(session: Session) -> tuple[int, int, int] | None:
     ever called for a row with an OPEN tab — a row with no tab is left unpainted, so
     the background reads as "this one is on screen right now".
     """
-    return colors.tab_rgb(session.iterm_session_id) or colors.folder_rgb(session.cwd)
+    return colors.tab_rgb(tabsymbol.tab_key(session)) or colors.folder_rgb(session.cwd)
 
 
 def _bg_style(rgb: tuple[int, int, int]) -> str:
@@ -605,7 +605,7 @@ def _id_badge(session: Session, *, live: bool, root: str | None = None) -> str:
         return mark if cell_len(mark) >= 2 else f"{mark} "
     return (
         tabsymbol.cell_for(
-            session.iterm_session_id,
+            tabsymbol.tab_key(session),
             session.cwd,
             live=live,
             root=root,
@@ -2944,12 +2944,12 @@ class CommandCenterApp(App[None]):
             return
         sig = tuple(
             (
-                r.session.iterm_session_id,
-                tabsymbol.read(r.session.iterm_session_id),
+                tabsymbol.tab_key(r.session) or "",
+                tabsymbol.read(tabsymbol.tab_key(r.session)),
                 tabsymbol.role_symbol(r.session.session_id),  # tp#1288: adopt changes it
             )
             for r in rows
-            if r.session.iterm_session_id and not r.session.done
+            if tabsymbol.tab_key(r.session) and not r.session.done
         )
         if sig == self._last_badge_sig:
             return

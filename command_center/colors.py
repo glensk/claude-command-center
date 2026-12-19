@@ -67,19 +67,20 @@ def tab_rgb_dir() -> Path:
     return _tab_rgb_dir()
 
 
-def tab_rgb(iterm_session_id: str | None) -> tuple[int, int, int] | None:
+def tab_rgb(key: str | None) -> tuple[int, int, int] | None:
     """RGB the status line uses as the *session-id background*, or ``None``.
 
     Reads ``~/.cache/iterm-tab-rgb/<slug>`` — the per-tab colour written by the ``cd``
-    hook / ``iterm-set-tabtitle.py`` and keyed by ``$ITERM_SESSION_ID`` (``:`` → ``_``),
-    exactly the primary source ``statusline-command.sh`` reads for the coloured id. So
-    ``ccc peek`` can paint the id with the same background the user sees in Claude Code.
-    Callers fall back to :func:`folder_rgb` (the repo colour) when this returns ``None``,
-    mirroring the status line's own fallback chain.
+    hook / ``iterm-set-tabtitle.py``, keyed by the tab key (``tabsymbol.tab_key``: the
+    surface-generation key since tp#3467 B8, ``$ITERM_SESSION_ID`` with ``:`` → ``_`` for
+    older rows), the primary source ``statusline-command.sh`` reads for the coloured id.
+    So ``ccc peek`` can paint the id with the same background the user sees in Claude
+    Code. Callers fall back to :func:`folder_rgb` (the repo colour) when this returns
+    ``None``, mirroring the status line's own fallback chain.
     """
-    if not iterm_session_id:
+    if not key:
         return None
-    slug = iterm_session_id.replace(":", "_")
+    slug = key.replace(":", "_")
     try:
         raw = (_tab_rgb_dir() / slug).read_text(encoding="utf-8").strip().splitlines()
     except OSError:
