@@ -51,6 +51,60 @@ def test_plan_switch_picks_the_oracles_best_other_seat(
     )
     assert plan.env_names == ("AI_PUSH_LOCAL_ONLY",)
     assert plan.target_note == ""
+    # the hook runs under the TUI: the tab hints are the hook's own environment
+    monkeypatch.setenv("ITERM_SESSION_ID", "w1t6p0:HOOK")
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    plan = cs.plan_switch(_hook(tmp_path), "", start_pid=500, table=_table())
+    assert plan.tab_env == {"TMUX_PANE": "", "ITERM_SESSION_ID": "w1t6p0:HOOK"}
+
+
+def test_plan_switch_under_the_app_server_daemon_finds_the_tui_by_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex 0.179 runs the hook under its shared app-server daemon (no tty): the switch
+    resolved the daemon as "the codex" and refused it as not in the foreground."""
+    _prepare(tmp_path, monkeypatch, ["default", "de"])
+    home = {"CODEX_HOME": str(tmp_path / ".codex"), "PATH": "/bin"}
+    tui_env = {**home, "PWD": "/repo", "ITERM_SESSION_ID": "w1t6p0:TUI"}
+    args = {
+        300: ("/x/codex", ["codex", "-m", "gpt-5.6-sol"], tui_env),
+        800: ("/x/codex", ["codex"], {**home, "PWD": "/elsewhere"}),
+        810: ("/x/codex", ["codex", "-C", "/repo"], {"CODEX_HOME": str(tmp_path / ".codex-de")}),
+        100: ("/bin/zsh", ["-zsh"], {"PATH": "/bin"}),
+    }
+    monkeypatch.setattr(cs, "procargs", _fake_procargs(args))
+    monkeypatch.setenv("ITERM_SESSION_ID", "w1t6p0:DAEMON")  # the daemon's stale tab
+    daemon = "/x/bin/codex app-server --listen unix:// --managed-daemon"
+    table = {
+        **_table(),
+        300: PsRow(ppid=100, tty="ttys006", stat="S+", command="codex -m gpt-5.6-sol"),
+        700: PsRow(ppid=1, tty="??", stat="Ss", command=daemon),
+        710: PsRow(ppid=700, tty="??", stat="S", command="python3 hooks/codex-switch-hook.py"),
+        720: PsRow(ppid=710, tty="??", stat="S", command="ccc codex-switch"),
+        800: PsRow(ppid=1, tty="ttys007", stat="S+", command="codex"),
+        810: PsRow(ppid=1, tty="ttys008", stat="S+", command="codex -C /repo"),
+        820: PsRow(ppid=1, tty="ttys009", stat="S", command="codex"),  # background job
+    }
+    for pid in (400, 500):
+        del table[pid]
+    plan = cs.plan_switch(_hook(tmp_path), "de", start_pid=720, table=table)
+    assert plan.codex_pid == 300
+    assert plan.record.options == ["-C", "/repo", "-m", "gpt-5.6-sol"]
+    assert plan.tab_env["ITERM_SESSION_ID"] == "w1t6p0:TUI"
+    # a second TUI on the same seat in the same cwd: ambiguous, refused
+    table[900] = PsRow(ppid=1, tty="ttys010", stat="S+", command="codex")
+    args[900] = ("/x/codex", ["codex", "-C", "/repo"], {**home, "PWD": "/tmp"})
+    with pytest.raises(cs.SwitchError, match=r"2 foreground codex TUIs \(pids 300, 900\)"):
+        cs.plan_switch(_hook(tmp_path), "de", start_pid=720, table=table)
+    # … unless exactly one of them names the thread in its argv
+    args[900] = ("/x/codex", ["codex", "resume", THREAD], {**home, "PWD": "/repo"})
+    table[900] = PsRow(ppid=1, tty="ttys010", stat="S+", command=f"codex resume {THREAD}")
+    assert cs.plan_switch(_hook(tmp_path), "de", start_pid=720, table=table).codex_pid == 900
+    # no TUI holds the thread at all
+    for pid in (300, 900):
+        del table[pid]
+    with pytest.raises(cs.SwitchError, match="no foreground codex TUI on a terminal matches"):
+        cs.plan_switch(_hook(tmp_path), "de", start_pid=720, table=table)
 
 
 def test_plan_switch_explicit_seat_needs_force_when_held(

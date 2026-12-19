@@ -50,6 +50,14 @@ destination (its own telemetry intact — and Codex's SQLite history projection,
 continues from a byte offset, stays aligned), and only the new tail is scrubbed. Anything
 else is divergence: the destination is set aside and the switch refused.
 
+Which codex process: up to Codex 0.178 the hook is a child of the TUI, so the outermost
+``codex`` above it is the TUI. From 0.179 the TUI talks to a shared ``codex app-server``
+daemon (parent launchd, no tty) and the hook runs under THAT; its environment is whichever
+tab started it. Then the TUI is found by the thread instead (:func:`find_tui_pid`: a
+foreground codex on a tty with the transcript's ``CODEX_HOME`` and the thread's cwd, an
+ambiguity refused) and the tab hints (``$TMUX_PANE``, ``$ITERM_SESSION_ID``) come from the
+TUI's own environment.
+
 Why argv and env come from ``sysctl KERN_PROCARGS2`` (``snapshot.procargs_full``) and
 not ``ps``: a tp-launched review carries a multi-kilobyte multi-line prompt as ONE
 positional argument, and ``ps`` joins argv with spaces — unsplittable. The relaunch keeps
@@ -200,6 +208,7 @@ _ENV_VALUE_MAX = 2048
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 _SHELL_NAMES = frozenset({"zsh", "bash", "sh", "dash", "ksh", "fish"})
+_TAB_ENV = ("TMUX_PANE", "ITERM_SESSION_ID")
 _TOKEN_RE = re.compile(r"[0-9a-f]{12,32}")
 _THREAD_RE = re.compile(r"[0-9a-fA-F][0-9a-fA-F-]{7,}")
 
@@ -259,6 +268,10 @@ class Plan:
     # e.g. "forced past ccc's seat oracle on 'default' (rota: 14.9.–20.9. used by alice)"
     target_note: str = ""
     env_names: tuple[str, ...] = field(default_factory=tuple)  # names only — never values
+    # The TUI's tab hints ($TMUX_PANE, $ITERM_SESSION_ID): the hook's own environment when
+    # it runs under the TUI, the TUI's when it runs under the app-server daemon (whose
+    # environment is that of whichever tab happened to start it).
+    tab_env: dict[str, str] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -460,6 +473,83 @@ def find_codex_pid(start_pid: int, table: dict[int, Any]) -> int:
             found = current
         current = row.ppid
     return found
+
+
+def is_app_server(command: str) -> bool:
+    """True for a ``codex app-server …`` process (Codex 0.179's shared background daemon)."""
+    words = command.split()
+    return _program_name(command) == "codex" and len(words) > 1 and words[1] == "app-server"
+
+
+_CD_OPTIONS = frozenset({"-C", "--cd"})
+
+
+def _tui_cwd(argv: list[str], env: dict[str, str]) -> str:
+    """The working directory a codex TUI runs its thread in (realpath; ``""`` = unknown).
+
+    ``-C/--cd`` when given (relative to the launching shell's ``$PWD``), else ``$PWD``.
+    """
+    pwd = env.get("PWD", "")
+    chosen = option_value(argv[1:], _CD_OPTIONS) or pwd
+    if not chosen or not (os.path.isabs(chosen) or pwd):
+        return ""
+    return os.path.realpath(os.path.join(pwd, os.path.expanduser(chosen)))
+
+
+def find_tui_pid(thread_id: str, cwd: str, home: Path, table: dict[int, Any]) -> int:
+    """The codex TUI that owns *thread_id* when the hook runs under the app-server daemon.
+
+    Codex 0.179 runs hooks inside its shared ``codex app-server`` daemon (no tty, parent
+    launchd), not under the TUI, so the hook's ancestry names no terminal at all. The
+    candidates are the outermost ``codex`` programs in the FOREGROUND of a tty (the user
+    just typed ``/switch`` there) that are not an app-server, whose ``CODEX_HOME`` is
+    *home* and whose working directory is the thread's *cwd* (an unreadable or unknown
+    one stays a candidate: it cannot be ruled out). Several left: the one whose argv names
+    the thread (``resume <id>``), if exactly one does. Anything else raises
+    :class:`SwitchError` — guessing would quit somebody else's session.
+    """
+    from . import snapshot  # pylint: disable=import-outside-toplevel
+
+    want = os.path.realpath(cwd) if cwd else ""
+    matches: list[tuple[int, list[str]]] = []
+    for pid, row in sorted(table.items()):
+        if _program_name(row.command) != "codex" or is_app_server(row.command):
+            continue
+        if not snapshot.normalize_tty(row.tty) or "+" not in row.stat:
+            continue
+        parent = table.get(row.ppid)
+        if parent is not None and _program_name(parent.command) == "codex":
+            continue  # an in-process helper of a TUI, not the TUI
+        try:
+            _exe, argv, env = procargs(pid)
+        except OSError:
+            matches.append((pid, row.command.split()))
+            continue
+        tui_home = Path(env.get("CODEX_HOME") or "~/.codex").expanduser()
+        if not same_home(tui_home, home):
+            continue
+        tui_cwd = _tui_cwd(argv, env)
+        if want and tui_cwd and tui_cwd != want:
+            continue
+        matches.append((pid, argv))
+    if len(matches) > 1:
+        named = [(pid, argv) for pid, argv in matches if thread_id in argv]
+        if len(named) == 1:
+            matches = named
+    if len(matches) == 1:
+        return matches[0][0]
+    where = f"CODEX_HOME={home} in {cwd or '?'}"
+    if not matches:
+        raise SwitchError(
+            f"the hook runs under the Codex app-server and no foreground codex TUI on a "
+            f"terminal matches thread {thread_id} ({where})"
+        )
+    pids = ", ".join(str(pid) for pid, _argv in matches)
+    raise SwitchError(
+        f"the hook runs under the Codex app-server and {len(matches)} foreground codex TUIs "
+        f"(pids {pids}) match thread {thread_id} ({where}) — cannot tell which one to "
+        "relaunch; quit the others or resume it by hand"
+    )
 
 
 def shell_pid_of(pid: int, table: dict[int, Any]) -> int:
@@ -946,12 +1036,16 @@ def plan_switch(  # pylint: disable=too-many-locals,too-many-branches,too-many-s
         )
     if rollout_thread_id(transcript) != thread_id:
         raise SwitchError(f"{transcript.name} does not carry session_meta for thread {thread_id}")
-    # (2) The process: the outermost codex above this hook, in the foreground of its tty,
-    # whose own CODEX_HOME agrees with where the transcript lives.
+    # (2) The process: the outermost codex above this hook — or, when that is Codex
+    # 0.179's app-server daemon, the TUI holding the thread — in the foreground of its
+    # tty, whose own CODEX_HOME agrees with where the transcript lives.
     ps = table if table is not None else terminal.ps_table()
     codex_pid = find_codex_pid(os.getpid() if start_pid is None else start_pid, ps)
     if not codex_pid:
         raise SwitchError("could not find the codex process above this hook")
+    under_server = is_app_server(ps[codex_pid].command)
+    if under_server:
+        codex_pid = find_tui_pid(thread_id, hook.cwd, source.home, ps)
     row = ps[codex_pid]
     if "+" not in row.stat:
         raise SwitchError(f"codex pid {codex_pid} is not the foreground process of its terminal")
@@ -1017,6 +1111,8 @@ def plan_switch(  # pylint: disable=too-many-locals,too-many-branches,too-many-s
         except OSError:
             shell_env = {}
     carry = env_carry(codex_env, shell_env)
+    tab_source = codex_env if under_server else os.environ
+    tab_env = {name: tab_source.get(name, "") for name in _TAB_ENV}
     record = LaunchRecord(
         token=secrets.token_hex(8),
         thread_id=thread_id,
@@ -1037,6 +1133,7 @@ def plan_switch(  # pylint: disable=too-many-locals,too-many-branches,too-many-s
         codex_pid=codex_pid,
         target_note=note,
         env_names=tuple(sorted(carry)),
+        tab_env=tab_env,
     )
 
 
@@ -1098,10 +1195,12 @@ def run_switch(args: Any) -> int:  # pylint: disable=too-many-return-statements,
     from . import terminal  # pylint: disable=import-outside-toplevel
 
     table = terminal.ps_table()
-    pane = os.environ.get("TMUX_PANE", "")
+    pane = plan.tab_env.get("TMUX_PANE", "")
     # The live backend first (tp#3397 B4): a Ghostty tab opened from an iTerm shell
     # inherits that shell's $ITERM_SESSION_ID, which must not win over its tty.
-    iterm = terminal.live_iterm_hint(os.environ.get("ITERM_SESSION_ID", ""), plan.codex_pid, table)
+    iterm = terminal.live_iterm_hint(
+        plan.tab_env.get("ITERM_SESSION_ID", ""), plan.codex_pid, table
+    )
     # A Ghostty tab carries neither id: switch-now types into it by tty (tp#3467 B9).
     no_tab = terminal.tty_input_target(plan.codex_pid, table)[2] if not iterm and not pane else ""
     if no_tab:

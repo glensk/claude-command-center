@@ -28,6 +28,9 @@ def test_find_codex_pid_walks_to_the_outermost_exact_program() -> None:
     table[600] = PsRow(ppid=300, tty="ttys006", stat="S", command="codex app-server")
     assert cs.find_codex_pid(600, table) == 300  # a codex under codex → the outer one
     assert cs.find_codex_pid(999, table) == 0
+    # the TUI itself is no app-server: the old layout never takes the daemon detour
+    assert not cs.is_app_server(table[300].command) and cs.is_app_server(table[600].command)
+    assert not cs.is_app_server("/x/bin/codex-code-mode-host app-server")
 
 
 def test_shell_pid_of_finds_the_tab_shell() -> None:
