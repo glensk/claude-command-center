@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from bridgestub import SID, TAB, World, fixture_screen, turn_end, user
+from bridgestub import PID, SID, TAB, TTY, World, fixture_screen, turn_end, user
 from parkjobstub import LEDGER, NOW, _attach_setup, _box_draft, _grab_setup, _input_rows, _snapshot
 
 from command_center import cli, config, daemon, park, usage
@@ -447,6 +447,137 @@ def test_grab_attach_without_usable_reset_arms_retry_lease(
         row = store.get("live-1")
         assert row is not None and row.prompt == "precious text"
         assert row.fire_at == NOW + park.FIRE_RETRY_SEC and row.fire_window == ""
+
+
+# ---- the park panel over a Ghostty session ----------------------------------------------
+
+GH_PROMPT = "ghostty parked prompt"
+
+
+@pytest.fixture(name="gh")
+def gh_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """The focused tab is an established live session in Ghostty (bridgestub World with
+    ``backend="ghostty"``, its row in the default store); the panel returns
+    :data:`GH_PROMPT` and records the resolved header."""
+    from command_center import bridge_target, parkpanel, peek
+    from command_center.adapters import claude as claude_adapter
+
+    _grab_setup(monkeypatch, GH_PROMPT)
+    world = World(tmp_path, backend="ghostty")
+    world.write(user("earlier"), *turn_end())
+    world.db = config.db_path()
+    with Store() as store:
+        store.ensure(SID, cwd="/repo")
+        store.update_fields(
+            SID,
+            config_dir=str(world.config_dir),
+            term_backend="ghostty",
+            term_tty=TTY,
+            term_pid=PID,
+            term_pid_start="Mon Dec 14 09:00:00 2026",
+        )
+    monkeypatch.setattr(peek, "focused_session", lambda store, front: (store.get(SID), ""))
+
+    class _Adapter:
+        def discover(self) -> list[Any]:
+            return [world.live()]
+
+    monkeypatch.setattr(claude_adapter, "ClaudeAdapter", _Adapter)
+    monkeypatch.setattr(bridge_target, "default_deps", world.deps)
+    headers: list[str] = []
+
+    def _panel(header: str, initial: str = "", poll: object = None) -> str:
+        del header, initial
+        headers.append(_poll_result(poll)[0])
+        return GH_PROMPT
+
+    monkeypatch.setattr(parkpanel, "capture_prompt", _panel)
+    return {"world": world, "headers": headers}
+
+
+def _gh_row() -> Any:
+    with Store() as store:
+        row = store.get(SID)
+    assert row is not None
+    return row
+
+
+def test_grab_ghostty_session_now_types_through_the_ledger(gh: dict[str, Any]) -> None:
+    """A Ghostty session is offered for attach; ``-N`` types into its tty tab once."""
+    world: World = gh["world"]
+    assert cli.main(["park", "-g", "-N"]) == 0
+    assert gh["headers"][0].startswith(f"→ session {SID[:8]}")
+    assert world.texts == [GH_PROMPT] and world.draft_reads == 1
+    (row,) = _input_rows()
+    assert (row["kind"], row["origin"]) == ("park_now", "user")
+    with Store() as store:
+        assert not [s for s in store.list_sessions() if s.draft]
+
+
+def test_grab_ghostty_session_delayed_attach_fires_into_its_tab(
+    gh: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world: World = gh["world"]
+    assert cli.main(["park", "-g"]) == 0
+    fire_at = NOW + 1200 + park.DEFAULT_BUFFER_SEC
+    assert (_gh_row().prompt, _gh_row().fire_at) == (GH_PROMPT, fire_at)
+    assert not world.texts
+    monkeypatch.setattr(daemon, "notify", lambda title, msg, channels: None)
+    monkeypatch.setattr(usage, "read_usage", lambda label: None)
+    monkeypatch.setattr(time, "time", lambda: fire_at + 1)
+    with Store() as store:
+        daemon._deliver_attached_prompts(
+            store, config.load_config(), daemon.DaemonReport(), False, {SID: world.live()}
+        )
+    assert world.texts == [GH_PROMPT] and _gh_row().fire_at == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"identity": "mismatch"}, "terminal identity check failed: identity mismatch"),
+        ({"channel": False}, "the drive helper (config term_open_cmd) was not found"),
+        ({"draft_on": False}, "no draft check on Ghostty (config bridge_draft_read is off)"),
+    ],
+)
+def test_grab_ghostty_session_not_deliverable_saves_a_separate_job(
+    gh: dict[str, Any], change: dict[str, Any], reason: str
+) -> None:
+    """Stale identity, no drive helper, no draft check: the panel names the reason and
+    the prompt becomes a separate job; nothing is typed or read."""
+    world: World = gh["world"]
+    for key, value in change.items():
+        setattr(world, key, value)
+    assert cli.main(["park", "-g"]) == 0
+    want = f"daemon fires it in a new tab as a separate job  ·  ⚠ not attached: {reason}"
+    assert gh["headers"][0].endswith(want)
+    assert not world.texts and world.draft_reads == 0
+    assert _gh_row().prompt is None
+    with Store() as store:
+        assert [s.prompt for s in store.list_sessions() if s.draft] == [GH_PROMPT]
+
+
+def test_park_now_ghostty_draft_check_gone_refuses_before_typing(gh: dict[str, Any]) -> None:
+    """The draft check switched off after the panel attached: nothing is typed, the prompt
+    is held on the row with the "no draft check" notice."""
+    from command_center import bridge_target
+
+    world: World = gh["world"]
+    world.draft_on = False
+    cfg = config.load_config()
+    code = park._park_now(cfg, _gh_row(), None, GH_PROMPT, NOW, bridge_target.default_deps())
+    assert code == 0 and not world.texts and world.draft_reads == 0
+    assert not _input_rows() and _gh_row().prompt == GH_PROMPT
+
+
+def test_park_now_ghostty_partial_is_reported(
+    gh: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    world: World = gh["world"]
+    world.send_result = ("term-open", "partial")
+    assert cli.main(["park", "-g", "-N"]) == 1
+    assert world.texts == [GH_PROMPT] and _gh_row().fire_at == 0
+    assert "press Return in that tab" in capsys.readouterr().err
 
 
 def test_claim_fire_prints_prompt_once(capsys: pytest.CaptureFixture[str]) -> None:

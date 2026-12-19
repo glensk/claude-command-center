@@ -557,6 +557,39 @@ class GrabOptions:
 RESOLVE_JOIN_SEC = 15.0
 
 
+def _attach_blocker(  # pylint: disable=too-many-return-statements  # one exit per failed proof
+    session: Session, live: Any, deps: BridgeDeps | None
+) -> str:
+    """Why the panel may NOT attach to *session* (``""`` = it may), tp#3397 B5.
+
+    Attach needs a delivery the bridge can make (:func:`bridge_target.guarded_paste`): a
+    live interactive session (*live*, the panel's one registry read) in iTerm (its
+    stored tab) or in Ghostty, where the recorded terminal identity must still hold for
+    the registry's pid, the drive helper (the external launcher, config
+    ``term_open_cmd``) must resolve and — while the input-box guard is on — the draft
+    check (``bridge_draft_read``) must be available. The reason is shown in the panel
+    header; the prompt then becomes a separate job.
+    """
+    from . import bridge_target, termfocus
+
+    if live is None or not live.alive or live.kind != "interactive":
+        return "the session is not a live interactive one"
+    backend = session.term_backend or ""
+    if termfocus.iterm_uuid_applies(session):
+        return ""
+    if backend != terminal.BACKEND_GHOSTTY:
+        return f"ccc cannot type into a {backend} session" if backend else "no terminal recorded"
+    seams = deps or bridge_target.default_deps()
+    check = seams.incarnation(session, seams.ps_table(), int(live.pid or 0))
+    if not check.ok:
+        return f"terminal identity check failed: {check.reason or check.kind}"
+    if not seams.input_channel():
+        return "the drive helper (config term_open_cmd) was not found"
+    if seams.input_guard() and not seams.draft_read():
+        return "no draft check on Ghostty (config bridge_draft_read is off)"
+    return ""
+
+
 def _run_grab(args: argparse.Namespace) -> int:
     """``ccc park -g`` from the CLI: today's argv → :class:`GrabOptions` → :func:`grab`."""
     return grab(GrabOptions.from_args(args))
@@ -632,6 +665,7 @@ def grab(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
             session, refused = peek.focused_session(store, front)
         attach = None
         live = None
+        blocked = ""
         if session is not None and not session.draft and not opts.new_job:
             from .adapters.claude import ClaudeAdapter
 
@@ -641,15 +675,9 @@ def grab(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
                 (ls for ls in ClaudeAdapter().discover() if ls.session_id == session.session_id),
                 None,
             )
-            # Delivery into a session types into its tab, which is iTerm-only until the
-            # send port: a row recorded in another terminal keeps the detached path.
-            if (
-                live is not None
-                and live.alive
-                and live.kind == "interactive"
-                and session.iterm_session_id
-                and (session.term_backend or "") in ("", "iterm")
-            ):
+            # Attach only where the bridge can deliver (tp#3397 B5): iTerm or Ghostty.
+            blocked = _attach_blocker(session, live, deps)
+            if live is not None and not blocked:
                 attach = session
         cwd = session.cwd if session is not None and os.path.isdir(session.cwd or "") else ""
         if not cwd:
@@ -683,8 +711,12 @@ def grab(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
             tail = "arms a ~15 min retry" if attach is not None else "saves UNARMED"
         else:
             timing = format_fire(fire_at, now) if fire_at else "immediately"
-        if refused:
-            tail = f"{tail}  ·  ⚠ tab not attached: {refused}"
+        if refused or blocked:  # the separate job is said out loud, with its reason
+            tail = (
+                f"{tail}  ·  ⚠ tab not attached: {refused}"
+                if refused
+                else f"{tail} as a separate job  ·  ⚠ not attached: {blocked}"
+            )
         resolved.update(
             attach=attach,
             live=live if attach is not None else None,
