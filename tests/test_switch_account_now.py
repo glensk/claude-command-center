@@ -45,7 +45,8 @@ def test_switch_now_types_the_exact_relaunch_into_the_iterm_tab(
     expected = (
         f"cd {shlex.quote(env.args.cwd)} && ( unset CLAUDE_SECURESTORAGE_CONFIG_DIR; "
         f"export CLAUDE_CONFIG_DIR={shlex.quote(str(work))}; "
-        f"export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; {TYPED_SNIPPET}claude --resume {SID} )"
+        "export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1; export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; "
+        f"{TYPED_SNIPPET}claude --resume {SID} )"
     )
     assert env.kill.signals == [(PID, signal.SIGTERM)]
     assert env.typed == {"iterm": [(ITERM, expected)], "tmux": []}
@@ -66,7 +67,8 @@ def test_switch_now_types_the_resume_with_the_prompt_appended(
     expected = (
         f"cd {shlex.quote(env.args.cwd)} && ( unset CLAUDE_SECURESTORAGE_CONFIG_DIR; "
         f"export CLAUDE_CONFIG_DIR={shlex.quote(str(work))}; "
-        f"export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; {TYPED_SNIPPET}claude --resume {SID} "
+        "export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1; export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; "
+        f"{TYPED_SNIPPET}claude --resume {SID} "
         "-- 'pick up the re-route' )"
     )
     assert env.typed["iterm"] == [(ITERM, expected)]

@@ -16,13 +16,17 @@ def test_lean_start_flag_adds_cc_lean_start() -> None:
     assert lean[accounts.LEAN_START_VAR] == "1"
     plain = accounts.session_env_flags(accounts.LaunchTarget(""))
     assert accounts.LEAN_START_VAR not in plain
+    assert lean[accounts.ACCOUNT_DIALOG_VAR] == plain[accounts.ACCOUNT_DIALOG_VAR] == "1"
 
 
 def test_lean_start_pin_environ(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(accounts.LEAN_START_VAR, raising=False)
+    for var in (accounts.LEAN_START_VAR, accounts.TITLE_VAR, accounts.ACCOUNT_DIALOG_VAR):
+        monkeypatch.setenv(var, "x")  # registered, so the pin's writes are undone
+        monkeypatch.delenv(var)
     monkeypatch.setattr(accounts, "_mem_env", lambda _base: {})
     accounts.pin_environ("", False, "", lean_start=True)
     assert os.environ.get(accounts.LEAN_START_VAR) == "1"
+    assert os.environ.get(accounts.ACCOUNT_DIALOG_VAR) == "1"
 
 
 def test_lean_start_column_round_trips(tmp_path: Path) -> None:

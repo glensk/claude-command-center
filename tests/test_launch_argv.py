@@ -3,9 +3,10 @@
 PLAN_claude-bridge.md §7.1 / spike S-LAUNCH lists the eight ccc-started launch sites L1–L8.
 Each test below drives one site with the builder spied on, and asserts that (a) the site
 built its command through :func:`launch_argv.claude_argv`, (b) the session's canonical
-name arrived as ``--name <name>``, and (c) ``CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`` reaches
-the launched process — in ``os.environ`` before an ``execvp``, or as an ``export`` in a
-typed shell string.
+name arrived as ``--name <name>``, and (c) ``CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`` (and,
+in the typed strings, ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1``) reaches the launched
+process — in ``os.environ`` before an ``execvp``, or as an ``export`` in a typed shell
+string.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from profilestub import LABEL
 
 # The fire-await site needs a claimed ``ccc await`` group; reuse that module's fixture.
 from test_await_delivery import (  # noqa: F401  # pylint: disable=unused-import  # registers the fixture
@@ -30,7 +32,11 @@ from command_center import accounts, cli, launch_argv, session_continue, snapsho
 from command_center.store import Store
 
 NAME = "voice bridge"
-TITLE_EXPORT = "export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; "
+FLAG_EXPORTS = (
+    "export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1; export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; "
+)
+# The flags every ccc launch carries, whatever the row (accounts.session_env_flags).
+ALWAYS_ON = {accounts.TITLE_VAR: "1", accounts.ACCOUNT_DIALOG_VAR: "1"}
 
 
 @pytest.fixture(name="spy")
@@ -45,7 +51,7 @@ def spy_fixture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
     monkeypatch.setattr(launch_argv, "claude_argv", wrapped)
     monkeypatch.setattr(launch_argv, "lookup_name", lambda sid: NAME if sid else "")
-    for var in (accounts.TITLE_VAR, "CCC_NO_CODEX", "CLAUDE_CONFIG_DIR"):
+    for var in (*ALWAYS_ON, "CCC_NO_CODEX", "CLAUDE_CONFIG_DIR"):
         monkeypatch.setenv(var, "x")
         monkeypatch.delenv(var)
     return calls
@@ -145,7 +151,7 @@ def test_builder_looks_the_name_up_from_the_store(
 def test_command_string_quotes_and_prefixes() -> None:
     argv = launch_argv.claude_argv(resume="sid", name=NAME, prompt="it's")
     line = launch_argv.claude_command(accounts.LaunchTarget(""), argv, cwd="/a b")
-    assert line.startswith("unset ") and TITLE_EXPORT in line
+    assert line.startswith("unset ") and FLAG_EXPORTS in line
     assert line.endswith("cd '/a b' && claude --name 'voice bridge' --resume sid -- 'it'\"'\"'s'")
     sub = launch_argv.claude_command(accounts.LaunchTarget(""), argv, cwd="/r", subshell=True)
     assert sub.startswith("cd /r && ( unset ") and sub.endswith(" )")
@@ -156,12 +162,46 @@ def test_command_string_quotes_and_prefixes() -> None:
     ]
 
 
-def test_env_flags_always_disable_the_terminal_title() -> None:
-    assert accounts.session_env_flags(accounts.LaunchTarget("")) == {accounts.TITLE_VAR: "1"}
+def test_env_flags_always_disable_the_terminal_title_and_account_dialog() -> None:
+    assert accounts.session_env_flags(accounts.LaunchTarget("")) == ALWAYS_ON
     assert accounts.session_env_flags(accounts.LaunchTarget("", True)) == {
-        accounts.TITLE_VAR: "1",
+        **ALWAYS_ON,
         "CCC_NO_CODEX": "1",
     }
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+@pytest.mark.parametrize("rendering", ["env", "exec", "pin", "typed"])
+def test_every_rendering_carries_the_always_on_flags(
+    rendering: str, profiled: bool, exe: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The env dict, both exec pins and the typed relaunch line all carry the account-dialog
+    switch, a launch-profile row included: a moved session must never park at Claude Code's
+    "belongs to another account" dialog on any ccc launch."""
+    del exe  # configures the profile the typed line resolves
+    label = LABEL if profiled else ""
+    target = accounts.LaunchTarget("", False, label)
+    for var in ALWAYS_ON:
+        monkeypatch.setenv(var, "x")
+        monkeypatch.delenv(var)
+    monkeypatch.setattr(accounts, "_mem_env", lambda _base: {})
+    monkeypatch.setattr(accounts, "ensure_trusted", lambda *_a, **_k: True)
+    monkeypatch.setattr(launch_argv, "lookup_name", lambda _sid: "")
+    if rendering == "typed":
+        line = accounts.relaunch_command(target, "sid", "/repo")
+        assert FLAG_EXPORTS in line
+        assert (f"export {accounts.PROFILE_VAR}={label}; " in line) is profiled
+        return
+    if rendering == "env":
+        env = accounts.session_launch_env(target, {})
+    else:
+        if rendering == "exec":
+            accounts.session_apply_to_environ(target)
+        else:
+            accounts.pin_environ("", False, label)
+        env = dict(os.environ)
+    assert {name: env.get(name) for name in ALWAYS_ON} == ALWAYS_ON
+    assert env.get(accounts.PROFILE_VAR, "") == label
 
 
 # --------------------------------------------------------------------------- L1–L8
@@ -169,7 +209,7 @@ def test_l1_resume_in_new_tab(spy: list[dict[str, Any]], monkeypatch: pytest.Mon
     seen = _tabs(monkeypatch)
     assert terminal.resume_in_new_tab("/repo", "sid", "")
     assert spy and spy[-1]["resume"] == "sid"
-    assert TITLE_EXPORT in seen[0] and "claude --name 'voice bridge' --resume sid" in seen[0]
+    assert FLAG_EXPORTS in seen[0] and "claude --name 'voice bridge' --resume sid" in seen[0]
 
 
 def test_l1_resume_in_new_tab_tmux(
@@ -185,7 +225,7 @@ def test_l1_resume_in_new_tab_tmux(
 
     monkeypatch.setattr(terminal, "_tmux_window", fake_tmux)
     assert terminal.resume_in_new_tab("/repo", "sid", "")
-    assert spy and TITLE_EXPORT in seen[0] and "--name 'voice bridge'" in seen[0]
+    assert spy and FLAG_EXPORTS in seen[0] and "--name 'voice bridge'" in seen[0]
 
 
 def test_l2_cmd_resume(
@@ -271,7 +311,7 @@ def test_l5_cmd_start_job(
 
 def test_l6_relaunch_command(spy: list[dict[str, Any]]) -> None:
     line = accounts.relaunch_command(accounts.LaunchTarget(""), "sid", "/repo", "go on")
-    assert spy and TITLE_EXPORT in line
+    assert spy and FLAG_EXPORTS in line
     assert "claude --name 'voice bridge' --resume sid -- 'go on' )" in line
 
 
@@ -279,7 +319,7 @@ def test_l7_snapshot_restore(spy: list[dict[str, Any]], tmp_path: Path) -> None:
     pane = snapshot.SnapPane(kind="claude", cwd=str(tmp_path), session_id="sid")
     action = snapshot._claude_action(pane, lambda *_a: [])
     assert spy and action.command is not None
-    assert TITLE_EXPORT in action.command and "claude --name 'voice bridge'" in action.command
+    assert FLAG_EXPORTS in action.command and "claude --name 'voice bridge'" in action.command
 
 
 def test_l8_session_continue(
@@ -292,7 +332,7 @@ def test_l8_session_continue(
     script = tmp_path / "claude-session-continue"
     script.write_text("#!/bin/sh\n", encoding="utf-8")
     assert terminal.resume_halted_in_new_tab(str(tmp_path), "sid", str(script), "")
-    assert TITLE_EXPORT in seen[0]
+    assert FLAG_EXPORTS in seen[0]
 
 
 def test_no_site_hand_rolls_a_claude_argv() -> None:

@@ -305,7 +305,12 @@ def _default_seat() -> str:
 
 def _pin_registered(monkeypatch: pytest.MonkeyPatch, ambient: str = AMBIENT) -> None:
     """The exec pin mutates ``os.environ``: register every var it touches for restore."""
-    for var in ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "CCC_NO_CODEX", accounts.TITLE_VAR):
+    for var in (
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CCC_NO_CODEX",
+        accounts.TITLE_VAR,
+        accounts.ACCOUNT_DIALOG_VAR,
+    ):
         monkeypatch.setenv(var, "x")
         monkeypatch.delenv(var)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", ambient)

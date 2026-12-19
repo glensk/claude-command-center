@@ -799,8 +799,17 @@ def session_env_flags(session: SessionLaunch) -> dict[str, str]:
     the parent shell is left exactly as it was, so a session launched from inside a
     no-codex shell keeps that inheritance. ``CC_LEAN_START=1`` when the row's
     ``lean_start`` flag is set (quiet SessionStart hooks, tp#1681 L7w), same add-only rule.
+
+    ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`` always, too: Claude Code stamps the account
+    that owns a session into its transcript and, on a ``--resume`` under another account,
+    parks at "This session belongs to another account" (default: exit; the only way on
+    forks a copy under a new id). The stamp stays on the ORIGINAL account after a move,
+    so a session ccc moved between seats would hit that dialog again on every later
+    launch: hence every ccc launch carries the switch, not only the move itself. It is
+    set here and never in a seat's ``settings.json``, so a manual ``claude --resume``
+    outside ccc keeps the dialog. See ``docs/cross-account-resume.md``.
     """
-    flags = {TITLE_VAR: "1"}
+    flags = {TITLE_VAR: "1", ACCOUNT_DIALOG_VAR: "1"}
     if getattr(session, "no_codex", False):
         flags["CCC_NO_CODEX"] = "1"
     if getattr(session, "lean_start", False):
@@ -824,6 +833,8 @@ def session_launch_profile(session: object) -> str:
 
 # Claude Code's switch that keeps it from setting the terminal (tab) title.
 TITLE_VAR = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
+# Claude Code's switch that turns off its "session belongs to another account" dialog.
+ACCOUNT_DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
 
 def session_launch_env(

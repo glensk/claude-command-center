@@ -33,7 +33,8 @@ def test_relaunch_command_pins_a_non_default_account(
     assert accounts.relaunch_command(accounts.LaunchTarget(str(work)), SID, "/repo") == (
         f"cd /repo && ( unset CLAUDE_SECURESTORAGE_CONFIG_DIR; "
         f"export CLAUDE_CONFIG_DIR={shlex.quote(str(work))}; "
-        f"export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; {TYPED_SNIPPET}claude --resume {SID} )"
+        "export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1; export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; "
+        f"{TYPED_SNIPPET}claude --resume {SID} )"
     )
 
 
@@ -44,7 +45,8 @@ def test_relaunch_command_unsets_both_vars_for_the_default_account(
     private, _work = two_accounts
     assert accounts.relaunch_command(accounts.LaunchTarget(str(private)), SID, "/repo") == (
         f"cd /repo && ( unset CLAUDE_SECURESTORAGE_CONFIG_DIR CLAUDE_CONFIG_DIR; "
-        f"export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; {TYPED_SNIPPET}claude --resume {SID} )"
+        "export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1; export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1; "
+        f"{TYPED_SNIPPET}claude --resume {SID} )"
     )
 
 
