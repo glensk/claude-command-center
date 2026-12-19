@@ -110,7 +110,7 @@ def test_manual_tab_is_never_overwritten(writes: list[tuple[str, str]]) -> None:
 def test_an_unchanged_title_is_written_once_but_an_aim_change_forces_it(
     writes: list[tuple[str, str]],
 ) -> None:
-    """tp#1988: the sync skips a title it already wrote; `ccc set-aim` re-writes it anyway."""
+    """The sync skips a title it already wrote; `ccc set-aim` and `--sync --force` re-write it."""
     session = tab_session(aim="decide history improvements")
     tabsymbol.sync_live(ListStore(session))  # type: ignore[arg-type]
     tabsymbol.sync_live(ListStore(session))  # type: ignore[arg-type]
@@ -118,6 +118,9 @@ def test_an_unchanged_title_is_written_once_but_an_aim_change_forces_it(
     tabsymbol.push_title(session)
     first, again = titles(writes)
     assert first == again and again.endswith(" decide history improvements")
+    # `ccc tab-symbol --sync --force`: a terminal that dropped the titles gets them again.
+    tabsymbol.sync_live(ListStore(session), force=True)  # type: ignore[arg-type]
+    assert titles(writes)[2] == first
 
 
 def test_an_unverified_tty_gets_no_title(monkeypatch: pytest.MonkeyPatch) -> None:

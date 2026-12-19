@@ -7387,6 +7387,7 @@ def cmd_tab_symbol(args: argparse.Namespace) -> int:  # pylint: disable=too-many
       also prints the folder's colour (hex/name).
     * ``--sync`` — re-apply every tracked live session's ``<emoji> repo`` title to its
       tab (OSC 2 to its tty; badge tabs already open before the hook landed).
+      ``--force`` also rewrites titles ccc already wrote (the terminal dropped them).
     * ``--heal`` / ``--watch`` — prefix the badge onto tab titles renamed in iTerm (whose
       title override hides the session name ccc sets); once, or every 2 s.
     * ``--palette`` — print the per-tab badge pool, space-separated (llm-staff's lint keeps
@@ -7422,7 +7423,7 @@ def cmd_tab_symbol(args: argparse.Namespace) -> int:  # pylint: disable=too-many
 
     if args.sync:
         with Store() as store:
-            badged = tabsymbol.sync_live(store)
+            badged = tabsymbol.sync_live(store, force=bool(getattr(args, "force", False)))
         print(f"synced {len(badged)} tab title(s)")
         return 0
 
@@ -7586,6 +7587,13 @@ def _add_tab_symbol(sub: Any) -> None:
         action="store_true",
         help="re-apply every tracked live tab's '<emoji> repo' title (OSC 2 to its tty; "
         "badge tabs that were already open before the hook landed)",
+    )
+    p_sym.add_argument(
+        "-F",
+        "--force",
+        action="store_true",
+        help="with --sync, also rewrite titles ccc already wrote (after the terminal dropped "
+        "them, e.g. a Ghostty config reload that removed a fixed `title`)",
     )
     p_sym.add_argument(
         "-H",

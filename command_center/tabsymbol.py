@@ -626,7 +626,7 @@ def tab_owners(sessions: Iterable[Session]) -> list[Session]:
     return owners
 
 
-def sync_live(store: Store) -> list[str]:
+def sync_live(store: Store, *, force: bool = False) -> list[str]:
     """Ensure every non-done tracked session has a badge AND its tab shows it.
 
     For each tab carrying a session's tab key (its owner, see :func:`tab_owners`): claim
@@ -637,6 +637,9 @@ def sync_live(store: Store) -> list[str]:
     tabs whose badge was assigned (or reshuffled by palette recycling) after the title was
     last set, which the ``cd``-driven zsh hook can never reach while a CLI holds the
     foreground. A frozen tab is never written. Returns the session ids that were badged.
+
+    *force* rewrites titles the composer already wrote, for a terminal that dropped them
+    (a Ghostty config with a fixed ``title`` ignores OSC 2 until it is reloaded).
     """
     from . import config, session_names  # lazy
     from .store import pid_alive  # lazy
@@ -660,7 +663,7 @@ def sync_live(store: Store) -> list[str]:
             continue
         plans.append(_plan(session, key, _session_core(session, badge, cfg)))
         badged.append(session.session_id)
-    record_titles(store, plans, apply_titles(plans))
+    record_titles(store, plans, apply_titles(plans, force=force))
     return badged
 
 
