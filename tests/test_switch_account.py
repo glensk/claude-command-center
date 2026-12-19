@@ -27,10 +27,11 @@ from switchstub import (
     _live,
     _prepare_arm,
     _recorder,
+    _tab_row,
     _transcript,
 )
 
-from command_center import cli, hooks
+from command_center import cli, hooks, terminal
 from command_center.adapters import claude as claude_adapter
 from command_center.models import CloseClaim, LiveSession, SwitchClaim, now_ms
 from command_center.store import Store
@@ -302,6 +303,41 @@ def test_switch_account_force_records_the_flag(
     with Store() as store:
         row = store.get(SID)
     assert row is not None and row.switch_force == 1
+
+
+@pytest.mark.parametrize(
+    ("inside", "host", "want"),
+    [
+        (True, terminal.BACKEND_GHOSTTY, ""),  # a Ghostty tab inheriting $ITERM_SESSION_ID
+        (False, terminal.BACKEND_GHOSTTY, ""),  # the row's stored UUID, Ghostty live
+        (True, terminal.BACKEND_ITERM, ITERM),  # a real iTerm tab: unchanged
+    ],
+)
+def test_switch_account_now_resolves_the_live_backend_before_an_iterm_hint(
+    *,
+    two_accounts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    inside: bool,
+    host: str,
+    want: str,
+) -> None:
+    """``-N`` hands switch-now an iTerm id only while the session's live host is iTerm: a
+    Ghostty session's stale env or stored id is dropped and its tty path is used."""
+    private, _work = two_accounts
+    repo = _tab_row(tmp_path / "repo")
+    if inside:
+        monkeypatch.chdir(repo)
+        monkeypatch.setenv("ITERM_SESSION_ID", ITERM)
+    _prepare_arm(monkeypatch, two_accounts, live=_live(str(repo), private), inside=inside)
+    monkeypatch.setattr(terminal, "hosting_backend", lambda _pid, _t: host)
+    monkeypatch.setattr(terminal, "tty_input_target", lambda _p, _t: (host, "/dev/ttys009", ""))
+    calls: list[list[str]] = []
+    monkeypatch.setattr("command_center.spawn.spawn_ccc", _recorder(calls))
+    assert cli.main(["switch-account", "work", "-s", SID, "-N"]) == 0
+    assert len(calls) == 1
+    argv = calls[0]
+    assert argv[0] == "switch-now" and argv[argv.index("--iterm") + 1] == want
 
 
 @pytest.mark.parametrize(

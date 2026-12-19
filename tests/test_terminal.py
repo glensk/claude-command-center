@@ -127,6 +127,57 @@ def test_gui_app_pid_names_the_app_process_in_the_ancestry() -> None:
     assert terminal.gui_app_pid(7000, table) == ("", 0)
 
 
+@pytest.mark.parametrize(
+    ("host", "want"),
+    [
+        (terminal.BACKEND_GHOSTTY, ("/dev/ttys009", "ghostty")),  # stale hint: Ghostty path
+        (terminal.BACKEND_TERMINAL_APP, ("/dev/ttys009", "ghostty")),
+        (terminal.BACKEND_ITERM, ("/dev/ttys001", "")),  # a live iTerm tab: unchanged
+        ("", ("/dev/ttys001", "")),  # unknown host keeps the hint
+    ],
+)
+def test_relaunch_tab_resolves_the_live_backend_before_the_iterm_hint(
+    monkeypatch: pytest.MonkeyPatch, host: str, want: tuple[str, str]
+) -> None:
+    """A Ghostty tab opened from an iTerm shell inherits ``$ITERM_SESSION_ID``: the live
+    host decides, so the relaunch goes to the hosting tab's tty, not the stale iTerm id."""
+    monkeypatch.setattr(terminal, "hosting_backend", lambda _pid, _t: host)
+    monkeypatch.setattr(terminal, "iterm_session_tty", lambda _sid: "/dev/ttys001")
+    monkeypatch.setattr(
+        terminal, "tty_input_target", lambda _pid, _t: ("ghostty", "/dev/ttys009", "")
+    )
+    _pane_pid, tty, backend, refusal = terminal.relaunch_tab("", "w0t1p0:STALE", 4242, {})
+    assert ((tty, backend), refusal) == (want, "")
+
+
+@pytest.mark.parametrize("outcome", ["delivered", "refused", "partial", "uncertain"])
+@pytest.mark.parametrize(("text", "newline"), [("ccc codex-switch-exec t", True), ("", True)])
+def test_term_type_line_returns_the_launchers_drive_result(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, text: str, newline: bool
+) -> None:
+    """The line (``input``) and the bare Return (``keys enter``) paths hand back the
+    launcher's outcome unchanged; nothing to type is ``refused`` without a launcher run."""
+    from command_center import termopen
+
+    calls: list[str] = []
+
+    def _input(_tty: str, _b: str, typed: str, **_kw: object) -> termopen.DriveResult:
+        calls.append(f"input:{typed}")
+        return termopen.DriveResult(outcome, "why")
+
+    def _keys(_tty: str, _b: str, keys: list[str], **_kw: object) -> termopen.DriveResult:
+        calls.append(f"keys:{','.join(keys)}")
+        return termopen.DriveResult(outcome, "why")
+
+    monkeypatch.setattr(termopen, "send_input", _input)
+    monkeypatch.setattr(termopen, "send_keys", _keys)
+    got = terminal.term_type_line("ghostty", "/dev/ttys009", text, newline=newline)
+    assert got == termopen.DriveResult(outcome, "why")
+    assert calls == [f"input:{text}" if text else "keys:enter"]
+    empty = terminal.term_type_line("ghostty", "/dev/ttys009", "", newline=False)
+    assert empty.outcome == termopen.REFUSED and len(calls) == 1
+
+
 # --------------------------------------------------------------------------- #
 # The Stop-chain drain predicate (tp#225)
 #

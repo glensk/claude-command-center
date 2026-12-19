@@ -549,6 +549,47 @@ def test_switch_now_typing_failure_marks_the_ledger_row_failed(
     assert (row["kind"], row["state"], row["reason"]) == ("switch_resume", "failed", "not_typed")
 
 
+@pytest.mark.parametrize(
+    ("outcome", "rc", "state", "reason"),
+    [
+        ("delivered", 0, "pending", ""),
+        ("refused", 1, "failed", "not_typed"),
+        ("partial", 1, "pending", ""),
+        ("uncertain", 1, "pending", ""),
+    ],
+)
+def test_switch_now_types_a_ghostty_tab_despite_a_stale_iterm_hint_and_keeps_its_outcome(
+    *,
+    tmp_path: Path,
+    two_accounts: tuple[Path, Path],  # pylint: disable=redefined-outer-name
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    rc: int,
+    state: str,
+    reason: str,
+) -> None:
+    """A Ghostty tab inheriting ``$ITERM_SESSION_ID`` is typed into by its tty, never the
+    stale iTerm id; only a definite ``refused`` marks the ledger row ``not_typed``, and a
+    ``partial`` / ``uncertain`` relaunch is never typed a second time."""
+    from command_center import termopen
+
+    env = _prepare_now(tmp_path, monkeypatch, two_accounts)
+    env.args.prompt = "pick up the quokka re-route"
+    monkeypatch.setattr(terminal, "hosting_backend", lambda _pid, _t: terminal.BACKEND_GHOSTTY)
+    monkeypatch.setattr(terminal, "tty_input_target", lambda _p, _t: ("ghostty", TTY, ""))
+    lines: list[tuple[str, str, str]] = []
+
+    def _type_line(backend: str, tty: str, text: str, **_kw: object) -> termopen.DriveResult:
+        lines.append((backend, tty, text))
+        return termopen.DriveResult(outcome)
+
+    monkeypatch.setattr(terminal, "term_type_line", _type_line)
+    assert cli.cmd_switch_now(env.args) == rc
+    assert not env.typed["iterm"] and len(lines) == 1 and lines[0][:2] == ("ghostty", TTY)
+    (row,) = _input_rows()
+    assert (row["state"], row["reason"]) == (state, reason)
+
+
 def test_switch_now_refused_before_typing_writes_no_ledger_row(
     tmp_path: Path,
     two_accounts: tuple[Path, Path],  # pylint: disable=redefined-outer-name

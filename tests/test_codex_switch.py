@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from command_center import codex_switch as cs
-from command_center import config
+from command_center import config, termopen
 from command_center.snapshot import PsRow
 
 THREAD = "01a0909f-4ece-7900-a64f-2f29d0cf53ea"
@@ -741,6 +741,36 @@ def test_run_switch_dry_run_and_dispatch(
     assert len(spawned) == 1
 
 
+def test_run_switch_drops_an_inherited_iterm_id_in_a_ghostty_tab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Ghostty tab opened from an iTerm shell inherits ``$ITERM_SESSION_ID``: the live
+    backend wins, so the relauncher gets no iTerm id and types into the tab by its tty."""
+    _prepare(tmp_path, monkeypatch, ["default", "de"])
+    monkeypatch.setattr("command_center.terminal.ps_table", _table)
+    monkeypatch.setattr("command_center.terminal.hosting_backend", lambda _p, _t: "ghostty")
+    monkeypatch.setattr(
+        "command_center.terminal.tty_input_target", lambda _p, _t: ("ghostty", "/dev/ttys006", "")
+    )
+    monkeypatch.setenv("ITERM_SESSION_ID", "w1t6p0:STALE")
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    payload = tmp_path / "hook.json"
+    hook = {"session_id": THREAD, "transcript_path": _hook(tmp_path).transcript_path}
+    payload.write_text(json.dumps({**hook, "cwd": "/repo", "prompt": "/switch"}), "utf-8")
+    spawned: list[list[str]] = []
+
+    def _spawn(argv: list[str]) -> bool:
+        spawned.append(argv)
+        return True
+
+    monkeypatch.setattr("command_center.spawn.spawn_ccc", _spawn)
+    args = SimpleNamespace(input=str(payload), target="", dry_run=False, pid=500)
+    assert cs.run_switch(args) == 0
+    assert json.loads(capsys.readouterr().out)["reason"].startswith("⇄ switching")
+    assert len(spawned) == 1
+    assert spawned[0][spawned[0].index("--iterm") + 1] == ""
+
+
 def test_tty_free_of_codex_matches_the_program_not_a_mention() -> None:
     busy = _table()
     assert cs.tty_free_of_codex("ttys006", busy) is False  # codex still on it
@@ -760,6 +790,10 @@ class _FakeTerminal:
         self.table = table
         self.typed: list[str] = []
         self.gone_after_quit = True
+        #: A Ghostty tab's batches (``term_type_line``) and the scripted non-delivered
+        #: outcome of one of them: ``(batch index, outcome)``.
+        self.term_typed: list[str] = []
+        self.term_fail: tuple[int, str] | None = None
 
     def ps_table(self) -> dict[int, PsRow]:
         return dict(self.table)
@@ -785,6 +819,19 @@ class _FakeTerminal:
         self.typed.append(text if newline else text + "<no-return>")
         return True
 
+    def term_type_line(
+        self, _backend: str, _tty: str, text: str, *, newline: bool = True
+    ) -> termopen.DriveResult:
+        index = len(self.term_typed)
+        self.term_typed.append(text if newline else text + "<no-return>")
+        if self.term_fail is not None and self.term_fail[0] == index:
+            return termopen.DriveResult(self.term_fail[1], "scripted")
+        if text == "" and self.term_typed[-2:-1] == ["/quit<no-return>"]:
+            for pid in (300, 350, 400, 500, 200):
+                self.table.pop(pid, None)
+            self.table[100] = PsRow(ppid=1, tty="ttys006", stat="Ss+", command="-zsh")
+        return termopen.DriveResult(termopen.DELIVERED)
+
     def tmux_pane_info(self, _pane: str) -> tuple[int, str] | None:
         return None
 
@@ -801,6 +848,7 @@ def _fast(monkeypatch: pytest.MonkeyPatch, fake: _FakeTerminal) -> None:
         "command_center.terminal.type_into_iterm_session", fake.type_into_iterm_session
     )
     monkeypatch.setattr("command_center.terminal.tmux_send_keys", fake.tmux_send_keys)
+    monkeypatch.setattr("command_center.terminal.term_type_line", fake.term_type_line)
     monkeypatch.setattr("command_center.terminal.tmux_pane_info", fake.tmux_pane_info)
     monkeypatch.setattr("command_center.terminal.pid_descends_from", fake.pid_descends_from)
     monkeypatch.setattr(cs, "_pid_gone", lambda pid: pid not in fake.table)
@@ -860,6 +908,46 @@ def test_run_switch_now_falls_back_to_the_source_seat_after_a_failed_port(
     assert cs.run_switch_now(_now_args(record.token)) == 1
     assert fake.typed == ["/quit<no-return>", "", "ccc codex-switch-exec 0123456789abcdef -S"]
     assert list((Path(record.target_home) / RELATIVE).parent.glob("*.switch-diverged-*"))
+
+
+_QUIT, _LINE = "/quit<no-return>", "ccc codex-switch-exec 0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    ("fail", "rc", "typed"),
+    [
+        (None, 0, [_QUIT, "", _LINE]),  # delivered: unchanged
+        ((0, termopen.UNCERTAIN), 1, [_QUIT]),  # /quit may sit in the composer: stop
+        ((1, termopen.PARTIAL), 1, [_QUIT, ""]),  # the Return may have gone out: stop
+        ((2, termopen.UNCERTAIN), 1, [_QUIT, "", _LINE]),  # never a second line
+        ((2, termopen.REFUSED), 1, [_QUIT, "", _LINE, _LINE + " -S"]),  # source recovery
+    ],
+)
+def test_run_switch_now_in_a_ghostty_tab_acts_on_each_delivery_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail: tuple[int, str] | None,
+    rc: int,
+    typed: list[str],
+) -> None:
+    """A Ghostty tab carrying a stale iTerm id is typed into by its tty; only a definite
+    ``refused`` relaunch lets the source seat be typed, a ``partial`` / ``uncertain``
+    batch stops with nothing more typed."""
+    record = _record(tmp_path)
+    cs.write_record(record)
+    cs.mark_pending(THREAD, record.token)
+    _write(Path(record.source_home), [META, _limits(100, "x"), USER])
+    Path(record.target_home).mkdir()
+    fake = _FakeTerminal(_table())
+    fake.term_fail = fail
+    _fast(monkeypatch, fake)
+    monkeypatch.setattr("command_center.terminal.hosting_backend", lambda _p, _t: "ghostty")
+    monkeypatch.setattr(
+        "command_center.terminal.tty_input_target", lambda _p, _t: ("ghostty", "/dev/ttys006", "")
+    )
+    assert cs.run_switch_now(_now_args(record.token)) == rc
+    assert not fake.typed and fake.term_typed == typed
+    assert cs.pending_token(THREAD) == ""
 
 
 def test_run_switch_now_refuses_an_unbound_pid(

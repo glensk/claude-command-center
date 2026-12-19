@@ -1095,15 +1095,15 @@ def run_switch(args: Any) -> int:  # pylint: disable=too-many-return-statements,
             )
         )
         return 0
-    iterm = os.environ.get("ITERM_SESSION_ID", "")
-    pane = os.environ.get("TMUX_PANE", "")
-    if not iterm and not pane:
-        from . import terminal
+    from . import terminal  # pylint: disable=import-outside-toplevel
 
-        # A Ghostty tab carries neither id: switch-now types into it by tty (tp#3467 B9).
-        no_tab = terminal.tty_input_target(plan.codex_pid, terminal.ps_table())[2]
-    else:
-        no_tab = ""
+    table = terminal.ps_table()
+    pane = os.environ.get("TMUX_PANE", "")
+    # The live backend first (tp#3397 B4): a Ghostty tab opened from an iTerm shell
+    # inherits that shell's $ITERM_SESSION_ID, which must not win over its tty.
+    iterm = terminal.live_iterm_hint(os.environ.get("ITERM_SESSION_ID", ""), plan.codex_pid, table)
+    # A Ghostty tab carries neither id: switch-now types into it by tty (tp#3467 B9).
+    no_tab = terminal.tty_input_target(plan.codex_pid, table)[2] if not iterm and not pane else ""
     if no_tab:
         reason = (
             "no iTerm tab or tmux pane to relaunch in ($ITERM_SESSION_ID / $TMUX_PANE unset; "
@@ -1193,8 +1193,11 @@ def run_switch_now(args: Any) -> int:  # pylint: disable=too-many-return-stateme
 
     Fail-closed before the source exits (abort, Codex left alive, notification) and
     fail-SAFE after it (the source seat is relaunched instead, then the notification).
+    Every keystroke batch carries the launcher's outcome (tp#3397 B4): only a definite
+    ``refused`` lets the relauncher type something else; a ``partial`` or ``uncertain``
+    one stops with a log and a manual recovery instruction, nothing more typed.
     """
-    from . import terminal  # pylint: disable=import-outside-toplevel
+    from . import terminal, termopen  # pylint: disable=import-outside-toplevel
 
     token = (args.token or "").strip()
     pid = int(args.pid or 0)
@@ -1227,42 +1230,58 @@ def run_switch_now(args: Any) -> int:  # pylint: disable=too-many-return-stateme
     # set by step (1) below, read by deliver() at call time.
     pane_pid, tty, tty_backend = 0, "", ""
 
-    def deliver(text: str, *, newline: bool = True) -> bool:
+    def deliver(text: str, *, newline: bool = True) -> termopen.DriveResult:
+        """One keystroke batch into the tab and its outcome: the launcher's own for a
+        Ghostty tab; tmux and iTerm answer a bool, read as delivered / refused."""
         if pane:
-            return terminal.tmux_send_keys(pane, text, newline=newline)
-        if tty_backend:
+            typed = terminal.tmux_send_keys(pane, text, newline=newline)
+        elif tty_backend:
             return terminal.term_type_line(tty_backend, tty, text, newline=newline)
-        return terminal.type_into_iterm_session(iterm, text, newline=newline)
+        else:
+            typed = terminal.type_into_iterm_session(iterm, text, newline=newline)
+        return termopen.DriveResult(termopen.DELIVERED if typed else termopen.REFUSED)
 
-    def deliver_slash(command: str) -> bool:
-        """Type a TUI slash command: the text first, the Return a beat later.
+    def reached(what: str, result: termopen.DriveResult) -> str:
+        detail = f": {result.detail}" if result.detail else ""
+        return f"{what} reached the tab {result.outcome}{detail}"
 
-        The composer's paste-burst heuristic (``paste_burst.rs``: ≥ 3 chars within 8 ms
-        each) would otherwise swallow a Return that arrives with the burst as a newline
-        inside the "paste" and never submit the command.
-        """
-        if not deliver(command, newline=False):
-            return False
-        time.sleep(SLASH_ENTER_DELAY_SEC)
-        return deliver("", newline=True)
-
-    def abort(reason: str) -> int:
+    def abort(reason: str, *, typed: str = "nothing typed") -> int:
         """Before the source exited: leave it alive, say so."""
         clear_pending(thread_id)
-        log(f"{reason} — Codex left running, nothing typed")
+        log(f"{reason} — Codex left running, {typed}")
         notify(f"{thread_id[:8]}: {reason}. Quit Codex by hand, then run: {exec_line(token)}")
         return 1
 
+    def stop(reason: str, recovery: str) -> int:
+        """A ``partial`` / ``uncertain`` delivery: something may sit in the tab or already
+        run, so nothing more is typed — the log and the notification carry *recovery*."""
+        clear_pending(thread_id)
+        log(f"{reason} — stopped, nothing more typed. {recovery}")
+        notify(f"{thread_id[:8]}: {reason}. {recovery}")
+        return 1
+
     def fall_back(reason: str) -> int:
-        """After the source exited: relaunch the SOURCE seat so the tab never ends dead."""
+        """After the source exited and nothing of the relaunch reached the tab: relaunch
+        the SOURCE seat so the tab never ends dead — only onto a FRESH idle shell prompt."""
         clear_pending(thread_id)
         line = exec_line(token, source=True)
-        typed = deliver(line)
-        log(f"{reason} — {'relaunched the source seat' if typed else 'could not type'} ({line})")
-        notify(
-            f"{thread_id[:8]}: {reason}. "
-            + (f"Back on seat {record.source_label!r}." if typed else f"Run by hand: {line}")
-        )
+        if not tty_free_of_codex(tty, terminal.ps_table()):
+            log(f"{reason} — {tty} is not at an idle shell prompt, nothing typed ({line})")
+            notify(f"{thread_id[:8]}: {reason}. Run by hand at the shell prompt: {line}")
+            return 1
+        result = deliver(line)
+        if result.outcome == termopen.DELIVERED:
+            log(f"{reason} — relaunched the source seat ({line})")
+            notify(f"{thread_id[:8]}: {reason}. Back on seat {record.source_label!r}.")
+        elif result.outcome == termopen.REFUSED:
+            log(f"{reason} — could not type ({line})")
+            notify(f"{thread_id[:8]}: {reason}. Run by hand: {line}")
+        else:
+            log(f"{reason} — {reached('the source relaunch', result)}, not retyped ({line})")
+            notify(
+                f"{thread_id[:8]}: {reason}. Check the tab: if Codex did not start, clear the "
+                f"prompt (Ctrl-U) and run by hand: {line}"
+            )
         return 1
 
     # (1) The terminal: its tty binds the pid and proves idleness later (with neither id,
@@ -1302,8 +1321,29 @@ def run_switch_now(args: Any) -> int:  # pylint: disable=too-many-return-stateme
         return abort(problem)
     if started and terminal.pid_start(pid) != started:
         return abort(f"pid {pid} was recycled before /quit")
-    if not deliver_slash("/quit"):
+    # /quit and its Return stay two batches, each with its own outcome: the composer's
+    # paste-burst heuristic (``paste_burst.rs``: ≥ 3 chars within 8 ms each) would swallow a
+    # Return that arrives with the burst as a newline inside the "paste".
+    source_line = exec_line(token, source=True)
+    result = deliver("/quit", newline=False)
+    if result.outcome == termopen.REFUSED:
         return abort("could not type /quit into the tab")
+    if result.outcome != termopen.DELIVERED:
+        return stop(
+            reached("/quit", result),
+            "Check the tab: clear Codex's composer and quit Codex by hand, then resume the "
+            f"source seat with: {source_line}",
+        )
+    time.sleep(SLASH_ENTER_DELAY_SEC)
+    result = deliver("", newline=True)
+    if result.outcome == termopen.REFUSED:
+        return abort("could not press Return after /quit", typed="/quit left unsent")
+    if result.outcome != termopen.DELIVERED:
+        return stop(
+            reached("the Return after /quit", result),
+            "Check the tab: quit Codex by hand if it still runs, then resume the source seat "
+            f"with: {source_line}",
+        )
     if not _wait_until(lambda: _pid_gone(pid), QUIT_WAIT_SEC):
         return abort(f"codex pid {pid} did not quit within {QUIT_WAIT_SEC:.0f}s of /quit")
     # (3) The tty must be back at a shell prompt — twice, a settle apart — and the source
@@ -1325,8 +1365,15 @@ def run_switch_now(args: Any) -> int:  # pylint: disable=too-many-return-stateme
         return fall_back(str(exc))
     # (5) Deliver into the same pane/tab. No new-tab fallback.
     line = exec_line(token)
-    if not deliver(line):
+    result = deliver(line)
+    if result.outcome == termopen.REFUSED:
         return fall_back("could not type the relaunch into the tab")
+    if result.outcome != termopen.DELIVERED:
+        return stop(
+            reached("the relaunch", result),
+            f"Check the tab: if Codex did not start, clear the prompt (Ctrl-U) and run by "
+            f"hand: {line}",
+        )
     clear_pending(thread_id)
     log(
         f"relaunched on seat {record.target_label!r} ({ported.name}) via "

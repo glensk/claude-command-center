@@ -2554,7 +2554,7 @@ def cmd_switch_account(args: argparse.Namespace) -> int:  # pylint: disable=too-
         # Only reachable with -f: a REAL turn was just cut off mid-work, which -K counts as
         # interrupted for the same reason a halt is — the relaunch resumes it.
         prompt = SWITCH_CONTINUE_PROMPT
-    from . import spawn
+    from . import spawn, termfocus
 
     iterm = (
         os.environ.get("ITERM_SESSION_ID", "") if inside else (row.iterm_session_id if row else "")
@@ -2563,11 +2563,15 @@ def cmd_switch_account(args: argparse.Namespace) -> int:  # pylint: disable=too-
     if not pane and not inside:
         located = terminal.tmux_pane_for_session(session_id)
         pane = located[1] if located else ""
+    # The live backend first (tp#3397 B4): a Ghostty tab opened from an iTerm shell
+    # inherits a stale $ITERM_SESSION_ID, and a row that moved terminals keeps its UUID.
+    ps_now = terminal.ps_table()
+    if not inside and row is not None and not termfocus.iterm_uuid_applies(row):
+        iterm = ""
+    iterm = terminal.live_iterm_hint(iterm or "", env_pid or live.pid, ps_now)
     # A Ghostty tab carries neither id: switch-now types into it by its tty (tp#3467 B9).
     no_tab = (
-        terminal.tty_input_target(env_pid or live.pid, terminal.ps_table())[2]
-        if not iterm and not pane
-        else ""
+        terminal.tty_input_target(env_pid or live.pid, ps_now)[2] if not iterm and not pane else ""
     )
     if no_tab:
         print(
@@ -2938,15 +2942,35 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         if prompt
         else None
     )
+    # The launcher reports refused / partial / uncertain / delivered (tp#3397 B4); tmux and
+    # iTerm answer a bool, read as delivered / refused as before.
+    from . import termopen  # pylint: disable=import-outside-toplevel
+
     if pane:
-        delivered, rung = terminal.tmux_send_keys(pane, manual), "tmux"
+        rung = "tmux"
+        typed = terminal.tmux_send_keys(pane, manual)
+        outcome = termopen.DriveResult(termopen.DELIVERED if typed else termopen.REFUSED)
     elif tty_backend:
-        delivered, rung = terminal.term_type_line(tty_backend, tty, manual), tty_backend
+        rung = tty_backend
+        outcome = terminal.term_type_line(tty_backend, tty, manual)
     else:
-        delivered, rung = terminal.type_into_iterm_session(iterm, manual), "iterm"
-    if not delivered:
+        rung = "iterm"
+        typed = terminal.type_into_iterm_session(iterm, manual)
+        outcome = termopen.DriveResult(termopen.DELIVERED if typed else termopen.REFUSED)
+    if outcome.outcome == termopen.REFUSED:
         input_ledger.mark_failed(Store, input_id, input_ledger.REASON_NOT_TYPED)
         return fail(f"could not type into the {rung} session")
+    if outcome.outcome != termopen.DELIVERED:
+        # Part of the line may sit at the prompt or already run: never retype it, and the
+        # ledger row stays pending (the prompt may yet reach the transcript).
+        detail = f": {outcome.detail}" if outcome.detail else ""
+        log(f"the relaunch reached the {rung} tab {outcome.outcome}{detail} — not retyped")
+        _notify_switch(
+            f"{session_id[:8]}: the relaunch may be half-typed in the {rung} tab "
+            f"({outcome.outcome}). Check the tab: if claude did not start, clear the prompt "
+            f"(Ctrl-U) and run by hand: {manual}"
+        )
+        return 1
     log(f"relaunched under {label!r} via {rung}")
     return 0
 

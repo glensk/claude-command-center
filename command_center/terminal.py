@@ -33,9 +33,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .screenread import ScreenCell, ScreenRead
+
+if TYPE_CHECKING:
+    from .termopen import DriveResult
 
 # Same marker as ``adapters.claude._KEEPWARM_MARKER`` (kept here to avoid an import cycle).
 _KEEPWARM_MARKER = "cc-keepwarm.sh"
@@ -3756,20 +3759,23 @@ def term_send_keys(backend: str, tty: str, keys: Sequence[str], *, delay: float 
     return _API_NONE if result.outcome == termopen.REFUSED else _API_PARTIAL
 
 
-def term_type_line(backend: str, tty: str, text: str, *, newline: bool = True) -> bool:
+def term_type_line(backend: str, tty: str, text: str, *, newline: bool = True) -> DriveResult:
     """:func:`type_into_iterm_session` for the *backend* terminal on *tty* (a shell prompt
     after the session's process exited): *text* through the launcher's ``input`` verb
-    (``-n`` without *newline*), a bare Return as the ``enter`` key. True only on a
-    ``delivered`` reply."""
+    (``-n`` without *newline*), a bare Return as the ``enter`` key.
+
+    The launcher's :class:`~command_center.termopen.DriveResult` as is (tp#3397 B4):
+    ``delivered``, ``refused`` (nothing went out: the only outcome a caller may recover
+    from by typing something else), ``partial`` or ``uncertain`` (something may have gone
+    out: never type a second line). No tty or nothing to type is ``refused``.
+    """
     from . import termopen
 
     if not tty or (not text and not newline):
-        return False
+        return termopen.DriveResult(termopen.REFUSED, "no tty or nothing to type")
     if not text:
-        result = termopen.send_keys(tty, backend, ["enter"], delay=0)
-    else:
-        result = termopen.send_input(tty, backend, text, submit=newline)
-    return result.outcome == termopen.DELIVERED
+        return termopen.send_keys(tty, backend, ["enter"], delay=0)
+    return termopen.send_input(tty, backend, text, submit=newline)
 
 
 def term_close(backend: str, tty: str) -> bool:
@@ -3806,12 +3812,33 @@ def tty_input_target(pid: int, table: dict[int, Any]) -> tuple[str, str, str]:
     return app, tty, ""
 
 
+#: Live backends that rule out an iTerm hint: the session provably runs in another GUI
+#: terminal, so a ``$ITERM_SESSION_ID`` it carries was inherited from an iTerm shell.
+_NOT_ITERM_HOSTS = (BACKEND_GHOSTTY, BACKEND_TERMINAL_APP)
+
+
+def live_iterm_hint(iterm: str, pid: int, table: dict[int, Any]) -> str:
+    """*iterm* (an iTerm session id from ``$ITERM_SESSION_ID`` or the registry) when it
+    may still name *pid*'s tab, else ``""`` (tp#3397 B4).
+
+    The live backend is resolved first: a *pid* hosted by Ghostty or Terminal.app
+    (:func:`hosting_backend`) runs outside iTerm, so the hint is stale — a Ghostty tab
+    opened from an iTerm shell inherits that shell's id. iTerm, tmux or an unknown host
+    (no *pid*) keep the hint.
+    """
+    if not iterm:
+        return ""
+    app = hosting_backend(pid, table) if pid > 0 else ""
+    return "" if app in _NOT_ITERM_HOSTS else iterm
+
+
 def relaunch_tab(
     pane: str, iterm: str, pid: int, table: dict[int, Any]
 ) -> tuple[int, str, str, str]:
     """``(pane_pid, tty, tty_backend, refusal)`` of the tab a switch relaunch types into.
 
-    The tmux *pane* (its shell pid and tty), else the *iterm* session's tty, else the
+    The tmux *pane* (its shell pid and tty), else the *iterm* session's tty while the
+    live backend hosting *pid* still allows it (:func:`live_iterm_hint`), else the
     Ghostty tab hosting *pid* by its tty (*tty_backend* set: typed into through the
     launcher, :func:`tty_input_target`). *refusal* names why there is no such tab.
     """
@@ -3821,6 +3848,7 @@ def relaunch_tab(
             return 0, "", "", "the tmux pane is gone"
         tty = info[1] if not info[1] or info[1].startswith("/dev/") else f"/dev/{info[1]}"
         return info[0], tty, "", ""
+    iterm = live_iterm_hint(iterm, pid, table)
     if iterm:
         return 0, iterm_session_tty(iterm), "", ""
     backend, tty, refused = tty_input_target(pid, table)

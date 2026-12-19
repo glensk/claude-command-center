@@ -297,7 +297,9 @@ value is ever typed into a shell; the TUI is quit with `/quit` only (no SIGTERM)
 rollout is PREFIX-MERGED (the target's own bytes kept, only the new tail's `rate_limits`
 nulled — ccc's per-seat readers and Codex's byte-offset history projection both depend on
 that; divergence is set aside and refused); a failure after the source exited relaunches
-the SOURCE seat. Tests: `tests/test_codex_switch.py`.
+the SOURCE seat, but only after a definite `refused` delivery and onto a fresh idle shell
+prompt: a `partial` / `uncertain` one (`termopen.DriveResult`) stops with a log and a manual
+recovery instruction, never a second line. Tests: `tests/test_codex_switch.py`.
 
 ## The codex launch policy (do not regress)
 
