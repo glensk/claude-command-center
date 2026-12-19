@@ -9706,7 +9706,9 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "read-only: walk the park's path to iTerm (app, Automation, cookie, transport, "
-            "with -p the pane's screen, foreground process and composer); no tick, no log"
+            "with -p the pane's screen, foreground process and composer); under "
+            'launcher = "ghostty" probe Ghostty (app, running, a bounded terminal-collection '
+            "query); no tick, no log"
         ),
     )
     p_uwin.add_argument(

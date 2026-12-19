@@ -877,6 +877,19 @@ terminal's Automation identity: `ccc update-window -D -P [-p UUID]` prints a scr
 environment and session type (it writes and loads nothing), so the diagnose runs as the
 night job does.
 
+**Diagnosing an unreachable Ghostty.** Under `launcher = "ghostty"`, `ccc update-window -D
+[-j]` probes Ghostty instead, read-only and bounded, from the invoking context (its
+executable's Automation identity): `app` (Ghostty.app installed; no Apple event), `running`
+(NSWorkspace; the probe never launches Ghostty), then ONE bounded Apple event that counts
+the terminal collection (no `activate`, nothing opened, typed or closed), whose failure is
+`automation` (an Apple-event error; `-1743`/`-1744` carry `denied`), `timeout` (no answer
+within 8 s, a pending prompt looks like this) or `reply` (malformed; `terminals: 0`, an
+empty collection, is valid). The outcome is one of `app_absent`, `app_not_running`,
+`automation_failed`, `query_timeout`, `reply_malformed` or `ok`, with the same `ok` /
+`outcome` / `stages` record and exit codes (0 / 1) as the iTerm diagnose, which this path
+never imports. The iTerm fixture flags `-p` / `-P` are refused there (`iTerm fixture flags
+need launcher = "iterm"`, exit 2).
+
 **The stuck-iTerm guard** (no resident connection; the same probe, `iterm_diagnose.diagnose`
 without a pane, under a hard 45 s bound: no answer or a crash counts as unresponsive, every
 outcome but `ok` and `app_absent` too). *Evening warning*: a tick in the six hours before the
@@ -5022,7 +5035,8 @@ Under a non-iTerm launcher the iTerm-only background paths (the renamed-tab badg
 the update-window iTerm probe, the tab-release sweep, the `ccc await` channel probe and
 `ccc snapshot`'s layout walk) never import `iterm_api` / `iterm_conn` / `iterm_diagnose` or
 the `iterm2` package (the await poller records no channel health there, so `ccc doctor`
-shows its row as not probed); `update-window -D` stays an iTerm-only diagnostic.
+shows its row as not probed); `update-window -D` under `launcher = "ghostty"` runs the
+Ghostty diagnose instead (see "Diagnosing an unreachable Ghostty").
 
 **Lifecycle on other terminals** (tp#3467 B9a). The session lifecycle keys on the terminal
 registry (backend, tty, launcher id, Claude pid + start time), not on an iTerm session id.

@@ -255,7 +255,13 @@ def test_scratch_plist_uses_the_installed_program_prefix(tmp_path: Path) -> None
     assert "StartInterval" not in data
 
 
-def test_update_window_routes_diagnose_without_a_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("pane", "plist"), [("", False), (PANE, False), ("", True)])
+def test_update_window_routes_diagnose_without_a_tick(
+    monkeypatch: pytest.MonkeyPatch, pane: str, plist: bool
+) -> None:
+    """Under an iTerm launcher ``-D`` (with ``-p`` / ``-P`` too) stays the iTerm diagnose."""
+    from command_center import ghostty_diagnose, terminal
+
     seen: list[argparse.Namespace] = []
 
     def fake(args: argparse.Namespace) -> int:
@@ -263,6 +269,8 @@ def test_update_window_routes_diagnose_without_a_tick(monkeypatch: pytest.Monkey
         return 7
 
     monkeypatch.setattr(diag, "run", fake)
-    args = argparse.Namespace(diagnose=True, plist=False, pane="", json=True)
+    monkeypatch.setattr(terminal, "gui_backend", lambda: terminal.BACKEND_ITERM)
+    monkeypatch.setattr(ghostty_diagnose, "run", lambda _a: pytest.fail("ghostty probe ran"))
+    args = argparse.Namespace(diagnose=True, plist=plist, pane=pane, json=True)
     assert update_window.run(args) == 7
     assert seen == [args]

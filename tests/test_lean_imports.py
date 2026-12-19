@@ -73,12 +73,24 @@ def test_forbidden_matcher_spares_usagecache() -> None:
 
 
 _NOT_ITERM_PROBE = """
-import json, sys
+import argparse, contextlib, io, json, sys
 from command_center import await_eval, snapshot, tabrelease, tabsymbol, update_window
+from command_center import ghostty_diagnose as gd
 from command_center.store import Store
 with Store() as store:
     channels = await_eval.record_channel_health(store, 1_000)
+deps = gd.DiagnoseDeps(
+    installed=lambda: True,
+    running=lambda: True,
+    apple_event=lambda _s, _t: gd.AppleEvent(0, "ok 0\\n"),
+)
+real = gd.run
+gd.run = lambda args: real(args, deps)
+args = argparse.Namespace(diagnose=True, plist=False, pane="", json=True)
+with contextlib.redirect_stdout(io.StringIO()):
+    diagnose_rc = update_window.run(args)
 out = {
+    "diagnose": diagnose_rc,
     "channels": channels,
     "heal": tabsymbol.heal_renamed_tabs_once(),
     "watch": tabsymbol.watch(iterations=0),
@@ -95,8 +107,8 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 @pytest.mark.slow(reason="a fresh interpreter imports the store, adapters and snapshot")
 def test_a_ghostty_launcher_never_imports_the_iterm_modules(tmp_path: Path) -> None:
     """tp#3467 B9: under ``launcher = "ghostty"`` the badge watcher, the update-window
-    probe, the tab-release sweep, the await channel probe and the snapshot capture never
-    load ``iterm_api``,
+    probe and its ``-D`` diagnose, the tab-release sweep, the await channel probe and the
+    snapshot capture never load ``iterm_api``,
     ``iterm_conn``, ``iterm_diagnose`` or the ``iterm2`` package."""
     report = tmp_path / "report.json"
     (tmp_path / "command-center").mkdir()
@@ -120,6 +132,7 @@ def test_a_ghostty_launcher_never_imports_the_iterm_modules(tmp_path: Path) -> N
     )
     got = json.loads(report.read_text(encoding="utf-8"))
     assert (got["heal"], got["watch"], got["probe"]) == (0, 0, "not_iterm")
+    assert got["diagnose"] == 0  # ``update-window -D`` took the Ghostty branch
     assert (got["panes"], got["layout"]) == ("launcher is not iTerm", "sessions")
     assert got["channels"] is None  # the await poller starts no iTerm2 API probe child
     iterm = {

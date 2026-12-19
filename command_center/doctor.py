@@ -686,8 +686,28 @@ def _iterm_checks(exe: str) -> list[Check]:
     return checks
 
 
-def _ghostty_checks(exe: str) -> list[Check]:
-    """The Ghostty rows (tp#3396 B5): app + osascript, ccc's interpreter's grant, the proof."""
+def _ghostty_drive_check(cfg: config.Config) -> Check:
+    """The Ghostty drive helper (config ``term_open_cmd``): ccc types into a Ghostty tab only
+    through it. Missing = − : input (send, answer, the park panel's attach) fails, launches
+    do not. A file check; the helper is never run here."""
+    from . import termopen  # pylint: disable=import-outside-toplevel
+
+    label = "Ghostty drive helper"
+    cmd = str(cfg.term_open_cmd or "").strip() or termopen.DEFAULT_CMD
+    argv = termopen.command_argv(cmd)
+    if argv is None:
+        return Check(
+            NA,
+            label,
+            f"{cmd!r} not found (config term_open_cmd) — typing into a Ghostty tab fails "
+            "(send, answer, park attach); launches are not affected",
+        )
+    return Check(OK, label, f"{argv[0]} — types into Ghostty tabs by their tty")
+
+
+def _ghostty_checks(exe: str, cfg: config.Config) -> list[Check]:
+    """The Ghostty rows (tp#3396 B5): app + osascript, ccc's interpreter's grant, the drive
+    helper, the proof."""
     checks: list[Check] = []
     present = _ghostty_present()
     if present:
@@ -737,6 +757,7 @@ def _ghostty_checks(exe: str) -> list[Check]:
                     f"unknown for {exe} — TCC.db unreadable (no evidence either way)",
                 )
             )
+    checks.append(_ghostty_drive_check(cfg))
     checks.append(
         Check(
             NA,
@@ -786,7 +807,7 @@ def _section_terminal(cfg: config.Config | None = None) -> Section:
     exe = os.path.realpath(sys.executable)
 
     if backend == "ghostty":
-        section.checks.extend(_ghostty_checks(exe))
+        section.checks.extend(_ghostty_checks(exe, cfg))
     elif backend == "term-open":
         section.checks.append(_term_open_check(cfg))
     elif backend == "tmux":

@@ -133,7 +133,8 @@ def test_term_open_section_checks_the_launcher_command(
     monkeypatch: pytest.MonkeyPatch, _mac: None, on_path: bool
 ) -> None:
     """tp#3467 B6: ``launcher = "term-open"`` has its own section; the one row it owns is
-    whether ``term_open_cmd`` resolves (its grant is the launcher's ``probe``)."""
+    whether ``term_open_cmd`` resolves (its grant is the launcher's ``probe``). Under
+    ``ghostty`` a missing command is an informational drive-helper row, never a failure."""
     from command_center import termopen
 
     monkeypatch.setattr(termopen.shutil, "which", lambda n: f"/opt/bin/{n}" if on_path else None)
@@ -142,6 +143,11 @@ def test_term_open_section_checks_the_launcher_command(
     assert section.title == "Terminal (term-open launch path)"
     expected = doctor.OK if on_path else doctor.FAIL
     assert _statuses(section)["term-open launcher"] == expected
+    # Under ``ghostty`` the same command is the drive helper: missing only explains input.
+    rows = {c.label: c for c in _ghostty_section().checks}
+    helper = rows["Ghostty drive helper"]
+    assert helper.status == (doctor.OK if on_path else doctor.NA)
+    assert on_path or "launches are not affected" in helper.detail
 
 
 @pytest.mark.parametrize(

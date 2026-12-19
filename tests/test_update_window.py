@@ -281,3 +281,99 @@ def test_an_unreadable_registry_is_a_probe_failure(fake: Fake) -> None:
     fake.now = _at(2, 0)
     rc, rec = uw.tick(fake.deps())
     assert rc == 0 and rec["coverage_failures"][0]["kind"] == "probe"
+
+
+# --------------------------------------------------------------------------- #
+# -D under launcher = "ghostty"
+# --------------------------------------------------------------------------- #
+_DENIED = "execution error: Not authorized to send Apple events to Ghostty. (-1743)\n"
+
+
+def _ghostty_deps(event: Any, running: bool | None = True) -> Any:
+    from command_center import ghostty_diagnose as gd
+
+    return gd.DiagnoseDeps(
+        installed=lambda: True,
+        running=lambda: running,
+        apple_event=lambda _script, _timeout: event,
+        environ={},
+    )
+
+
+def _diag_args(**over: Any) -> Any:
+    import argparse
+
+    base = {"diagnose": True, "plist": False, "pane": "", "json": True}
+    return argparse.Namespace(**{**base, **over})
+
+
+@pytest.mark.parametrize(
+    ("event", "outcome", "stage"),
+    [
+        (("ok 3\n", 0, ""), "ok", "reply"),
+        (("ok 0\n", 0, ""), "ok", "reply"),  # an empty collection is valid
+        (("", 1, _DENIED), "automation_failed", "automation"),
+        ((None, None, ""), "query_timeout", "timeout"),
+        (("garbage\n", 0, ""), "reply_malformed", "reply"),
+        (("not-running\n", 0, ""), "app_not_running", "reply"),
+    ],
+)
+def test_ghostty_diagnose_names_the_failing_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    event: tuple[Any, Any, str],
+    outcome: str,
+    stage: str,
+) -> None:
+    """``-D -j`` under Ghostty: denied, timeout and a malformed reply are distinct stages,
+    with the iTerm diagnose's record shape and exit codes."""
+    import json
+
+    from command_center import ghostty_diagnose as gd
+    from command_center import terminal
+
+    stdout, rc, stderr = event
+    deps = _ghostty_deps(gd.AppleEvent(rc, stdout or "", stderr))
+    real = gd.run
+    monkeypatch.setattr(terminal, "gui_backend", lambda: terminal.BACKEND_GHOSTTY)
+    monkeypatch.setattr(gd, "run", lambda args: real(args, deps))
+    code = uw.run(_diag_args())
+    record = json.loads(capsys.readouterr().out)
+    assert (record["outcome"], record["ok"]) == (outcome, outcome == "ok")
+    assert code == (0 if outcome == "ok" else 1)
+    assert record["stages"][-1]["stage"] == stage
+    assert record["stages"][-1]["ok"] is (outcome == "ok")
+    if outcome == "automation_failed":
+        assert record["stages"][-1]["errno"] == -1743 and record["stages"][-1]["denied"]
+    if stdout == "ok 0\n":
+        assert record["stages"][-1]["terminals"] == 0
+
+
+def test_ghostty_diagnose_never_queries_an_absent_or_stopped_app() -> None:
+    from command_center import ghostty_diagnose as gd
+
+    def boom(_script: str, _timeout: float) -> Any:
+        raise AssertionError("an Apple event was sent")
+
+    absent = gd.DiagnoseDeps(installed=lambda: False, apple_event=boom, environ={})
+    assert gd.diagnose(absent)["outcome"] == "app_absent"
+    stopped = gd.DiagnoseDeps(
+        installed=lambda: True, running=lambda: False, apple_event=boom, environ={}
+    )
+    assert gd.diagnose(stopped)["outcome"] == "app_not_running"
+
+
+@pytest.mark.parametrize(
+    "over",
+    [{"pane": "FIXTURE"}, {"plist": True, "diagnose": False}, {"pane": "X", "diagnose": False}],
+)
+def test_ghostty_refuses_the_iterm_fixture_flags(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], over: dict[str, Any]
+) -> None:
+    from command_center import ghostty_diagnose as gd
+    from command_center import terminal
+
+    monkeypatch.setattr(terminal, "gui_backend", lambda: terminal.BACKEND_GHOSTTY)
+    monkeypatch.setattr(gd, "run", lambda _a: pytest.fail("diagnose ran"))
+    assert uw.run(_diag_args(**over)) == 2
+    assert capsys.readouterr().err.strip() == 'iTerm fixture flags need launcher = "iterm"'

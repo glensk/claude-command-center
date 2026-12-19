@@ -1697,11 +1697,6 @@ def is_terminal_frontmost() -> bool:
     return bool(frontmost_terminal_app())
 
 
-def is_iterm_frontmost() -> bool:
-    """True if iTerm2 is the frontmost (active) macOS application (``lsappinfo``)."""
-    return frontmost_terminal_app() == BACKEND_ITERM
-
-
 def current_iterm_session() -> tuple[str, str] | None:
     """Return ``(session_uuid, tty)`` of iTerm2's current session, or None.
 
@@ -3855,20 +3850,6 @@ def relaunch_tab(
     if refused:
         return 0, "", "", f"no terminal evidence (neither --iterm nor --tmux-pane; {refused})"
     return 0, tty, backend, ""
-
-
-def tty_close_target(pid: int) -> tuple[str, str]:
-    """``(backend, tty)`` of the Ghostty tab hosting the live claude *pid*, for
-    :func:`term_close` once that claude is signalled; ``("", "")`` when *pid* is no live
-    claude (gone, recycled) or runs anywhere else. Read BEFORE the signal: afterwards the
-    pid no longer names its tty."""
-    if pid <= 0:
-        return "", ""
-    table = ps_table()
-    if not pid_is_claude(pid, table):
-        return "", ""
-    backend, tty, refused = tty_input_target(pid, table)
-    return ("", "") if refused else (backend, tty)
 
 
 def tty_foreground_is(pid: int, tty: str, table: dict[int, Any]) -> bool:
