@@ -58,6 +58,9 @@ pytest_plugins = [
     "windowstub",
 ]
 
+# The checkout under test: every test starts here, whatever dir pytest was launched from.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
 # The iTerm Python API guard (tp#1793 B2) stubs this package's shared Connection class.
 _iterm2: types.ModuleType | None
 try:
@@ -457,15 +460,18 @@ def _stub_channel_probe(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
 
 @pytest.fixture(autouse=True)
 def _restore_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Put the process cwd back after every test.
+    """Start every test in the repo checkout and put the process cwd back afterwards.
 
     ``resume`` / ``start-job`` / ``fire-attached`` ``os.chdir`` into the session's cwd
     before their (mocked) exec, so a test driving them in-process used to leave the whole
     rest of the run in ``/tmp`` or a stale ``tmp_path`` — and ``test_smoke_matrix``'s
     ``uv venv`` then resolved its interpreter from there (tp#687).
+    The start dir is the checkout, not the invocation dir: pytest run from ``$HOME`` by
+    absolute path otherwise hands the cwd-rooted delegate tests a workspace root that
+    ``codex_launch`` rightly refuses (exit 2).
     ``monkeypatch.chdir`` records the current cwd and restores it at teardown.
     """
-    monkeypatch.chdir(os.getcwd())
+    monkeypatch.chdir(_REPO_ROOT)
 
 
 # Ambient variables a live Claude Code session (or a codex-in-claude run) exports into
