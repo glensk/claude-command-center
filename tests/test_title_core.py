@@ -116,11 +116,14 @@ def test_an_unchanged_title_is_written_once_but_an_aim_change_forces_it(
     tabsymbol.sync_live(ListStore(session))  # type: ignore[arg-type]
     assert len(titles(writes)) == 1
     tabsymbol.push_title(session)
-    first, again = titles(writes)
-    assert first == again and again.endswith(" decide history improvements")
+    # A forced repeat sends a one-space-longer title first: Ghostty ignores a repeated
+    # OSC 2 title, so only a change repaints a tab that dropped it.
+    first, bump, again = titles(writes)
+    assert bump == f"{first} " and again == first
+    assert again.endswith(" decide history improvements")
     # `ccc tab-symbol --sync --force`: a terminal that dropped the titles gets them again.
     tabsymbol.sync_live(ListStore(session), force=True)  # type: ignore[arg-type]
-    assert titles(writes)[2] == first
+    assert titles(writes)[3:] == [bump, first]
 
 
 def test_an_unverified_tty_gets_no_title(monkeypatch: pytest.MonkeyPatch) -> None:

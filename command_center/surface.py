@@ -297,9 +297,15 @@ def osc_title(title: str, backend: str = "") -> str:
     return seq
 
 
-def write_title(tty: str, title: str, backend: str = "") -> bool:
-    """Write *title* (controls stripped) to *tty* as OSC 2; True on success."""
-    return _write_tty(tty, osc_title(title, backend))
+def write_title(tty: str, title: str, backend: str = "", *, refresh: bool = False) -> bool:
+    """Write *title* (controls stripped) to *tty* as OSC 2; True on success.
+
+    *refresh* sends a one-space-longer title first, in the same write: Ghostty keeps the last
+    OSC 2 title in its terminal state and ignores a repeat of it, so re-sending the shown
+    title alone cannot repaint a tab whose title was dropped (a fixed ``title`` config).
+    """
+    payload = osc_title(f"{title} ", backend) if refresh else ""
+    return _write_tty(tty, payload + osc_title(title, backend))
 
 
 @dataclass(frozen=True)
@@ -344,7 +350,10 @@ def apply(  # pylint: disable=too-many-arguments
             state.bare = change.bare
         title = compose(state.wait, state.core, bare=state.bare)
         if title and state.tty and (force or title != state.written):
-            if (guard is None or guard()) and write_title(state.tty, title, backend):
+            refresh = title == state.written  # forced repeat: make the terminal repaint
+            if (guard is None or guard()) and write_title(
+                state.tty, title, backend, refresh=refresh
+            ):
                 state.written = title
         _save(key, state)
         return state.written if title and state.written == title else None
