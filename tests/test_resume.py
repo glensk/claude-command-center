@@ -806,6 +806,34 @@ def test_resume_reap_closes_the_ghostty_terminal_only_after_the_proven_exit(
         assert reapworld.DECLINES[scenario] in rows[-1][3] and "ghostty-unbound:" in rows[-1][3]
 
 
+@pytest.mark.parametrize("withhold", [False, True], ids=["closed", "withheld_exit"])
+def test_resume_reap_of_a_tmux_session_kills_its_pane_after_the_exit(
+    monkeypatch: pytest.MonkeyPatch, withhold: bool
+) -> None:
+    """The resume reap selects the tmux pane first (like the daemon reap) and kills it only
+    after the proven exit; neither Ghostty nor the stale iTerm id is touched."""
+    world = reapworld.install(monkeypatch)
+    reapworld.make_tmux(world, monkeypatch)
+    world.withhold = withhold
+    monkeypatch.setattr(resume_module.time, "sleep", lambda _s: None)
+    live = LiveSession(
+        session_id=reapworld.SID, pid=reapworld.PID, cwd="/repo", kind="interactive", alive=True
+    )
+    adapter = SimpleNamespace(discover=lambda: [live])
+    with Store() as store:
+        store.ensure(reapworld.SID, cwd="/repo")
+        store.update_fields(reapworld.SID, iterm_session_id=reapworld.STALE_ITERM)
+        _reap_fresh(adapter, store, reapworld.SID)  # type: ignore[arg-type]
+    assert world.killed[0] == (reapworld.PID, signal.SIGTERM)
+    assert world.panes_closed == ([] if withhold else [reapworld.PANE])
+    assert not world.ghostty_closed and not world.iterm_closed
+    rows = _close_lines()
+    if withhold:
+        assert "tmux-unclosed:" in rows[-1][3] and "exit not proven" in rows[-1][3]
+    else:
+        assert len(rows) == 1
+
+
 def test_resume_reap_of_an_iterm_row_closes_its_iterm_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

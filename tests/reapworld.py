@@ -42,6 +42,7 @@ class ReapWorld:  # pylint: disable=too-many-instance-attributes  # one field pe
     killed: list[tuple[int, int]] = field(default_factory=list)
     ghostty_closed: list[str] = field(default_factory=list)
     iterm_closed: list[str] = field(default_factory=list)
+    panes_closed: list[str] = field(default_factory=list)
     withhold: bool = False
     after_exit: dict[int, PsRow] = field(default_factory=dict)
     on_signal: dict[str, str] = field(default_factory=dict)  # Ghostty ids moved at the signal
@@ -117,6 +118,27 @@ def row(backend: str = "ghostty", iterm: str = STALE_ITERM) -> Session:
         term_pid_start=START,
         term_tty=DEV,
         last_seen_pid=PID,
+    )
+
+
+#: The tmux pane :func:`make_tmux` hosts the claude in.
+PANE = "%7"
+
+
+def make_tmux(world: ReapWorld, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The claude runs in the tmux pane *PANE* (inside the Ghostty app, a stale iTerm id on
+    the row): ``kill-pane`` is recorded, a Ghostty terminal query fails the test."""
+    from command_center import cli
+
+    def kill_pane(pane_id: str, iterm: str, **_kw: object) -> bool:
+        assert not iterm, "a tmux close never passes an iTerm id"
+        world.panes_closed.append(pane_id)
+        return True
+
+    monkeypatch.setattr(terminal, "tmux_pane_for_session", lambda sid: ("w:1", PANE))
+    monkeypatch.setattr(cli, "_close_terminal", kill_pane)
+    monkeypatch.setattr(
+        terminal, "ghostty_terminals_on_tty", lambda _tty: pytest.fail("Ghostty queried")
     )
 
 

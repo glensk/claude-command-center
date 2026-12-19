@@ -716,9 +716,10 @@ def _reap_fresh(adapter: ClaudeAdapter, store: Store, session_id: str) -> None:
 
     Re-reads the live registry at kill time so a stale/reused stored pid is never
     signalled (Codex O4). The pane is closed only after the process is confirmed gone; its
-    backend is selected ONCE before the signal (tp#3397 B3,
-    :func:`command_center.handoff_close.select_reap_target`): a Ghostty source's ONE
-    terminal is bound now and closed only after the proven exit
+    backend is selected ONCE before the signal, like the daemon reap (tp#3397 B3,
+    :func:`command_center.handoff_close.select_reap_target`, tmux first): the tmux pane
+    hosting the session (:func:`command_center.handoff_close.close_reaped_pane`) or a
+    Ghostty source's ONE terminal, bound now, is closed only after the proven exit
     (:func:`command_center.handoff_close.close_reaped_ghostty`), never by a stale iTerm id.
     """
     live = {ls.session_id: ls for ls in adapter.discover()}
@@ -729,13 +730,18 @@ def _reap_fresh(adapter: ClaudeAdapter, store: Store, session_id: str) -> None:
 
     pid = live_session.pid
     target = handoff_close.recheck_reap_target(
-        handoff_close.select_reap_target(session_id, pid, store.get(session_id))
+        handoff_close.select_reap_target(session_id, pid, store.get(session_id), tmux=True)
     )
     closelog.reap(pid, session_id, "resume-reap")  # SIGTERM → SIGKILL
     for _ in range(15):  # wait up to ~3s for the registry entry to disappear
         time.sleep(0.2)
         if not any(ls.session_id == session_id and ls.alive for ls in adapter.discover()):
             break
+    if target.pane:
+        closed, why = handoff_close.close_reaped_pane(target)
+        if not closed:
+            closelog.log_close(session_id, pid, "resume-reap", note=f"tmux-unclosed:{why}")
+        return
     if target.backend == terminal.BACKEND_GHOSTTY:
         closed, why = handoff_close.close_reaped_ghostty(target, sid=session_id)
         if not closed:

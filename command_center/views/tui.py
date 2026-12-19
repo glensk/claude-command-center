@@ -4271,17 +4271,17 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         )
 
     def _signal_and_close_pane(self, session: Session, *, close_pane: bool) -> str:
-        """SIGTERM the session's process; when *close_pane*, close its iTerm pane/tab or its
-        ONE Ghostty terminal.
+        """SIGTERM the session's process; when *close_pane*, close its tmux pane, its ONE
+        Ghostty terminal or its iTerm pane/tab.
 
         SIGTERM is always attempted (defensive — the row's liveness may be stale).
         The pane is only closed when *close_pane* is set (the session is live and so
-        has a tab worth closing); its backend is selected ONCE before the signal
-        (:func:`command_center.handoff_close.select_reap_target`, tp#3397 B3): a Ghostty
-        source's terminal is bound now and closed only after the proven exit, never by a
-        stale iTerm id. Returns ``"tab"`` if the whole tab closed (Claude was the only pane
-        in it, or its Ghostty terminal closed), ``"session"`` if just the pane closed, else
-        ``""``.
+        has a tab worth closing); its backend is selected ONCE before the signal, like the
+        daemon reap (:func:`command_center.handoff_close.select_reap_target`, tmux first): a
+        tmux pane or a Ghostty source's terminal is closed only after the proven exit, never
+        by a stale iTerm id. Returns ``"tab"`` if the whole tab closed (Claude was the only
+        pane in it, or its Ghostty terminal closed), ``"session"`` if just the pane closed
+        (a tmux pane too), else ``""``.
         """
         from .. import handoff_close  # pylint: disable=import-outside-toplevel
 
@@ -4289,7 +4289,7 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         target = handoff_close.ReapTarget()
         if close_pane:
             target = handoff_close.recheck_reap_target(
-                handoff_close.select_reap_target(session.session_id, pid, session)
+                handoff_close.select_reap_target(session.session_id, pid, session, tmux=True)
             )
         signalled = False
         if pid:
@@ -4298,8 +4298,11 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
                 signalled = True
             except OSError:
                 pass
-        closed, why = "", ""
-        if target.backend == terminal.BACKEND_GHOSTTY:
+        closed, why, unclosed = "", "", "ghostty-unbound"
+        if target.pane:
+            ok, why = handoff_close.close_reaped_pane(target)
+            closed, unclosed = ("session" if ok else ""), "tmux-unclosed"
+        elif target.backend == terminal.BACKEND_GHOSTTY:
             ok, why = handoff_close.close_reaped_ghostty(target, sid=session.session_id)
             closed = "tab" if ok else ""
         elif target.iterm:
@@ -4312,7 +4315,7 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
                 session.session_id,
                 pid,
                 "tui-close",
-                note=f"{note} ghostty-unbound:{why}" if why else note,
+                note=f"{note} {unclosed}:{why}" if why else note,
             )
         return closed
 

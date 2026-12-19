@@ -195,6 +195,26 @@ def test_tui_close_of_an_iterm_row_closes_its_iterm_session(
     assert row[3].startswith(f"pid={pid} path=tui-close") and f"{expect} terminal=tab" in row[3]
 
 
+@pytest.mark.parametrize("withhold", [False, True], ids=["closed", "withheld_exit"])
+def test_tui_close_of_a_tmux_session_kills_its_pane_after_the_exit(
+    monkeypatch: pytest.MonkeyPatch, withhold: bool
+) -> None:
+    """A claude in tmux: its pane is selected first (like the daemon reap) and killed only
+    after the proven exit; neither Ghostty nor the stale iTerm id is touched."""
+    world = reapworld.install(monkeypatch)
+    reapworld.make_tmux(world, monkeypatch)
+    world.withhold = withhold
+    assert _tui_close(reapworld.row()) == ("" if withhold else "session")
+    assert world.killed == [(reapworld.PID, signal.SIGTERM)]
+    assert world.panes_closed == ([] if withhold else [reapworld.PANE])
+    assert not world.ghostty_closed and not world.iterm_closed
+    [row] = _lines()
+    if withhold:
+        assert "terminal=none tmux-unclosed:" in row[3] and "exit not proven" in row[3]
+    else:
+        assert row[3].endswith("signalled=yes terminal=session")
+
+
 def test_tui_park_without_a_pane_close_selects_no_terminal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

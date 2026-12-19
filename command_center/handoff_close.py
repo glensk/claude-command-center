@@ -983,7 +983,8 @@ class ReapTarget:  # pylint: disable=too-many-instance-attributes  # one close d
     """The terminal of a reap outside the close token (the TUI close, the resume reap, the
     daemon reap), selected ONCE before the signal (tp#3397 B3, the shared close discipline).
 
-    *backend*: ``tmux`` (*pane*), ``ghostty`` (*ghostty* = the ONE terminal bound to *tty*,
+    *backend*: ``tmux`` (*pane*; *pid*/*start* the incarnation its close waits out),
+    ``ghostty`` (*ghostty* = the ONE terminal bound to *tty*,
     else *unbound* says why not — never an iTerm fallback), ``iterm`` (*iterm*, only while
     the registry names iTerm or nothing) or ``""``. *pid*/*start* are the incarnation the
     Ghostty close waits out; *skeleton* is every non-claude ``(pid, start, command)`` on
@@ -1019,7 +1020,11 @@ def select_reap_target(
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             located = None
         if located:
-            return ReapTarget(backend="tmux", pane=located[1])
+            try:
+                start = terminal.pid_start(pid) if pid > 0 else ""
+            except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+                start = ""
+            return ReapTarget(backend="tmux", pane=located[1], pid=pid, start=start)
     if pid > 0:
         target = _ghostty_reap_target(pid, row)
         if target is not None:
@@ -1108,6 +1113,26 @@ def close_reaped_ghostty(target: ReapTarget, *, sid: str = "") -> tuple[bool, st
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return False, f"Ghostty close failed ({exc})"
     return closed, "" if closed else (why or "close not confirmed")
+
+
+def close_reaped_pane(target: ReapTarget) -> tuple[bool, str]:
+    """After the reap's signal: ``kill-pane`` *target*'s tmux pane — ``(closed, why not)``.
+
+    Only after the exit of *target*'s incarnation is proven (:func:`_wait_exit`); an
+    unreadable start stamp or a withheld exit declines (the pane stays). Never raises."""
+    if target.backend != "tmux" or not target.pane:
+        return False, "not a tmux target"
+    if target.pid <= 0 or not target.start:
+        return False, f"source pid {target.pid} has no readable start — exit not provable"
+    try:
+        if not _wait_exit(target.pid, target.start):
+            return False, f"source pid {target.pid} exit not proven — not closed"
+        from .cli import _close_terminal  # pylint: disable=cyclic-import  # cli owns this step
+
+        closed = _close_terminal(target.pane, "")
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return False, f"tmux close failed ({exc})"
+    return closed, "" if closed else f"kill-pane {target.pane} failed"
 
 
 def _surface_changed(target: ReapTarget) -> str:
