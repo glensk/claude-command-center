@@ -1119,7 +1119,10 @@ and the worker's prompt.
    it never shows in argv or `ps`; `-p "<prompt>"` works
    too. `-N` is optional (bans Codex in the worker). `open-job -j` prints `{version,
    session_id, launcher[, tmux]}`. Under `AI_AUTOMATED=1` `open-job` exits 75 and leaves a
-   draft — the overseer must be an interactive session.
+   draft — the overseer must be an interactive session. `open-job -B` (or
+   `TERM_OPEN_BACKGROUND=1` in the caller's environment) opens the worker without taking
+   your focus: Ghostty gets a new window, and the terminal and app you were using get the
+   focus back.
 4. **Wait with a deadline.** Poll (a Monitor until-loop, say) for `result.json` AND the
    session's state via `ccc sessions -j` (`status`) and `ccc inspect -s <session_id> -N -j`
    (`live`, `state`, `turn_active`). Exactly one outcome ends the wait:

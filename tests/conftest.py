@@ -564,6 +564,7 @@ def _isolate_tab_symbol_side_effects(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("CCC_ROLE_MARK_DIR", str(tmp_path / "ccc-role-mark"))
     monkeypatch.delenv("ITERM_SESSION_ID", raising=False)
     monkeypatch.delenv("TERM_OPEN_ID", raising=False)  # a term-open tab's id (tp#3467 B6)
+    monkeypatch.delenv("TERM_OPEN_BACKGROUND", raising=False)  # a caller's background open
 
 
 @pytest.fixture(autouse=True)

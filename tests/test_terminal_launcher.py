@@ -484,6 +484,70 @@ def test_ghostty_script_has_the_zero_windows_branch() -> None:
     assert f'tell application id "{terminal.GHOSTTY_BUNDLE_ID}"' in script
 
 
+def test_ghostty_background_script_never_takes_the_focus() -> None:
+    """The background open: a new window only, no select/activate, the prior focus restored."""
+    script = terminal._APPLESCRIPT_GHOSTTY_BACKGROUND
+    assert "set targetWindow to new window with configuration cfg" in script
+    assert "new tab in" not in script
+    for verb in ("select tab", "activate window", "\n        activate\n"):
+        assert verb not in script
+    prior = script.index("set prevTerm to focused terminal of selected tab of front window")
+    created = script.index("new window with configuration cfg")
+    assert prior < created < script.index("focus prevTerm")
+    assert f'tell application id "{terminal.GHOSTTY_BUNDLE_ID}"' in script
+
+
+@pytest.mark.parametrize(
+    ("env", "front", "restored"),
+    [
+        ("1", ["com.example.editor", terminal.GHOSTTY_BUNDLE_ID, "com.example.editor"], True),
+        ("1", [terminal.GHOSTTY_BUNDLE_ID, terminal.GHOSTTY_BUNDLE_ID], False),
+        ("", [], False),
+        ("0", [], False),
+    ],
+)
+def test_ghostty_background_env_selects_the_background_open(
+    monkeypatch: pytest.MonkeyPatch, env: str, front: list[str], restored: bool
+) -> None:
+    """``TERM_OPEN_BACKGROUND=1`` runs the background script and hands the front back to
+    the app that had it (never when Ghostty itself was in front); unset/other values keep
+    the default front-window tab."""
+    background = env == "1"
+    readback = (
+        "created:tab-1\x1fT-1\x1ftrue\x1fT-PREV\x1fT-PREV\x1frefocused\n"
+        if background
+        else _readback()
+    )
+    osa = _OsaRecorder((0, readback, ""))
+    monkeypatch.setattr(terminal, "_osascript_detailed", osa)
+    monkeypatch.setenv(terminal.TERM_OPEN_BACKGROUND_ENV, env)
+    fronts = list(front)
+    monkeypatch.setattr(terminal, "frontmost_bundle_id", lambda: fronts.pop(0))
+    activated: list[str] = []
+
+    def _activate(bundle: str) -> bool:
+        activated.append(bundle)
+        return True
+
+    monkeypatch.setattr(terminal, "_activate_bundle", _activate)
+    result = terminal._ghostty("x")
+    assert result.outcome == terminal.TAB_CONFIRMED and result.terminal_id == "T-1"
+    expected = (
+        terminal._APPLESCRIPT_GHOSTTY_BACKGROUND
+        if background
+        else (terminal._APPLESCRIPT_GHOSTTY_TAB)
+    )
+    assert osa.calls[0][0] == expected
+    assert not fronts  # every scripted front-app read was consumed, no more
+    assert activated == (["com.example.editor"] if restored else [])
+    if background:
+        assert result.focus["focus_before"] == result.focus["focus_after"] == "T-PREV"
+        assert result.focus["front_app_after"] == front[-1]
+        assert ("front_app_restored" in result.focus) is restored
+    else:
+        assert not result.focus
+
+
 def test_ghostty_passes_command_cwd_env_as_argv(monkeypatch: pytest.MonkeyPatch) -> None:
     osa = _OsaRecorder((0, _readback(), ""), (0, _readback(), ""))
     monkeypatch.setattr(terminal, "_osascript_detailed", osa)

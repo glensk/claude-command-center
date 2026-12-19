@@ -904,51 +904,83 @@ def _ghostty_target(debt: Debt) -> tuple[str, str]:
     return debt.ghostty, ""
 
 
-def _ghostty_closed(debt: Debt) -> bool:
-    """Confirm a reported Ghostty close: the id is gone from Ghostty's FULL terminal
-    collection (:func:`command_center.terminal.ghostty_terminal_ids`, tp#3397 B1).
-
-    An id still present — on its old tty or moved to another — or a failed query is no
-    confirmation (never raises)."""
+def _ghostty_ids() -> tuple[str, ...] | None:
+    """Ghostty's FULL terminal id list, ``None`` when the query failed (never raises)."""
     from . import terminal
 
     try:
-        ids = terminal.ghostty_terminal_ids()
+        return terminal.ghostty_terminal_ids()
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        return False
+        return None
+
+
+def _ghostty_closed(debt: Debt, ids: tuple[str, ...] | None = None) -> bool:
+    """Confirm a reported Ghostty close: the id is gone from Ghostty's FULL terminal
+    collection (:func:`command_center.terminal.ghostty_terminal_ids`, tp#3397 B1); *ids*
+    is that collection when the caller already queried it.
+
+    An id still present — on its old tty or moved to another — or a failed query is no
+    confirmation (never raises)."""
+    if ids is None:
+        ids = _ghostty_ids()
     return ids is not None and debt.ghostty not in ids
 
 
-def _guarded_ghostty_close(debt: Debt) -> bool:
+#: The :func:`_guarded_ghostty_close` report key: how many terminals OTHER than the target
+#: vanished from Ghostty's full id list across the close (``?``: a list query failed).
+OTHERS_GONE_KEY = "ghostty_others_gone"
+
+
+def others_gone(target: str, before: tuple[str, ...] | None, after: tuple[str, ...] | None) -> str:
+    """The :data:`OTHERS_GONE_KEY` value: ids in *before* but not in *after*, *target*
+    excluded, as a count; ``?`` when either list query failed."""
+    if before is None or after is None:
+        return "?"
+    return str(len(set(before) - set(after) - {target}))
+
+
+def _guarded_ghostty_close(debt: Debt, report: dict[str, str] | None = None) -> bool:
     """Send the guarded close (id AND tty matched in the same invocation, tp#3469 B3), then
     confirm it by a re-query (:func:`_ghostty_closed`) — whatever the close reported: a
-    timed-out close whose surface is gone is closed, a ``true`` whose surface stays is not."""
+    timed-out close whose surface is gone is closed, a ``true`` whose surface stays is not.
+
+    Ghostty's full id list is recorded before the close too; *report* (when given) gets
+    :data:`OTHERS_GONE_KEY`, the count of OTHER terminals that vanished meanwhile — a close
+    must never take a neighbour with it, so a non-zero count is evidence worth logging."""
     from . import terminal
 
+    before = _ghostty_ids()
     try:
         terminal.close_ghostty_terminal_guarded(debt.ghostty, debt.tty)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         pass
-    return _ghostty_closed(debt)
+    after = _ghostty_ids()
+    if report is not None:
+        report[OTHERS_GONE_KEY] = others_gone(debt.ghostty, before, after)
+    return _ghostty_closed(debt, after)
 
 
-def _close_debt_terminal(debt: Debt, *, exited: bool, sid: str = "") -> tuple[bool, str]:
+def _close_debt_terminal(
+    debt: Debt, *, exited: bool, sid: str = "", report: dict[str, str] | None = None
+) -> tuple[bool, str]:
     """:func:`_close_debt_terminal_counted` without the *attempted* flag: ``(closed, why)``
     (the ordinary ``close-now``'s Ghostty step)."""
-    closed, why, _attempted = _close_debt_terminal_counted(debt, exited=exited, sid=sid)
+    closed, why, _attempted = _close_debt_terminal_counted(
+        debt, exited=exited, sid=sid, report=report
+    )
     return closed, why
 
 
 def _close_debt_terminal_counted(
-    debt: Debt, *, exited: bool, sid: str = ""
+    debt: Debt, *, exited: bool, sid: str = "", report: dict[str, str] | None = None
 ) -> tuple[bool, str, bool]:
     """Close the debt's pane, else iTerm id, else (only after a proven *exit* and a
     revalidated tty) its Ghostty terminal: ``(closed, why not — a manual close, attempted)``.
 
-    The Ghostty close is guarded (:func:`_guarded_ghostty_close`) and counts as closed only
-    once the re-query confirms it; an unconfirmed one answers ``(False, "", True)`` (a retry
-    may close it, :data:`GHOSTTY_MAX_ATTEMPTS` bounds them) and, with a *sid*, leaves an
-    ``events.log`` line."""
+    The Ghostty close is guarded (:func:`_guarded_ghostty_close`, which fills *report*) and
+    counts as closed only once the re-query confirms it; an unconfirmed one answers
+    ``(False, "", True)`` (a retry may close it, :data:`GHOSTTY_MAX_ATTEMPTS` bounds them)
+    and, with a *sid*, leaves an ``events.log`` line."""
     from . import cli, hooks
 
     if not debt.pane and not debt.iterm and debt.ghostty:
@@ -957,7 +989,7 @@ def _close_debt_terminal_counted(
         ghostty, why = _ghostty_target(debt)
         if not ghostty:
             return False, why, False
-        if _guarded_ghostty_close(debt):
+        if _guarded_ghostty_close(debt, report):
             return True, "", True
         if sid:
             hooks._log_event(  # pylint: disable=protected-access

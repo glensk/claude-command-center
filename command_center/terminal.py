@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -3351,6 +3351,83 @@ end run
 """
 
 
+#: The calling-environment switch for a background open (``TERM_OPEN_BACKGROUND=1``, the
+#: same knob the external term-open launcher honours; ``ccc open-job -B`` sets it): the
+#: Ghostty launch must never take the user's focus.
+TERM_OPEN_BACKGROUND_ENV = "TERM_OPEN_BACKGROUND"
+
+#: The background twin of :data:`_APPLESCRIPT_GHOSTTY_TAB`: always a NEW window, never
+#: ``select tab`` / ``activate window`` / ``activate``. Ghostty's ``new window`` makes the
+#: new window key, so the terminal focused before is read first and handed its focus back
+#: with ``focus`` right after the create. The readback adds ``<focused before>FS<focused
+#: after>FS<restore note>``; a restore error never turns a created window into an error.
+_APPLESCRIPT_GHOSTTY_BACKGROUND = """
+on run argv
+    set theCommand to item 1 of argv
+    set theCwd to item 2 of argv
+    set envList to {}
+    if (count of argv) > 2 then set envList to items 3 thru -1 of argv
+    set FS to (ASCII character 31)
+    tell application id "com.mitchellh.ghostty"
+        set cfg to new surface configuration
+        set initial input of cfg to theCommand & linefeed
+        if theCwd is not "" then set initial working directory of cfg to theCwd
+        if (count of envList) > 0 then set environment variables of cfg to envList
+        set prevTerm to missing value
+        set prevId to ""
+        if (count of windows) > 0 then
+            try
+                set prevTerm to focused terminal of selected tab of front window
+                set prevId to (id of prevTerm)
+            end try
+        end if
+        set targetWindow to new window with configuration cfg
+        try
+            set newTab to selected tab of targetWindow
+            set tabId to id of newTab
+            set termId to id of focused terminal of newTab
+            set isSel to (selected of newTab) as text
+        on error errMsg number errNum
+            error "created:" & errMsg number errNum
+        end try
+        set restoreNote to "none"
+        set nowId to ""
+        try
+            if prevId is not "" then
+                focus prevTerm
+                set restoreNote to "refocused"
+            end if
+            if (count of windows) > 0 then
+                set nowId to id of focused terminal of selected tab of front window
+            end if
+        on error errMsg
+            set restoreNote to "error: " & errMsg
+        end try
+        set focusInfo to prevId & FS & nowId & FS & restoreNote
+        return "created:" & tabId & FS & termId & FS & isSel & FS & focusInfo
+    end tell
+end run
+"""
+
+
+def ghostty_background() -> bool:
+    """True when the calling environment asks for a background open
+    (:data:`TERM_OPEN_BACKGROUND_ENV` = ``1``)."""
+    return os.environ.get(TERM_OPEN_BACKGROUND_ENV, "").strip() == "1"
+
+
+def _activate_bundle(bundle: str) -> bool:
+    """Bring the running app *bundle* to the front through LaunchServices (``open -b``: no
+    Apple event, no Automation grant); ``True`` when ``open`` succeeded."""
+    try:
+        proc = subprocess.run(
+            ["open", "-b", bundle], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 @dataclass(frozen=True)
 class TabResult:
     """One Ghostty tab launch: ``outcome`` is :data:`TAB_CONFIRMED`, :data:`TAB_REFUSED` or
@@ -3361,6 +3438,10 @@ class TabResult:
     terminal_id: str = ""
     tab_id: str = ""
     detail: str = ""
+    #: A background open's focus report (``focus_before`` / ``focus_after`` /
+    #: ``focus_restore`` inside Ghostty, ``front_app_before`` / ``front_app_after`` /
+    #: ``front_app_restored`` system-wide); empty for a normal open.
+    focus: dict[str, str] = field(default_factory=dict, compare=False)
 
 
 def _applescript_error_code(stderr: str) -> int | None:
@@ -3369,15 +3450,24 @@ def _applescript_error_code(stderr: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _ghostty_readback(stdout: str) -> TabResult:
-    """Classify the script's ``created:<tab>\\x1f<terminal>\\x1f<selected>`` readback."""
+def _ghostty_readback(stdout: str, background: bool = False) -> TabResult:
+    """Classify the script's ``created:<tab>\\x1f<terminal>\\x1f<selected>`` readback.
+
+    A *background* readback carries three more fields (the focused terminal before and
+    after, the restore note), kept in :attr:`TabResult.focus`; ``selected`` is then the
+    tab's state in its OWN new window.
+    """
     line = stdout.strip()
     if not line.startswith(_GHOSTTY_CREATED_MARK):
         return TabResult(TAB_UNCERTAIN, detail=f"unexpected readback {line!r}")
-    parts = line[len(_GHOSTTY_CREATED_MARK) :].split(_GHOSTTY_FS)
-    if len(parts) != 3:
+    parts = [part.strip() for part in line[len(_GHOSTTY_CREATED_MARK) :].split(_GHOSTTY_FS)]
+    if len(parts) != (6 if background else 3):
         return TabResult(TAB_UNCERTAIN, detail=f"unexpected readback {line!r}")
-    tab_id, terminal_id, selected = (part.strip() for part in parts)
+    focus: dict[str, str] = {}
+    if background:
+        focus = dict(zip(("focus_before", "focus_after", "focus_restore"), parts[3:], strict=True))
+        parts = parts[:3]
+    tab_id, terminal_id, selected = parts
     if not tab_id or not terminal_id or selected.lower() != "true":
         return TabResult(
             TAB_UNCERTAIN,
@@ -3385,8 +3475,24 @@ def _ghostty_readback(stdout: str) -> TabResult:
             tab_id=tab_id,
             detail=f"readback mismatch (tab {tab_id!r}, terminal {terminal_id!r}, "
             f"selected {selected!r})",
+            focus=focus,
         )
-    return TabResult(TAB_CONFIRMED, terminal_id=terminal_id, tab_id=tab_id)
+    return TabResult(TAB_CONFIRMED, terminal_id=terminal_id, tab_id=tab_id, focus=focus)
+
+
+def _restore_front(before: str | None, result: TabResult) -> None:
+    """Hand the front back to the app that had it before a background open.
+
+    Ghostty was frontmost (or nothing was known): leave it, the script already gave the
+    focus back inside Ghostty. Records ``front_app_before`` / ``front_app_after`` (and
+    ``front_app_restored`` when it had to act) in *result*'s ``focus``.
+    """
+    result.focus["front_app_before"] = before or ""
+    after = frontmost_bundle_id()
+    if before and before != GHOSTTY_BUNDLE_ID and after != before:
+        result.focus["front_app_restored"] = str(_activate_bundle(before)).lower()
+        after = frontmost_bundle_id()
+    result.focus["front_app_after"] = after or ""
 
 
 def _ghostty(
@@ -3405,23 +3511,34 @@ def _ghostty(
     (a timeout, an error after the create, -1712, or a readback mismatch). Only
     ``refused`` may move a caller to another rung. :data:`GHOSTTY_FORCE_REFUSE_ENV` = ``1``
     (test-only seam) returns ``refused`` before any Apple event.
+
+    With :data:`TERM_OPEN_BACKGROUND_ENV` = ``1`` in the calling environment the open runs
+    :data:`_APPLESCRIPT_GHOSTTY_BACKGROUND` instead: a new window that never takes the
+    focus (the previously focused Ghostty terminal gets it back, then the previously
+    frontmost app via ``open -b``); the focus report lands in :attr:`TabResult.focus`.
     """
     if os.environ.get(GHOSTTY_FORCE_REFUSE_ENV, "").strip() == "1":
         return TabResult(
             TAB_REFUSED, detail=f"forced refusal ({GHOSTTY_FORCE_REFUSE_ENV}=1, test seam)"
         )
     bound = launch_timeout() if timeout is None else timeout
-    rc, out, err = _osascript_detailed(
-        _APPLESCRIPT_GHOSTTY_TAB, bound, args=(command, cwd or "", *env)
-    )
+    background = ghostty_background()
+    front = frontmost_bundle_id() if background else None
+    script = _APPLESCRIPT_GHOSTTY_BACKGROUND if background else _APPLESCRIPT_GHOSTTY_TAB
+    rc, out, err = _osascript_detailed(script, bound, args=(command, cwd or "", *env))
     if rc is None:
-        return TabResult(TAB_UNCERTAIN, detail=err or "osascript timed out")
-    if rc != 0:
+        result = TabResult(TAB_UNCERTAIN, detail=err or "osascript timed out")
+    elif rc != 0:
         detail = err.strip() or f"osascript exit {rc}"
         if _GHOSTTY_CREATED_MARK in err or _applescript_error_code(err) in _GHOSTTY_UNCERTAIN_CODES:
-            return TabResult(TAB_UNCERTAIN, detail=detail)
-        return TabResult(TAB_REFUSED, detail=detail)
-    return _ghostty_readback(out)
+            result = TabResult(TAB_UNCERTAIN, detail=detail)
+        else:
+            return TabResult(TAB_REFUSED, detail=detail)
+    else:
+        result = _ghostty_readback(out, background)
+    if background:
+        _restore_front(front, result)
+    return result
 
 
 #: Finds the terminal on a tty and selects/focuses it (``focus`` = "true"), or returns its

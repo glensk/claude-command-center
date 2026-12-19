@@ -84,6 +84,31 @@ def test_open_job_help_lists_ghostty(capsys: pytest.CaptureFixture[str]) -> None
     assert "iterm_api | ghostty | term-open | tmux" in " ".join(capsys.readouterr().out.split())
 
 
+@pytest.mark.parametrize(("argv", "mode"), [(["-B"], "1"), (["--background"], "1"), ([], "0")])
+def test_open_job_background_flag_sets_the_launch_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str], mode: str
+) -> None:
+    """``-B/--background`` puts ``TERM_OPEN_BACKGROUND=1`` in place for the launch; the
+    default leaves the calling environment as it was."""
+    import os
+
+    from command_center import terminal
+
+    _draft(tmp_path, monkeypatch, "job-bg")
+    monkeypatch.setenv(terminal.TERM_OPEN_BACKGROUND_ENV, "0")  # restored after the test
+    seen: list[str] = []
+
+    def _fake(session_id: str, force: bool = False, auto: bool = False) -> str:
+        del session_id, force, auto
+        seen.append(os.environ.get(terminal.TERM_OPEN_BACKGROUND_ENV, ""))
+        return "ghostty"
+
+    monkeypatch.setattr("command_center.terminal.start_job_launch", _fake)
+    args = cli.build_parser().parse_args(["open-job", "job-bg", *argv])
+    assert cli.cmd_open_job(args) == 0
+    assert seen == [mode]
+
+
 def test_open_job_json_tmux_landing_carries_attach_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -752,6 +752,48 @@ def test_an_ordinary_close_now_closes_the_one_ghostty_terminal(
     assert note in closes[0]
 
 
+@pytest.mark.parametrize(
+    ("case", "logged"),
+    [
+        ("none", "ghostty_others_gone=0"),
+        ("two", "ghostty_others_gone=2"),
+        ("failed", "ghostty_others_gone=?"),
+    ],
+)
+def test_a_close_now_counts_other_ghostty_terminals_that_vanished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, logged: str
+) -> None:
+    """The close-now closelog note counts the terminals OTHER than the target that left
+    Ghostty's full id list across the close (``?`` when the before-list query failed)."""
+    world = _install(tmp_path, monkeypatch)
+    claim = _plain_stop_claim()
+    _ghostty_tree(world, monkeypatch)
+    world.ghostty.update({"G-A": "/dev/ttys041", "G-B": "/dev/ttys042"})
+    real_close = terminal.close_ghostty_terminal_guarded
+    real_ids = terminal.ghostty_terminal_ids
+    queries: list[str] = []
+
+    def _close(terminal_id: str, tty: str) -> bool:
+        if case == "two":
+            world.ghostty.pop("G-A")
+            world.ghostty.pop("G-B")
+        return real_close(terminal_id, tty)
+
+    def _ids() -> tuple[str, ...] | None:
+        queries.append("ids")
+        if case == "failed" and len(queries) == 1:
+            return None
+        return real_ids()
+
+    monkeypatch.setattr(terminal, "close_ghostty_terminal_guarded", _close)
+    monkeypatch.setattr(terminal, "ghostty_terminal_ids", _ids)
+    assert cli.cmd_close_now(claim) == 0
+    closes = _session_closes(tmp_path)
+    assert len(closes) == 1 and "terminal=ghostty-closed" in closes[0]
+    assert closes[0].endswith(logged)
+    assert len(queries) == 2  # the list before the close and the confirmation after it
+
+
 @pytest.mark.parametrize("hint", ["hook", "stored"])
 @pytest.mark.parametrize("barrier", [True, False])
 def test_an_unbound_ghostty_close_now_never_falls_back_to_a_stale_iterm_id(

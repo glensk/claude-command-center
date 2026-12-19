@@ -1857,15 +1857,14 @@ def cmd_close_now(args: argparse.Namespace) -> int:
         rearmed_until = _close_now_settle_arm(session_id, args, reap.cause, reap.verified, holder)
         return _close_now_abort(session_id, reap.reason, rearmed_until)
     _close_now_settle_arm(session_id, args, "", "", holder)  # closing: the arm is spent
-    _closed, terminal_note = _close_now_terminal(session_id, pid, reap)
+    report: dict[str, str] = {}
+    _closed, terminal_note = _close_now_terminal(session_id, pid, reap, report=report)
     from . import closelog
 
-    closelog.log_close(
-        session_id,
-        pid,
-        "close-now",
-        note=f"signalled={'yes' if reap.reaped else 'no'} terminal={terminal_note}",
-    )
+    note = f"signalled={'yes' if reap.reaped else 'no'} terminal={terminal_note}"
+    if report:
+        note += " " + " ".join(f"{key}={value}" for key, value in sorted(report.items()))
+    closelog.log_close(session_id, pid, "close-now", note=note)
     return 0
 
 
@@ -1892,7 +1891,9 @@ def _close_now_blind_reap(session_id: str, pid: int, args: argparse.Namespace) -
     return reap
 
 
-def _close_now_terminal(session_id: str, pid: int, reap: _Reap) -> tuple[bool, str]:
+def _close_now_terminal(
+    session_id: str, pid: int, reap: _Reap, *, report: dict[str, str] | None = None
+) -> tuple[bool, str]:
     """The ordinary close's terminal step — ``(closed, closelog terminal= value)``.
 
     Only the backend selected before the signal (:attr:`_Reap.backend`) is closed: (a) the
@@ -1903,6 +1904,8 @@ def _close_now_terminal(session_id: str, pid: int, reap: _Reap) -> tuple[bool, s
     iTerm id (tp#3397 B1); (c) iTerm — the hook-supplied fresh id, else the stored id ONLY
     when a live PID was reaped this run (stale-evidence guard — never close on a store-only
     id). The value is ``closed``, ``ghostty-closed``, ``ghostty-unbound:<why>`` or ``none``.
+    A Ghostty close that was sent fills *report* with ``ghostty_others_gone`` (the other
+    terminals that vanished across it, ``?`` when a list query failed) for the closelog.
     """
     from . import handoff_close, terminal
 
@@ -1915,7 +1918,7 @@ def _close_now_terminal(session_id: str, pid: int, reap: _Reap) -> tuple[bool, s
         )
         debt = handoff_close.Debt(pid=pid, start=start, tty=reap.tty, ghostty=reap.ghostty)
         closed, why = handoff_close._close_debt_terminal(  # pylint: disable=protected-access
-            debt, exited=exited, sid=session_id
+            debt, exited=exited, sid=session_id, report=report
         )
         if closed:
             return True, "ghostty-closed"
@@ -5176,6 +5179,11 @@ def cmd_open_job(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
     (``"launcher": ""``, ``"outcome": "refused"``, plus ``"reason"`` when one is known).
     Exit 0 iff something launched or may have (tmux and ``uncertain`` included — the job IS
     or may be running); 1 iff nothing did.
+
+    ``-B/--background`` sets ``TERM_OPEN_BACKGROUND=1`` for the launch (the same mode the
+    variable selects when it is already in the calling environment): Ghostty opens a new
+    window without taking the focus (:func:`terminal._ghostty`), an external term-open
+    launcher inherits the variable.
     """
     from . import terminal
 
@@ -5203,6 +5211,10 @@ def cmd_open_job(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
     refused = _automated_start_refused(session, "open-job")
     if refused is not None:
         return refused
+    if getattr(args, "background", False):
+        # The calling-environment switch the Ghostty rung reads; an external term-open
+        # launcher inherits it, so every backend that knows the mode honours it.
+        os.environ[terminal.TERM_OPEN_BACKGROUND_ENV] = "1"
     launcher = terminal.start_job_launch(session_id)
     as_json = getattr(args, "json", False)
     reply: dict[str, Any] = {
@@ -8848,6 +8860,14 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "= the job runs, but not in a tab; then tmux = {session, window, pane, attach_argv}, "
         "or null if the pane was not found); outcome is created | uncertain (the tab may "
         "exist: never launch again) | refused",
+    )
+    p_openjob.add_argument(
+        "-B",
+        "--background",
+        action="store_true",
+        help="never take the focus: Ghostty opens a new window and hands the focus back to "
+        "the terminal and app that had it (same as TERM_OPEN_BACKGROUND=1, which an "
+        "external term-open launcher honours too)",
     )
     p_openjob.set_defaults(func=cmd_open_job)
 
