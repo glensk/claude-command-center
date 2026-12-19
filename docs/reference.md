@@ -5078,15 +5078,26 @@ past its 75 s budget (tp#1868: one deadline for the whole close, under decide's 
 `ps` read inside it is capped at the time left, a probe re-reads an empty table or retries a
 timed-out start stamp only while time is left, never under the tab lock).
 
-The terminal: the hosting tmux pane (`tmux`), else the iTerm pane (`pane`) or tab (`tab`)
-through AppleScript `close` (no `activate`, no selection) — only a tab validated against the
-live pid's tty, never a store-only id (`none`). The store status becomes DONE when ccc's
+The terminal, selected once before the signal: the hosting tmux pane (`tmux`); else, for a
+Ghostty session (Ghostty in the pid's ancestry, else its incarnation-checked registry row),
+the ONE Ghostty terminal on its tty, bound by id while Claude lives and recorded in the close
+debt — closed after the exit is proven, only while it still has that tty, and reported `tab`
+once the id is gone from Ghostty's full terminal collection (only that terminal closes: the
+tab itself survives when it holds other splits; a stored iTerm id is never used instead);
+else the iTerm pane (`pane`) or tab (`tab`) through AppleScript `close` (no `activate`, no
+selection) — only a tab validated against the live pid's tty, never a store-only id
+(`none`); a Terminal.app tab closes by its tty through `term-open close`. The pid's tty is
+re-checked under the tab lock (`identity_changed`). A Ghostty close that fails answers
+`terminal: none` with a `reason`: an unproven exit, Ghostty unreachable (Automation denied)
+or an unconfirmed close keep the close debt; an id that moved to another tty, a source with
+no single terminal on its tty or an old tty-only Ghostty debt retire it ("close by hand").
+The `bridge-close` closelog line says `terminal=<kind>`. The store status becomes DONE when ccc's
 DONE flag is set, else PARKED (HANDED_OFF for a handed-off row); without `-d` the verb never
 marks a session done. `-d/--done` (tp#2375, decide's `d` key) marks it done with
 `mark-done`'s own write (`cli.mark_session_done`: done, status DONE, `done_at`, every sub-goal
 ticked, a draft archived) once every check passed, inside the tab lock right before the
 SIGTERM, so a refused close marks nothing; `data` then adds `done: true` and `status` is
-`done`. `data = {session_id, result: "closed", terminal, status, close_debt}`;
+`done`. `data = {session_id, result: "closed", terminal, status, close_debt[, reason]}`;
 `close_debt: true` = the pane did not close: a repeated call closes it without signalling
 again. A session already gone answers `not_running`. `ccc mark-done --close` stays the
 in-session path (it arms a close for after the next turn).

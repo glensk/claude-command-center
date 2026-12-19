@@ -2,7 +2,8 @@
 
 Shared by ``test_bridge_close.py`` and ``test_bridge_close_staff.py``. Fakes only: the
 registry (``discover`` / ``discover_raw``), ``ps`` (the table, the process tree and the start
-stamps), the transcript, ``osascript``, ``tmux`` and ``os.kill`` are stubbed; the store lives
+stamps), the transcript, ``osascript`` (and, with :func:`fake_ghostty`, Ghostty's terminal
+queries), ``tmux`` and ``os.kill`` are stubbed; the store lives
 in a temporary ``CLAUDE_HOME``. No real session, tab or pane is ever signalled or closed.
 """
 
@@ -196,3 +197,62 @@ def nothing_signalled(world: World) -> None:
     assert not world.killed and not world.scripts and not world.tmux_kills
     row = stored_row()
     assert not row.close_token  # an own arm is retired: never a close-after-turn
+
+
+def ghostty_row(term_pid: int = PID, backend: str = "ghostty") -> None:
+    """The registry places the session in a *backend* tab (a stale iTerm id kept)."""
+    with Store() as store:
+        store.update_fields(
+            SID,
+            term_pid=term_pid,
+            term_pid_start=START,
+            term_tty=f"/dev/{TTY}",
+            term_backend=backend,
+        )
+
+
+GID = "GHOSTTY-TERM-1"
+SIBLING = "GHOSTTY-TERM-2"
+
+
+@dataclass
+class Ghostty:
+    """Ghostty's terminals (id → tty) as its AppleScript queries see them."""
+
+    ids: dict[str, str] = field(default_factory=dict)
+    reachable: bool = True
+    closes: list[tuple[str, str]] = field(default_factory=list)
+
+
+def fake_ghostty(monkeypatch: pytest.MonkeyPatch, world: Any) -> Ghostty:
+    """The session's terminal *GID* and a sibling split on another tty; ``term-open`` must
+    never be used for a Ghostty session."""
+    ghost = Ghostty({GID: f"/dev/{TTY}", SIBLING: "/dev/ttys012"})
+
+    def _on_tty(tty: str) -> tuple[str, ...] | None:
+        return tuple(i for i, t in ghost.ids.items() if t == tty) if ghost.reachable else None
+
+    def _all() -> tuple[str, ...] | None:
+        return tuple(ghost.ids) if ghost.reachable else None
+
+    def _guarded(gid: str, tty: str) -> bool:
+        ghost.closes.append((gid, tty))
+        if not ghost.reachable or ghost.ids.get(gid) != tty:
+            return False
+        del ghost.ids[gid]
+        world.table.pop(SHELL, None)
+        return True
+
+    def _no_term_open(*_a: Any) -> bool:
+        raise AssertionError("term-open close used for a Ghostty session")
+
+    monkeypatch.setattr(terminal, "ghostty_terminals_on_tty", _on_tty)
+    monkeypatch.setattr(terminal, "ghostty_terminal_ids", _all)
+    monkeypatch.setattr(terminal, "close_ghostty_terminal_guarded", _guarded)
+    monkeypatch.setattr(terminal, "term_close", _no_term_open)
+    return ghost
+
+
+def closelog_line() -> str:
+    log = (config.app_home() / "events.log").read_text(encoding="utf-8")
+    return next(line for line in log.splitlines() if "path=bridge-close" in line)

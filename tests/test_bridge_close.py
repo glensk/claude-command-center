@@ -15,12 +15,17 @@ import pytest
 from bridgestub import ask, question
 from closeworld import (
     BG_SHELL,
+    GID,
     PID,
     SHELL,
+    SIBLING,
     SID,
     START,
     TAB,
     TTY,
+    closelog_line,
+    fake_ghostty,
+    ghostty_row,
     install,
     make_prompt,
     make_record,
@@ -62,6 +67,7 @@ def test_idle_closes_tab_and_parks(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     # tp#1785: the signal leaves its session-close line.
     log = (config.app_home() / "events.log").read_text(encoding="utf-8")
     assert f"{SID}\tsession-close\tpid={PID} path=bridge-close caller=" in log
+    assert closelog_line().endswith(" terminal=tab")  # written after the terminal step
 
 
 def test_idle_done_stays_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -287,31 +293,50 @@ def test_unvalidated_tab_is_never_closed(tmp_path: Path, monkeypatch: pytest.Mon
     assert world.killed == [(PID, signal.SIGTERM)]
 
 
-def _ghostty_row(term_pid: int = PID) -> None:
-    """The registry places the session in a Ghostty tab (a stale iTerm id kept)."""
-    with Store() as store:
-        store.update_fields(
-            SID,
-            term_pid=term_pid,
-            term_pid_start=START,
-            term_tty=f"/dev/{TTY}",
-            term_backend="ghostty",
-        )
-
-
-@pytest.mark.parametrize(("term_pid", "outcome"), [(PID, "closed"), (PID + 1, "identity_changed")])
-def test_registry_tab_closes_by_tty_only_for_its_incarnation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, term_pid: int, outcome: str
+@pytest.mark.parametrize("done", [False, True])
+def test_ghostty_close_binds_waits_and_closes_its_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, done: bool
 ) -> None:
-    """tp#3467 B9a: a Ghostty session closes its tab through ``term-open close -b ghostty``
-    by tty (never iTerm, never the window); a record naming an older claude on the same tty
-    (a new pid incarnation) refuses before any signal."""
+    """A Ghostty registry row with a stale iTerm id (whose tty an iTerm pane matches) takes
+    the Ghostty branch: the ONE terminal on its tty is bound before the signal, closed after
+    the exit and confirmed absent; the sibling split and iTerm are never touched — the
+    regression of a Ghostty ``ccc close`` answering ``terminal: none``."""
     world, deps = install(tmp_path, monkeypatch)
-    _ghostty_row(term_pid)
+    ghostty_row()
+    ghost = fake_ghostty(monkeypatch, world)
+    data = bridge_close.run_close(deps, SID, done=done)
+    assert data == {
+        "session_id": SID,
+        "result": "closed",
+        "terminal": "tab",
+        "status": Status.DONE.value if done else Status.PARKED.value,
+        "close_debt": False,
+        **({"done": True} if done else {}),
+    }
+    assert ghost.closes == [(GID, f"/dev/{TTY}")] and list(ghost.ids) == [SIBLING]
+    assert not world.scripts  # the stale iTerm id never reached AppleScript
+    assert world.killed == [(PID, signal.SIGTERM)]
+    assert not stored_row().close_token and stored_row().done is done
+    assert closelog_line().endswith(" terminal=tab")
+
+
+@pytest.mark.parametrize(
+    ("backend", "term_pid", "outcome"),
+    [("terminal", PID, "closed"), ("ghostty", PID + 1, "identity_changed")],
+)
+def test_registry_tab_closes_only_for_its_incarnation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, term_pid: int, outcome: str
+) -> None:
+    """tp#3467 B9a: a Terminal.app session closes its tab through ``term-open close`` by
+    tty (never iTerm); a record naming an older claude on the same tty (a new pid
+    incarnation) refuses before any signal or Ghostty lookup."""
+    world, deps = install(tmp_path, monkeypatch)
+    ghostty_row(term_pid, backend)
+    ghost = fake_ghostty(monkeypatch, world)
     closes: list[tuple[str, str]] = []
 
-    def _close(backend: str, tty: str) -> bool:
-        closes.append((backend, tty))
+    def _close(name: str, tty: str) -> bool:
+        closes.append((name, tty))
         world.table.pop(SHELL, None)
         return True
 
@@ -319,12 +344,94 @@ def test_registry_tab_closes_by_tty_only_for_its_incarnation(
     if outcome != "closed":
         refused(deps, outcome)
         nothing_signalled(world)
-        assert not closes
+        assert not closes and not ghost.closes
         return
     data = bridge_close.run_close(deps, SID)
     assert data["terminal"] == "tab" and data["close_debt"] is False
-    assert closes == [("ghostty", f"/dev/{TTY}")] and not world.scripts
+    assert closes == [("terminal", f"/dev/{TTY}")] and not world.scripts and not ghost.closes
     assert world.killed == [(PID, signal.SIGTERM)]
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_ghostty_exit_timeout_keeps_debt_and_retry_never_resignals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moved: bool
+) -> None:
+    """An unproven exit closes nothing and keeps the bound id; the retry (source gone)
+    closes only that id with zero further signals — or, the id moved to another tty,
+    retires the debt with a manual-close line."""
+    world, deps = install(tmp_path, monkeypatch)
+    ghostty_row()
+    ghost = fake_ghostty(monkeypatch, world)
+    alive = PsRow(SHELL, TTY, "S+", "claude --resume x")
+    world.on_kill.append(lambda: world.table.__setitem__(PID, alive))  # ignores SIGTERM
+    data = bridge_close.run_close(deps, SID)
+    assert data["terminal"] == "none" and data["close_debt"] is True
+    assert "exit not proven" in data["reason"] and not ghost.closes
+    debt = handoff_close.Debt.decode(stored_row().close_bound)
+    assert debt is not None and debt.ghostty == GID and debt.tty == f"/dev/{TTY}"
+    assert closelog_line().endswith(" terminal=none")
+    world.table.pop(PID)
+    if moved:
+        ghost.ids[GID] = "/dev/ttys099"
+    again = bridge_close.run_close(deps, SID)
+    assert world.killed == [(PID, signal.SIGTERM)]  # never a second signal
+    assert not stored_row().close_token and again["close_debt"] is False
+    if moved:
+        assert again["terminal"] == "none" and handoff_close.MANUAL_CLOSE in again["reason"]
+        assert not ghost.closes and GID in ghost.ids
+    else:
+        assert again["terminal"] == "tab" and ghost.closes == [(GID, f"/dev/{TTY}")]
+
+
+def test_ghostty_automation_denied_reports_none_and_keeps_debt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ghostty unreachable at the close (Automation denied after the bind): ``none`` with
+    the reason, the bound id kept for a retry, nothing closed."""
+    world, deps = install(tmp_path, monkeypatch)
+    ghostty_row()
+    ghost = fake_ghostty(monkeypatch, world)
+    world.on_kill.append(lambda: setattr(ghost, "reachable", False))
+    data = bridge_close.run_close(deps, SID)
+    assert data["terminal"] == "none" and data["close_debt"] is True
+    assert "Automation denied" in data["reason"] and not ghost.closes
+    debt = handoff_close.Debt.decode(stored_row().close_bound)
+    assert debt is not None and debt.ghostty == GID
+    assert world.killed == [(PID, signal.SIGTERM)]
+
+
+def test_legacy_tty_only_ghostty_debt_retires_with_manual_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kept debt from before the id binding (backend + tty, no Ghostty id) closes nothing
+    by tty: it retires with a manual-close line, never signalling."""
+    world, deps = install(tmp_path, monkeypatch)
+    ghost = fake_ghostty(monkeypatch, world)
+    legacy = handoff_close.Debt(pid=PID, start=START, tty=f"/dev/{TTY}", backend="ghostty")
+    with Store() as store:
+        token = store.arm_close(SID, now_ms())
+        store.update_fields(SID, close_bound=legacy.encode())
+    assert stored_row().close_token == token
+    world.alive = False
+    world.table.pop(PID)
+    data = bridge_close.run_close(deps, SID)
+    assert data["terminal"] == "none" and data["close_debt"] is False
+    assert handoff_close.MANUAL_CLOSE in data["reason"]
+    assert not ghost.closes and not world.killed and not stored_row().close_token
+
+
+def test_ghostty_claimed_token_race_signals_and_closes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The token changes hands between the claim and the debt bind (holder CAS lost): the
+    bound Ghostty id is never recorded, signalled or closed."""
+    world, deps = install(tmp_path, monkeypatch)
+    ghostty_row()
+    ghost = fake_ghostty(monkeypatch, world)
+    monkeypatch.setattr(Store, "bind_close_debt", lambda *_a, **_k: False)
+    refused(deps, "close_in_flight")
+    nothing_signalled(world)
+    assert not ghost.closes and len(ghost.ids) == 2
 
 
 def test_failed_terminal_close_keeps_debt_and_retry_never_resignals(

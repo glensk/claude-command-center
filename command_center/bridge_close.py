@@ -23,24 +23,36 @@ refuses with a machine-readable ``reason`` and NOTHING is signalled:
    :func:`~handoff_close._revalidate` (token, fresh pid identity, transcript:
    ``identity_changed`` / ``stale_evidence``) → the close debt is bound → SIGTERM.
 
-Then the terminal closes: the hosting tmux pane (``terminal: tmux``), else the iTerm pane or
-tab through :func:`terminal.close_iterm_session` (AppleScript ``close`` only — no
-``activate``, no selection) — but only a tab VALIDATED against the live pid's tty
-(``cli.cmd_close_now``'s stale-evidence guard: never close on a store-only id; else
-``terminal: none``). A session the terminal registry places in another terminal (tp#3467
-B9a: ``term_backend`` ``ghostty`` / ``terminal``) closes by its tty through the launcher's
-``close`` verb (``term-open close -b <backend>``: that tab only, never a sibling split or
-the window), and only while the recorded incarnation holds — same pid, start time and tty
+Then the terminal closes. The backend is selected ONCE before the signal (the shared close
+discipline, tp#3397): the hosting tmux pane (``terminal: tmux``); else a Ghostty source
+(Ghostty in the pid's ancestry, else its incarnation-checked registry row naming
+``ghostty``) whose tty is bound to exactly ONE Ghostty terminal id while Claude lives
+(:func:`handoff_close._bind_ghostty`) and recorded in the claimed token's debt
+(:attr:`handoff_close.Debt.ghostty`) — closed only after the exit is proven, by the guarded
+id+tty close, and reported ``tab`` only once the id is absent from Ghostty's FULL terminal
+collection (that terminal only: the tab itself survives when it holds other splits); a
+Ghostty source never falls back to a stored iTerm id. Else the iTerm pane or tab through
+:func:`terminal.close_iterm_session` (AppleScript ``close`` only — no ``activate``, no
+selection) — but only a tab VALIDATED against the live pid's tty (``cli.cmd_close_now``'s
+stale-evidence guard: never close on a store-only id; else ``terminal: none``). A
+Terminal.app session (registry ``term_backend`` ``terminal``, tp#3467 B9a) closes by its tty
+through the launcher's ``close`` verb (``term-open close -b terminal``). Every registry row
+that records an identity is checked first — same pid, start time and tty
 (:func:`termfocus.check_incarnation`); a stale tty under a new incarnation refuses
-``identity_changed`` before any signal, and a tty a live claude holds again is never
-closed. A row that records any identity is checked the same way. The store status becomes
+``identity_changed`` before any signal, the pid's tty is re-checked under the tab lock, and a
+tty a live claude holds again is never closed. A Ghostty close that fails reports
+``terminal: none`` with a specific ``reason``: an unproven exit, unreachable Ghostty
+(Automation denied) or an unconfirmed close keep the debt; a moved id, an unbound source or a
+legacy tty-only Ghostty debt retire it with a manual-close diagnostic. The store status becomes
 DONE when ccc's DONE flag is set, else PARKED (HANDED_OFF for a handed-off row,
 :func:`models.closed_status`); a plain close never marks a session done. ``ccc close -s ID
 --done -j`` (``-d``, tp#2375: decide's ``d``) does, through
 ``mark-done``'s own write (:func:`cli.mark_session_done`), once every check above passed and
 right before the signal (inside the tab lock); ``data`` then adds ``done: true``. A pane
-that did not close keeps the debt: a repeated call closes that pane only, never signalling
-again. A session already gone answers ``not_running``.
+that did not close keeps the debt: a repeated call closes that pane only (a Ghostty debt:
+only the originally bound id), never signalling again. A session already gone answers
+``not_running``. The ``bridge-close`` closelog line, written after the terminal step, says
+``terminal=<kind>``.
 
 ``ccc close -s ID -A A`` (``--staff-agent``, tp#1790) closes a staff-bound session: only
 when ``staffrole.adopted_role(ID) == A`` (else ``staff_bound``; decide's applier asked
@@ -106,6 +118,25 @@ REASONS = frozenset(
     }
 )
 _LOG_KIND = "close"
+#: The worst case of the Apple events of one Ghostty step (seconds; ``osascript``'s default
+#: 10 s bound per call): the bind is one tty query; the close a tty query, the guarded close
+#: and the full-collection confirmation. A step starts only while the close's
+#: :data:`handoff_close.CLOSE_DEADLINE_SEC` leaves that much, so it never runs past it.
+GHOSTTY_BIND_SEC = 10.0
+GHOSTTY_CLOSE_SEC = 25.0
+
+
+@dataclasses.dataclass(frozen=True)
+class _Outcome:
+    """One terminal step: *kind* (``tmux|tab|pane|none``), *reason* (why ``none``),
+    *retire* (nothing a retry could close: the token retires, a manual close) and
+    *attempted* (a Ghostty close was sent and not confirmed: counts toward
+    :data:`handoff_close.GHOSTTY_MAX_ATTEMPTS`)."""
+
+    kind: str
+    reason: str = ""
+    retire: bool = False
+    attempted: bool = False
 
 
 def _refusal(session_id: str, reason: str, message: str) -> BridgeError:
@@ -235,28 +266,102 @@ def _give_back(claim: hc.Claim, own: bool, keep: str = "") -> None:
         hc._restore(claim, keep or claim.bound)
 
 
-def _terminal(debt: hc.Debt) -> str:
-    """Close the tmux pane, else the validated iTerm pane/tab, else the registry tab by its
-    tty through the launcher's ``close`` verb (tp#3467 B9a): ``tmux|tab|pane|none``."""
+def _budget_left() -> float:
+    """Seconds the close's deadline leaves (``inf`` outside one)."""
+    from . import terminal
+
+    return terminal._ps_budget(float("inf"))
+
+
+def _tty_reclaimed(tty: str) -> bool | None:
+    """Does a live claude hold *tty* again? ``None`` when ``ps`` is unreadable."""
+    from . import terminal
+
+    table = terminal.ps_table()
+    if not table:
+        return None
+    return any(
+        terminal.pid_tty(pid, table) == tty and terminal.pid_is_claude(pid, table) for pid in table
+    )
+
+
+def _ghostty_terminal(debt: hc.Debt, *, exited: bool) -> _Outcome:  # pylint: disable=too-many-return-statements  # one per verdict
+    """Close the ONE Ghostty terminal bound before the signal (:attr:`Debt.ghostty`) — only
+    after the exit is proven, only while it still has the recorded tty (the guarded id+tty
+    close) and ``tab`` only once its id is absent from Ghostty's FULL terminal collection.
+
+    An unproven exit, unreachable Ghostty (Automation denied), a spent deadline or an
+    unconfirmed close keep the debt (a retry closes that id only); an id that moved to
+    another tty, or a tty a live claude holds again, retire it with a manual-close line."""
+    from . import terminal
+
+    gid, tty = debt.ghostty, debt.tty
+    if not exited:
+        return _Outcome("none", f"source exit not proven: Ghostty terminal {gid} kept for a retry")
+    if _budget_left() < GHOSTTY_CLOSE_SEC:
+        return _Outcome("none", f"close deadline spent: Ghostty terminal {gid} kept for a retry")
+    reclaimed = _tty_reclaimed(tty)
+    if reclaimed is None:
+        return _Outcome("none", f"ps unreadable: Ghostty terminal {gid} kept for a retry")
+    if reclaimed:
+        why = f"a live claude holds {tty} again: Ghostty terminal {gid} never closed"
+        return _Outcome("none", f"{why} — {hc.MANUAL_CLOSE}", retire=True)
+    try:
+        on_tty = terminal.ghostty_terminals_on_tty(tty)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        on_tty = None
+    if on_tty is None:
+        return _Outcome(
+            "none", f"Ghostty unreachable (Automation denied?): terminal {gid} not closed"
+        )
+    if gid not in on_tty:
+        try:
+            every = terminal.ghostty_terminal_ids()
+        except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            every = None
+        if every is None:
+            return _Outcome(
+                "none", f"Ghostty unreachable (Automation denied?): terminal {gid} not closed"
+            )
+        if gid not in every:
+            return _Outcome("tab")  # confirmed absent from the full collection: gone
+        why = f"Ghostty terminal {gid} no longer has {tty}: not closed"
+        return _Outcome("none", f"{why} — {hc.MANUAL_CLOSE}", retire=True)
+    if hc._guarded_ghostty_close(debt):
+        return _Outcome("tab")
+    return _Outcome(
+        "none",
+        f"Ghostty terminal {gid} close not confirmed (still open, or the re-query failed)",
+        attempted=True,
+    )
+
+
+def _terminal(debt: hc.Debt, *, exited: bool = True) -> _Outcome:  # pylint: disable=too-many-return-statements  # one per backend
+    """Close ONLY the backend selected before the signal: the tmux pane, else the bound
+    Ghostty terminal (:func:`_ghostty_terminal`, after the proven *exit*), else the
+    validated iTerm pane/tab, else the Terminal.app tab by its tty through the launcher's
+    ``close`` verb (tp#3467 B9a). A legacy tty-only Ghostty debt (backend + tty, no id)
+    retires with a manual-close line: no id was bound, so nothing is closed."""
     from . import cli, terminal
 
     if debt.pane:
-        return "tmux" if cli._close_terminal(debt.pane, "") else "none"
+        return _Outcome("tmux" if cli._close_terminal(debt.pane, "") else "none")
+    if debt.ghostty:
+        return _ghostty_terminal(debt, exited=exited)
     if debt.iterm:
         try:
             result = terminal.close_iterm_session(debt.iterm)
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-            return "none"
-        return {"tab": "tab", "session": "pane"}.get(result, "none")
+            return _Outcome("none")
+        return _Outcome({"tab": "tab", "session": "pane"}.get(result, "none"))
+    if debt.backend == terminal.BACKEND_GHOSTTY:
+        why = f"legacy Ghostty close debt on {debt.tty or 'no tty'} has no terminal id bound"
+        return _Outcome("none", f"{why} — {hc.MANUAL_CLOSE}", retire=True)
     if not (debt.backend and debt.tty):
-        return "none"
-    table = terminal.ps_table()
-    if not table or any(
-        terminal.pid_tty(pid, table) == debt.tty and terminal.pid_is_claude(pid, table)
-        for pid in table
-    ):
-        return "none"  # unreadable, or a live claude took the tty: never close its tab
-    return "tab" if terminal.term_close(debt.backend, debt.tty) else "none"
+        return _Outcome("none")
+    if _tty_reclaimed(debt.tty) is not False:
+        return _Outcome("none")  # unreadable, or a live claude took the tty: never close it
+    return _Outcome("tab" if terminal.term_close(debt.backend, debt.tty) else "none")
 
 
 def _registry_tab(deps: BridgeDeps, row: Any, pid: int) -> tuple[str, str]:
@@ -325,28 +430,69 @@ def _check_binding(sid: str, staff_agent: str) -> None:
         raise hc.Refused(f"the session was adopted by staff agent {role}", "staff_bound")
 
 
-def _close_debt(deps: BridgeDeps, sid: str, row: Any, pid: int, start: str) -> tuple[hc.Debt, str]:
-    """The close debt of *pid* and the tab lock key (``""`` = none): the tmux pane, else
-    the registry tab by its tty (:func:`_registry_tab`, may refuse), else the iTerm tab
-    VALIDATED against the pid's tty (never a store-only id: stale evidence)."""
-    from . import cli, terminal
+def _ghostty_source(row: Any, pid: int, table: dict[int, Any], tty: str) -> bool:
+    """Is *pid* a Ghostty source (:func:`handoff_close._bind_ghostty`'s rule): Ghostty in
+    its ancestry, else no GUI app there and its registry row names ``ghostty`` for this very
+    incarnation."""
+    from . import terminal
+
+    app = terminal.gui_app_in_ancestry(pid, table) if table else ""
+    if app:
+        return app == terminal.BACKEND_GHOSTTY
+    return hc._registry_names_ghostty(row, pid, table, tty)
+
+
+def _close_debt(
+    deps: BridgeDeps, sid: str, row: Any, pid: int, start: str
+) -> tuple[hc.Debt, str, str]:
+    """``(debt, tab lock key, unbound)`` of *pid*, the backend selected ONCE (the shared
+    close discipline, tp#3397): the tmux pane; a Terminal.app registry tab by its tty
+    (:func:`_registry_tab`, may refuse — any recorded identity is checked first); a Ghostty
+    source with its tty bound to ONE terminal id now, while Claude lives (*unbound* says why
+    not — never an iTerm fallback); else the iTerm tab VALIDATED against the pid's tty (a
+    stored id only while the registry names iTerm or nothing; never a store-only id)."""
+    from . import cli, termfocus, terminal
 
     backend, tty = _registry_tab(deps, row, pid)
     pane = cli._tmux_pane_id(sid)
-    iterm = ""
-    if not backend and not pane:
-        stored = (row.iterm_session_id or "").strip() if row is not None else ""
-        tab, validated = resolve_tab(stored or None, pid, deps.ps_table(), deps.panes())
-        iterm = (tab or "") if validated else ""
-    debt = hc.Debt(
-        pid=pid,
-        start=start,
-        pane=pane,
-        iterm=iterm,
-        tty=tty or terminal.pid_tty(pid, terminal.ps_table()),
-        backend="" if pane else backend,
-    )
-    return debt, iterm or (tty_tab(backend, tty) if debt.backend else "")
+    table = terminal.ps_table()
+    tty = tty or terminal.pid_tty(pid, table)
+    if pane:
+        return hc.Debt(pid=pid, start=start, pane=pane, tty=tty), "", ""
+    if backend == terminal.BACKEND_TERMINAL_APP:
+        debt = hc.Debt(pid=pid, start=start, tty=tty, backend=backend)
+        return debt, tty_tab(backend, tty), ""
+    if _ghostty_source(row, pid, table, tty):
+        if _budget_left() < GHOSTTY_BIND_SEC:
+            raise hc.Refused(
+                "the close's time budget is spent (no time to bind Ghostty)", "unobservable"
+            )
+        ghostty, unbound = hc._bind_ghostty(pid, table, tty, row)
+        if not ghostty:
+            unbound = unbound or "no Ghostty terminal bound"
+        debt = hc.Debt(pid=pid, start=start, tty=tty, ghostty=ghostty)
+        return debt, tty_tab(terminal.BACKEND_GHOSTTY, tty) if tty else "", unbound
+    stored = row.iterm_session_id if row is not None and termfocus.iterm_uuid_applies(row) else ""
+    tab, validated = resolve_tab((stored or "").strip() or None, pid, deps.ps_table(), deps.panes())
+    iterm = (tab or "") if validated else ""
+    return hc.Debt(pid=pid, start=start, iterm=iterm, tty=tty), iterm, ""
+
+
+def _recheck_tty(pid: int, tty: str) -> None:
+    """Under the tab lock, right after :func:`handoff_close._revalidate` proved the pid and
+    its start time: *pid* is still a claude on *tty* (the tty the debt binds), else
+    :class:`handoff_close.Refused` — nothing is marked done, bound or signalled."""
+    from . import terminal
+
+    if not tty:
+        return
+    table = terminal.ps_table()
+    if not table:
+        raise hc.Refused(f"pid {pid}'s tty could not be re-read (ps unreadable)", "unobservable")
+    if pid not in table:
+        raise hc.Refused(f"pid {pid} is gone", "not_running")
+    if not terminal.pid_is_claude(pid, table) or terminal.pid_tty(pid, table) != tty:
+        raise hc.Refused(f"pid {pid} no longer runs on {tty}", "identity_changed")
 
 
 def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
@@ -384,10 +530,11 @@ def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
             )
         if work:
             raise hc.Refused(f"{work.replace('_', ' ')} still in flight", work)
-        debt, key = _close_debt(deps, sid, row, bound.pid, start)
+        debt, key, unbound = _close_debt(deps, sid, row, bound.pid, start)
         lock = tab_lock(deps, key) if key else nullcontext()
         with lock:
             hc._revalidate(adapter, claim, bound, stamp, patient=False)  # no retry under the lock
+            _recheck_tty(bound.pid, debt.tty)
             _check_binding(sid, staff_agent)
             if done:
                 _mark_done(deps, sid)
@@ -404,25 +551,48 @@ def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
         raise _refusal(sid, "not_running", f"pid {bound.pid} was gone at the signal")
     from . import closelog
 
-    closelog.log_close(sid, bound.pid, "bridge-close")
     status = _set_closed_status(sid)
     try:
-        hc._wait_exit(bound.pid, start)
-        kind = _terminal(debt)
-    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        kind = "none"
-    return _settle(claim, debt, kind, status, hooks, done=done)
+        exited = hc._wait_exit(bound.pid, start)
+        outcome = _terminal(debt, exited=exited)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        outcome = _Outcome("none", f"terminal step failed ({exc})")
+    if unbound and outcome.kind == "none" and not outcome.reason:
+        outcome = _Outcome("none", f"Ghostty source, {unbound} — {hc.MANUAL_CLOSE}", retire=True)
+    closelog.log_close(sid, bound.pid, "bridge-close", note=f"terminal={outcome.kind}")
+    return _settle(claim, debt, outcome, status, hooks, done=done)
 
 
 def _settle(  # pylint: disable=too-many-arguments
-    claim: hc.Claim, debt: hc.Debt, kind: str, status: str, hooks: Any, *, done: bool = False
+    claim: hc.Claim,
+    debt: hc.Debt,
+    outcome: _Outcome,
+    status: str,
+    hooks: Any,
+    *,
+    done: bool = False,
 ) -> dict[str, Any]:
     """Retire on a proven close; else keep the debt (a retry closes the pane only).
 
-    *done*: the close marked the session done (``--done``): ``data`` says ``done: true``."""
+    A Ghostty debt is kept only on a reason a retry can cure (never on an empty tty: that
+    proves no surface gone); an unconfirmed close counts toward
+    :data:`handoff_close.GHOSTTY_MAX_ATTEMPTS`, after which it retires with a manual-close
+    line. *done*: the close marked the session done (``--done``): ``data`` says
+    ``done: true``; a failed close says why in ``reason``."""
     sid = claim.session_id
-    target = debt.pane or debt.iterm or debt.backend
-    debt_kept = bool(target) and kind == "none" and not hc.pane_gone(debt)
+    kind, reason, retire = outcome.kind, outcome.reason, outcome.retire
+    if outcome.attempted and kind == "none":
+        debt = dataclasses.replace(debt, attempts=debt.attempts + 1)
+        if debt.attempts >= hc.GHOSTTY_MAX_ATTEMPTS:
+            reason = f"{reason}; {debt.attempts} attempts — {hc.MANUAL_CLOSE}"
+            retire = True
+    target = debt.pane or debt.iterm or debt.ghostty or debt.backend
+    debt_kept = (
+        bool(target)
+        and kind == "none"
+        and not retire
+        and (bool(debt.ghostty) or not hc.pane_gone(debt))
+    )
     if debt_kept:
         hc._restore(claim, debt.encode())
     else:
@@ -431,6 +601,7 @@ def _settle(  # pylint: disable=too-many-arguments
         sid,
         _LOG_KIND,
         f"ccc close: pid {debt.pid} signalled, terminal {kind}"
+        + (f" ({reason})" if reason and kind == "none" else "")
         + (" (close debt kept)" if debt_kept else ""),
     )
     return {
@@ -439,6 +610,7 @@ def _settle(  # pylint: disable=too-many-arguments
         "terminal": kind,
         "status": status,
         "close_debt": debt_kept,
+        **({"reason": reason} if reason and kind == "none" else {}),
         **({"done": True} if done else {}),
     }
 
@@ -474,8 +646,11 @@ def _retry_debt(sid: str, holder: str) -> dict[str, Any] | None:
     ):
         hc._retire(claim)  # the tab was reused: never close it
         raise _refusal(sid, "not_running", f"a live claude holds {debt.tty} — close debt dropped")
-    kind = _terminal(debt)
-    return _settle(claim, debt, kind, _set_closed_status(sid), hooks)
+    try:
+        outcome = _terminal(debt, exited=True)  # proven gone above; never a second signal
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        outcome = _Outcome("none", f"terminal step failed ({exc})")
+    return _settle(claim, debt, outcome, _set_closed_status(sid), hooks)
 
 
 def run_close(

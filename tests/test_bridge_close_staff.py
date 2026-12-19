@@ -13,10 +13,14 @@ from typing import Any
 import pytest
 from closeworld import (
     BG_SHELL,
+    GID,
     PID,
+    SHELL,
     SID,
     TTY,
     World,
+    fake_ghostty,
+    ghostty_row,
     install,
     make_prompt,
     make_record,
@@ -230,12 +234,48 @@ def test_staff_close_binding_reread_under_tab_lock(
         order.append("revalidate")
         real_revalidate(*args, **kwargs)
 
+    real_tty = bridge_close._recheck_tty
+
+    def _tty(*args: Any) -> None:
+        order.append("tty")
+        real_tty(*args)
+
     world.on_kill.append(lambda: order.append("kill"))
     monkeypatch.setattr(bridge_close, "tab_lock", lambda *a: _Lock(real_lock(*a)))
     monkeypatch.setattr(bridge_close, "_check_binding", _check)
+    monkeypatch.setattr(bridge_close, "_recheck_tty", _tty)
     monkeypatch.setattr(handoff_close, "_revalidate", _revalidate)
     assert bridge_close.run_close(deps, SID, AGENT)["result"] == "closed"
-    assert order == ["lock", "revalidate", "binding", "kill", "unlock"]
+    assert order == ["lock", "revalidate", "tty", "binding", "kill", "unlock"]
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_staff_close_of_a_ghostty_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moved: bool
+) -> None:
+    """``-A`` on a Ghostty session closes its bound terminal (``tab``); a pid whose tty
+    moved after the bind refuses ``identity_changed`` under the tab lock — nothing bound,
+    signalled or closed."""
+    world, deps = install(tmp_path, monkeypatch)
+    _staff_session(world, monkeypatch, f"staff wait -a {AGENT}")
+    ghostty_row()
+    ghost = fake_ghostty(monkeypatch, world)
+    if moved:
+        real_lock = bridge_close.tab_lock
+
+        def _lock(*args: Any) -> Any:
+            world.table[PID] = PsRow(SHELL, "ttys099", "S+", "claude --resume x")
+            return real_lock(*args)
+
+        monkeypatch.setattr(bridge_close, "tab_lock", _lock)
+        _staff_refused(deps, "identity_changed")
+        nothing_signalled(world)
+        assert not ghost.closes
+        return
+    data = bridge_close.run_close(deps, SID, AGENT)
+    assert data["terminal"] == "tab" and data["close_debt"] is False
+    assert ghost.closes == [(GID, f"/dev/{TTY}")] and not world.scripts
+    assert world.killed == [(PID, signal.SIGTERM)]
 
 
 def test_plain_close_adopt_in_window_is_staff_bound(
