@@ -21,9 +21,8 @@ _PIN += "export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1; export CLAUDE_CODE_DISABLE
 _CLAUDE_PIN = _PIN + TYPED_SNIPPET
 
 
-def test_launcher_tmux_resume_builds_new_window(
-    monkeypatch: pytest.MonkeyPatch, no_applescript: None
-) -> None:
+@pytest.mark.usefixtures("no_applescript")
+def test_launcher_tmux_resume_builds_new_window(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
     monkeypatch.setattr(terminal.shutil, "which", _which(_BOTH_TOOLS))
     rec = _RunRecorder(has_session_rc=0)
@@ -44,9 +43,8 @@ def test_launcher_tmux_resume_builds_new_window(
     assert new_window[-1] == f"{_CLAUDE_PIN}claude --resume abc-123"
 
 
-def test_launcher_tmux_creates_session_when_absent(
-    monkeypatch: pytest.MonkeyPatch, no_applescript: None
-) -> None:
+@pytest.mark.usefixtures("no_applescript")
+def test_launcher_tmux_creates_session_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
     monkeypatch.setattr(terminal.shutil, "which", _which({"tmux": "/usr/bin/tmux"}))
     rec = _RunRecorder(has_session_rc=1)  # no `ai` session yet
@@ -58,9 +56,8 @@ def test_launcher_tmux_creates_session_when_absent(
     assert rec.calls[1][:4] == ["/usr/bin/tmux", "new-session", "-d", "-s"]
 
 
-def test_iterm_missing_osascript_falls_back_to_tmux(
-    monkeypatch: pytest.MonkeyPatch, no_applescript: None
-) -> None:
+@pytest.mark.usefixtures("no_applescript")
+def test_iterm_missing_osascript_falls_back_to_tmux(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "load_config", lambda: _cfg("iterm"))
     monkeypatch.setattr(
         terminal.shutil, "which", _which({"tmux": "/usr/bin/tmux", "osascript": None})
@@ -90,14 +87,16 @@ def test_default_iterm_path_unchanged_on_macos(monkeypatch: pytest.MonkeyPatch) 
     assert seen == [f"{_CLAUDE_PIN}cd '/tmp/re po' && claude --resume abc"]
 
 
-def test_tmux_missing_returns_false(monkeypatch: pytest.MonkeyPatch, no_applescript: None) -> None:
+@pytest.mark.usefixtures("no_applescript")
+def test_tmux_missing_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
     monkeypatch.setattr(terminal.shutil, "which", _which({"tmux": None}))
 
     assert terminal.resume_in_new_tab("/tmp/repo", "abc") is False
 
 
-def test_start_job_tmux_command(monkeypatch: pytest.MonkeyPatch, no_applescript: None) -> None:
+@pytest.mark.usefixtures("no_applescript")
+def test_start_job_tmux_command(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
     monkeypatch.setattr(terminal.shutil, "which", _which({"tmux": "/usr/bin/tmux"}))
     rec = _RunRecorder()
@@ -108,9 +107,8 @@ def test_start_job_tmux_command(monkeypatch: pytest.MonkeyPatch, no_applescript:
     assert "-c" not in rec.calls[-1]
 
 
-def test_resume_halted_tmux_command(
-    monkeypatch: pytest.MonkeyPatch, no_applescript: None, tmp_path: Any
-) -> None:
+@pytest.mark.usefixtures("no_applescript")
+def test_resume_halted_tmux_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
     monkeypatch.setattr(terminal.shutil, "which", _which({"tmux": "/usr/bin/tmux"}))
     rec = _RunRecorder()
@@ -161,9 +159,9 @@ def test_start_job_launch_names_the_rung_and_the_bool_twin_agrees(
     assert seen[-1] == "ccc start-job --force --auto deadbeef"
 
 
+@pytest.mark.usefixtures("no_applescript")
 def test_start_job_launch_no_grant_appends_the_flag(
     monkeypatch: pytest.MonkeyPatch,
-    no_applescript: None,  # pylint: disable=unused-argument  # the fixture's side effect
 ) -> None:
     """tp#1528: the launch toggle's ``no_grant`` reaches the tab's start-job argv."""
     monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
@@ -208,7 +206,7 @@ def test_api_rung_never_connects_unless_iterm_auth_is_disabled(
     monkeypatch.setitem(sys.modules, "iterm2.auth", fake_auth)
 
     assert terminal._iterm_api_tab("echo x") is False
-    assert connects == []  # gated BEFORE any connection attempt
+    assert not connects  # gated BEFORE any connection attempt
 
     fake_auth.applescript_auth_disabled = lambda: True  # type: ignore[attr-defined]
     assert terminal._iterm_api_tab("echo x") is False  # connect fails fast → False, no hang
@@ -222,9 +220,9 @@ def test_send_text_pre_checks_the_grant_with_a_bounded_apple_event(
     monkeypatch.setattr(terminal, "_iterm_api_auth_is_tcc_free", lambda: False)
     scripts: list[tuple[str, float]] = []
 
-    def fake_osascript(script: str, timeout: float = 10) -> str | None:
+    def fake_osascript(script: str, timeout: float = 10) -> None:
         scripts.append((script, timeout))
-        return None  # denied / pending prompt / no osascript
+        # denied / pending prompt / no osascript: yields nothing
 
     monkeypatch.setattr(terminal, "_osascript", fake_osascript)
     monkeypatch.setattr(
