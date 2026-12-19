@@ -8,8 +8,8 @@ Subcommands:
   subgoals / check        manage the progress checklist
   mark-done / keep        lifecycle flags
   resume <id>             resume a session in this terminal
-  peek                    show my last prompt for the iTerm-focused session (panel)
-  jump                    focus the iTerm tab running the ccc TUI (Karabiner chord)
+  peek                    show my last prompt for the focused session (iTerm2/Ghostty panel)
+  jump                    focus the tab running the ccc TUI (Karabiner chord)
   hook <event>            invoked by Claude Code hooks (phase 2)
   daemon                  idle-reaper + summary regen (phase 3)
   tui / serve             Textual UI, terminal and browser (phases 4-5)
@@ -8916,7 +8916,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
 
     p_focusjob = sub.add_parser(
         "focus-job",
-        help="bring a LIVE session's iTerm tab to the front (verifies it's live first)",
+        help="bring a LIVE session's tab to the front (verifies it's live first)",
     )
     p_focusjob.add_argument("session_id")
     p_focusjob.set_defaults(func=cmd_focus_job)
@@ -9473,9 +9473,9 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
 
     p_peek = sub.add_parser(
         "peek",
-        help="show my last prompt for the iTerm-focused session in a floating panel",
+        help="show my last prompt for the focused iTerm2/Ghostty session in a floating panel",
         description=(
-            "Maps the focused iTerm tab to the Claude session running in it and shows "
+            "Maps the focused iTerm2 or Ghostty tab to the Claude session running in it and shows "
             "that session's last human prompt in a floating macOS panel that closes on "
             "Space, Return or Escape. Bound to a Karabiner chord (hold s, tap p). "
             "Pass --session <id> to peek a specific session directly (bypassing focus "
@@ -9532,14 +9532,16 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
 
     p_snap = sub.add_parser(
         "snapshot",
-        help="save the whole iTerm layout (windows/tabs/splits + what each pane runs)",
+        help="save the iTerm layout (windows/tabs/splits + panes); sessions only under Ghostty",
         description=(
             "Capture every iTerm2 window, its tabs and each tab's split topology, plus "
             "what each pane is doing: a tracked Claude session (id + account), a "
             "foreground program with its exact argv, or just a shell at its cwd. The "
             "snapshot is a 0600 JSON file under CLAUDE_HOME; `ccc restore-snapshot` "
             "rebuilds it after a reboot. Requires macOS + iTerm2 with 'Enable Python "
-            "API' on (there is no tmux/AppleScript fallback in v1)."
+            "API' on (there is no tmux/AppleScript fallback in v1). Under another launcher "
+            "(Ghostty, term-open) it saves the live Claude sessions only: no window "
+            "geometry, splits or non-Claude panes."
         ),
     )
     p_snap.add_argument(
@@ -9558,7 +9560,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
 
     p_restore = sub.add_parser(
         "restore-snapshot",
-        help="rebuild a saved iTerm layout (resume the Claude sessions, re-run the rest)",
+        help="rebuild a saved layout (resume the Claude sessions, re-run the rest)",
         description=(
             "Rebuild the windows/tabs/splits of a snapshot: every Claude session is "
             "resumed on ITS OWN account (skipped when already live, refused when its "
@@ -9576,7 +9578,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "-n",
         "--dry-run",
         action="store_true",
-        help="print the full window/tab/pane plan without touching iTerm2",
+        help="print the full window/tab/pane plan without touching the terminal",
     )
     p_restore.add_argument(
         "-y",

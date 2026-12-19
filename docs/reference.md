@@ -215,6 +215,23 @@ check compares the longest declared foreign `Stop` timeout against `stop_barrier
 (the window the lock lease covers). Undo a mistaken close with `ccc mark-done --undo
 --session <id>`, then `ccc resume <id>`.
 
+### Ghostty support — what works, what needs a helper, what stays iTerm-only
+
+Under `launcher = "ghostty"` (or a session whose recorded terminal is Ghostty). The detail
+for each row is in the section it names.
+
+| Area | In Ghostty |
+|---|---|
+| Close one terminal | `ccc close`, the Stop-chain close-now, the TUI close, the resume reap and the daemon reap close the ONE Ghostty terminal on the session's tty, only after the exit of that claude is proven. `terminal: tab` means that terminal is gone; a tab that holds other splits survives. A failure answers `terminal: none` with a reason and never falls back to a stale iTerm id (`ghostty-unbound:<why>`). See `ccc close`. |
+| Typed input (`ccc send`, switch, park) | Needs the `term-open` helper (`term_open_cmd`); without it `no_input_channel`. A launcher reply `partial` or `uncertain` is never retyped. |
+| Screen read (input-box guard) | Opt-in: `bridge_draft_read = true` enables the `write_screen_file` draft check; without it the guard fails closed with `input_not_ready` (`data.draft_check`). |
+| Switch account (`-N`), Codex `/switch`, relaunch | Pick the live terminal backend first (a Ghostty tab with an inherited `ITERM_SESSION_ID` is typed into by its tty). Partial or uncertain delivery stops with a manual recovery instruction. |
+| Park panel (`q`+`p`) | Attaches to a Ghostty session when the bridge can deliver there (recorded identity holds, helper found, draft check on while the input guard is); otherwise the header names the reason and the prompt becomes a separate job. |
+| Peek | Transcript-backed: it reads the session's transcript, not the terminal. |
+| Tab colour | iTerm2 only: Ghostty 1.4.0 has no per-tab colour. The TUI id chip and the wait marker remain. |
+| Snapshot / restore | Sessions only: `ccc snapshot` saves the live Claude sessions and `restore-snapshot` resumes them in new tabs; no window geometry, splits or titles (see "Snapshot & restore"). |
+| `update-window -D` | Runs a bounded read-only Ghostty probe (see "Diagnosing an unreachable Ghostty"); `ccc doctor` adds a drive-helper row. `-p` / `-P` are iTerm only (exit 2). |
+
 ### Peek — "what have I asked here?" (`ccc peek`)
 
 > [!tip] Opening too slowly? The opt-in resident panel server (§ Parked prompts →
