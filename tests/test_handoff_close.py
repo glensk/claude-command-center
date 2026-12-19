@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import transcriptstub
+from transcriptstub import TranscriptWorld
 
 from command_center import cli, handoff_close, terminal
 from command_center.models import LiveSession, now_ms
@@ -35,40 +37,18 @@ SHELL = 4000  # the tab's login shell: holds the tty until the tab closes
 OWN = "777:Mon Nov  2 21:00:00 2026"  # this closer's own "pid:start" (its token holder)
 
 
-def _record(kind: str, uuid: str, **extra: Any) -> dict[str, Any]:
-    base: dict[str, Any] = {"type": kind, "uuid": uuid, "isSidechain": False, "sessionId": SRC}
-    base.update(extra)
-    return base
-
-
 def _prompt(uuid: str, text: str) -> dict[str, Any]:
-    return _record(
-        "user",
-        uuid,
-        message={"role": "user", "content": text},
-        origin={"kind": "human"},
-        promptSource="typed",
-    )
+    return transcriptstub.prompt(SRC, uuid, text)
 
 
 def _reply(uuid: str, text: str) -> dict[str, Any]:
-    return _record(
-        "assistant",
-        uuid,
-        message={
-            "role": "assistant",
-            "content": [{"type": "text", "text": text}],
-            "stop_reason": "end_turn",
-        },
-    )
+    return transcriptstub.reply(SRC, uuid, text)
 
 
 @dataclass
-class World:  # pylint: disable=too-many-instance-attributes
+class World(TranscriptWorld):  # pylint: disable=too-many-instance-attributes
     """The faked registry, ps table, transcript and terminal of one source session."""
 
-    transcript: Path
-    statuses: list[str] = field(default_factory=lambda: ["idle"])
     entries: int = 1
     table: dict[int, Any] = field(default_factory=dict)
     starts: list[str] = field(default_factory=list)
@@ -91,13 +71,6 @@ class World:  # pylint: disable=too-many-instance-attributes
     ghostty_close_times_out: bool = False
     #: Per-pid start stamps (``pid_start``) ahead of ``starts`` / START.
     pid_starts: dict[int, str] = field(default_factory=dict)
-
-    def status(self) -> str:
-        return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
-
-    def append(self, record: dict[str, Any]) -> None:
-        with self.transcript.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
 
 
 def _barrier(enabled: bool) -> None:
