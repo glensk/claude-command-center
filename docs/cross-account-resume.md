@@ -157,3 +157,35 @@ source seat (any other is refused with `picker_parked`); that recovery turns the
 `fenced`, which keeps only the failed process's evidence (its dead registry entry) from
 re-stamping the row. A confirmed landing of a later move, or any newer move, clears the fence;
 a move with no picker leaves the writers as they were.
+
+## Live end-to-end evidence
+
+Recorded on 2026-12-20 (Europe/Zurich) with Claude Code **2.1.352** on both seats (`private`,
+the default seat, and `work`), in Ghostty, on five throwaway canary sessions created with
+`ccc new-job`, opened in the background (`ccc open-job -B`) in a cwd under `~/.local/…` and
+each given a distinctive AIM with `ccc set-aim`. Every canary first answered one harmless turn
+("reply with the single word pong") on its home seat, so its owner stamp named that seat.
+Evidence came from the resumed session itself: its screen (read through Ghostty's screen-file
+capture), the live registry of the target seat, and the transcript. The canaries were closed
+with `ccc close` and removed with `ccc rm` afterwards.
+
+| Scenario | Command | Result |
+| :-- | :-- | :-- |
+| switch, private → work | `ccc switch-account work -s <id> -N` (one canary bare, one with `-p <pong>`) | `events.log`: `relaunched under 'work' via ghostty`, then `landed under 'work' via ghostty` about 11-13 s later; no picker; the composer shows the work seat's badge and the unchanged AIM; the `-p` turn was answered after the relaunch; same id; the target seat's registry lists the id; no fork transcript |
+| switch, work → private | `ccc switch-account private -s <id> -N -p <pong>` | `relaunched under 'private'`, `landed under 'private'` 11 s later; no picker; private badge, AIM kept; turn answered; same id; no fork |
+| sticky stamp | after the private → work switch and one answered turn on work (owner still `private`): `ccc close`, then a plain `ccc resume-job <id> -P <pong> -j` (no `-A`) | `result: "resumed"`, `account: "work"`; no picker; same id on the work seat's registry; work badge, AIM kept; turn answered |
+| parked, private → work | `ccc close`, then `ccc resume-job <id> -A work -P <pong> -j` | `result: "resumed"`, `account: "work"`; `events.log`: `resume-job landed under 'work' via ghostty`; the resumed session shows the work badge, the same id and its AIM, no picker; turn answered |
+| parked, work → private | `ccc close`, then `ccc resume-job <id> -A private -P <pong> -j` | `result: "resumed"`, `account: "private"`; `landed under 'private' via ghostty`; private badge, same id, AIM kept, no picker; turn answered |
+
+In every case the transcript directory held exactly one file per canary (no `forkedFrom`, one
+`sessionId`), and `ccc ls` showed each canary's AIM on its original row with the target seat's
+glyph. The transcript of a moved session gained a `bridge-session` record for the target
+account at the landing and none of the post-move turns wrote a new `session-owner` record, so
+the newest owner stayed the home seat's: the dialog stays off only because every ccc launch
+carries `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`.
+
+The first run found one bug: `switch-account` looked for the target seat's transcript under
+`projects/<cwd with "/" → "-">`, while Claude Code turns every non-alphanumeric character into
+`-` (a cwd under `~/.local/…` lives in `-Users-…--local-…`), so a session in such a directory
+was refused with "cannot see this session's transcript". Both checks (the arm and the
+relauncher's one-file check) now use Claude Code's own slug of the resolved cwd.
