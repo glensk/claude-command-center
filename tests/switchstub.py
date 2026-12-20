@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from command_center import accounts, cli, config, terminal
+from command_center.adapters.claude_bridge import project_dir_name, resolve_cwd
 from command_center.models import LiveSession
 from command_center.store import Store
 
@@ -76,7 +77,7 @@ def _recorder(sink: list[list[str]]) -> Callable[[list[str]], bool]:
 
 def _transcript(config_dir: Path, cwd: str, sid: str = SID) -> Path:
     """Claude's EXACT transcript path for an account, cwd and session id."""
-    return config_dir / "projects" / cwd.replace("/", "-") / f"{sid}.jsonl"
+    return config_dir / "projects" / project_dir_name(resolve_cwd(cwd)) / f"{sid}.jsonl"
 
 
 def _jsonl(path: Path, records: list[object] | None = None) -> Path:

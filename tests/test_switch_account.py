@@ -276,13 +276,24 @@ def test_session_start_suppresses_the_heads_up_only_for_the_expected_account(
 # --------------------------------------------------------------------------- #
 # 3. cli — `ccc switch-account` arms only when every guard is satisfied
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("dotted", [False, True])
 def test_switch_account_arms_the_target_and_pre_trusts_the_cwd(
     two_accounts: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    dotted: bool,
 ) -> None:
-    """A clean in-session call stamps target + timestamp, no force, and trusts the cwd."""
+    """A clean in-session call stamps target + timestamp, no force, and trusts the cwd.
+
+    ``dotted``: a cwd under ``~/.local/…`` lives in Claude's ``projects/`` folder with the dot
+    as ``-``; the visibility check once munged only ``/`` and refused it as "cannot see".
+    """
     _private, work = two_accounts
+    if dotted:
+        repo = tmp_path / ".local" / "repo"
+        repo.mkdir(parents=True)
+        monkeypatch.chdir(repo)
     cwd, trusted = _prepare_arm(monkeypatch, two_accounts)
     assert cli.main(["switch-account", "work", "-s", SID]) == 0
     with Store() as store:

@@ -2033,11 +2033,19 @@ def _close_terminal(pane_id: str, iterm: str, *, ghostty: str = "") -> bool:
         return False
 
 
+def _project_slug(cwd: str) -> str:
+    """Claude Code's ``projects/`` folder name for *cwd* (resolved, every non-alphanumeric
+    character → ``-``): a dot in the path (``~/.local/…``) is a ``-`` there too."""
+    from .adapters import claude_bridge  # pylint: disable=import-outside-toplevel
+
+    return claude_bridge.project_dir_name(claude_bridge.resolve_cwd(cwd))
+
+
 def _transcript_visible_to(config_dir: str, session_id: str, cwd: str) -> bool:
     """True when *config_dir*'s OWN ``projects/`` tree holds *session_id*'s transcript for *cwd*.
 
     Exactly where ``claude --resume <id>`` run from *cwd* under that account looks —
-    ``<config_dir>/projects/<cwd with "/" → "-">/<id>.jsonl`` (the adapter's munge) — so
+    ``<config_dir>/projects/<project slug of cwd>/<id>.jsonl`` (:func:`_project_slug`) — so
     a shared store (symlinked ``projects/``) or a copied transcript must resolve HERE;
     ``ClaudeAdapter.transcript_path`` deliberately falls back across accounts and cannot
     answer this.
@@ -2046,7 +2054,7 @@ def _transcript_visible_to(config_dir: str, session_id: str, cwd: str) -> bool:
 
     if not cwd:
         return False
-    root = Path(config_dir).expanduser() / "projects" / cwd.replace("/", "-")
+    root = Path(config_dir).expanduser() / "projects" / _project_slug(cwd)
     return (root / f"{session_id}.jsonl").is_file()
 
 
@@ -2752,7 +2760,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         return 1
 
     def transcripts_are_one_file() -> bool:
-        slug = cwd.replace("/", "-")
+        slug = _project_slug(cwd)
         src = Path(source).expanduser() / "projects" / slug / f"{session_id}.jsonl"
         dst = Path(target).expanduser() / "projects" / slug / f"{session_id}.jsonl"
         try:
