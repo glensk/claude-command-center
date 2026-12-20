@@ -962,6 +962,12 @@ def main(argv: list[str] | None = None) -> int:
             return brokenpipe.guard(lambda: serve(args))
         except _Unsupported:
             pass  # nothing was written: the full CLI answers the same argv
+    if args[:1] == ["ls"]:
+        # The live rows' background-task check waits on a ``ps`` child deep in the pass:
+        # start it now so it overlaps the imports and table reads (tp#3541).
+        from . import psprefetch  # pylint: disable=import-outside-toplevel
+
+        psprefetch.start()
     # cli imports this module for the shared parser builder; the cycle is lazy on purpose.
     from .cli import main as cli_main  # pylint: disable=cyclic-import
 

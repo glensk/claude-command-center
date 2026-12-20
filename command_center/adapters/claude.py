@@ -18,6 +18,7 @@ import dataclasses
 import json
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -26,7 +27,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .. import config, livestatus
+from .. import config, livestatus, psprefetch
 
 # The registry parse, pid probe, transcript tail and halt rules live in the stdlib-only
 # `livestatus` (the lean `ccc statusline` path, tp#1806 B2); the private names stay here.
@@ -64,7 +65,7 @@ _PROC_CACHE: dict[str, object] = {"ts": 0.0, "map": {}, "failed_at": None, "veto
 #: of the pass that failed makes the whole pass unknown (tp#2172 C8).
 _PS_FAILURE_WINDOW_S = 15.0
 #: A display read (a TUI refresh, the reconcile pass) gives ``ps`` this long, no retry.
-_DISPLAY_PS_TIMEOUT_S = 5.0
+_DISPLAY_PS_TIMEOUT_S = psprefetch.DISPLAY_TIMEOUT_S
 #: A veto read (:func:`veto_ps_reads`): ``snapshot.read_ps``'s timeout and one retry — at
 #: load ~80 one ``ps -Ao pid=,ppid=,command=`` took 15.4 s, so 5 s never cleared a
 #: ``-D`` drain (tp#2172 C9).
@@ -101,11 +102,16 @@ def _in_veto_pass() -> bool:
 def _read_ps_children() -> subprocess.CompletedProcess[str] | None:
     """One ``ps`` run (retried once in a veto pass); ``None`` when every attempt failed."""
     veto = _in_veto_pass()
+    if not veto:
+        # A display read takes the one ``ccc ls`` started at launch (tp#3541), if fresh.
+        early = psprefetch.take()
+        if early is not None:
+            return early
     timeout = _VETO_PS_TIMEOUT_S if veto else _DISPLAY_PS_TIMEOUT_S
     for _attempt in range(1 + (_VETO_PS_RETRIES if veto else 0)):
         try:
             result = subprocess.run(
-                ["ps", "-Ao", "pid=,ppid=,command="],
+                list(psprefetch.PS_ARGV),
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -145,6 +151,9 @@ _EFFORT_ARG_RE = re.compile(r"--effort(?:=|\s+)(\S+)")
 # still runs on every negative hit, so a brand-new transcript in its canonical
 # location is picked up instantly — only cross-account glob DISCOVERY is delayed.
 _TRANSCRIPT_NEG_TTL = 60.0
+# The persisted id → folder listing of every ``projects/`` dir (``livestatus.transcript_index``
+# ``persist=``), under ``config.app_home()``.
+_INDEX_FILE = "transcript-index-v1.json"
 
 
 def _same_dir(a: Path, b: Path) -> bool:
@@ -1185,7 +1194,7 @@ def _command_for_pid(pid: int) -> str | None:
     return None
 
 
-class ClaudeAdapter:  # pylint: disable=too-many-public-methods
+class ClaudeAdapter:  # pylint: disable=too-many-public-methods,too-many-instance-attributes
     """Reads Claude Code session state from one or more account config dirs.
 
     Multi-account (D0/D1/D14): ``discover()`` scans EVERY configured account's
@@ -1223,6 +1232,10 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods
         # Per-``projects/`` dir id → transcript index (:func:`livestatus.transcript_index`)
         # for the ``*/<id>.jsonl`` fallback, rebuilt once ``_TRANSCRIPT_NEG_TTL`` old.
         self._transcript_index: dict[Path, tuple[dict[str, str], float]] = {}
+        # cwd → symlink-resolved cwd for the own-folder probe (:meth:`_resolve_cwd`): a
+        # pass resolves thousands of sessions over a few hundred folders. Same TTL.
+        self._realpath_cache: dict[str, tuple[str, float]] = {}
+        self._prefix_cache: tuple[tuple[Path, ...], tuple[str, ...]] | None = None
 
     def discover(self) -> list[LiveSession]:
         """Every live session across ALL configured account registries (D0/D9).
@@ -1335,16 +1348,78 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods
             elif time.monotonic() - stamp < _TRANSCRIPT_NEG_TTL:
                 # cheap exact-path probes only; skip the expensive glob during the TTL
                 candidate = livestatus.find_transcript(
-                    self._ordered_projects_dirs(config_dir), cwd, session_id, glob=False
+                    self._ordered_projects_dirs(config_dir),
+                    cwd,
+                    session_id,
+                    glob=False,
+                    resolve=self._resolve_cwd,
                 )
                 if candidate is not None:
                     self._transcript_cache[session_id] = (candidate, time.monotonic())
                 return candidate
         resolved = livestatus.find_transcript(
-            self._ordered_projects_dirs(config_dir), cwd, session_id, index=self._index_for
+            self._ordered_projects_dirs(config_dir),
+            cwd,
+            session_id,
+            index=self._index_for,
+            resolve=self._resolve_cwd,
         )
         self._transcript_cache[session_id] = (resolved, time.monotonic())
         return resolved
+
+    def _resolve_cwd(self, cwd: str) -> str:
+        """``os.path.realpath(cwd)``, memoized per folder for ``_TRANSCRIPT_NEG_TTL`` seconds.
+
+        The own-folder probe resolves the cwd's symlinks for every session; thousands of
+        sessions share a few hundred folders, so each distinct folder is resolved once.
+        """
+        now = time.monotonic()
+        cached = self._realpath_cache.get(cwd)
+        if cached is not None and now - cached[1] < _TRANSCRIPT_NEG_TTL:
+            return cached[0]
+        resolved = os.path.realpath(cwd)
+        self._realpath_cache[cwd] = (resolved, now)
+        return resolved
+
+    def _projects_prefixes(self) -> tuple[str, ...]:
+        """``"<home>/projects/"`` of every account, rebuilt only when :attr:`homes` changes."""
+        homes = tuple(self.homes.values())
+        cached = self._prefix_cache
+        if cached is None or cached[0] != homes:
+            cached = self._prefix_cache = (
+                homes,
+                tuple(f"{home / 'projects'}{os.sep}" for home in homes),
+            )
+        return cached[1]
+
+    def _stored_transcript(
+        self, session_id: str, stored: str
+    ) -> tuple[Path, os.stat_result] | None:
+        """*stored* (the transcript path a persisted scan pinned) with its ``stat``, when it
+        is still a file under one of this adapter's ``projects/`` dirs; else ``None``.
+
+        One ``stat`` instead of a full resolution (cwd symlinks resolved, the own folder
+        probed per account, and for a transcript outside its cwd's folder the id index):
+        a session id is a unique UUID, so the file a scan found is THE session's transcript
+        while it exists. Skipped when this instance already memoized a found path (that one
+        is revalidated by :meth:`transcript_path` itself); a hit is memoized like a resolved one.
+        """
+        if not stored:
+            return None
+        cached = self._transcript_cache.get(session_id)
+        if cached is not None and cached[0] is not None:
+            return None
+        if not stored.startswith(self._projects_prefixes()):
+            return None
+        path = Path(stored)
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        self._transcript_cache[session_id] = (path, time.monotonic())
+        return path, st
 
     def _index_for(self, projects_dir: Path) -> dict[str, str]:
         """*projects_dir*'s id → folder index, rebuilt once ``_TRANSCRIPT_NEG_TTL`` old.
@@ -1359,7 +1434,10 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods
         real = Path(os.path.realpath(projects_dir))
         shared = self._transcript_index.get(real)
         if shared is None or now - shared[1] >= _TRANSCRIPT_NEG_TTL:
-            shared = (livestatus.transcript_index(real), now)
+            shared = (
+                livestatus.transcript_index(real, persist=config.app_home() / _INDEX_FILE),
+                now,
+            )
             self._transcript_index[real] = shared
         self._transcript_index[projects_dir] = shared
         return shared[0]
@@ -1524,14 +1602,24 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods
         ``codex_marker_in_file``) PROPAGATES: it is not a fact about the transcript, so
         nothing is persisted and the caller retries next pass. Only this method's own
         ``stat()`` failure returns ``None`` ("no transcript").
+
+        The file is located from *prior* first: the path a persisted scan pinned, still a
+        file under an account's ``projects/`` dir, IS the transcript (one ``stat``, see
+        :meth:`_stored_transcript`); only a session without one goes through
+        :meth:`transcript_path`.
         """
-        path = self.transcript_path(cwd, session_id)
-        if path is None:
-            return None
-        try:
-            st = path.stat()
-        except OSError:
-            return None
+        hit = self._stored_transcript(session_id, prior.path) if prior is not None else None
+        if hit is not None:
+            path, st = hit
+        else:
+            resolved = self.transcript_path(cwd, session_id)
+            if resolved is None:
+                return None
+            try:
+                st = resolved.stat()
+            except OSError:
+                return None
+            path = resolved
         same: TranscriptScan | None = None
         if prior is not None and prior.path == str(path):
             if prior.mtime_ns == st.st_mtime_ns and prior.size == st.st_size:

@@ -7974,7 +7974,15 @@ def _add_mem_token(sub: Any) -> None:
     p_mem.set_defaults(func=cmd_mem_token)
 
 
+def _add_ls(sub: Any) -> None:
+    """`ccc ls` — the flat list; the full parser was ~a fifth of a warm run (tp#3541)."""
+    sub.add_parser("ls", help="flat clickable list of all tracked sessions").set_defaults(
+        func=cmd_ls
+    )
+
+
 _HOT_SUBCOMMANDS: dict[str, Callable[[Any], None]] = {
+    "ls": _add_ls,
     "statusline": _add_statusline,
     "mem-token": _add_mem_token,
     "aim": _add_aim,
@@ -8028,9 +8036,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"ccc {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    sub.add_parser("ls", help="flat clickable list of all tracked sessions").set_defaults(
-        func=cmd_ls
-    )
+    _add_ls(sub)
 
     sub.add_parser(
         "llm-routing", help="which model each ccc LLM action uses now (and what it bills)"

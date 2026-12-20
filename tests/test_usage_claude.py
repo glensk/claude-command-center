@@ -6,6 +6,7 @@ The Claude OAuth usage fetch, its authority guard, backoff and Codex refusals.
 from __future__ import annotations
 
 import json
+import urllib.request
 from datetime import UTC, datetime
 from email.message import Message
 from pathlib import Path
@@ -290,7 +291,7 @@ def test_get_oauth_usage_body_large_retry_after_returns_backoff(
             usage._OAUTH_USAGE_URL, 429, "Too Many Requests", _oauth_hdrs("3357"), None
         )
 
-    monkeypatch.setattr(usage.urllib.request, "urlopen", _raise)
+    monkeypatch.setattr(urllib.request, "urlopen", _raise)
     body, retry = usage._get_oauth_usage_body("tok")
     assert body is None
     assert retry == 3357
@@ -310,7 +311,7 @@ def test_get_oauth_usage_body_small_retry_after_sleeps_and_retries(
             )
         return _FakeOAuthResp(b'{"ok": true}')
 
-    monkeypatch.setattr(usage.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
     monkeypatch.setattr(usage.time, "sleep", lambda _s: None)  # never actually sleep
     body, retry = usage._get_oauth_usage_body("tok")
     assert body == '{"ok": true}'

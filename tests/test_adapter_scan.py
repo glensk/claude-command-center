@@ -210,6 +210,40 @@ def test_scan_transcript_reuses_the_prior_row_when_nothing_changed(tmp_path: Pat
     assert adapter.scan_transcript("/repo", "missing", None) is None  # no transcript
 
 
+def test_scan_transcript_trusts_the_stored_path_before_resolving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (tp#3541): every row of ``ccc ls`` re-resolved its transcript (cwd
+    realpath, own-folder probes, and for a transcript outside its cwd's folder a sweep of
+    every project folder). A prior scan's path that still exists under ``projects/`` is
+    used as is; a gone or foreign one goes through the full resolution."""
+    adapter = ClaudeAdapter(claude_home=tmp_path)
+    moved = tmp_path / "projects" / "-elsewhere" / "sid.jsonl"
+    moved.parent.mkdir(parents=True)
+    moved.write_text(_assistant_rec("claude-opus-4-8") + "\n", encoding="utf-8")
+    prior = adapter.scan_transcript("/repo", "sid", None)
+    assert prior is not None and prior.path == str(moved)
+    resolved: list[str] = []
+    real_resolve = ClaudeAdapter.transcript_path
+
+    def counted(
+        self: ClaudeAdapter, cwd: str, sid: str, config_dir: str | None = None
+    ) -> Path | None:
+        resolved.append(sid)
+        return real_resolve(self, cwd, sid, config_dir)
+
+    monkeypatch.setattr(ClaudeAdapter, "transcript_path", counted)
+    fresh = ClaudeAdapter(claude_home=tmp_path)  # a new process: no in-memory memo
+    assert fresh.scan_transcript("/repo", "sid", prior) is prior
+    assert not resolved
+
+    foreign = dataclasses.replace(prior, path=str(tmp_path / "other" / "sid.jsonl"))
+    assert ClaudeAdapter(claude_home=tmp_path).scan_transcript("/repo", "sid", foreign) is not None
+    moved.unlink()
+    assert ClaudeAdapter(claude_home=tmp_path).scan_transcript("/repo", "sid", prior) is None
+    assert resolved == ["sid", "sid"]
+
+
 def test_scan_transcript_codex_marker_is_incremental_and_sticky(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

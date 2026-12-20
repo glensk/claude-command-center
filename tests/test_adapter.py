@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from adapterstub import _assistant_rec, _codex_marker_line, _rec, _write_session
@@ -89,9 +90,9 @@ def test_transcript_path_fallback_lists_project_folders_once(
     builds: list[Path] = []
     real = livestatus.transcript_index
 
-    def _counting(projects_dir: Path) -> dict[str, str]:
+    def _counting(projects_dir: Path, **kwargs: Any) -> dict[str, str]:
         builds.append(projects_dir)
-        return real(projects_dir)
+        return real(projects_dir, **kwargs)
 
     def _no_glob(self: Path, pattern: str) -> list[Path]:
         raise AssertionError(f"the fallback must read the index, not glob: {pattern}")
@@ -102,6 +103,59 @@ def test_transcript_path_fallback_lists_project_folders_once(
     assert adapter.transcript_path("/elsewhere", "b") == tmp_path / "projects/moved-b/b.jsonl"
     assert adapter.transcript_path("/elsewhere", "never-ran") is None
     assert builds == [tmp_path / "projects"]
+
+
+def test_transcript_path_resolves_each_folder_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (tp#3541): the own-folder probe resolved the cwd's symlinks once per
+    SESSION — thousands of ``realpath`` calls over a few hundred folders per ``ccc ls``."""
+    adapter = ClaudeAdapter(claude_home=tmp_path)
+    resolved: list[str] = []
+    real = os.path.realpath
+
+    def counted(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if path in {"/repo-a", "/repo-b"}:
+            resolved.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", counted)
+    for i in range(3):
+        for cwd in ("/repo-a", "/repo-b"):
+            adapter.transcript_path(cwd, f"sid-{cwd[-1]}{i}")
+    assert sorted(resolved) == ["/repo-a", "/repo-b"]
+
+
+def test_transcript_index_persists_unchanged_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (tp#3541): every ``ccc ls`` listed all ~1,900 project folders again for
+    the sessions that never had a transcript. With *persist*, a folder whose mtime is
+    unchanged is not listed again, and a changed one is."""
+    projects = tmp_path / "projects"
+    for folder, sid in (("-a", "one"), ("-b", "two")):
+        (projects / folder).mkdir(parents=True)
+        (projects / folder / f"{sid}.jsonl").write_text("{}\n", encoding="utf-8")
+    persist = tmp_path / "index.json"
+    assert livestatus.transcript_index(projects, persist=persist) == {"one": "-a", "two": "-b"}
+    listed: list[str] = []
+    real_scandir = os.scandir
+
+    def counted(path: Any) -> Any:
+        listed.append(os.path.basename(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counted)
+    assert livestatus.transcript_index(projects, persist=persist) == {"one": "-a", "two": "-b"}
+    assert listed == ["projects"]
+
+    (projects / "-b" / "three.jsonl").write_text("{}\n", encoding="utf-8")
+    stamp = (projects / "-b").stat().st_mtime_ns + 1_000_000_000
+    os.utime(projects / "-b", ns=(stamp, stamp))  # never the same mtime, however fast
+    listed.clear()
+    index = livestatus.transcript_index(projects, persist=persist)
+    assert index == {"one": "-a", "two": "-b", "three": "-b"}
+    assert listed == ["projects", "-b"]
 
 
 def test_transcript_path_caches_glob_fallback(

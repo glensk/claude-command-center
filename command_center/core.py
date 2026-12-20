@@ -881,6 +881,10 @@ def build_rows(  # pylint: disable=too-many-positional-arguments
     now = now_ms()
     rows: list[Row] = []
     seen: set[str] = set()  # belt-and-suspenders: never emit a session id twice
+    # Every row's weighted progress from ONE query (a store without the batch read — a
+    # test stub — keeps the per-session one).
+    progress_all = getattr(store, "progress_weighted_all", None)
+    progress_by_id = progress_all() if progress_all is not None else None
     for session in sessions:
         if session.session_id in seen:
             continue
@@ -902,7 +906,11 @@ def build_rows(  # pylint: disable=too-many-positional-arguments
                     continue
         # Weighted progress: essential sub-goals count more. Degenerates to the plain
         # count when every weight is 1, so unweighted checklists are unaffected.
-        checked, total = store.progress_weighted(session.session_id)
+        checked, total = (
+            progress_by_id.get(session.session_id, (0, 0))
+            if progress_by_id is not None
+            else store.progress_weighted(session.session_id)
+        )
         # No file access here: the marker was settled by the scan pass (or a previous one).
         if hasattr(adapter, "scan_transcript"):
             sid = session.session_id

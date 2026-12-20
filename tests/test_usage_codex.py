@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+import urllib.request
 from datetime import date
 from email.message import Message
 from pathlib import Path
@@ -144,7 +145,7 @@ def _fake_wham(monkeypatch: pytest.MonkeyPatch, payload: dict) -> dict:
         seen["timeout"] = timeout
         return _FakeOAuthResp(json.dumps(payload).encode())
 
-    monkeypatch.setattr(usage.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
     return seen
 
 
@@ -322,7 +323,7 @@ def test_claude_profile_fetch_caches_the_subscription_start(
             },
         }
     ).encode()
-    monkeypatch.setattr(usage.urllib.request, "urlopen", lambda *a, **k: _FakeOAuthResp(body))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _FakeOAuthResp(body))
 
     assert usage.claude_profile_stale("private", now=1_000_000) is True
     assert usage.fetch_claude_profile("private", now=1_000_000) == "2025-09-18T09:53:15.392387Z"
@@ -519,7 +520,7 @@ def test_fetch_codex_usage_skips_an_api_key_login(
     def _boom(*_a: object, **_k: object) -> object:
         raise AssertionError("must not reach the network for an API-key login")
 
-    monkeypatch.setattr(usage.urllib.request, "urlopen", _boom)
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
     assert usage.fetch_codex_usage(home, now=_LIVE_NOW) is None
     assert not usage._codex_usage_path(home).exists()
 
@@ -536,7 +537,7 @@ def test_fetch_codex_usage_falls_back_to_the_app_server_on_401(
             usage._WHAM_USAGE_URL, 401, "Unauthorized", Message(), None
         )
 
-    monkeypatch.setattr(usage.urllib.request, "urlopen", _unauthorized)
+    monkeypatch.setattr(urllib.request, "urlopen", _unauthorized)
     calls: list[Path] = []
     fallback = usage.Usage(
         captured_at=_LIVE_NOW,
@@ -564,7 +565,7 @@ def test_fetch_codex_usage_falls_back_to_the_app_server_on_401(
     def _server_error(*_a: object, **_k: object) -> object:
         raise usage.urllib.error.HTTPError(usage._WHAM_USAGE_URL, 500, "boom", Message(), None)
 
-    monkeypatch.setattr(usage.urllib.request, "urlopen", _server_error)
+    monkeypatch.setattr(urllib.request, "urlopen", _server_error)
     assert usage.fetch_codex_usage(home, now=_LIVE_NOW) is None
     assert not calls
     assert not usage._codex_usage_path(home).exists()

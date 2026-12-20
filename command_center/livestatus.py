@@ -196,19 +196,27 @@ def project_slug(cwd: str) -> str:
     return _NON_ALNUM_RE.sub("-", cwd)
 
 
-def project_transcript(projects_dir: Path, cwd: str, session_id: str) -> Path | None:
+def project_transcript(
+    projects_dir: Path,
+    cwd: str,
+    session_id: str,
+    *,
+    resolve: Callable[[str], str] = os.path.realpath,
+) -> Path | None:
     """*session_id*'s transcript in *cwd*'s OWN project folder under *projects_dir*, or ``None``.
 
     Tries *cwd* as given, then symlink-resolved (Claude Code names the folder after the
     resolved cwd: ``/tmp/x`` lands under ``-private-tmp-x``). A slug longer than
     :data:`PROJECT_SLUG_MAX` matches ``<first PROJECT_SLUG_MAX chars>-*`` (Claude Code's
-    hash suffix). Never scans other project folders.
+    hash suffix). Never scans other project folders. *resolve* is the symlink resolver: a
+    caller resolving thousands of sessions over a few hundred folders passes a memoized
+    one (``ClaudeAdapter`` does), so each distinct folder is resolved once.
     """
     if not cwd:
         return None
     name = f"{session_id}.jsonl"
     slugs = [project_slug(cwd)]
-    resolved = os.path.realpath(cwd)
+    resolved = resolve(cwd)
     if resolved != cwd:
         slugs.append(project_slug(resolved))
     for slug in slugs:
@@ -226,7 +234,52 @@ def project_transcript(projects_dir: Path, cwd: str, session_id: str) -> Path | 
     return None
 
 
-def transcript_index(projects_dir: Path) -> dict[str, str]:
+#: Format version of the persisted :func:`transcript_index` listing (``persist=``).
+TRANSCRIPT_INDEX_VERSION = 1
+
+
+def _load_index_listing(persist: Path, key: str) -> dict[str, list[Any]]:
+    """The persisted ``{folder: [mtime_ns, [ids]]}`` listing of *key*; ``{}`` when absent,
+    unreadable, of another version or malformed (a cold listing, never a wrong answer)."""
+    try:
+        doc = json.loads(persist.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict) or doc.get("version") != TRANSCRIPT_INDEX_VERSION:
+        return {}
+    dirs = doc.get("dirs")
+    listing = dirs.get(key) if isinstance(dirs, dict) else None
+    return listing if isinstance(listing, dict) else {}
+
+
+def _store_index_listing(persist: Path, key: str, listing: dict[str, list[Any]]) -> None:
+    """Write *listing* as *key*'s entry of *persist* (tmp file + rename; other dirs' entries
+    kept). Best effort: an unwritable file only costs the next process a cold listing."""
+    try:
+        doc = json.loads(persist.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        doc = {}
+    if not isinstance(doc, dict) or doc.get("version") != TRANSCRIPT_INDEX_VERSION:
+        doc = {}
+    dirs = doc.get("dirs")
+    dirs = dirs if isinstance(dirs, dict) else {}
+    dirs[key] = listing
+    tmp = persist.with_name(f"{persist.name}.{os.getpid()}.tmp")
+    try:
+        persist.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(
+            json.dumps({"version": TRANSCRIPT_INDEX_VERSION, "dirs": dirs}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp, persist)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def transcript_index(projects_dir: Path, *, persist: Path | None = None) -> dict[str, str]:
     """Every ``*/<id>.jsonl`` under *projects_dir*, as ``{id: folder name}`` — one listing
     per folder.
 
@@ -238,6 +291,13 @@ def transcript_index(projects_dir: Path) -> dict[str, str]:
     Values are bare folder names (an index holds tens of thousands of ids, a pass reads a
     handful), so one index serves every spelling of the same dir: an account whose
     ``projects/`` is a symlink to another's.
+
+    *persist* (a JSON file) carries each folder's listing across processes, keyed on the
+    folder's ``mtime_ns``: creating, deleting or renaming an entry changes a directory's
+    mtime, so a folder whose mtime matches is not listed again — one ``stat`` instead of
+    one listing per folder (``ccc ls`` swept ~1,900 folders on every run for the sessions
+    that never had a transcript). The mtime is read BEFORE the listing, so an entry added
+    in between is listed under the old mtime and simply re-listed next time.
     """
     index: dict[str, str] = {}
     try:
@@ -245,15 +305,36 @@ def transcript_index(projects_dir: Path) -> dict[str, str]:
     except OSError:
         return index
     suffix = len(".jsonl")
+    key = str(projects_dir)
+    prior = _load_index_listing(persist, key) if persist is not None else {}
+    listing: dict[str, list[Any]] = {}
+    changed = len(prior) != len(folders)
     for folder, folder_path in folders:
         try:
-            with os.scandir(folder_path) as entries:
-                for entry in entries:
-                    name = entry.name
-                    if name.endswith(".jsonl"):
-                        index.setdefault(name[:-suffix], folder)
+            mtime_ns = os.stat(folder_path).st_mtime_ns
         except OSError:
+            changed = True
             continue
+        known = prior.get(folder)
+        if (
+            isinstance(known, list)
+            and len(known) == 2
+            and known[0] == mtime_ns
+            and isinstance(known[1], list)
+        ):
+            ids: list[str] = known[1]
+        else:
+            changed = True
+            try:
+                with os.scandir(folder_path) as entries:
+                    ids = [e.name[:-suffix] for e in entries if e.name.endswith(".jsonl")]
+            except OSError:
+                continue
+        listing[folder] = [mtime_ns, ids]
+        for sid in ids:
+            index.setdefault(sid, folder)
+    if persist is not None and changed:
+        _store_index_listing(persist, key, listing)
     return index
 
 
@@ -264,16 +345,18 @@ def find_transcript(
     *,
     glob: bool = True,
     index: Callable[[Path], dict[str, str]] | None = None,
+    resolve: Callable[[str], str] = os.path.realpath,
 ) -> Path | None:
     """The JSONL transcript of *session_id*: first hit over *projects_dirs*, in order.
 
-    Per dir: *cwd*'s own project folder (:func:`project_transcript`), then — when *glob*
-    — any ``*/<id>.jsonl``: looked up in ``index(projects_dir)`` (a caller-held
-    :func:`transcript_index`; a listed path that is gone counts as no hit) when given,
-    else globbed. No memo: the adapter wraps its own around this.
+    Per dir: *cwd*'s own project folder (:func:`project_transcript`, symlinks resolved by
+    *resolve*), then — when *glob* — any ``*/<id>.jsonl``: looked up in
+    ``index(projects_dir)`` (a caller-held :func:`transcript_index`; a listed path that is
+    gone counts as no hit) when given, else globbed. No memo: the adapter wraps its own
+    around this.
     """
     for projects_dir in projects_dirs:
-        candidate = project_transcript(projects_dir, cwd, session_id)
+        candidate = project_transcript(projects_dir, cwd, session_id, resolve=resolve)
         if candidate is not None:
             return candidate
         if not glob:

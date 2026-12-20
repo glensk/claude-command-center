@@ -737,6 +737,9 @@ def test_progress_weighted(tmp_path: Path) -> None:
     store.set_subgoal_checked(subs[0].id, True)  # the weight-3 item
     assert store.progress("s1") == (1, 3)  # unweighted count
     assert store.progress_weighted("s1") == (3, 5)  # 3 of 5 weight done
+    store.ensure("s2")  # no sub-goals: absent from the batch read, (0, 0) per session
+    assert store.progress_weighted_all() == {"s1": (3, 5)}
+    assert store.progress_weighted("s2") == (0, 0)
 
     # All-default weights => weighted == unweighted.
     store.set_subgoals("s1", ["x", "y"])
@@ -832,6 +835,27 @@ def test_row_to_session_drops_columns_this_build_does_not_know(tmp_path: Path) -
         assert row.cwd == "/repo/s1"
         assert not hasattr(row, "from_the_future")
         assert row.done is False  # bool coercion of the known columns still happens
+
+
+def test_session_reader_builds_the_same_sessions_as_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (tp#3541): ``Session(**data)`` per row (~120 keywords) was most of a
+    4,300-row ``list_sessions``; the reader fills ``__dict__`` directly. Its sessions must
+    equal the ``Session(**data)`` ones (bools coerced, unset columns at their defaults),
+    and the first-AIM sub-selects read the ordered index."""
+    from command_center import store as store_mod
+
+    with Store(tmp_path / "state.db") as store:
+        store.create_draft("s1", "/repo", "ship it")
+        store.create_draft("s2", "/repo2", "and test it")
+        store.update_fields("s1", keep=True)
+        fast = store.list_sessions()
+        monkeypatch.setattr(store_mod, "_SESSION_PLAIN_INIT", False)
+        assert store.list_sessions() == fast
+        assert [type(v) for v in (fast[0].keep, fast[0].done)] == [bool, bool]
+        plan = store.conn.execute("EXPLAIN QUERY PLAN " + store_mod._SESSION_SELECT).fetchall()
+    assert any("idx_aim_history_first" in str(tuple(row)) for row in plan)
 
 
 def test_close_requested_at_column_migrates_and_roundtrips(tmp_path: Path) -> None:

@@ -36,6 +36,7 @@ _HOT_ARGVS: list[list[str]] = [
     ["tab-symbol", "-G"],
     ["tab-symbol", "--release-gone"],
     ["mem-token"],
+    ["ls"],
 ]
 
 
@@ -113,8 +114,8 @@ def test_main_picks_the_mode_from_sys_argv_when_called_with_none(
     assert recorded == ["statusline"]
 
     recorded.clear()
-    monkeypatch.setattr(cli, "cmd_ls", lambda args: 0)
-    monkeypatch.setattr(sys, "argv", ["ccc", "ls"])
+    monkeypatch.setattr(cli, "cmd_llm_routing", lambda args: 0)
+    monkeypatch.setattr(sys, "argv", ["ccc", "llm-routing"])
     assert cli.main() == 0
     assert recorded == [None]
 

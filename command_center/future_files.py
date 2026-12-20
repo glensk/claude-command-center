@@ -34,7 +34,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
     _direct_run(__file__)
 
-
+# pylint: disable=wrong-import-position  # the direct-run shim comes first
 import datetime as dt
 import hashlib
 import re
@@ -43,8 +43,6 @@ import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import yaml
 
 from . import config, models
 
@@ -246,6 +244,10 @@ def parse_job_file(text: str) -> ParsedJob:
     if not fm_text.strip():
         errors.append("missing YAML frontmatter (--- block at the top of the file)")
     else:
+        # Imported here: PyYAML is ~0.1-0.2 s of import that ``ccc ls`` (core → deps →
+        # this module) never needs; only parsing a job file does (tp#3541).
+        import yaml  # pylint: disable=import-outside-toplevel
+
         try:
             raw = yaml.safe_load(fm_text)
         except yaml.YAMLError as exc:
@@ -301,7 +303,7 @@ def launch_requested(job: ParsedJob) -> bool:
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
-def validate(job: ParsedJob, git_base: Path) -> list[str]:
+def validate(job: ParsedJob, git_base: Path) -> list[str]:  # pylint: disable=too-many-branches
     """Semantic errors for a parsed job (empty list = valid, ready to register).
 
     Checks: ``session_id`` parses as a UUID; ``aim`` is non-empty; ``job_type`` is

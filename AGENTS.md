@@ -36,7 +36,7 @@ its code at launch, so restart it after a change (`ccc restart-tui`). Secrets li
 - **Fixed-width cells**: every TUI/`ccc ls` cell reserves its width, blanks included; pin it
   with a test.
 - **Startup cost**: transcript facts are persisted, never re-derived per process
-  (`core.reconcile_pass` / `scan_transcript(prior)`); `store._row_to_session` drops unknown
+  (`core.reconcile_pass` / `scan_transcript(prior)`); `store._SessionReader` drops unknown
   columns; a wedged TUI self-heals (`watchdog.py`); hot subcommands build one subparser.
 - **Billing pin**: `accounts.py` is the ONE launch-env pin; never hand-roll `CLAUDE_CONFIG_DIR`
   (default account UNSET, others SET; `CLAUDE_SECURESTORAGE_CONFIG_DIR` always stripped). ccc's

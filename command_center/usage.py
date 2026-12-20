@@ -63,15 +63,16 @@ import subprocess
 import tempfile
 import time
 import urllib.error
-import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.cells import cell_len
-from rich.text import Text
+
+if TYPE_CHECKING:  # Rich Text is TUI-only: imported where a card is built (tp#3541)
+    from rich.text import Text
 
 from . import config, seat_rota, usagecache
 from .codex_rollout import (
@@ -604,13 +605,16 @@ def _get_oauth_usage_body(token: str) -> tuple[str | None, int]:
     persist a backoff instead of hammering; every other failure returns ``(None, 0)`` and
     the caller's throttle owns the next attempt.
     """
-    req = urllib.request.Request(  # noqa: S310  # fixed https:// endpoint
+    # Imported here: urllib.request pulls http.client + email, which ccc ls never needs.
+    from urllib.request import Request, urlopen  # pylint: disable=import-outside-toplevel
+
+    req = Request(  # noqa: S310  # fixed https:// endpoint
         _OAUTH_USAGE_URL,
         headers={"Authorization": f"Bearer {token}", "anthropic-beta": _OAUTH_BETA_HEADER},
     )
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310  # fixed https://
+            with urlopen(req, timeout=15) as resp:  # noqa: S310  # fixed https://
                 return resp.read().decode("utf-8"), 0
         except urllib.error.HTTPError as err:
             if err.code == 429:
@@ -828,12 +832,15 @@ def fetch_claude_profile(account: str = "private", now: int | None = None) -> st
     token = _keychain_oauth_token(account)
     if not token:
         return ""
-    req = urllib.request.Request(  # noqa: S310  # fixed https:// endpoint
+    # Imported here: urllib.request pulls http.client + email, which ccc ls never needs.
+    from urllib.request import Request, urlopen  # pylint: disable=import-outside-toplevel
+
+    req = Request(  # noqa: S310  # fixed https:// endpoint
         _OAUTH_PROFILE_URL,
         headers={"Authorization": f"Bearer {token}", "anthropic-beta": _OAUTH_BETA_HEADER},
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310  # fixed https://
+        with urlopen(req, timeout=15) as resp:  # noqa: S310  # fixed https://
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError):
         return ""
@@ -1311,7 +1318,10 @@ def _get_wham_usage_body(
     refresh, plan D6 / debate O13): a best-effort measurement must never eat the run's
     own deadline.
     """
-    req = urllib.request.Request(  # noqa: S310  # fixed https:// endpoint
+    # Imported here: urllib.request pulls http.client + email, which ccc ls never needs.
+    from urllib.request import Request, urlopen  # pylint: disable=import-outside-toplevel
+
+    req = Request(  # noqa: S310  # fixed https:// endpoint
         _WHAM_USAGE_URL,
         headers={
             "Authorization": f"Bearer {token}",
@@ -1321,7 +1331,7 @@ def _get_wham_usage_body(
         },
     )
     try:
-        with urllib.request.urlopen(  # noqa: S310  # fixed https://
+        with urlopen(  # noqa: S310  # fixed https://
             req, timeout=max(1.0, float(timeout))
         ) as resp:
             return resp.read().decode("utf-8"), 200
@@ -2022,6 +2032,8 @@ def _bar(
     bar instead of lengthening the row. *label* is left-aligned; its spaces fall
     back to a solid block so the bar reads as continuous.
     """
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     pct = max(0.0, min(100.0, pct))
     filled = round(pct / 100 * width)
     label = label[:width]
@@ -2129,6 +2141,8 @@ def _section(  # pylint: disable=too-many-arguments
     entirely in favour of a bare ``<prefix>?%`` — a coloured fill would otherwise imply
     a live reading the snapshot is too old to support.
     """
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     text = Text()
     if win is None:
         text.append(f"{prefix}—\n", style="grey50")
@@ -2182,6 +2196,7 @@ def _render_card(  # pylint: disable=too-many-arguments
     the source reported none, which is a reading, not a gap (tp#1475). A stale snapshot
     keeps the dash — there the window is unknown, not absent.
     """
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
 
     def _fill(win: Window | None) -> str:
         if fill_for_pct is not None and win is not None:
@@ -2256,6 +2271,8 @@ def render_usage(
     account it currently meters by the week alone, and the status-line ``rate_limits``
     then carries no ``five_hour`` either (tp#1475).
     """
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     now = int(time.time()) if now is None else now
     if usage is None or usage.is_empty():
         return Text("—\n(start a turn to populate)", style="grey50")
@@ -2303,6 +2320,8 @@ def render_api_credit_row(status: dict[str, Any] | None, *, accent: str = _CLAUD
     configured for the account) renders nothing. *accent* colours the embossed labels
     like the card's reset labels (gold private, blue work).
     """
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     if not status:
         return Text()
     return (
@@ -2316,6 +2335,8 @@ def _api_cloud_row(status: dict[str, Any], accent: str) -> Text:
     """:func:`render_api_credit_row`'s cloud-session credit row; empty without one."""
     import datetime as _dt  # pylint: disable=import-outside-toplevel
 
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     pct = status.get("cloud_used_pct")
     if pct is None or not status.get("cloud_expires_on"):
         return Text()
@@ -2328,6 +2349,8 @@ def _api_cloud_row(status: dict[str, Any], accent: str) -> Text:
 def _api_promo_row(status: dict[str, Any], accent: str) -> Text:
     """:func:`render_api_credit_row`'s promo-credit row (plus its grey note)."""
     import datetime as _dt  # pylint: disable=import-outside-toplevel
+
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
 
     prefix = str(status.get("label") or API_PROMO_LABEL)
     unusable = _api_unusable_row(status, prefix)
@@ -2400,6 +2423,8 @@ def _api_unusable_row(status: dict[str, Any], prefix: str) -> Text | None:
     short enough that ``API PROMO: wrong account · no data`` fits the card unclipped)
     plus the writer's own hint in grey.
     """
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     state = str(status.get("balance_state") or "")
     word = _API_UNUSABLE_WORDS.get(state)
     if word is None:
@@ -2419,6 +2444,8 @@ def _api_unusable_row(status: dict[str, Any], prefix: str) -> Text | None:
 
 def _api_failure_line(status: dict[str, Any]) -> Text:
     """Grey line under a measured / no-promo row whose latest Console read failed."""
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     state = status.get("balance_state")
     failed = str(status.get("balance_status") or "ok")
     if failed == "ok" or state not in ("measured_failing", "no_promo"):
@@ -2433,6 +2460,8 @@ def _api_failure_line(status: dict[str, Any]) -> Text:
 def _api_cap_row(status: dict[str, Any], accent: str) -> Text:
     """:func:`render_api_credit_row`'s spend-cap row; empty without a fresh cap reading."""
     import datetime as _dt  # pylint: disable=import-outside-toplevel
+
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
 
     pct = status.get("cap_used_pct")
     if not status.get("cap_binds") or pct is None or status.get("cap_limit_usd") is None:
@@ -2472,6 +2501,8 @@ def render_codex_usage(
     (free now; on a *rota* seat, until when and from when again) instead of a
     ``Resets in …`` that would creep forward on every refresh.
     """
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     now = int(time.time()) if now is None else now
     if usage is not None and usage.blocked:
         pinned = not usage.is_empty() and codex_exhausted_window(usage, now) is not None
@@ -2987,6 +3018,8 @@ def render_copilot_usage(usage: CopilotUsage | None, now: int | None = None) -> 
     "Premium requests" title line and the AI-credit/cost line beneath were dropped —
     the embossed "Resets in …" is enough.
     """
+    from rich.text import Text  # pylint: disable=import-outside-toplevel
+
     now = int(time.time()) if now is None else now
     if usage is None:
         return Text("—\n(run `ccc copilot-usage` to populate)", style="grey50")

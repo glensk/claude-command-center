@@ -428,6 +428,9 @@ CREATE TABLE IF NOT EXISTS aim_history (
     set_by      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_aim_history_session ON aim_history(session_id);
+-- The first-AIM sub-selects of _SESSION_SELECT (ORDER BY created_at, id LIMIT 1, twice per
+-- row): without the ordered index each one sorted the session's history in a temp b-tree.
+CREATE INDEX IF NOT EXISTS idx_aim_history_first ON aim_history(session_id, created_at, id);
 CREATE TABLE IF NOT EXISTS subgoal_history (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id     TEXT    NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -537,7 +540,7 @@ CREATE TABLE IF NOT EXISTS staff_close_guard (
 # the session's FIRST recorded AIM (revision (1)) and that revision's short label, read
 # straight off `aim_history`. Derived rather than denormalized into columns so there is
 # nothing for set_aim/set_first_aim/set_short_aim to keep in sync; the correlated
-# sub-selects hit idx_aim_history_session and cost nothing at TUI table sizes. Both are
+# sub-selects hit idx_aim_history_first and cost nothing at TUI table sizes. Both are
 # NULL for an AIM that predates history tracking — display_aim falls back to the live AIM.
 # The two sub-selects are :data:`slrender.FIRST_AIM_SELECT`, shared with the lean status line.
 _SESSION_SELECT = f"""
@@ -548,42 +551,78 @@ FROM sessions s
 
 
 _SESSION_FIELDS = frozenset(field.name for field in dataclasses.fields(Session))
+# Every Session default, for the init-free build in _SessionReader (all immutable: a
+# dataclass refuses a mutable plain default, and Session has no default_factory).
+_SESSION_DEFAULTS = {
+    field.name: field.default
+    for field in dataclasses.fields(Session)
+    if field.default is not dataclasses.MISSING
+}
+# The init-free build is valid only while Session.__init__ is the generated assignment of
+# its fields: no __post_init__, no default_factory, no __slots__ (a frozen class is fine:
+# the build writes __dict__, never through __setattr__).
+_SESSION_PLAIN_INIT = (
+    not hasattr(Session, "__post_init__")
+    and not hasattr(Session, "__slots__")
+    and all(field.default_factory is dataclasses.MISSING for field in dataclasses.fields(Session))
+)
 
 
-def _session_columns(row: sqlite3.Row) -> list[tuple[str, int]]:
-    """The ``(field name, positional index)`` pairs of *row* this build's Session knows.
+class _SessionReader:
+    """Builds :class:`Session` objects from the value tuples of ONE result set.
 
-    A property of the SELECT, not of the row, so one call per result set is enough (see
-    :func:`_row_to_session`).
+    Only the columns THIS process's Session knows are kept. The DB is shared by every ccc
+    process on the machine and the code is an editable install, so a long-lived TUI keeps
+    reading rows that a NEWER ccc (another session's hook, the daemon) has just widened with
+    an ALTER TABLE: `Session(**row)` then raised "unexpected keyword argument 'no_codex'"
+    inside the refresh worker (2026-09-02) and the TUI froze on its last frame. A column
+    this build has but the row lacks keeps the dataclass default.
+
+    The columns are a property of the SELECT, not of the row, so that intersection is taken
+    once per result set, the bool columns are located once, and each row is then a
+    positional read (``row["name"]`` on ``sqlite3.Row`` is a linear scan over ~120 names;
+    :func:`_read_sessions` reads plain tuples, no ``sqlite3.Row`` at all).
+
+    When every Session field without a default is in the SELECT and ``Session.__init__``
+    is the plain generated one (:data:`_SESSION_PLAIN_INIT`), the object's ``__dict__`` is
+    filled directly: ``Session(**data)`` matched ~120 keywords per row and was most of a
+    4,300-row ``list_sessions`` (tp#3541). The objects are equal to the ``Session(**data)``
+    ones; anything else falls back to that call.
     """
-    # The names are interned: sqlite hands back fresh str objects, and ``Session(**data)``
-    # matches each of its ~100 keywords against the signature by identity first and by
-    # string comparison only as a slow fallback (290 µs/row measured vs 33 µs interned).
-    return [(sys.intern(name), i) for i, name in enumerate(row.keys()) if name in _SESSION_FIELDS]
+
+    def __init__(self, names: Sequence[str]) -> None:
+        # Interned: ``Session(**data)`` matches each keyword against the signature by
+        # identity first, string comparison only as a slow fallback (290 vs 33 µs/row).
+        self.columns = [
+            (sys.intern(name), i) for i, name in enumerate(names) if name in _SESSION_FIELDS
+        ]
+        self.bools = [(name, i) for name, i in self.columns if name in _BOOL_COLUMNS]
+        present = {name for name, _ in self.columns}
+        self.fast = _SESSION_PLAIN_INIT and _SESSION_FIELDS - _SESSION_DEFAULTS.keys() <= present
+
+    def build(self, values: Sequence[Any]) -> Session:
+        data: dict[str, Any] = {name: values[i] for name, i in self.columns}
+        for name, i in self.bools:
+            data[name] = bool(values[i])
+        if not self.fast:
+            return Session(**data)
+        session: Session = object.__new__(Session)
+        fields = dict(_SESSION_DEFAULTS)
+        fields.update(data)
+        session.__dict__.update(fields)
+        return session
 
 
-def _row_to_session(row: sqlite3.Row, columns: list[tuple[str, int]] | None = None) -> Session:
-    # Keep only the columns THIS process's Session knows. The DB is shared by every ccc
-    # process on the machine and the code is an editable install, so a long-lived TUI
-    # keeps reading rows that a NEWER ccc (another session's hook, the daemon) has just
-    # widened with an ALTER TABLE: `Session(**row)` then raised "unexpected keyword
-    # argument 'no_codex'" inside the refresh worker (2026-09-02) and the TUI froze on
-    # its last frame. A column this build has but the row lacks keeps the dataclass default.
-    #
-    # *columns* is that intersection precomputed by the caller: every row of one SELECT has
-    # the same columns, so list_sessions() derives it once instead of re-intersecting ~70
-    # column names per row (it does this for every session on every refresh).
-    #
-    # The values are read POSITIONALLY (`tuple(row)` once, then indexed): `row["name"]`
-    # is a linear scan over the row's ~70 column names, which cost 29 ms of the 88 ms
-    # `list_sessions()` at 637 rows — 18 ms read this way.
-    columns = _session_columns(row) if columns is None else columns
-    values = tuple(row)
-    data: dict[str, Any] = {name: values[i] for name, i in columns}
-    for col in _BOOL_COLUMNS:
-        if col in data:
-            data[col] = bool(data[col])
-    return Session(**data)
+def _read_sessions(conn: sqlite3.Connection, sql: str, params: Sequence[Any] = ()) -> list[Session]:
+    """Every Session *sql* selects, read as plain tuples (no ``sqlite3.Row`` per row) and
+    built by one :class:`_SessionReader` for the whole result set."""
+    cur = conn.cursor()
+    cur.row_factory = None  # plain tuples: the reader indexes positionally anyway
+    rows = cur.execute(sql, params).fetchall()
+    if not rows:
+        return []
+    reader = _SessionReader([column[0] for column in cur.description])
+    return [reader.build(row) for row in rows]
 
 
 def _row_to_scan(row: sqlite3.Row) -> TranscriptScan:
@@ -1094,21 +1133,14 @@ class Store(  # pylint: disable=too-many-public-methods
 
     # ---- sessions -------------------------------------------------------
     def get(self, session_id: str) -> Session | None:
-        cur = self.conn.execute(_SESSION_SELECT + " WHERE s.session_id = ?", (session_id,))
-        row = cur.fetchone()
-        return _row_to_session(row) if row else None
+        rows = _read_sessions(self.conn, _SESSION_SELECT + " WHERE s.session_id = ?", (session_id,))
+        return rows[0] if rows else None
 
     def list_sessions(self, include_archived: bool = False) -> list[Session]:
         sql = _SESSION_SELECT
         if not include_archived:
             sql += " WHERE s.archived = 0"
-        rows = self.conn.execute(sql).fetchall()
-        if not rows:
-            return []
-        # One intersection for the whole result set (see _session_columns): the columns are
-        # a property of the SELECT, not of the row.
-        columns = _session_columns(rows[0])
-        return [_row_to_session(r, columns) for r in rows]
+        return _read_sessions(self.conn, sql)
 
     def list_relevant_sessions(
         self,
@@ -1139,11 +1171,7 @@ class Store(  # pylint: disable=too-many-public-methods
             else:
                 clauses.append("1 = 1")
         sql = _SESSION_SELECT + f" WHERE s.archived = 0 AND ({' OR '.join(clauses)})"
-        rows = self.conn.execute(sql, params).fetchall()
-        if not rows:
-            return []
-        columns = _session_columns(rows[0])
-        return [_row_to_session(r, columns) for r in rows]
+        return _read_sessions(self.conn, sql, params)
 
     def _tab_uuid_candidates(self, tab_uuid: str) -> list[Session]:
         """Rows whose ``iterm_session_id`` CONTAINS *tab_uuid* — a superset of the tab owners.
@@ -1157,13 +1185,9 @@ class Store(  # pylint: disable=too-many-public-methods
         Archived rows are included, as the caller requires.
         """
         pattern = "%" + tab_uuid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        rows = self.conn.execute(
-            _SESSION_SELECT + " WHERE s.iterm_session_id LIKE ? ESCAPE '\\'", (pattern,)
-        ).fetchall()
-        if not rows:
-            return []
-        columns = _session_columns(rows[0])
-        return [_row_to_session(r, columns) for r in rows]
+        return _read_sessions(
+            self.conn, _SESSION_SELECT + " WHERE s.iterm_session_id LIKE ? ESCAPE '\\'", (pattern,)
+        )
 
     def session_for_tab_uuid(self, tab_uuid: str) -> Session | None:
         """The session that currently owns the iTerm tab whose UUID is *tab_uuid*, or None.
@@ -1213,14 +1237,13 @@ class Store(  # pylint: disable=too-many-public-methods
         order = {pid: index for index, pid in enumerate(dict.fromkeys(p for p in pids if p > 0))}
         if not order:
             return None
-        rows = self.conn.execute(
+        matches = _read_sessions(
+            self.conn,
             _SESSION_SELECT + f" WHERE s.last_seen_pid IN ({', '.join('?' * len(order))})",
             tuple(order),
-        ).fetchall()
-        if not rows:
+        )
+        if not matches:
             return None
-        columns = _session_columns(rows[0])
-        matches = [_row_to_session(r, columns) for r in rows]
         matches.sort(
             key=lambda s: (
                 order.get(s.last_seen_pid or 0, len(order)),
@@ -3543,6 +3566,19 @@ class Store(  # pylint: disable=too-many-public-methods
             (session_id,),
         ).fetchone()
         return (int(row["done"]), int(row["total"]))
+
+    def progress_weighted_all(self) -> dict[str, tuple[int, int]]:
+        """:meth:`progress_weighted` of every session that has sub-goals, in ONE query.
+
+        A session missing from the map has none: its ``(0, 0)`` is what the per-session
+        query answers too. ``core.build_rows`` reads it once per build instead of one
+        query per row (4,300 of them per ``ccc ls``, tp#3541).
+        """
+        rows = self.conn.execute(
+            "SELECT session_id, COALESCE(SUM(checked * weight), 0), COALESCE(SUM(weight), 0) "
+            "FROM subgoals GROUP BY session_id"
+        ).fetchall()
+        return {str(row[0]): (int(row[1]), int(row[2])) for row in rows}
 
 
 class AmbiguousJobId(Exception):

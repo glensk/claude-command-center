@@ -60,7 +60,7 @@ uv run pylint command_center/<files>
 Install editable while developing (`uv tool install --editable . --reinstall`) — the TUI
 loads its code (keys, footer, help) at launch, so restart it after a change
 (`ccc restart-tui`). Two consequences of that long-lived process sharing one SQLite DB
-with every other ccc process (do not regress): `store._row_to_session` must **drop
+with every other ccc process (do not regress): `store._SessionReader` must **drop
 columns the running build does not know** (a newer ccc's `ALTER TABLE` under an older
 TUI once raised inside its refresh worker and froze the table), and a wedged TUI must
 **self-heal**, never sit on a stale frame — `watchdog.py` (a plain thread the 0.1 s poll
@@ -93,6 +93,20 @@ The invariants that keep it under a few seconds:
   concurrent scanners need no ordering guard on the upsert. A read that fails or finds
   no file answers from the prior row (`core._transcript_facts`) — the row `build_rows`
   renders — so one pass never disagrees with its own rows.
+- **A stored transcript path is trusted, a sweep is persisted (tp#3541).** `scan_transcript`
+  first `stat`s the path the persisted scan row pinned (`_stored_transcript`: still a file
+  under an account's `projects/`) — one syscall per row instead of the cwd `realpath`, the
+  per-account own-folder probes and, for a transcript outside its cwd's folder, the id index.
+  The full resolution (`transcript_path`) resolves each distinct cwd once (`_resolve_cwd`,
+  TTL-memoized), and its `*/<id>.jsonl` index (`livestatus.transcript_index(persist=)`) keeps
+  each project folder's listing in `<app_home>/transcript-index-v1.json` keyed on the
+  folder's `mtime_ns`: only folders whose entries changed are listed again (the sessions that
+  never had a transcript used to cost a ~1,900-folder sweep per `ccc ls`).
+- **`ccc ls` starts its `ps` read at launch** (`psprefetch.start()` in `entrypoint.main`): the
+  first display read of `_read_ps_children` takes it (≤ 3 s old, once; a veto read never), so
+  the 0.3–0.5 s `ps` wait overlaps the imports and table reads. `ls` is a hot subcommand
+  (one subparser), and PyYAML / Rich `Text` / asyncio are imported where used, not by
+  `core` / `usage` / `snapshot` at module load.
 - **Read the tail, not the file.** `last_model_in_file` walks backwards in 64 KiB blocks;
   `codex_marker_in_file` resumes `len(marker)-1` bytes before `codex_scanned_to`
   (transcripts are append-only, but a live one can be caught mid-write: the previous pass
@@ -101,8 +115,11 @@ The invariants that keep it under a few seconds:
   renders the `ReconcilePass` it just made: `discover()` once, `list_sessions()` once —
   taken AFTER the live loop, with the rows the parking loop wrote refreshed. That snapshot
   is the pass's consistency boundary (a row another process writes after it shows one
-  build later). `store._row_to_session` reads positionally (`tuple(row)` + one
-  `_session_columns` per SELECT): `row["name"]` on `sqlite3.Row` is a linear scan.
+  build later). `store._read_sessions` reads plain tuples (no `sqlite3.Row`) through one
+  `_SessionReader` per SELECT, positionally, and fills each `Session.__dict__` directly
+  while `Session.__init__` is the plain generated one (`Session(**data)` with ~120
+  keywords was most of a 4,300-row read). The first-AIM sub-selects use
+  `idx_aim_history_first` (`session_id, created_at, id`).
 - **`config.load_config()` is memoized** on the file's `(path, mtime_ns, size)` and returns
   a deep copy; every writer of `config.toml` goes through `save_config` (which invalidates).
   Hot per-row paths pass the resolved `root` down (`tabsymbol.cell_for(..., root=)`).
@@ -150,13 +167,14 @@ The invariants that keep it under a few seconds:
 - **Idle jump poll = three `stat`s.** `_poll_jump_request` (0.1 s) returns after
   `jumpstate.any_pending()` (restart/toggle/request file existence) when nothing is
   pending; only a present file goes through the `peek_*` readers.
-- **`Session(**data)` needs interned keywords.** `store._session_columns` interns the
+- **`Session(**data)` needs interned keywords.** `store._SessionReader` interns the
   column names: sqlite returns fresh `str` objects and CPython matches ~100 keywords by
   string comparison instead of identity otherwise (290 µs → 33 µs per row).
 - **Hot spawns build one subparser.** `cli.main` passes `argv[0]` to `build_parser(only=…)`
   when it is in `cli._HOT_SUBCOMMANDS` (`statusline`, `aim`, `hook`, `tab-symbol`: the
   status line spawns three ccc processes per render per live session every 3 s, every hook
-  event one more, the shell badge hook one per `cd`). The same `_add_<name>(sub)` function
+  event one more, the shell badge hook one per `cd`; `ls`: the full parser was a fifth of a
+  warm `ccc ls`). The same `_add_<name>(sub)` function
   builds the subparser in both modes, so every argv form of a hot subcommand is fast by
   construction (no form list to keep in sync); `llmrouting` is imported only where used.
   Hook events have one source, `hookspec.HOOK_EVENTS` (`HOOK_SPEC` wires `post-tool-use`

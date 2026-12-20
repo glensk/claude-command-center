@@ -58,7 +58,6 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import argparse
-import asyncio
 import json
 import os
 import re
@@ -1707,6 +1706,8 @@ async def _await_shell(session: Any, timeout: float | None = None) -> bool:
     limit = _SHELL_WAIT_TIMEOUT if timeout is None else timeout
     stable = 0
     waited = 0.0
+    import asyncio  # pylint: disable=import-outside-toplevel  # only the restore runs it
+
     while waited < limit:
         try:
             job = await session.async_get_variable("jobName")
@@ -1759,6 +1760,8 @@ async def _await_program(session: Any, timeout: float | None = None) -> bool:
     """
     limit = _TITLE_WAIT_TIMEOUT if timeout is None else timeout
     waited = 0.0
+    import asyncio  # pylint: disable=import-outside-toplevel  # only the restore runs it
+
     while waited < limit:
         try:
             job = await session.async_get_variable("jobName")
@@ -1789,6 +1792,8 @@ async def _deliver(leaves: Sequence[tuple[PaneAction, Any]]) -> list[str]:
     a window of many tabs waits for its slowest startup once, not per tab.
     """
     failures: list[str] = []
+    import asyncio  # pylint: disable=import-outside-toplevel  # only the restore runs it
+
     await asyncio.gather(*(_await_shell(session) for action, session in leaves if action.command))
     for action, session in leaves:
         if action.command:
@@ -1856,6 +1861,8 @@ def _connect(coro_factory: Callable[[Any], Awaitable[Any]]) -> Any:
     async def _go() -> Any:
         async with open_connection(iterm2, 10) as connection:
             return await coro_factory(connection)
+
+    import asyncio  # pylint: disable=import-outside-toplevel  # only the restore runs it
 
     try:
         return asyncio.run(_go())

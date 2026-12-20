@@ -137,6 +137,8 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     badges: tabsymbol.ListingBadges | None = None,  # render()'s per-listing badge memo
     home_memo: dict[str, str] | None = None,  # render()'s config_dir → home marker memo
     home_dir: str | None = None,  # str(Path.home()), resolved once by render()
+    folder_memo: dict[str, str] | None = None,  # render()'s cwd → folder cell memo
+    quote_memo: dict[str, str] | None = None,  # render()'s cwd → openterm:// quoting memo
 ) -> list[str]:
     session = row.session
     status = row.status
@@ -146,8 +148,13 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     if session.session_id in resume_armed_ids:
         icon += _paint(_RESUME_GREEN, HALTED_RESUME_ICON, enabled)
 
-    display = _truncate_left(_collapse_home(session.cwd or "?", home_dir), _FOLDER_WIDTH)
-    folder = folder_link(session.cwd or ".", label=display, width=_FOLDER_WIDTH, color=enabled)
+    cwd_key = session.cwd or ""
+    folder = folder_memo.get(cwd_key) if folder_memo is not None else None
+    if folder is None:
+        display = _truncate_left(_collapse_home(session.cwd or "?", home_dir), _FOLDER_WIDTH)
+        folder = folder_link(session.cwd or ".", label=display, width=_FOLDER_WIDTH, color=enabled)
+        if folder_memo is not None:
+            folder_memo[cwd_key] = folder
     # Per-repo colored badge before the folder (matches the TUI + the user's tabs): a live
     # row shows its iTerm tab's claimed emoji, every other row the deterministic per-repo one.
     # *root* comes pre-resolved from render(): without it every row re-resolves the repo
@@ -283,7 +290,9 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     # Secondary dim line: resume command + blocked-on + next-step preview.
     resume_cmd = f"c --resume {session.session_id}"
     resume_link = (
-        osc8_link(f"openterm://{_quote(session.cwd)}", resume_cmd) if session.cwd else resume_cmd
+        osc8_link(f"openterm://{_quote(session.cwd, quote_memo)}", resume_cmd)
+        if session.cwd
+        else resume_cmd
     )
     extras = [f"↳ {resume_link}"]
     if marker := handoff_marker(session):
@@ -317,8 +326,14 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     return [line1, line2]
 
 
-def _quote(path: str) -> str:
-    return urllib.parse.quote(path, safe="")
+def _quote(path: str, memo: dict[str, str] | None = None) -> str:
+    """*path* percent-encoded for an ``openterm://`` link; *memo* keeps one per folder."""
+    if memo is None:
+        return urllib.parse.quote(path, safe="")
+    quoted = memo.get(path)
+    if quoted is None:
+        quoted = memo[path] = urllib.parse.quote(path, safe="")
+    return quoted
 
 
 def _awaiting_block(store: Store, enabled: bool, root: str | None = None) -> list[str]:
@@ -401,10 +416,14 @@ def render(
             if resume.will_auto_resume(r.session, adapter, cfg, queue)
         }
     resume_armed_ids = frozenset(armed)
-    # Per-listing memos (tp#3541): the badge per distinct folder, the home marker per
-    # distinct config dir. Built here, dropped with the listing.
+    # Per-listing memos (tp#3541): the badge, the folder cell and the openterm:// quoting
+    # per distinct folder, the home marker per distinct config dir. Built here, dropped
+    # with the listing (the folder cell depends only on the cwd, the color flag and
+    # TERM_PROGRAM, all fixed for one listing).
     badges = tabsymbol.ListingBadges(root)
     home_memo: dict[str, str] = {}
+    folder_memo: dict[str, str] = {}
+    quote_memo: dict[str, str] = {}
     home_dir = str(Path.home())
     out: list[str] = []
     counts: dict[Status, int] = {}
@@ -425,6 +444,8 @@ def render(
                 badges=badges,
                 home_memo=home_memo,
                 home_dir=home_dir,
+                folder_memo=folder_memo,
+                quote_memo=quote_memo,
             )
         )
     summary = "  ".join(

@@ -6,7 +6,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -180,7 +180,8 @@ def test_render_resolves_the_badge_once_per_folder(
     """Regression: ``ccc ls`` resolved the per-repo badge (a repo-resolver lookup with
     ``realpath``) and opened a role-binding file once per ROW — most of its wall time over
     thousands of rows. It must resolve once per distinct folder and open a binding only for
-    a session that has one, with the badges themselves unchanged."""
+    a session that has one, with the badges themselves unchanged. The folder cell is built
+    once per folder too (tp#3541)."""
     from command_center import staffrole, tabsymbol
 
     sessions = [Session(session_id=f"a{i}", cwd="/repo-a", aim="x") for i in range(3)]
@@ -203,12 +204,21 @@ def test_render_resolves_the_badge_once_per_folder(
         opened.append(session_id)
         return real_role(session_id)
 
+    linked: list[str] = []
+    real_link = ls_view.folder_link
+
+    def counted_link(path: str, **kwargs: Any) -> str:
+        linked.append(path)
+        return real_link(path, **kwargs)
+
     monkeypatch.setattr(tabsymbol, "symbol_for_repo", counted_symbol)
     monkeypatch.setattr(staffrole, "adopted_role", counted_role)
+    monkeypatch.setattr(ls_view, "folder_link", counted_link)
 
     lines = ls_view.render(cast(Store, None), cast(Adapter, _FakeAdapter(None))).splitlines()
 
     assert sorted(keyed) == ["/repo-a", "/repo-b"]
+    assert sorted(linked) == ["/repo-a", "/repo-b"]
     assert opened == ["b1"]
     for line, session in zip(lines[::2], sessions, strict=False):
         assert f"{real_symbol(session.cwd)} " in line
