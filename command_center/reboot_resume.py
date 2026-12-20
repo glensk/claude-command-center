@@ -9,7 +9,8 @@ under it before any side effect, and walks every manifest that is not ``done`` (
 just that one). Two modes per manifest:
 
 * **post-reboot** — the boot id differs from the manifest's (or ``-f``). The terminal
-  backend (config ``launcher``: ``ghostty``, else ``iterm``) is resolved ONCE per tick
+  backend (config ``launcher``: ``ghostty``; ``term-open``: the terminal its ``probe -j``
+  names, tp#3467 B8d; else ``iterm``) is resolved ONCE per tick
   (tp#3396 B3) and pins the app start, the probe and every child launch. When an entry
   still needs an interactive successor (a headless-only generation never does), that app is
   made ready first (tp#3247 B11): not running → started ONCE with
@@ -221,12 +222,20 @@ _NO_TAB = "launch: no terminal tab"
 # Seams
 # --------------------------------------------------------------------------- #
 def _default_backend() -> str:
-    """The tick's GUI backend: ``ghostty`` under ``launcher = "ghostty"``, else ``iterm``
+    """The tick's GUI backend (:func:`terminal.gui_backend`): ``ghostty`` under ``launcher =
+    "ghostty"``; under ``launcher = "term-open"`` the terminal its contract names
+    (``probe -j``, tp#3467 B8d), and :class:`NotReady` when that is neither Ghostty nor
+    iTerm2 (nothing touched, the next tick re-probes: never an iTerm guess); else ``iterm``
     (the ``tmux`` mode included: a reboot successor never opens in tmux)."""
     from . import terminal
 
-    name = terminal.resolve_backend(allow_tmux=False).name
-    return BACKEND_GHOSTTY if name == terminal.BACKEND_GHOSTTY else BACKEND_ITERM
+    name = terminal.gui_backend()
+    if name in (BACKEND_GHOSTTY, BACKEND_ITERM):
+        return name
+    raise NotReady(
+        "the term-open launcher names no terminal ccc can resume into (probe -j: "
+        f"{terminal.term_open_backend() or 'failed'}) — the next tick retries"
+    )
 
 
 def _default_probe(backend: str) -> str:

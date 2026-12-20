@@ -216,6 +216,38 @@ def test_resolve_backend_term_open(
     assert terminal.resolve_backend(allow_tmux=allow_tmux) == expected
 
 
+def _probe_reply(terminal_name: str, outcome: str = "ok") -> str:
+    return json.dumps(
+        {"version": 1, "verb": "probe", "terminal": terminal_name, "outcome": outcome}
+    )
+
+
+@pytest.mark.parametrize(
+    ("result", "gui"),
+    [
+        ((0, _probe_reply("ghostty")), "ghostty"),
+        ((0, _probe_reply("iterm2")), "iterm"),
+        ((0, _probe_reply("terminal")), "term-open"),
+        ((3, _probe_reply("ghostty", "refused")), "term-open"),
+        ((0, "not json"), "term-open"),
+        (subprocess.TimeoutExpired(["term-open"], 1), "term-open"),
+    ],
+)
+@pytest.mark.usefixtures("launcher_on_path")
+def test_gui_backend_under_term_open_follows_its_probe(
+    monkeypatch: pytest.MonkeyPatch, result: Any, gui: str
+) -> None:
+    """tp#3467 B8d: ``launcher = "term-open"`` takes the GUI backend from ``probe -j`` (one
+    run per TTL), and a probe that names no Ghostty / iTerm2 is never read as iTerm."""
+    monkeypatch.setattr(config, "load_config", lambda: config.Config(launcher="term-open"))
+    monkeypatch.setattr(terminal, "_TERM_OPEN_PROBE_CACHE", {})
+    run = _Run(result)
+    monkeypatch.setattr(termopen.subprocess, "run", run)
+    assert terminal.gui_backend() == gui
+    assert terminal.gui_backend() == gui
+    assert [argv for argv, _kw in run.calls] == [["/opt/bin/term-open", "probe", "-j"]]
+
+
 def _psrow(ppid: int, tty: str, command: str) -> Any:
     from command_center.snapshot import PsRow
 

@@ -130,8 +130,8 @@ def _resume_selected() -> int:
         return 1
     # Its iTerm tab, the terminal on its verified tty (never a tty whose recorded claude
     # process is gone, tp#3467 B7), then (non-iTerm launchers) its tmux window.
-    ghostty = terminal.gui_backend() == terminal.BACKEND_GHOSTTY
-    if termfocus.focus_tracked(session, tmux=ghostty).where:
+    non_iterm = terminal.gui_backend() != terminal.BACKEND_ITERM
+    if termfocus.focus_tracked(session, tmux=non_iterm).where:
         return 0
     # Fail closed like cmd_resume / cmd_resume_job (D8/R1): past this point a NEW
     # process is launched, so an unattributed row or a D9 conflict must refuse rather

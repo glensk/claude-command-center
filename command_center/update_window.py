@@ -132,6 +132,12 @@ PROBE_NOT_ITERM = "not_iterm"
 PROBE_FINE = frozenset({"ok", "app_absent", PROBE_NOT_ITERM})
 #: ``-p`` / ``-P`` name an iTerm fixture pane / scratch agent: refused (exit 2) under Ghostty.
 ITERM_FIXTURE_REFUSAL = 'iTerm fixture flags need launcher = "iterm"'
+#: ``-D`` under ``launcher = "term-open"`` when its probe names neither Ghostty nor iTerm2
+#: (tp#3467 B8d): no diagnose is guessed, iTerm's least of all.
+TERM_OPEN_UNKNOWN_REFUSAL = (
+    "term-open probe -j named no terminal ccc can diagnose (ghostty or iterm2); "
+    "run `term-open probe -j` to see why"
+)
 WARNING_TEXT = (
     "iTerm2 is not answering Apple events; tonight's park cannot type into its tabs. "
     "Park first (`ccc reboot-park`), then restart iTerm2 — restarting it now ends every "
@@ -1024,15 +1030,22 @@ def outcome(rc: int, record: dict[str, Any]) -> tuple[str, str]:
 
 def run(args: argparse.Namespace, deps: TickDeps | None = None) -> int:
     """``ccc update-window`` entry point (``-D`` = the read-only terminal diagnose, tp#3247
-    B10a): under ``launcher = "ghostty"`` the Ghostty probe (:mod:`ghostty_diagnose`, the
-    iTerm fixture flags ``-p`` / ``-P`` refused with exit 2), else the iTerm one."""
+    B10a): on the Ghostty backend (:func:`terminal.gui_backend`: ``launcher = "ghostty"``, or
+    ``"term-open"`` whose probe names Ghostty, tp#3467 B8d) the Ghostty probe
+    (:mod:`ghostty_diagnose`, the iTerm fixture flags ``-p`` / ``-P`` refused with exit 2);
+    under ``term-open`` with no known terminal exit 1 (:data:`TERM_OPEN_UNKNOWN_REFUSAL`);
+    else the iTerm one."""
     diagnose = bool(getattr(args, "diagnose", False))
     plist = bool(getattr(args, "plist", False))
     pane = str(getattr(args, "pane", "") or "")
     if diagnose or plist or pane:
         from . import terminal  # pylint: disable=import-outside-toplevel
 
-        if terminal.gui_backend() == terminal.BACKEND_GHOSTTY:
+        gui = terminal.gui_backend()
+        if gui == terminal.BACKEND_TERM_OPEN:
+            print(TERM_OPEN_UNKNOWN_REFUSAL, file=sys.stderr)
+            return 1
+        if gui == terminal.BACKEND_GHOSTTY:
             if plist or pane:
                 print(ITERM_FIXTURE_REFUSAL, file=sys.stderr)
                 return 2

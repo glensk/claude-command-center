@@ -624,6 +624,44 @@ def test_b3_ghostty_probe_surface_is_closed_by_id_only_after_readback(
     assert closed == ["TERM-9", ""]
 
 
+@pytest.mark.parametrize("probed", ["ghostty", ""])
+def test_term_open_tick_takes_its_backend_from_the_probe_never_iterm(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch, probed: str
+) -> None:
+    """tp#3467 B8d: under ``launcher = "term-open"`` driving Ghostty the tick starts, probes
+    and launches on Ghostty only (every iTerm helper raises) and resumes its transfer
+    once; a probe naming no terminal is not ready, with nothing touched."""
+    from command_center import config, terminal, termopen
+
+    def _iterm(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("an iTerm helper ran under term-open")
+
+    for name in ("iterm_probe_pane", "_iterm", "_iterm_api_tab", "focus_iterm_session"):
+        monkeypatch.setattr(terminal, name, _iterm)
+    monkeypatch.setattr(config, "load_config", lambda: config.Config(launcher="term-open"))
+    monkeypatch.setattr(terminal, "_TERM_OPEN_PROBE_CACHE", {})
+    monkeypatch.setattr(termopen, "probe_backend", lambda **_k: probed)
+    monkeypatch.setattr(terminal, "ghostty_probe_pane", lambda: ("ghostty", "T-1", True))
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.iterm_up = False  # the app is down: the tick starts Ghostty, never iTerm
+    deps = machine.deps()
+    deps.backend = rr._default_backend
+    deps.probe = rr._default_probe
+    if not probed:
+        with pytest.raises(rr.NotReady, match="term-open launcher names no terminal"):
+            rr.resume(deps)
+        assert machine.calls == [] and machine.starts == []
+        assert _states(path)[SID_A] == rr.RS_PENDING
+        return
+    result = rr.resume(deps)
+    assert result["backend"] == "ghostty" and result["ghostty_started"] is True
+    assert machine.start_backends == ["ghostty"]
+    assert machine.launches() == ["t-aaaa"] and machine.launch_backends == ["ghostty"]
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED
+    rr.resume(deps)  # a second tick resumes nothing again
+    assert machine.launches() == ["t-aaaa"]
+
+
 def test_b3_legacy_iterm_only_caller_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     """``launch -I`` still means ``-V iterm``; ``-V ghostty`` pins Ghostty, tab-only."""
     from command_center import automated, cli, config, continue_session, terminal

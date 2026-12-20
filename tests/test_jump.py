@@ -366,3 +366,7 @@ def test_resume_selected_focuses_the_live_ghostty_terminal(
     monkeypatch.setattr(terminal, "gui_backend", lambda: "iterm")
     assert jump._resume_selected() == 0
     assert seen[-1] == ("live", False)
+    # term-open whose probe names no known terminal is not iTerm (tp#3467 B8d): tmux walk.
+    monkeypatch.setattr(terminal, "gui_backend", lambda: "term-open")
+    assert jump._resume_selected() == 0
+    assert seen[-1] == ("live", True)

@@ -377,3 +377,31 @@ def test_ghostty_refuses_the_iterm_fixture_flags(
     monkeypatch.setattr(gd, "run", lambda _a: pytest.fail("diagnose ran"))
     assert uw.run(_diag_args(**over)) == 2
     assert capsys.readouterr().err.strip() == 'iTerm fixture flags need launcher = "iterm"'
+
+
+@pytest.mark.parametrize(("probed", "ran", "code"), [("ghostty", "ghostty", 0), ("", "", 1)])
+def test_diagnose_under_term_open_follows_its_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    probed: str,
+    ran: str,
+    code: int,
+) -> None:
+    """tp#3467 B8d: ``-D`` under ``launcher = "term-open"`` runs the diagnose of the
+    terminal ``probe -j`` names; a probe naming none runs no diagnose, iTerm's least of all."""
+    from command_center import config, ghostty_diagnose, iterm_diagnose, terminal
+
+    monkeypatch.setattr(config, "load_config", lambda: config.Config(launcher="term-open"))
+    monkeypatch.setattr(terminal, "term_open_backend", lambda: probed)
+    seen: list[str] = []
+
+    def _ghostty_run(_args: Any) -> int:
+        seen.append("ghostty")
+        return 0
+
+    monkeypatch.setattr(ghostty_diagnose, "run", _ghostty_run)
+    monkeypatch.setattr(iterm_diagnose, "run", lambda _a: pytest.fail("the iTerm diagnose ran"))
+    assert uw.run(_diag_args()) == code
+    assert seen == ([ran] if ran else [])
+    if not ran:
+        assert capsys.readouterr().err.strip() == uw.TERM_OPEN_UNKNOWN_REFUSAL

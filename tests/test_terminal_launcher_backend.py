@@ -303,6 +303,21 @@ def test_focus_tmux_window_uses_the_ghostty_backend(monkeypatch: pytest.MonkeyPa
     clients["out"] = "client-1\n"
     assert terminal.focus_tmux_window("sid-1")
     assert scripts[-1] == 'tell application "iTerm2" to activate'
+    # Under term-open (tp#3467 B8d) the app its probe names is raised, never iTerm2, and
+    # the attach tab opens through the launcher itself; a failed probe raises no app.
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("term-open"))
+    probed = {"backend": "ghostty"}
+    monkeypatch.setattr(terminal, "term_open_backend", lambda: probed["backend"])
+    del scripts[:]
+    assert terminal.focus_tmux_window("sid-1")
+    clients["out"] = ""
+    assert terminal.focus_tmux_window("sid-1")
+    assert scripts == [f'tell application id "{terminal.GHOSTTY_BUNDLE_ID}" to activate']
+    assert tabs[-1] == ("tmux attach -t ccc", "term-open")
+    probed["backend"] = ""
+    clients["out"] = "client-1\n"
+    assert terminal.focus_tmux_window("sid-1")
+    assert len(scripts) == 1
 
 
 class _Row:

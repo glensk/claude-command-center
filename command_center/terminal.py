@@ -584,11 +584,46 @@ def tmux_landing(session_id: str, wait_s: float | None = None) -> dict[str, Any]
     }
 
 
+#: How long one ``term-open probe -j`` answer stands (one tick of a daemon, TUI or job:
+#: every focus / attach / app-start step of it agrees, and no step pays a second probe).
+TERM_OPEN_PROBE_TTL_S = 60.0
+#: ``term_open_cmd`` → (monotonic time of the probe, the backend it named).
+_TERM_OPEN_PROBE_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def term_open_backend() -> str:
+    """The terminal the ``term-open`` launcher drives, from its contract (``probe -j``,
+    :func:`termopen.probe_backend`), cached for :data:`TERM_OPEN_PROBE_TTL_S` per launcher
+    command: ``ghostty`` / ``iterm`` / another name, ``""`` when the probe failed."""
+    from . import termopen  # pylint: disable=import-outside-toplevel
+
+    cmd = termopen.configured_cmd()
+    now = time.monotonic()
+    hit = _TERM_OPEN_PROBE_CACHE.get(cmd)
+    if hit is not None and now - hit[0] < TERM_OPEN_PROBE_TTL_S:
+        return hit[1]
+    backend = termopen.probe_backend(cmd=cmd)
+    _TERM_OPEN_PROBE_CACHE[cmd] = (now, backend)
+    return backend
+
+
 def gui_backend() -> str:
-    """The GUI backend a focus or attach step uses: ``ghostty`` under ``launcher =
-    "ghostty"``, else ``iterm`` (the ``tmux`` mode's attach tab stays iTerm2, as before)."""
+    """The GUI backend a focus or attach step uses (tp#3467 B8d): ``ghostty`` under
+    ``launcher = "ghostty"``; under ``launcher = "term-open"`` the terminal term-open's
+    contract names (:func:`term_open_backend`: ``ghostty``, ``iterm``, else
+    :data:`BACKEND_TERM_OPEN` — the launcher itself, never iTerm by default); ``iterm``
+    under ``launcher = "iterm"`` and in the ``tmux`` mode (its attach tab stays iTerm2)."""
     name = resolve_backend(allow_tmux=False).name
+    if name == BACKEND_TERM_OPEN:
+        probed = term_open_backend()
+        return probed if probed in (BACKEND_GHOSTTY, BACKEND_ITERM) else BACKEND_TERM_OPEN
     return BACKEND_GHOSTTY if name == BACKEND_GHOSTTY else BACKEND_ITERM
+
+
+def _attach_backend(gui: str) -> str:
+    """The backend a ``tmux attach`` tab opens on: the ``term-open`` launcher itself when
+    it is configured (it lands the tab in the terminal it drives), else *gui*."""
+    return BACKEND_TERM_OPEN if _configured_launcher() == BACKEND_TERM_OPEN else gui
 
 
 def iterm_launcher() -> bool:
@@ -600,10 +635,12 @@ def iterm_launcher() -> bool:
 
 
 def _activate_gui(backend: str) -> None:
-    """Bring the *backend* app (``iterm`` / ``ghostty``) to the front; failures are ignored."""
+    """Bring the *backend* app (``iterm`` / ``ghostty``) to the front; failures are ignored.
+    Any other backend (the ``term-open`` launcher with no known terminal) raises nothing:
+    ccc never guesses an app for it (tp#3467 B8d)."""
     if backend == BACKEND_GHOSTTY:
         _osascript(f'tell application id "{GHOSTTY_BUNDLE_ID}" to activate')
-    else:
+    elif backend == BACKEND_ITERM:
         _osascript('tell application "iTerm2" to activate')
 
 
@@ -815,8 +852,10 @@ def focus_tmux_window(session_id: str) -> bool:  # pylint: disable=too-many-retu
     execs claude in place, so it is the pane_pid itself), selects that window, and brings it on
     screen: if a client is already attached to the session, the selected window is now visible
     and we just raise the terminal app; otherwise a fresh tab attaches to the session. Both
-    steps use the resolved GUI backend (tp#3396 B3): Ghostty under ``launcher = "ghostty"``,
-    else iTerm2.
+    steps use the resolved GUI backend (tp#3396 B3, :func:`gui_backend`): Ghostty under
+    ``launcher = "ghostty"``; under ``launcher = "term-open"`` the app its contract names is
+    raised and the attach tab opens through the launcher itself (tp#3467 B8d,
+    :func:`_attach_backend`), never iTerm2 unless term-open drives iTerm2; else iTerm2.
 
     Returns False when tmux is absent, no pane's process tree contains the session's claude, or
     every surfacing attempt fails.
@@ -861,7 +900,9 @@ def focus_tmux_window(session_id: str) -> bool:  # pylint: disable=too-many-retu
         # No client attached: open a fresh tab that attaches to the session. No
         # _tmux_window fallback here — attaching from inside tmux is nonsense.
         command = f"tmux attach -t {shlex.quote(tmux_session)}"
-        return bool(_open_tab(command, tmux_fallback=False, backend=gui, env=surface_env()))
+        return bool(
+            _open_tab(command, tmux_fallback=False, backend=_attach_backend(gui), env=surface_env())
+        )
     except (subprocess.SubprocessError, OSError):
         return False
 

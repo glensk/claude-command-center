@@ -340,3 +340,38 @@ def send_keys(
 def close_tab(tty: str, backend: str, *, cmd: str | None = None) -> DriveResult:
     """Close the terminal on *tty* (only that terminal: a sibling split survives)."""
     return drive("close", tty, backend, cmd=cmd)
+
+
+# --------------------------------------------------------------------------- #
+# Which terminal the launcher drives (tp#3467 B8d)
+# --------------------------------------------------------------------------- #
+#: Bound on one ``probe`` run (the launcher checks the app and its Automation grant).
+PROBE_TIMEOUT_S = 20.0
+
+
+def probe_backend(*, cmd: str | None = None, timeout: float = PROBE_TIMEOUT_S) -> str:
+    """The terminal the launcher drives, from ``<cmd> probe -j``: its ``terminal`` field in
+    ccc's vocabulary (``ghostty`` / ``iterm`` / ``terminal`` / …), or ``""`` when the
+    launcher is missing, fails, times out or names no terminal.
+
+    Only an exit-0 reply with ``outcome`` ``ok`` counts: a launcher that reports its
+    terminal unreachable is ``""`` too, so no caller guesses a backend from a failed probe.
+    """
+    argv = command_argv(configured_cmd() if cmd is None else cmd)
+    if argv is None:
+        return ""
+    try:
+        done = subprocess.run(
+            [*argv, "probe", "-j"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    doc = _last_json_line(done.stdout)
+    if done.returncode != 0 or doc is None or doc.get("outcome") != OK:
+        return ""
+    return normalize_backend(str(doc.get("terminal") or ""))

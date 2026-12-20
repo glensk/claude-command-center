@@ -1325,6 +1325,14 @@ A launcher may land the tab in a fallback terminal after a clear refusal of its 
 one; `backend` then names that terminal. `ccc doctor` (Terminal) checks the command resolves;
 the launcher's own `probe` reports its terminal's Automation grant.
 
+Steps that act on the terminal app itself rather than open a tab — raising the app for a tmux
+focus, `ccc update-window -D`, the `ccc reboot-resume` app start, probe and successor pin — take
+the app from the launcher's contract: `<cmd> probe -j`, whose `terminal` field (with `"outcome":
+"ok"`, exit 0) names it; the answer is cached for 60 s. `ghostty` or `iterm2` selects that app;
+anything else (another terminal, a failed probe) selects no app — never iTerm2 by default:
+`update-window -D` exits 1, `reboot-resume` is not ready (exit as for an app that is not up) and
+a tmux focus raises nothing. A `tmux attach` tab under this launcher opens through the launcher.
+
 **The terminal registry (tp#3467).** Each session row records the terminal its claude process
 runs in, stamped by the hooks from `$CLAUDE_PID` once per process (a new pid or a new
 `$TERM_OPEN_ID` re-probes; the same process again costs no `ps`): `term_pid` and
