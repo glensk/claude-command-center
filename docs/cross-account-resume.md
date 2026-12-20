@@ -142,3 +142,18 @@ that a tab may already run the session. Recovery: pick **Exit Claude Code** in t
 capture, which borrows the clipboard: every capture (the bridge's draft read too) takes one
 shared lock and runs save, dump and restore in one worker thread, so a caller that stops
 waiting never leaves the clipboard replaced.
+
+### The seat fence
+
+While the picker shows, the parked process's registry entry and hooks name the target seat, so
+without a fence the next reconcile pass or hook event would stamp the row there again
+(`command_center/seat_fence.py`). Each move gets a fresh attempt id at its dispatch; a
+`picker` verdict installs a per-session `picker_parked` marker (source and target seats, the
+terminal, the failed process's pid and start) and puts the row back on the source seat, both in
+one transaction and only while that attempt is still the session's move. Both seat writers
+evaluate the fence inside their one conditional `UPDATE`, so a decision taken before the
+marker committed writes nothing after it. With a marker, `resume-job -A` admits only the
+source seat (any other is refused with `picker_parked`); that recovery turns the marker into
+`fenced`, which keeps only the failed process's evidence (its dead registry entry) from
+re-stamping the row. A confirmed landing of a later move, or any newer move, clears the fence;
+a move with no picker leaves the writers as they were.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import pytest
@@ -576,3 +576,75 @@ def test_build_rows_without_reconcile_uses_the_persisted_scans(
     session = store.get("plain")
     assert session is not None and session.status == Status.IDLE.value  # never reconciled
     store.close()
+
+
+class _SeatAdapter(_StubAdapter):
+    """One registry entry on *seat*; ``on_decided`` runs after reconcile has decided the
+    row's seat and before it writes it (the version read sits between the two)."""
+
+    def __init__(self, live: LiveSession, on_decided: Callable[[], None] | None = None) -> None:
+        self._live = live
+        self._on_decided = on_decided
+
+    def discover(self) -> list[LiveSession]:
+        return [self._live]
+
+    def claude_version(self, cwd: str, session_id: str) -> str | None:
+        if self._on_decided is not None:
+            self._on_decided()
+        return super().claude_version(cwd, session_id)
+
+
+def _two_seats(tmp_path: Path) -> tuple[str, str]:
+    source, target = tmp_path / "private", tmp_path / "work"
+    source.mkdir()
+    target.mkdir()
+    return str(source), str(target)
+
+
+def test_reconcile_seat_decision_before_the_picker_marker_writes_nothing(
+    tmp_path: Path,
+) -> None:
+    """Reconcile decides on the parked process's target seat, a second connection commits
+    the picker marker, then reconcile resumes: the row stays on the source."""
+    from command_center.core import reconcile
+
+    source, target = _two_seats(tmp_path)
+    db = tmp_path / "s.db"
+    with Store(db) as store, Store(db) as fencer:
+        store.ensure("s1", cwd="/repo")
+        store.update_fields("s1", config_dir=source)
+        fencer.admit_seat_move("s1", "a1")
+
+        def marker() -> None:
+            fencer.park_seat_on_picker("s1", "a1", source=source, target=target, failed_pid=77)
+
+        live = LiveSession(pid=77, session_id="s1", cwd="/repo", alive=True, config_dir=target)
+        reconcile(store, _SeatAdapter(live, marker))
+        assert store.get("s1").config_dir == source  # type: ignore[union-attr]
+        assert store.seat_fence("s1").state == "picker_parked"  # type: ignore[union-attr]
+
+
+def test_reconcile_keeps_a_recovered_row_off_the_failed_incarnations_dead_entry(
+    tmp_path: Path,
+) -> None:
+    """After the source recovery the failed target process's dead registry entry never
+    re-stamps the row; a newer move clears the fence and the target stamps again."""
+    from command_center.core import reconcile
+
+    source, target = _two_seats(tmp_path)
+    with Store(tmp_path / "s.db") as store:
+        store.ensure("s1", cwd="/repo")
+        store.update_fields("s1", config_dir=target)
+        store.admit_seat_move("s1", "a1")
+        assert store.park_seat_on_picker(
+            "s1", "a1", source=source, target=target, failed_pid=77, failed_pid_start="T0"
+        )
+        assert store.recover_seat_fence("s1", "a1", source)
+        dead = LiveSession(pid=77, session_id="s1", cwd="/repo", alive=False, config_dir=target)
+        reconcile(store, _SeatAdapter(dead))
+        assert store.get("s1").config_dir == source  # type: ignore[union-attr]
+        store.admit_seat_move("s1", "a2")
+        live = LiveSession(pid=91, session_id="s1", cwd="/repo", alive=True, config_dir=target)
+        reconcile(store, _SeatAdapter(live))
+        assert store.get("s1").config_dir == target  # type: ignore[union-attr]

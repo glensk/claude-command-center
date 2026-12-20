@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from hooksstub import _set_cfg
 
 from command_center import hooks
-from command_center.models import Status
+from command_center.models import Session, Status
 from command_center.store import Store
 
 
@@ -966,3 +967,54 @@ def test_a_vanished_destination_is_never_repainted_and_a_handed_off_row_gets_no_
 
     hold(hold_key, "🟢")
     assert tabsymbol.badge_for(pred) == "🟢"  # it keeps the one its tab holds
+
+
+class _PausedStore(Store):
+    """A Store whose first ``get`` runs ``after_read`` once the row was read: the hook's
+    seat decision then rests on a read taken before whatever ``after_read`` commits."""
+
+    after_read: Callable[[], None] | None = None
+
+    def get(self, session_id: str) -> Session | None:
+        row = super().get(session_id)
+        hook, self.after_read = self.after_read, None
+        if hook is not None:
+            hook()
+        return row
+
+
+@pytest.mark.parametrize("failed_pid", [True, False])
+def test_hook_seat_stamp_decided_before_the_picker_marker_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_pid: bool
+) -> None:
+    """The parked process's hook reads the source row, the marker commits on a second
+    connection, the hook's target stamp writes nothing; after the source recovery the
+    failed incarnation (``$CLAUDE_PID``) still cannot re-stamp, a new one can."""
+    source, target = tmp_path / "private", tmp_path / "work"
+    source.mkdir()
+    target.mkdir()
+    monkeypatch.setenv("CLAUDE_HOME", str(source))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(target))
+    monkeypatch.setenv("CLAUDE_PID", "7654" if failed_pid else "")
+    monkeypatch.setattr(hooks, "stamp_terminal_identity", lambda _st, _sid, session: session)
+    db = tmp_path / "s.db"
+    paused = _PausedStore(db)
+    with paused as store, Store(db) as fencer:
+        store.ensure("s1", cwd="/repo")
+        store.update_fields("s1", config_dir=str(source))
+        fencer.admit_seat_move("s1", "a1")
+
+        def marker() -> None:
+            fencer.park_seat_on_picker(
+                "s1", "a1", source=str(source), target=str(target), failed_pid=7654
+            )
+
+        paused.after_read = marker
+        session, _warning = hooks.ensure_current_session(store, "s1", "/repo")
+        assert session.config_dir == str(source)
+        assert store.get("s1").config_dir == str(source)  # type: ignore[union-attr]
+        assert fencer.recover_seat_fence("s1", "a1", str(source))
+        hooks.ensure_current_session(store, "s1", "/repo")
+        got = store.get("s1")
+        assert got is not None
+        assert got.config_dir == (str(source) if failed_pid else str(target))

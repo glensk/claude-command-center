@@ -102,6 +102,15 @@ def same_config_dir(a: str, b: str) -> bool:
     )
 
 
+def canonical_config_dir(config_dir: str) -> str:
+    """*config_dir* as one comparable string (empty ⇒ the default account's dir).
+
+    Two spellings of one account dir (``~``, a symlink, a trailing slash) give the same
+    string, so SQL can compare them (the seat fence, :mod:`command_center.seat_fence`).
+    """
+    return str(_resolve(config_dir) if config_dir else default_config_dir())
+
+
 def account_label(config_dir: str) -> str:
     """The configured label for *config_dir* (falls back to its basename / path)."""
     if not config_dir:

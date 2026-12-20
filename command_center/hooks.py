@@ -236,9 +236,12 @@ def ensure_current_session(store: Store, sid: str, cwd: str) -> tuple[Session, s
             warning = _ACCOUNT_SWITCH.format(
                 old=accounts.account_label(stored), new=accounts.account_label(current)
             )
+    # The fenced seat writer: a move parked on the account picker keeps its source seat,
+    # whatever this (failed) incarnation's env says (:mod:`command_center.seat_fence`).
     if current and current != (session.config_dir or ""):
-        store.update_fields(sid, config_dir=current)
-        session = store.get(sid) or session
+        raw_pid = os.environ.get("CLAUDE_PID", "").strip()
+        if store.set_seat(sid, current, pid=int(raw_pid) if raw_pid.isdigit() else 0):
+            session = store.get(sid) or session
     # Track the CURRENT iTerm tab on EVERY hook event, not only SessionStart: the
     # stamp used to be SessionStart-only, so one missed start (a transient store
     # error mid-hook, or the row first created by another handler) left the session

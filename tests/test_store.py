@@ -947,3 +947,70 @@ def test_active_subagents_column_migrates_onto_existing_db(tmp_path: Path) -> No
         assert store.bump_subagents("old", 1) == 1
         got = store.get("old")
         assert got is not None and got.active_subagents == 1
+
+
+# ---- the seat fence of a move parked on the account picker (seat_fence) ----
+def _seats(tmp_path: Path) -> tuple[str, str]:
+    source, target = tmp_path / "private", tmp_path / "work"
+    source.mkdir()
+    target.mkdir()
+    return str(source), str(target)
+
+
+def _park(store: Store, attempt: str, source: str, target: str, pid: int = 7654) -> bool:
+    return store.park_seat_on_picker(
+        "s1", attempt, source=source, target=target, failed_pid=pid, failed_pid_start="T0"
+    )
+
+
+def test_seat_writer_decided_before_the_picker_marker_writes_nothing(tmp_path: Path) -> None:
+    """Two connections: a writer reads the source seat and decides on the target, the
+    marker and the rollback commit, then the writer's update lands on zero rows."""
+    source, target = _seats(tmp_path)
+    db = tmp_path / "s.db"
+    with Store(db) as writer, Store(db) as fencer:
+        writer.ensure("s1", cwd="/repo")
+        writer.update_fields("s1", config_dir=source)
+        fencer.admit_seat_move("s1", "a1")
+        stored = writer.get("s1")
+        assert stored is not None
+        decided = target if stored.config_dir != target else ""  # the writer's decision
+        # The paused writer: the target stamp of a hook races in, then the marker commits.
+        fencer.update_fields("s1", config_dir=target)
+        assert _park(fencer, "a1", source, target)
+        assert fencer.get("s1").config_dir == source  # type: ignore[union-attr]  # rolled back
+        assert decided and not writer.set_seat("s1", decided, pid=7654)
+        assert not writer.set_seat("s1", decided)  # any incarnation: the seat is fenced
+        assert writer.get("s1").config_dir == source  # type: ignore[union-attr]
+        assert writer.set_seat("s1", source)  # the source seat stays writable
+
+
+def test_seat_fence_transitions_are_compare_and_sets_on_the_attempt(tmp_path: Path) -> None:
+    """An older attempt neither installs nor clears over a newer one; the recovery keys the
+    fence on the failed incarnation; a newer admitted move clears it."""
+    source, target = _seats(tmp_path)
+    with Store(tmp_path / "s.db") as store:
+        store.ensure("s1", cwd="/repo")
+        store.update_fields("s1", config_dir=source)
+        store.admit_seat_move("s1", "a1")
+        store.admit_seat_move("s1", "a2")
+        assert not _park(store, "a1", source, target)  # superseded: nothing written
+        assert _park(store, "a2", source, target)
+        assert not store.clear_seat_move("s1", "a1")
+        fence = store.seat_fence("s1")
+        assert fence is not None and (fence.attempt_id, fence.state) == ("a2", "picker_parked")
+        assert (fence.failed_pid, fence.failed_pid_start) == (7654, "T0")
+        assert not store.recover_seat_fence("s1", "a1", source)
+        assert store.recover_seat_fence("s1", "a2", source)
+        assert store.seat_fence("s1").state == "fenced"  # type: ignore[union-attr]
+        assert not store.set_seat("s1", target, pid=7654)  # the failed incarnation
+        assert not store.set_seat("s1", target, pid=7654, pid_start="T0")
+        assert store.get("s1").config_dir == source  # type: ignore[union-attr]
+        assert store.set_seat("s1", target, pid=7654, pid_start="T9")  # a recycled pid
+        store.update_fields("s1", config_dir=source)
+        assert store.set_seat("s1", target, pid=8001)  # a later manual resume there
+        store.update_fields("s1", config_dir=source)
+        assert _park(store, "a2", source, target) is False  # fenced: no re-install
+        store.admit_seat_move("s1", "a3")  # a newer move clears the fence
+        assert store.set_seat("s1", target, pid=7654)
+        assert store.clear_seat_move("s1", "a3") and store.seat_fence("s1") is None

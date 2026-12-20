@@ -2947,8 +2947,13 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     )
     # The launcher reports refused / partial / uncertain / delivered (tp#3397 B4); tmux and
     # iTerm answer a bool, read as delivered / refused as before.
-    from . import termopen  # pylint: disable=import-outside-toplevel
+    from . import seat_fence, termopen  # pylint: disable=import-outside-toplevel
 
+    # The move's attempt id: the picker fence and its clear are compare-and-sets on it, so
+    # a newer move admitted meanwhile is never overwritten by this worker.
+    attempt_id = seat_fence.new_attempt_id()
+    with Store() as store:
+        store.admit_seat_move(session_id, attempt_id)
     dispatched_at = time.time()  # a relaunched process started before this is not ours
     if pane:
         rung = "tmux"
@@ -2989,23 +2994,57 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         surface, landing.Landing(session_id, target, pid, dispatched_at), _landing_deps()
     )
     if verdict.kind == landing.COMPOSER:
+        _settle_seat_move(session_id, attempt_id)
         log(f"landed under {label!r} via {rung}")
         return 0
     source_label = accounts.account_label(source)
     where = f"the {rung} tab on {tty}"
     if verdict.kind == landing.PICKER:
         log("parked on the account picker")
+        log(_fence_picker_seat(session_id, attempt_id, verdict, source, target))
         _notify_switch(
             f"{session_id[:8]}: parked on the account picker in {where}. "
             + _landing_recovery(session_id, source_label, verdict.kind)
         )
         return 1
+    _settle_seat_move(session_id, attempt_id)
     log(f"landing unconfirmed ({verdict.detail})")
     _notify_switch(
         f"{session_id[:8]}: landing unconfirmed in {where} ({verdict.detail}). "
         + _landing_recovery(session_id, source_label, verdict.kind)
     )
     return 1
+
+
+def _settle_seat_move(session_id: str, attempt_id: str) -> None:
+    """Drop the move's seat-fence row when it is still *attempt_id*'s (no picker seen)."""
+    with Store() as store:
+        store.clear_seat_move(session_id, attempt_id)
+
+
+def _fence_picker_seat(
+    session_id: str, attempt_id: str, verdict: Any, source: str, target: str
+) -> str:
+    """Install the picker fence for *attempt_id* (:mod:`seat_fence`); the log line.
+
+    The marker and the row's rollback to *source* commit together, and only while
+    *attempt_id* is still the session's move.
+    """
+    from . import accounts  # pylint: disable=import-outside-toplevel
+
+    with Store() as store:
+        fenced = store.park_seat_on_picker(
+            session_id,
+            attempt_id,
+            source=source,
+            target=target,
+            terminal_id=verdict.terminal_id,
+            failed_pid=verdict.pid,
+            failed_pid_start=verdict.pid_start,
+        )
+    if fenced:
+        return f"seat fenced: the row stays on {accounts.account_label(source)!r}"
+    return "seat not fenced: a newer move owns the session"
 
 
 def _landing_deps() -> Any:
@@ -6627,7 +6666,7 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
     """The checks and the launch of :func:`cmd_resume_job`; refusals raise ``BridgeError``."""
     import time  # pylint: disable=import-outside-toplevel  # startup cost
 
-    from . import accounts, repo_resolver, repos, termfocus, terminal
+    from . import accounts, repo_resolver, repos, seat_fence, termfocus, terminal
     from .bridge_json import BridgeError
 
     sid = args.session_id
@@ -6649,8 +6688,12 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
     live_ids = set(live_pids)
     with Store() as store:
         session = store.get(sid)
+        fence = store.seat_fence(sid) if label else None
     if session is None:
         raise BridgeError("no_session", f"no such session {sid}")
+    # A move parked on the account picker fenced the row to its source seat: the only
+    # -A it admits is the recovery onto that source (the explicit branch below).
+    recovery = _picker_recovery(sid, fence, target)
     if session.draft:
         raise BridgeError(
             "draft",
@@ -6716,7 +6759,22 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
         accounts.ensure_trusted(target, exec_cwd)
         if not accounts.is_trusted(target, exec_cwd, ancestors=True):
             raise BridgeError("untrusted", f"{exec_cwd} is not trusted for the {label!r} account")
+    if recovery is not None:
+        # The recovery branch: the marker becomes `fenced` (the failed incarnation only)
+        # and the row's seat the source, in one transaction, before the tab opens.
+        with Store() as store:
+            if not store.recover_seat_fence(sid, recovery.attempt_id, target):
+                raise BridgeError(
+                    "fence_changed",
+                    f"the seat fence of {sid} changed meanwhile — check `ccc ls` and retry",
+                )
+        source, cross = target, False
     launched = ""
+    attempt_id = ""
+    if cross:  # a newer move clears any fence; the landing settles this attempt
+        attempt_id = seat_fence.new_attempt_id()
+        with Store() as store:
+            store.admit_seat_move(sid, attempt_id)
     dispatched_at = time.time()  # a resumed process started before this is not ours
     if cross:  # the landing check reads the terminal the launcher names
         launched = terminal.resume_session_in_new_tab_outcome(
@@ -6728,6 +6786,8 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
             session, config_dir=target or None, prompt=prompt
         )
     if not opened:
+        if attempt_id:
+            _settle_seat_move(sid, attempt_id)
         manual = (
             "its launch profile may no longer resolve"
             if accounts.session_launch_profile(session)
@@ -6737,7 +6797,7 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
     if cross:
         with Store() as store:  # the row now bills the account it was resumed on
             store.update_fields(sid, config_dir=target)
-        _confirm_resume_landing(sid, launched, target, source, dispatched_at)
+        _confirm_resume_landing(sid, launched, (target, source), dispatched_at, attempt_id)
     return _resumed(sid, "resumed", accounts.account_label(target or source), "")
 
 
@@ -6747,25 +6807,65 @@ LANDING_ERROR_CODES = {"picker": "account_picker", "landing_unconfirmed": "landi
 LANDING_INSPECT_LINE = "a tab may already run this session: check it before retrying"
 
 
+def _picker_recovery(sid: str, fence: Any, target: str) -> Any:
+    """The ``picker_parked`` marker a ``resume-job -A`` recovers from (``None`` = no marker).
+
+    The requested seat must be the marker's source; any other seat is refused with
+    ``picker_parked``, naming the marker and the recovery.
+    """
+    from . import accounts, seat_fence  # pylint: disable=import-outside-toplevel
+    from .bridge_json import BridgeError  # pylint: disable=import-outside-toplevel
+
+    if fence is None or fence.state != seat_fence.PICKER_PARKED:
+        return None
+    if accounts.same_config_dir(fence.source_config_dir, target):
+        return fence
+    source_label = accounts.account_label(fence.source_config_dir)
+    target_label = accounts.account_label(fence.target_config_dir)
+    raise BridgeError(
+        "picker_parked",
+        f"{sid} is fenced to {source_label!r}: its move to {target_label!r} (attempt "
+        f"{fence.attempt_id[:8]}) parked on Claude Code's account picker — recover first "
+        f"with `ccc resume-job {sid} -A {source_label}`",
+        data={
+            "sid": sid,
+            "marker": {
+                "state": fence.state,
+                "attempt_id": fence.attempt_id,
+                "source_seat": source_label,
+                "target_seat": target_label,
+                "terminal_id": fence.terminal_id or None,
+                "detected_at": fence.detected_at,
+            },
+            "recovery": f"ccc resume-job {sid} -A {source_label}",
+        },
+    )
+
+
 def _confirm_resume_landing(
-    sid: str, launched: str, target: str, source: str, dispatched_at: float
+    sid: str, launched: str, seats: tuple[str, str], dispatched_at: float, attempt_id: str
 ) -> None:
     """The landing check of ``resume-job -A`` (read-only, no keystroke).
 
-    Reads only the terminal *launched* names (:func:`landing.surface_of_launch`). A
-    confirmed composer logs ``landed``; the picker and an unconfirmed landing raise
-    :class:`BridgeError` ``account_picker`` / ``landing_unconfirmed`` with the tab state
-    (``opened`` only for a certain launch), the terminal id and the recovery.
+    Reads only the terminal *launched* names (:func:`landing.surface_of_launch`). *seats*
+    is ``(target, source)``. A confirmed composer logs ``landed``; the picker and an
+    unconfirmed landing raise :class:`BridgeError` ``account_picker`` /
+    ``landing_unconfirmed`` with the tab state (``opened`` only for a certain launch), the
+    terminal id and the recovery. The picker first fences the row back to the source
+    (:func:`_fence_picker_seat`); the other verdicts settle *attempt_id*.
     """
     from . import accounts, hooks, landing, terminal  # pylint: disable=import-outside-toplevel
     from .bridge_json import BridgeError  # pylint: disable=import-outside-toplevel
 
+    target, source = seats
     surface = landing.surface_of_launch(launched)
     verdict = landing.observe(
         surface, landing.Landing(sid, target, 0, dispatched_at), _landing_deps()
     )
     target_label = accounts.account_label(target)
     via = terminal.launch_backend(launched) or str(launched)
+    if verdict.kind != landing.PICKER:
+        _settle_seat_move(sid, attempt_id)
     if verdict.kind == landing.COMPOSER:
         hooks._log_event(sid, "resume-job", f"landed under {target_label!r} via {via}")  # pylint: disable=protected-access
         return
@@ -6773,6 +6873,9 @@ def _confirm_resume_landing(
     recovery = _landing_recovery(sid, source_label, verdict.kind)
     if verdict.kind == landing.PICKER:
         hooks._log_event(sid, "resume-job", "parked on the account picker")  # pylint: disable=protected-access
+        hooks._log_event(  # pylint: disable=protected-access
+            sid, "resume-job", _fence_picker_seat(sid, attempt_id, verdict, source, target)
+        )
         message = (
             f"{sid} is parked on Claude Code's account picker in the new {via} tab "
             f'("{landing.PICKER_TITLE}") — it did not resume under {target_label!r}'

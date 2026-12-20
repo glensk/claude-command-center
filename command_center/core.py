@@ -558,9 +558,11 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
             fields["closed_at"] = 0
         # Persist the last-observed live account (D3) — only on change, and NEVER on a
         # D9 conflict (discover leaves config_dir "" then, so this is a no-op and the
-        # stored value is left untouched rather than mis-attributed).
+        # stored value is left untouched rather than mis-attributed). Written below by the
+        # fenced seat writer: a move parked on the account picker keeps its source seat.
+        seat = ""
         if live.config_dir and live.config_dir != (stored.config_dir if stored else ""):
-            fields["config_dir"] = live.config_dir
+            seat = live.config_dir
         # Stamp the Claude Code version from the transcript; only when read (never
         # clobber a good stored value with None on a transient read miss).
         version = adapter.claude_version(live.cwd, live.session_id)
@@ -586,6 +588,8 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
                 if settings_effort:
                     fields["effort"] = settings_effort
         store.update_fields(live.session_id, **fields)
+        if seat:
+            store.set_seat(live.session_id, seat, pid=live.pid)
     # The pass's ONE session read, taken HERE — after the live loop, so every write it
     # just made (upsert_from_live, status, model, effort, config_dir, version) is already
     # in it. See ReconcilePass.sessions for the consistency boundary this pins.

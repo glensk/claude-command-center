@@ -585,6 +585,11 @@ def _events() -> str:
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
+def _fence() -> Any:
+    with Store() as store:
+        return store.seat_fence(SID)
+
+
 def test_landing_composer_resumes_json_and_text(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -597,6 +602,7 @@ def test_landing_composer_resumes_json_and_text(
     assert f"{SID}\tresume-job\tlanded under 'work' via ghostty" in _events()
     assert {r[:2] for r in probes.reads} == {("T-9", _TTY)}
     assert all(0 < t <= 10 for t in probes.timeouts)
+    assert _row_dir() == str(env["work"]) and _fence() is None  # the landing settled it
     with Store() as store:
         store.update_fields(SID, config_dir=str(env["private"]))
     _landing(env, monkeypatch, [composer_screen()])
@@ -624,8 +630,14 @@ def test_landing_on_the_picker_is_an_account_picker_error(
     assert '"Exit Claude Code"' in data["recovery"]
     assert f"ccc resume-job {SID} -A private" in data["recovery"]
     assert f"{SID}\tresume-job\tparked on the account picker" in _events()
+    assert _row_dir() == str(env["private"])  # fenced back to the source seat
+    fence = _fence()
+    assert fence is not None and fence.state == "picker_parked"
+    assert (fence.failed_pid, fence.terminal_id) == (NEW_PID, "T-9") and fence.failed_pid_start
     with Store() as store:
-        store.update_fields(SID, config_dir=str(env["private"]))
+        store.delete(SID)  # a fresh row, no marker: the text path of the same verdict
+        store.ensure(SID, cwd=str(env["repo"]))
+        store.update_fields(SID, config_dir=str(env["private"]), no_codex=True)
     _landing(env, monkeypatch, [picker_screen()])
     assert _run("-A", "work") == 1
     out = capsys.readouterr()
@@ -730,4 +742,74 @@ def test_same_seat_resume_runs_no_landing_check(
     probes = _landing(env, monkeypatch, [None])
     assert _run("-j") == 0
     assert _envelope(capsys)["data"]["result"] == "resumed"
+    assert _run("-A", "private", "-j") == 0  # a same-seat -A is no move either
+    assert _envelope(capsys)["data"]["result"] == "resumed"
     assert not probes.reads and probes.clock.now == 1000.0
+    assert _fence() is None and _row_dir() == str(env["private"])
+
+
+def _parked_on_the_picker(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A private → work move that parked on the picker; its process has exited since and
+    left its dead work-seat registry entry behind."""
+    _landing(env, monkeypatch, [picker_screen()])
+    assert _run("-A", "work", "-j") == 1
+    assert _error_code(capsys) == "account_picker"
+    env["adapter"].live = [
+        LiveSession(NEW_PID, SID, str(env["repo"]), alive=False, config_dir=str(env["work"]))
+    ]
+    monkeypatch.setattr(
+        landing, "observe", lambda *_a, **_k: landing.Verdict(landing.COMPOSER, "stubbed")
+    )
+
+
+def test_recovery_on_the_wrong_seat_is_refused_naming_the_marker(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With a ``picker_parked`` marker, ``-A`` to any seat but its source is refused
+    (``picker_parked``, the marker and the recovery named); nothing opens, nothing moves."""
+    _parked_on_the_picker(env, monkeypatch, capsys)
+    typed = len(env["typed"])
+    assert _run("-A", "work", "-j") == 1
+    doc = _envelope(capsys)
+    assert doc["error"]["code"] == "picker_parked"
+    marker = doc["data"]["marker"]
+    assert (marker["state"], marker["source_seat"], marker["target_seat"]) == (
+        "picker_parked",
+        "private",
+        "work",
+    )
+    assert doc["data"]["recovery"] == f"ccc resume-job {SID} -A private"
+    assert len(env["typed"]) == typed and _row_dir() == str(env["private"])
+    assert _fence().state == "picker_parked"
+
+
+def test_source_recovery_fences_the_failed_incarnation_until_a_newer_move(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``-A <source>`` resumes there and turns the marker into ``fenced``: reconcile with the
+    failed process's dead work entry leaves the row on the source; a newer move to work
+    clears the fence on its landing and the row follows it."""
+    from corestub import _StubAdapter
+
+    from command_center.core import reconcile
+
+    _parked_on_the_picker(env, monkeypatch, capsys)
+    assert _run("-A", "private", "-j") == 0
+    assert _envelope(capsys)["data"]["result"] == "resumed"
+    assert "--resume" in env["typed"][-1]
+    fence = _fence()
+    assert fence is not None and fence.state == "fenced" and fence.failed_pid == NEW_PID
+
+    class _Dead(_StubAdapter):
+        def discover(self) -> list[LiveSession]:
+            return list(env["adapter"].live)
+
+    with Store() as store:
+        reconcile(store, _Dead())
+    assert _row_dir() == str(env["private"])
+    env["adapter"].live = []
+    assert _run("-A", "work", "-j") == 0
+    assert _envelope(capsys)["data"]["result"] == "resumed"
+    assert _fence() is None and _row_dir() == str(env["work"])

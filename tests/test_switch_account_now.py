@@ -38,6 +38,7 @@ from command_center import accounts, cli, config, landing, terminal
 from command_center.mem_token import TYPED_SNIPPET
 from command_center.models import LiveSession
 from command_center.snapshot import PsRow
+from command_center.store import Store
 
 
 # --------------------------------------------------------------------------- #
@@ -418,6 +419,8 @@ def test_switch_now_landing_confirms_the_composer_of_a_fresh_incarnation(
     )
     assert cli.cmd_switch_now(env.args) == 0
     assert f"{SID}\tswitch-now\tlanded under 'work' via ghostty" in _events()
+    with Store() as store:
+        assert store.seat_fence(SID) is None  # the landing settled the move
     assert not env.notes
     assert len(keys.lines) == 1 and not keys.keys and not env.typed["iterm"]
     assert {r[:2] for r in probes.reads} == {("T-9", TTY)}
@@ -438,6 +441,10 @@ def test_switch_now_landing_on_the_picker_logs_and_notifies_the_recovery(
     assert cli.cmd_switch_now(env.args) == 1
     log = _events()
     assert f"{SID}\tswitch-now\tparked on the account picker" in log
+    assert f"{SID}\tswitch-now\tseat fenced: the row stays on 'private'" in log
+    with Store() as store:
+        fence = store.seat_fence(SID)
+    assert fence is not None and fence.state == "picker_parked" and fence.failed_pid == NEW_PID
     assert "\tlanded" not in log
     assert len(env.notes) == 1
     note = env.notes[0]

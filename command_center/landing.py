@@ -123,11 +123,15 @@ class Landing:
 class Verdict:
     """:func:`observe`'s answer: ``kind`` (:data:`COMPOSER` / :data:`PICKER` /
     :data:`UNCONFIRMED`), a one-line ``detail`` (never screen text) and the terminal id read
-    (``""`` when none was bound)."""
+    (``""`` when none was bound). ``pid`` / ``pid_start`` name the fresh destination
+    incarnation last seen on the tab (``0`` / ``""`` = none): on a picker, the failed one
+    the seat fence keys on (:mod:`command_center.seat_fence`)."""
 
     kind: str
     detail: str = ""
     terminal_id: str = ""
+    pid: int = 0
+    pid_start: str = ""
 
 
 def _default_live_entries(session_id: str) -> list[Any]:
@@ -208,14 +212,17 @@ def has_prompt_composer(read: ScreenRead | None) -> bool:
     return box.mode == "prompt" and box.state in ("empty", "text")
 
 
-def _fresh_incarnation(landing: Landing, tty: str, deps: LandingDeps, budget: float) -> str:
-    """``""`` when a fresh destination incarnation runs on *tty*, else why not."""
+def _fresh_incarnation(
+    landing: Landing, tty: str, deps: LandingDeps, budget: float
+) -> tuple[str, int, str]:
+    """``("", pid, ps start)`` of a fresh destination incarnation on *tty*, else
+    ``(why not, 0, "")``."""
     from . import accounts, bridge_inputs, terminal  # pylint: disable=import-outside-toplevel
 
     try:
         entries = deps.live_entries(landing.session_id)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught  # fail typed
-        return "the live-session registry could not be read"
+        return "the live-session registry could not be read", 0, ""
     since = math.floor(landing.dispatched_at)
     with terminal.ps_deadline(budget):
         table = None
@@ -226,14 +233,15 @@ def _fresh_incarnation(landing: Landing, tty: str, deps: LandingDeps, budget: fl
                 continue
             if not entry_dir or not accounts.same_config_dir(entry_dir, landing.target):
                 continue
-            started = bridge_inputs.parse_lstart(deps.pid_start(pid))
+            lstart = deps.pid_start(pid)
+            started = bridge_inputs.parse_lstart(lstart)
             if started is None or started < since:
                 continue
             if table is None:
                 table = deps.ps_table()
             if terminal.pid_tty(pid, table) == tty:
-                return ""
-    return "no fresh destination process on the tab's tty yet"
+                return "", pid, lstart
+    return "no fresh destination process on the tab's tty yet", 0, ""
 
 
 def _bind(
@@ -274,6 +282,8 @@ class _Poll:
     tty: str
     fresh_since: float | None = None
     why: str = "nothing was read before the deadline"
+    pid: int = 0
+    pid_start: str = ""
 
 
 def _poll_once(
@@ -289,7 +299,9 @@ def _poll_once(
     if missing:
         poll.why = missing
         return None
-    stale = _fresh_incarnation(landing, poll.tty, deps, budget)
+    stale, pid, pid_start = _fresh_incarnation(landing, poll.tty, deps, budget)
+    if pid:
+        poll.pid, poll.pid_start = pid, pid_start
     if stale:
         poll.fresh_since, poll.why = None, stale
     elif poll.fresh_since is None:
@@ -300,10 +312,14 @@ def _poll_once(
         return None
     read = deps.screen(poll.terminal_id, poll.tty, min(CALL_CAP_SEC, remaining))
     if is_picker(read):
-        return Verdict(PICKER, "the account picker is on screen", poll.terminal_id)
+        return Verdict(
+            PICKER, "the account picker is on screen", poll.terminal_id, poll.pid, poll.pid_start
+        )
     if has_prompt_composer(read):
         if poll.fresh_since is not None and read_at - poll.fresh_since >= SETTLE_SEC:
-            return Verdict(COMPOSER, "the composer is on screen", poll.terminal_id)
+            return Verdict(
+                COMPOSER, "the composer is on screen", poll.terminal_id, poll.pid, poll.pid_start
+            )
         poll.why = stale or "the composer is on screen, the new process not yet settled"
     elif read is None:
         poll.why = "the screen could not be read (capture failed, timed out or locked)"

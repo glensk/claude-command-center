@@ -76,6 +76,7 @@ from .models import (
     now_ms,
     short_id,
 )
+from .seat_fence import SEAT_FENCE_SCHEMA, SeatFenceStoreMixin
 from .slrender import FIRST_AIM_SELECT
 from .thread_join_store import THREAD_JOIN_SCHEMA, ThreadJoinStoreMixin
 from .transfer_store import TRANSFER_SCHEMA, TransferStoreMixin
@@ -623,7 +624,11 @@ _LIMIT_SWITCH_TERMINAL: tuple[str, ...] = ("started", "failed", "refused", "aban
 
 
 class Store(  # pylint: disable=too-many-public-methods
-    AwaitStoreMixin, BridgeStoreMixin, ThreadJoinStoreMixin, TransferStoreMixin
+    AwaitStoreMixin,
+    BridgeStoreMixin,
+    SeatFenceStoreMixin,
+    ThreadJoinStoreMixin,
+    TransferStoreMixin,
 ):
     """Thin wrapper over the SQLite database."""
 
@@ -648,6 +653,7 @@ class Store(  # pylint: disable=too-many-public-methods
             + TRANSFER_SCHEMA
             + THREAD_JOIN_SCHEMA
             + BADGE_INHERIT_SCHEMA
+            + SEAT_FENCE_SCHEMA
         )
         self.conn.commit()
         self._ensure_columns()
@@ -1354,7 +1360,7 @@ class Store(  # pylint: disable=too-many-public-methods
         deleted explicitly — otherwise a re-created session id would inherit the facts of
         the transcript the deleted row was scanned from. ``mirror_vouch`` is keyless for
         the same reason and goes with it: a stale vouch must never speak for a file a
-        re-created session id would write.
+        re-created session id would write. So does its ``seat_fences`` row.
 
         **The one exception to the Stop-time lease:** ``file_locks.session_id`` is
         ``ON DELETE CASCADE``, so deleting a session row also erases its PROTECTED locks,
@@ -1365,6 +1371,7 @@ class Store(  # pylint: disable=too-many-public-methods
         self.conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
         self.conn.execute("DELETE FROM transcript_scan WHERE session_id = ?", (session_id,))
         self.conn.execute("DELETE FROM mirror_vouch WHERE session_id = ?", (session_id,))
+        self.conn.execute("DELETE FROM seat_fences WHERE session_id = ?", (session_id,))
         self.conn.commit()
 
     def delete_many(self, session_ids: Iterable[str]) -> int:
@@ -1379,6 +1386,7 @@ class Store(  # pylint: disable=too-many-public-methods
         self.conn.executemany("DELETE FROM sessions WHERE session_id = ?", ids)
         self.conn.executemany("DELETE FROM transcript_scan WHERE session_id = ?", ids)
         self.conn.executemany("DELETE FROM mirror_vouch WHERE session_id = ?", ids)
+        self.conn.executemany("DELETE FROM seat_fences WHERE session_id = ?", ids)
         self.conn.commit()
         return len(ids)
 
