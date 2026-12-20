@@ -76,6 +76,34 @@ def test_transcript_path_glob_fallback(tmp_path: Path) -> None:
     assert adapter.transcript_path("/does/not/match", "sid") == target
 
 
+def test_transcript_path_fallback_lists_project_folders_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Many misplaced or missing ids share ONE listing of the project folders — the
+    regression was a full ``*/<id>.jsonl`` sweep per session in ``ccc ls``."""
+    adapter = ClaudeAdapter(claude_home=tmp_path)
+    for sid in ("a", "b"):
+        target = tmp_path / "projects" / f"moved-{sid}" / f"{sid}.jsonl"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}\n", encoding="utf-8")
+    builds: list[Path] = []
+    real = livestatus.transcript_index
+
+    def _counting(projects_dir: Path) -> dict[str, str]:
+        builds.append(projects_dir)
+        return real(projects_dir)
+
+    def _no_glob(self: Path, pattern: str) -> list[Path]:
+        raise AssertionError(f"the fallback must read the index, not glob: {pattern}")
+
+    monkeypatch.setattr(livestatus, "transcript_index", _counting)
+    monkeypatch.setattr(Path, "glob", _no_glob)
+    assert adapter.transcript_path("/elsewhere", "a") == tmp_path / "projects/moved-a/a.jsonl"
+    assert adapter.transcript_path("/elsewhere", "b") == tmp_path / "projects/moved-b/b.jsonl"
+    assert adapter.transcript_path("/elsewhere", "never-ran") is None
+    assert builds == [tmp_path / "projects"]
+
+
 def test_transcript_path_caches_glob_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -437,9 +465,7 @@ def test_session_effort_parses_flag(monkeypatch: pytest.MonkeyPatch) -> None:
         4324: "claude --session-id jkl --effort bogus 'invalid level'",
     }
     # Stub the cached ps scan (ppid -> [(pid, command)]) — one child per fake parent.
-    monkeypatch.setattr(
-        claude_mod, "_children_map", lambda: {1: [(pid, cmd) for pid, cmd in commands.items()]}
-    )
+    monkeypatch.setattr(claude_mod, "_children_map", lambda: {1: list(commands.items())})
     assert adapter.session_effort(4321) == "xhigh"  # --effort <level>
     assert adapter.session_effort(4322) == "high"  # --effort=<level>
     assert adapter.session_effort(4323) is None  # no flag

@@ -226,22 +226,68 @@ def project_transcript(projects_dir: Path, cwd: str, session_id: str) -> Path | 
     return None
 
 
+def transcript_index(projects_dir: Path) -> dict[str, str]:
+    """Every ``*/<id>.jsonl`` under *projects_dir*, as ``{id: folder name}`` — one listing
+    per folder.
+
+    The batch form of :func:`find_transcript`'s ``*/<id>.jsonl`` glob: that glob stats one
+    candidate per project folder for ONE id, so resolving many misplaced ids (a session
+    that never had a turn, a cwd that changed) costs one full folder sweep each. Built once,
+    the index answers every id. A missing or unreadable dir or folder contributes nothing;
+    an id in several folders keeps the first one listed (the glob's pick is arbitrary too).
+    Values are bare folder names (an index holds tens of thousands of ids, a pass reads a
+    handful), so one index serves every spelling of the same dir: an account whose
+    ``projects/`` is a symlink to another's.
+    """
+    index: dict[str, str] = {}
+    try:
+        folders = [(entry.name, entry.path) for entry in os.scandir(projects_dir) if entry.is_dir()]
+    except OSError:
+        return index
+    suffix = len(".jsonl")
+    for folder, folder_path in folders:
+        try:
+            with os.scandir(folder_path) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.endswith(".jsonl"):
+                        index.setdefault(name[:-suffix], folder)
+        except OSError:
+            continue
+    return index
+
+
 def find_transcript(
-    projects_dirs: Iterable[Path], cwd: str, session_id: str, *, glob: bool = True
+    projects_dirs: Iterable[Path],
+    cwd: str,
+    session_id: str,
+    *,
+    glob: bool = True,
+    index: Callable[[Path], dict[str, str]] | None = None,
 ) -> Path | None:
     """The JSONL transcript of *session_id*: first hit over *projects_dirs*, in order.
 
     Per dir: *cwd*'s own project folder (:func:`project_transcript`), then — when *glob*
-    — any ``*/<id>.jsonl``. No memo: the adapter wraps its own around this.
+    — any ``*/<id>.jsonl``: looked up in ``index(projects_dir)`` (a caller-held
+    :func:`transcript_index`; a listed path that is gone counts as no hit) when given,
+    else globbed. No memo: the adapter wraps its own around this.
     """
     for projects_dir in projects_dirs:
         candidate = project_transcript(projects_dir, cwd, session_id)
         if candidate is not None:
             return candidate
-        if glob:
-            hits = list(projects_dir.glob(f"*/{session_id}.jsonl"))
-            if hits:
-                return hits[0]
+        if not glob:
+            continue
+        if index is not None:
+            folder = index(projects_dir).get(session_id)
+            if folder is not None:
+                hit = projects_dir / folder / f"{session_id}.jsonl"
+                if hit.exists():
+                    return hit
+            continue
+        hits = list(projects_dir.glob(f"*/{session_id}.jsonl"))
+        if hits:
+            return hits[0]
     return None
 
 

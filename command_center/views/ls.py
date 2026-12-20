@@ -120,16 +120,19 @@ def _collapse_home(path: str) -> str:
     return "~" + path[len(home) :] if path.startswith(home) else path
 
 
-def _render_row(
+# One row, cell by cell; callers pass up to the adapter positionally.
+def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-many-positional-arguments
     row: Row,
     enabled: bool,
     warn_days: int,
     aim_threshold: int,
     account_markers: dict[str, str] | None = None,
     adapter: Adapter | None = None,
+    *,
     resume_armed_ids: frozenset[str] = frozenset(),
     aim_first: bool = True,  # /aim shows revision (1) — see models.display_aim
     root: str | None = None,  # pre-resolved repos.repo_root — see render()
+    aim_score_on: bool | None = None,  # cfg.aim_score, read once by render(); None = read here
 ) -> list[str]:
     session = row.session
     status = row.status
@@ -192,7 +195,9 @@ def _render_row(
         aim = _paint(_DIM, "(no done-condition set)", enabled)
     else:
         # Leading score chip ('NN%', or '-1' while unscored) so /aim quality is visible.
-        score = session.aim_score if config.load_config().aim_score else -1  # memoized read
+        if aim_score_on is None:
+            aim_score_on = bool(config.load_config().aim_score)
+        score = session.aim_score if aim_score_on else -1
         chip = aim_score_pct(session.aim, score)
         low_score = low_aim_score(session.aim, score, aim_threshold)
         chip_str = _paint(_SEVERITY_COLOR["red"] if low_score else _DIM, chip, enabled)
@@ -265,10 +270,10 @@ def _render_row(
 
     # Secondary dim line: resume command + blocked-on + next-step preview.
     resume_cmd = f"c --resume {session.session_id}"
-    resume = (
+    resume_link = (
         osc8_link(f"openterm://{_quote(session.cwd)}", resume_cmd) if session.cwd else resume_cmd
     )
-    extras = [f"↳ {resume}"]
+    extras = [f"↳ {resume_link}"]
     if marker := handoff_marker(session):
         extras.append(f"{marker} handed off")
     if session.blocked_on:
@@ -350,6 +355,7 @@ def render(
     warn_days: int = 2,
     folder_order: tuple[str, ...] | None = None,
     aim_threshold: int = 50,
+    *,
     aim_first: bool = True,
 ) -> str:
     """Return the full ``ccc ls`` output as a string."""
@@ -394,10 +400,11 @@ def render(
                 warn_days,
                 aim_threshold,
                 account_markers,
-                adapter,
-                resume_armed_ids,
-                aim_first,
-                root,
+                adapter=adapter,
+                resume_armed_ids=resume_armed_ids,
+                aim_first=aim_first,
+                root=root,
+                aim_score_on=bool(cfg.aim_score),
             )
         )
     summary = "  ".join(

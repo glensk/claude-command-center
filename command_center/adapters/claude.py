@@ -1220,6 +1220,9 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods
         # found Path is trusted (revalidated with exists()), a None is trusted for
         # ``_TRANSCRIPT_NEG_TTL`` seconds. Instance-level so a fresh adapter starts clean.
         self._transcript_cache: dict[str, tuple[Path | None, float]] = {}
+        # Per-``projects/`` dir id → transcript index (:func:`livestatus.transcript_index`)
+        # for the ``*/<id>.jsonl`` fallback, rebuilt once ``_TRANSCRIPT_NEG_TTL`` old.
+        self._transcript_index: dict[Path, tuple[dict[str, str], float]] = {}
 
     def discover(self) -> list[LiveSession]:
         """Every live session across ALL configured account registries (D0/D9).
@@ -1314,6 +1317,13 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods
         plain-dict cache is safe under the GIL for the TUI's worker-thread use: a race
         only causes redundant re-resolution, never a wrong answer. The memo-free search
         itself is :func:`livestatus.find_transcript` (shared with the lean status line).
+
+        The ``*/<id>.jsonl`` fallback reads a per-instance id index (:meth:`_index_for`)
+        instead of globbing: one listing of every project folder answers every miss of a
+        pass (a ``ccc ls`` over thousands of rows used to sweep ~1,800 folders per account
+        for EACH session whose transcript is not under its cwd). The index is rebuilt once
+        ``_TRANSCRIPT_NEG_TTL`` old, so a transcript that appears outside its cwd's folder
+        is discovered within that window, as with the negative memo.
         """
         cached = self._transcript_cache.get(session_id)
         if cached is not None:
@@ -1331,10 +1341,28 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods
                     self._transcript_cache[session_id] = (candidate, time.monotonic())
                 return candidate
         resolved = livestatus.find_transcript(
-            self._ordered_projects_dirs(config_dir), cwd, session_id
+            self._ordered_projects_dirs(config_dir), cwd, session_id, index=self._index_for
         )
         self._transcript_cache[session_id] = (resolved, time.monotonic())
         return resolved
+
+    def _index_for(self, projects_dir: Path) -> dict[str, str]:
+        """*projects_dir*'s id → folder index, rebuilt once ``_TRANSCRIPT_NEG_TTL`` old.
+
+        Shared by symlink-resolved dir: accounts whose ``projects/`` trees are one store
+        (D0) list it once, not once per account.
+        """
+        now = time.monotonic()
+        cached = self._transcript_index.get(projects_dir)
+        if cached is not None and now - cached[1] < _TRANSCRIPT_NEG_TTL:
+            return cached[0]
+        real = Path(os.path.realpath(projects_dir))
+        shared = self._transcript_index.get(real)
+        if shared is None or now - shared[1] >= _TRANSCRIPT_NEG_TTL:
+            shared = (livestatus.transcript_index(real), now)
+            self._transcript_index[real] = shared
+        self._transcript_index[projects_dir] = shared
+        return shared[0]
 
     def all_user_prompts_in_file(self, path: Path) -> list[str]:
         """Every human-typed prompt in transcript *path*, oldest first (cleaned).
