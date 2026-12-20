@@ -7738,13 +7738,20 @@ def cmd_tab_symbol(args: argparse.Namespace) -> int:  # pylint: disable=too-many
 
 
 def _tab_symbol_this_tab(args: argparse.Namespace) -> int:
-    """``ccc tab-symbol`` on this tab: ``--wait``, ``--status-color``, ``--key``, else claim."""
+    """``ccc tab-symbol`` on this tab: ``--wait``/``--done``, ``--status-color``, ``--key``,
+    else claim."""
     from . import surface, tabsymbol  # light: stdlib only
 
     tty = getattr(args, "tty", None) or surface.own_tty()
     wait = getattr(args, "wait", None)
-    if wait:
-        title = tabsymbol.set_wait(tty, wait == "on", color=getattr(args, "status_color", "") or "")
+    done = getattr(args, "done", None)
+    if wait or done:
+        title = tabsymbol.set_wait(
+            tty,
+            None if not wait else wait == "on",
+            color=getattr(args, "status_color", "") or "",
+            done=None if not done else done == "on",
+        )
         if title:
             print(title)
         return 0
@@ -7866,6 +7873,14 @@ def _add_tab_symbol(sub: Any) -> None:
         choices=("on", "off"),
         help="set or clear the tab's wait marker and recompose its OSC 2 title (hooks and "
         "the shell call this instead of writing their own title)",
+    )
+    p_sym.add_argument(
+        "-D",
+        "--done",
+        choices=("on", "off"),
+        help="set or clear the tab's done marker ('✅ ', the session said it can be closed; "
+        "e.g. `ccc tab-symbol -D on -T /dev/ttys004 -C green`); the wait and the done "
+        "marker exclude each other, -W on wins when both are set",
     )
     p_sym.add_argument(
         "-C",

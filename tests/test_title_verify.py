@@ -77,6 +77,7 @@ def test_a_marked_title_still_shows_the_core() -> None:
 
 def test_the_wait_marker_is_never_a_badge() -> None:
     assert "🔴" not in tabsymbol.PALETTE
+    assert tabsymbol.DONE_MARKER.strip() not in tabsymbol.PALETTE
 
 
 def test_a_dead_row_claims_no_new_badge(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:

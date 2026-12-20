@@ -14,13 +14,15 @@ it: the launcher's ``TERM_OPEN_ID`` when the tab was opened by ``term-open``, el
 tty's session-leader pid and its start time. A reused tty therefore starts with no badge,
 no colour and no title state, never a stale one.
 
-**Title composer** (:func:`apply`). The title is ``<wait marker?><core>``, the core being
+**Title composer** (:func:`apply`). The title is ``<marker?><core>``, the core being
 ``"<badge> <AIM words>"`` (``tabsymbol``). The parts come from different writers: ccc sets
 the core (``ccc set-aim``, the SessionStart hook, the daemon's sync), hooks and the shell
-set the wait marker (``ccc tab-symbol -W on|off``). Each writer changes ITS part of the
-state under one lock and the composer writes the whole title, so a wait marker set while
-``ccc set-aim`` runs keeps both. A *bare* core (a staff tab's ``tab_name``) is written
-whole, without the wait marker.
+set the marker (``ccc tab-symbol -W on|off`` for the wait marker, ``-D on|off`` for the
+done marker). Each writer changes ITS part of the state under one lock and the composer
+writes the whole title, so a wait marker set while ``ccc set-aim`` runs keeps both. The
+wait and the done marker exclude each other: setting one clears the other, the wait
+marker winning when one change sets both. A *bare* core (a staff tab's ``tab_name``) is
+written whole, without a marker.
 
 **Claim revision**. A core is computed from the tab's badge claim; a writer that changed the
 claim (a successor taking over its predecessor's badge) bumps the surface's ``rev``, and a
@@ -253,20 +255,22 @@ def clean_title(text: str) -> str:
     return _CONTROL_RE.sub("", text or "")
 
 
-def compose(wait: str, core: str, *, bare: bool = False) -> str:
-    """The whole title: ``<wait marker><core>`` (a *bare* core is never marked)."""
+def compose(wait: str, core: str, *, bare: bool = False, done: str = "") -> str:
+    """The whole title: ``<wait or done marker><core>`` (a *bare* core is never marked)."""
     if not core:
         return ""
-    return clean_title(core if bare or not wait else f"{wait}{core}")
+    marker = wait or done
+    return clean_title(core if bare or not marker else f"{marker}{core}")
 
 
 @dataclass
-class TitleState:
+class TitleState:  # pylint: disable=too-many-instance-attributes  # one flat state record
     """What one surface's title is made of, and what ccc last wrote to it."""
 
     tty: str = ""
     core: str = ""
     wait: str = ""
+    done: str = ""
     bare: bool = False
     written: str = ""
     color: str = ""
@@ -377,11 +381,25 @@ class Change:
 
     core: str | None = None
     wait: str | None = None
+    done: str | None = None
     bare: bool | None = None
     # The claim revision the core was planned against (None = not claim-bound); *bump*
     # marks the write that follows a claim change: the surface's revision moves past it.
     rev: int | None = None
     bump: bool = False
+
+
+def _apply_markers(state: TitleState, change: Change) -> None:
+    """Apply *change*'s markers: done first, then wait; a set marker clears the other one,
+    so the wait marker wins a change that sets both."""
+    if change.done is not None:
+        state.done = clean_title(change.done)
+        if state.done:
+            state.wait = ""
+    if change.wait is not None:
+        state.wait = clean_title(change.wait)
+        if state.wait:
+            state.done = ""
 
 
 def apply(  # pylint: disable=too-many-arguments
@@ -417,11 +435,10 @@ def apply(  # pylint: disable=too-many-arguments
             state.tty = tty
         if change.core is not None:
             state.core = clean_title(change.core)
-        if change.wait is not None:
-            state.wait = clean_title(change.wait)
+        _apply_markers(state, change)
         if change.bare is not None:
             state.bare = change.bare
-        title = compose(state.wait, state.core, bare=state.bare)
+        title = compose(state.wait, state.core, bare=state.bare, done=state.done)
         if title and state.tty and (force or title != state.written):
             refresh = title == state.written  # forced repeat: make the terminal repaint
             if (guard is None or guard()) and write_title(

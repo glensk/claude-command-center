@@ -3504,19 +3504,22 @@ ccc tab-symbol -g         # --gone: preview dead rows + cache files of gone tabs
 ccc tab-symbol -G         # --release-gone: release/remove them now (what every daemon pass does)
 ccc tab-symbol -k         # print this tab's surface-generation key
 ccc tab-symbol -W on|off  # set/clear the wait marker and recompose the title (-T TTY, -C NAME)
+ccc tab-symbol -D on|off  # set/clear the done marker (✅, e.g. -D on -T /dev/ttys004 -C green)
 ```
 
 **Tab titles are OSC 2, keyed by the surface generation** (tp#3467 B8). ccc writes
-`ESC ] 2 ; <wait marker?><badge> <AIM words> BEL` to the session's tty (the terminal
+`ESC ] 2 ; <marker?><badge> <AIM words> BEL` to the session's tty (the terminal
 registry's `term_tty`, after the recorded claude incarnation is re-proven on it), on every
 terminal: no AppleScript `set name`, no read-back. Title text is stripped of ESC, BEL and
 every other control character. What ccc last wrote is kept per tab in
 `~/.cache/ccc-tab-title/<key>.json`, so an unchanged title is never rewritten (an explicit
 `ccc set-aim` / `/aim` rewrites it anyway). One composer builds the title from that state:
-ccc sets the badge + AIM core, hooks and the shell set the wait marker with
-`ccc tab-symbol -W on|off` instead of writing a competing OSC 2, and both change their part
-under one lock, so a wait marker set while `ccc set-aim` runs keeps both. A staff tab's
-`tab_name` is written whole (no wait marker) and a frozen tab is never written. A tab name
+ccc sets the badge + AIM core, hooks and the shell set the marker with
+`ccc tab-symbol -W on|off` (wait, 🔴) or `-D on|off` (done, ✅: a Stop hook sets it when the
+session's last message says it can be closed) instead of writing a competing OSC 2, and both
+change their part under one lock, so a marker set while `ccc set-aim` runs keeps both. The
+wait and the done marker exclude each other: setting one clears the other, and `-W on` wins
+when one call sets both. A staff tab's `tab_name` is written whole (no marker) and a frozen tab is never written. A tab name
 set by hand in the terminal (Ghostty's "name override") wins over OSC 2; ccc does not fight
 it. Under iTerm2 the tab label escape OSC 1 goes along, and the tab colour escape OSC 6 is
 written only to iTerm2 tabs. With `launcher = "term-open"`, `-C NAME` colours the tab

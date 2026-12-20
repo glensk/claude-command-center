@@ -95,6 +95,9 @@ if TYPE_CHECKING:
 # tab title (overridable there via ``$CLAUDE_WAIT_MARKER``). The title-sync below
 # preserves it, so seeding a badge never strips a session's "waiting" indicator.
 _DEFAULT_WAIT_MARKER = "🔴 "
+# The "this session is done" marker (``ccc tab-symbol -D on``, the done-marker Stop hook):
+# same slot as the wait marker, the two exclude each other.
+DONE_MARKER = "✅ "
 
 # Visible width of a badge cell ("<emoji> "): emoji renders as 2 cells + 1 space.
 # The no-badge fallback pads to the same width so folder names stay column-aligned.
@@ -1117,21 +1120,33 @@ def _title_inherited(store: Store, session: Session, key: str, badge: str, rev: 
     record_titles(store, plans, apply_titles(plans))
 
 
-def set_wait(tty: str, on: bool, *, marker: str | None = None, color: str = "") -> str | None:
-    """Set (or clear) the wait marker of the tab on *tty* and recompose its title.
+def set_wait(  # pylint: disable=too-many-arguments
+    tty: str,
+    on: bool | None,
+    *,
+    marker: str | None = None,
+    color: str = "",
+    done: bool | None = None,
+) -> str | None:
+    """Set (or clear) the wait and/or done marker of the tab on *tty*, recompose its title.
 
-    The hooks and the shell call this (``ccc tab-symbol -W on|off``) instead of writing a
-    competing OSC 2: the marker is state of the title composer, so a wait marker racing
-    ``ccc set-aim`` keeps both. *color* (a status colour name) goes to the launcher's
-    ``color`` verb when ``launcher = "term-open"`` (best effort). Returns the title now
-    shown, else None.
+    The hooks and the shell call this (``ccc tab-symbol -W on|off`` / ``-D on|off``)
+    instead of writing a competing OSC 2: the markers are state of the title composer, so
+    a marker racing ``ccc set-aim`` keeps both. *on* / *done* ``None`` leave that marker
+    as it is; setting one clears the other (the wait marker wins when both are set).
+    *color* (a status colour name) goes to the launcher's ``color`` verb when
+    ``launcher = "term-open"`` (best effort). Returns the title now shown, else None.
     """
     from . import surface  # lazy
 
     key = surface.key_for_tty(tty)
     if not key:
         return None
-    title = surface.apply(key, tty, surface.Change(wait=_wait_marker(marker) if on else ""))
+    change = surface.Change(
+        wait=None if on is None else (_wait_marker(marker) if on else ""),
+        done=None if done is None else (DONE_MARKER if done else ""),
+    )
+    title = surface.apply(key, tty, change)
     if color:
         surface.set_status_color(key, tty, color)
     return title

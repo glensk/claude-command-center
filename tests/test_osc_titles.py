@@ -166,6 +166,40 @@ def test_tab_symbol_wait_flag_marks_the_named_tty(
     assert capsys.readouterr().out.strip() == key
 
 
+def test_the_done_marker_survives_a_recompose_and_excludes_the_wait_marker(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`ccc tab-symbol -D on|off`: the done marker is composer state (a later core write
+    keeps it), and the wait and done markers clear each other, the wait marker winning."""
+    monkeypatch.delenv("CLAUDE_WAIT_MARKER", raising=False)
+    monkeypatch.setattr(surface, "tty_leader", lambda _tty: 100)
+    monkeypatch.setattr(surface, "_pid_start", lambda _pid: _START)
+    writes = osc_writes(monkeypatch)
+    key = surface.surface_key(TTY, leader=100, leader_start=_START)
+    surface.apply(key, TTY, surface.Change(core="🟧 repo"))
+    assert cli.main(["tab-symbol", "-D", "on", "-T", TTY]) == 0
+    surface.apply(key, TTY, surface.Change(core="🟧 new aim"))  # e.g. `ccc set-aim`
+    assert cli.main(["tab-symbol", "-W", "on", "-T", TTY]) == 0  # wait clears done
+    assert cli.main(["tab-symbol", "-D", "off", "-T", TTY]) == 0  # leaves the wait marker
+    assert cli.main(["tab-symbol", "-D", "on", "-W", "on", "-T", TTY]) == 0  # wait wins
+    assert cli.main(["tab-symbol", "-W", "off", "-T", TTY]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "✅ 🟧 repo",
+        "🔴 🟧 new aim",
+        "🔴 🟧 new aim",
+        "🔴 🟧 new aim",
+        "🟧 new aim",
+    ]
+    assert titles(writes) == [
+        "🟧 repo",
+        "✅ 🟧 repo",
+        "✅ 🟧 new aim",
+        "🔴 🟧 new aim",
+        "🟧 new aim",
+    ]
+    assert surface.load(key).done == ""
+
+
 def test_an_inherited_badge_retitles_a_waiting_tab_once_and_rejects_a_stale_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
