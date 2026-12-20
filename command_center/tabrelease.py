@@ -641,12 +641,9 @@ class SurfaceSweep:
     skipped: str = ""  # SKIP_PS_UNREADABLE: nothing judged
 
 
-def closed_surface_keys(
-    directory: Path, procs: Mapping[int, tuple[str, str]] | None, protected: set[str]
-) -> list[str]:
-    """The surface keys (``tty-…`` badge files in *directory*) whose tab *procs* proves
-    closed (:func:`surface.surface_gone`), minus the *protected* ones. Pure given *procs*."""
-    from . import surface  # lazy
+def surface_candidates(directory: Path, protected: set[str]) -> list[str]:
+    """The surface keys (``tty-…`` badge files in *directory*) a sweep could free, minus
+    the *protected* ones. Reads no process: an empty list means no ``ps`` is due."""
     from .tabsymbol import slug  # lazy
 
     guarded = {slug(key) for key in protected if key}
@@ -654,14 +651,25 @@ def closed_surface_keys(
         names = sorted(entry.name for entry in directory.iterdir() if entry.is_file())
     except OSError:
         return []
-    table = dict(procs) if procs else None
     return [
         name
         for name in names
-        if name.startswith("tty-")
-        and "." not in name
-        and name not in guarded
-        and surface.surface_gone(name, table)
+        if name.startswith("tty-") and "." not in name and name not in guarded
+    ]
+
+
+def closed_surface_keys(
+    directory: Path, procs: Mapping[int, tuple[str, str]] | None, protected: set[str]
+) -> list[str]:
+    """The surface keys (``tty-…`` badge files in *directory*) whose tab *procs* proves
+    closed (:func:`surface.surface_gone`), minus the *protected* ones. Pure given *procs*."""
+    from . import surface  # lazy
+
+    table = dict(procs) if procs else None
+    return [
+        name
+        for name in surface_candidates(directory, protected)
+        if surface.surface_gone(name, table)
     ]
 
 
@@ -684,12 +692,16 @@ def sweep_closed_surfaces(
     launch it, needs automation consent) and launcher-neutral. Each closed key goes via
     :func:`forget_surface` (badge, ``.dir``, colour, title state). Unreadable ``ps`` →
     ``skipped``, nothing removed. *protected* holds tab keys a badge inheritance holds on.
+    With no surface badge to judge (a fresh install, an iTerm-only one) no ``ps`` runs at
+    all, so the inert defaults spawn nothing.
     """
     from . import surface  # lazy
     from .tabsymbol import cache_dir  # lazy
 
     result = SurfaceSweep(dry_run=dry_run)
     cache = cache_dir() if directory is None else directory
+    if not surface_candidates(cache, protected or set()):
+        return result
     table = surface.read_procs() if procs is None else procs
     if not table:
         result.skipped = SKIP_PS_UNREADABLE
