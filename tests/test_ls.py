@@ -14,6 +14,7 @@ from command_center import accounts
 from command_center.adapters.base import Adapter
 from command_center.core import Row
 from command_center.models import Session, Status
+from command_center.store import Store
 from command_center.views import ls as ls_view
 
 _RED = "\x1b[38;5;196m"  # _SEVERITY_COLOR["red"] painted by _paint()
@@ -171,6 +172,46 @@ def test_render_row_shows_per_repo_badge() -> None:
     line = ls_view._render_row(row, enabled=False, warn_days=2, aim_threshold=50)[0]
     badge = tabsymbol.symbol_for_repo("/repo")
     assert f"{badge} " in line  # the emoji cell is rendered
+
+
+def test_render_resolves_the_badge_once_per_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: ``ccc ls`` resolved the per-repo badge (a repo-resolver lookup with
+    ``realpath``) and opened a role-binding file once per ROW — most of its wall time over
+    thousands of rows. It must resolve once per distinct folder and open a binding only for
+    a session that has one, with the badges themselves unchanged."""
+    from command_center import staffrole, tabsymbol
+
+    sessions = [Session(session_id=f"a{i}", cwd="/repo-a", aim="x") for i in range(3)]
+    sessions += [Session(session_id=f"b{i}", cwd="/repo-b", aim="x") for i in range(3)]
+    rows = [Row(s, None, Status.PARKED, 0, 0) for s in sessions]
+    monkeypatch.setattr(ls_view, "build_rows", lambda *_a, **_k: rows)
+    monkeypatch.setattr(ls_view, "_awaiting_block", lambda *_a, **_k: [])
+    monkeypatch.setenv("TP_CACHE_DIR", str(tmp_path / "tp"))
+    (tmp_path / "tp" / "session-role").mkdir(parents=True)
+    (tmp_path / "tp" / "session-role" / "b1").write_text("nobody\n", encoding="utf-8")
+    keyed: list[str] = []
+    opened: list[str] = []
+    real_symbol, real_role = tabsymbol.symbol_for_repo, staffrole.adopted_role
+
+    def counted_symbol(cwd: str, root: str | None = None) -> str:
+        keyed.append(cwd)
+        return real_symbol(cwd, root)
+
+    def counted_role(session_id: str) -> str | None:
+        opened.append(session_id)
+        return real_role(session_id)
+
+    monkeypatch.setattr(tabsymbol, "symbol_for_repo", counted_symbol)
+    monkeypatch.setattr(staffrole, "adopted_role", counted_role)
+
+    lines = ls_view.render(cast(Store, None), cast(Adapter, _FakeAdapter(None))).splitlines()
+
+    assert sorted(keyed) == ["/repo-a", "/repo-b"]
+    assert opened == ["b1"]
+    for line, session in zip(lines[::2], sessions, strict=False):
+        assert f"{real_symbol(session.cwd)} " in line
 
 
 def test_render_row_shows_claude_version() -> None:

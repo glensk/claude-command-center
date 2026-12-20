@@ -185,13 +185,49 @@ def symbol_for_repo(cwd_or_repo: str, root: str | None = None) -> str:
     return PALETTE[int(digest, 16) % len(PALETTE)]
 
 
-def cell_for(
+class ListingBadges:
+    """One listing's badge memo: the repo symbol once per distinct cwd (tp#3541).
+
+    A ``ccc ls`` / TUI frame renders thousands of rows over a few hundred folders, and
+    :func:`symbol_for_repo` resolves each cwd through :func:`colors.short_folder` (a
+    repo-resolver lookup with ``realpath``) — paid per ROW it was most of ``ccc ls``.
+    The role bindings are listed once too (:func:`staffrole.bound_session_ids`), so a
+    row whose session adopted no role skips its binding-file open. Build one per
+    render and drop it afterwards: nothing is cached across renders, so a moved repo
+    or a new adopt shows on the next frame exactly as before.
+    """
+
+    def __init__(self, root: str | None = None) -> None:
+        self.root = root
+        self._symbols: dict[str, str] = {}
+        self._bound: frozenset[str] | None = None
+
+    def repo_symbol(self, cwd: str) -> str:
+        """:func:`symbol_for_repo` of *cwd* under this listing's root, memoized."""
+        symbol = self._symbols.get(cwd)
+        if symbol is None:
+            symbol = self._symbols[cwd] = symbol_for_repo(cwd, self.root)
+        return symbol
+
+    def may_have_role(self, session_id: str | None) -> bool:
+        """False when *session_id* holds no role binding (the directory is listed once)."""
+        if not session_id:
+            return False
+        if self._bound is None:
+            from . import staffrole  # lazy, like role_symbol
+
+            self._bound = staffrole.bound_session_ids()
+        return session_id in self._bound
+
+
+def cell_for(  # pylint: disable=too-many-arguments
     iterm_session_id: str | None,
     cwd: str,
     *,
     live: bool = True,
     root: str | None = None,
     session_id: str | None = None,
+    memo: ListingBadges | None = None,
 ) -> str:
     """Fixed-width ``"<emoji> "`` badge cell for a row: live tab cache, else deterministic.
 
@@ -207,12 +243,22 @@ def cell_for(
 
     With *session_id*, a session that adopted a staff role shows its agent's symbol
     first (tp#1288) — live or not: the role is a property of the session, not the tab.
+
+    *memo* is the listing's :class:`ListingBadges` (its root wins over *root*): the
+    per-repo symbol is then resolved once per distinct cwd, not once per row.
     """
-    badge = (
-        role_symbol(session_id)
-        or (read(iterm_session_id) if live else None)
-        or symbol_for_repo(cwd, root)
-    )
+    if memo is None:
+        badge = (
+            role_symbol(session_id)
+            or (read(iterm_session_id) if live else None)
+            or symbol_for_repo(cwd, root)
+        )
+    else:
+        badge = (
+            (role_symbol(session_id) if memo.may_have_role(session_id) else None)
+            or (read(iterm_session_id) if live else None)
+            or memo.repo_symbol(cwd)
+        )
     return f"{badge} " if badge else _CELL_PAD
 
 

@@ -587,7 +587,13 @@ def _bg_style(rgb: tuple[int, int, int]) -> str:
     return f"{fore} on #{red:02x}{green:02x}{blue:02x}"
 
 
-def _id_badge(session: Session, *, live: bool, root: str | None = None) -> str:
+def _id_badge(
+    session: Session,
+    *,
+    live: bool,
+    root: str | None = None,
+    memo: tabsymbol.ListingBadges | None = None,
+) -> str:
     """The row's tab badge — live tab cache, else the deterministic per-repo symbol.
 
     Two spaces stand in when there is nothing to key on (no cwd), so the id lands at the
@@ -600,8 +606,12 @@ def _id_badge(session: Session, *, live: bool, root: str | None = None) -> str:
     A session that adopted a staff role shows its agent's mark (tp#1288): the Nerd Font
     ``glyph:`` when it has one (the TUI is drawn in the terminal font; a one-cell glyph is
     padded to the emoji's two cells), else its ``symbol:``.
+
+    *memo* is the render's :class:`tabsymbol.ListingBadges`: the per-repo symbol once per
+    distinct folder and the role bindings listed once, instead of per row (tp#3541).
     """
-    mark = staffrole.session_glyph(session.session_id)
+    adopted = memo is None or memo.may_have_role(session.session_id)
+    mark = staffrole.session_glyph(session.session_id) if adopted else None
     if mark and mark not in tabsymbol.PALETTE:
         return mark if cell_len(mark) >= 2 else f"{mark} "
     return (
@@ -611,6 +621,7 @@ def _id_badge(session: Session, *, live: bool, root: str | None = None) -> str:
             live=live,
             root=root,
             session_id=session.session_id,
+            memo=memo,
         ).strip()
         or "  "
     )
@@ -2314,6 +2325,8 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         # Repo-tree root resolved ONCE per render tick (see _apply_rows) and handed to every
         # row: resolving it per row cost a config read (pre-memo, a TOML parse) per row.
         self._root: str = ""
+        # The badge memo of the same render tick (one repo symbol per distinct folder).
+        self._badges = tabsymbol.ListingBadges()
         # Account map cached per render tick (see _apply_rows) → the model column's home marker.
         self._account_dirs: dict[str, Path] = {}
         # …and the identity-corrected marker map derived from it (resolved dir → 🏠/💼/blank).
@@ -2776,6 +2789,7 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         # Resolve the repo-tree root ONCE per render and hand it to every row (the badge and
         # the folder label both key off it). Resolved per row it was a config read per row.
         self._root = repos.repo_root(self.cfg)
+        self._badges = tabsymbol.ListingBadges(self._root)  # fresh per render: no stale badge
         # Resolve the account map once per render — drives the model column's home-icon
         # marker (see _add_session_row). One cheap read per tick, like the detail pane.
         self._account_dirs = config.claude_config_dirs()
@@ -3430,7 +3444,7 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         # ONLY a row with an open tab is painted: a parked/finished/draft row has no tab on
         # screen to match a colour to, so it stays receded.
         id_rgb = _id_bg_rgb(session) if (row.is_open and not done) else None
-        badge = _id_badge(session, live=row.is_open, root=root)
+        badge = _id_badge(session, live=row.is_open, root=root, memo=self._badges)
         if row.dep_depth > 0:
             # Hoisted dependent: indent the folder cell 2 spaces per nesting level so the
             # tree structure reads (the row already sits directly under its parent).

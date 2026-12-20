@@ -115,8 +115,9 @@ def _truncate_left(text: str, width: int) -> str:
     return "…" + text[-(width - 1) :]
 
 
-def _collapse_home(path: str) -> str:
-    home = str(Path.home())
+def _collapse_home(path: str, home: str | None = None) -> str:
+    """*path* with a leading ``$HOME`` shown as ``~``; *home* = a pre-resolved home dir."""
+    home = str(Path.home()) if home is None else home
     return "~" + path[len(home) :] if path.startswith(home) else path
 
 
@@ -133,6 +134,9 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     aim_first: bool = True,  # /aim shows revision (1) — see models.display_aim
     root: str | None = None,  # pre-resolved repos.repo_root — see render()
     aim_score_on: bool | None = None,  # cfg.aim_score, read once by render(); None = read here
+    badges: tabsymbol.ListingBadges | None = None,  # render()'s per-listing badge memo
+    home_memo: dict[str, str] | None = None,  # render()'s config_dir → home marker memo
+    home_dir: str | None = None,  # str(Path.home()), resolved once by render()
 ) -> list[str]:
     session = row.session
     status = row.status
@@ -142,18 +146,20 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     if session.session_id in resume_armed_ids:
         icon += _paint(_RESUME_GREEN, HALTED_RESUME_ICON, enabled)
 
-    display = _truncate_left(_collapse_home(session.cwd or "?"), _FOLDER_WIDTH)
+    display = _truncate_left(_collapse_home(session.cwd or "?", home_dir), _FOLDER_WIDTH)
     folder = folder_link(session.cwd or ".", label=display, width=_FOLDER_WIDTH, color=enabled)
     # Per-repo colored badge before the folder (matches the TUI + the user's tabs): a live
     # row shows its iTerm tab's claimed emoji, every other row the deterministic per-repo one.
     # *root* comes pre-resolved from render(): without it every row re-resolves the repo
-    # tree through a fresh config read (629 of them on a big listing).
+    # tree through a fresh config read (629 of them on a big listing). *badges* memoizes
+    # the per-repo symbol per distinct folder (tp#3541: per row it was most of `ccc ls`).
     badge_cell = tabsymbol.cell_for(
         tabsymbol.tab_key(session),
         session.cwd or "",
         live=row.is_open,
         root=root,
         session_id=session.session_id,
+        memo=badges,
     )
 
     fraction = effective_progress(session.manual_progress, row.checked, row.total)
@@ -237,10 +243,16 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     # only); other rows get an equal-width blank so the model text stays aligned. *account_markers*
     # is the identity-corrected map `render` resolves once per listing (a drifted login shows the
     # account the row TRULY bills); None re-resolves it here, for direct/one-off callers.
-    home = accounts.home_marker_from(
-        session.config_dir or "",
-        accounts.effective_home_markers() if account_markers is None else account_markers,
-    )
+    # *home_memo* keeps one lookup (a path resolve) per distinct config dir, not per row.
+    config_dir = session.config_dir or ""
+    home = home_memo.get(config_dir) if home_memo is not None else None
+    if home is None:
+        home = accounts.home_marker_from(
+            config_dir,
+            accounts.effective_home_markers() if account_markers is None else account_markers,
+        )
+        if home_memo is not None:
+            home_memo[config_dir] = home
     # Prompt-cache TTL countdown, prepended BEFORE the account glyph: how long this
     # session's Anthropic prompt cache stays warm (transcript mtime + TTL). Skipped on
     # drafts (never ran) and done rows, mirroring the statusline's ♨/❄ readout (cachettl);
@@ -389,6 +401,11 @@ def render(
             if resume.will_auto_resume(r.session, adapter, cfg, queue)
         }
     resume_armed_ids = frozenset(armed)
+    # Per-listing memos (tp#3541): the badge per distinct folder, the home marker per
+    # distinct config dir. Built here, dropped with the listing.
+    badges = tabsymbol.ListingBadges(root)
+    home_memo: dict[str, str] = {}
+    home_dir = str(Path.home())
     out: list[str] = []
     counts: dict[Status, int] = {}
     for row in rows:
@@ -405,6 +422,9 @@ def render(
                 aim_first=aim_first,
                 root=root,
                 aim_score_on=bool(cfg.aim_score),
+                badges=badges,
+                home_memo=home_memo,
+                home_dir=home_dir,
             )
         )
     summary = "  ".join(

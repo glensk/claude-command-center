@@ -134,6 +134,20 @@ def has_bindings() -> bool:
         return False
 
 
+def bound_session_ids() -> frozenset[str]:
+    """Every session id holding a session-role binding file (one ``scandir``, tp#3541).
+
+    The batch pre-check of :func:`adopted_role` for a whole listing: an id NOT in this
+    set has no binding file, so its per-row open can be skipped. Dot-names are not
+    bindings (:func:`adopted_role` refuses them too); an unreadable dir yields none.
+    """
+    try:
+        with os.scandir(_role_dir()) as entries:
+            return frozenset(e.name for e in entries if not e.name.startswith("."))
+    except OSError:
+        return frozenset()
+
+
 def adopted_role(session_id: str) -> str | None:
     """The staff role `tp adopt` bound `session_id` to, or None (tp#1166).
 
