@@ -76,7 +76,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import accounts
+from . import accounts, livestatus
 from .await_prompt import delivery_prompt
 from .await_store import AwaitGroup
 from .bridge_target import PasteResult, default_deps, guarded_paste, held_notice
@@ -104,15 +104,15 @@ Discover = Callable[[], list["LiveSession"]]
 def account_transcript(config_dir: str, cwd: str, session_id: str) -> Path | None:
     """The session's transcript in *config_dir*'s OWN ``projects/`` dir, or ``None``.
 
-    Exact munged-cwd path first, then a ``*/<id>.jsonl`` glob inside that ONE dir —
-    unlike ``ClaudeAdapter.transcript_path``, which falls back across every account.
+    The cwd's own project folder first (:func:`livestatus.project_transcript`), then a
+    ``*/<id>.jsonl`` glob inside that ONE dir — unlike ``ClaudeAdapter.transcript_path``,
+    which falls back across every account.
     """
     home = Path(config_dir).expanduser() if config_dir else accounts.default_config_dir()
     projects = home / "projects"
-    if cwd:
-        exact = projects / cwd.replace("/", "-") / f"{session_id}.jsonl"
-        if exact.is_file():
-            return exact
+    exact = livestatus.project_transcript(projects, cwd, session_id)
+    if exact is not None:
+        return exact
     try:
         hits = sorted(projects.glob(f"*/{session_id}.jsonl"))
     except OSError:

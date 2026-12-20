@@ -53,7 +53,7 @@ from collections.abc import Callable
 from dataclasses import dataclass as _dataclass
 from typing import TYPE_CHECKING, Any
 
-from . import __version__, brokenpipe, config, entrypoint, hookspec, launch_argv
+from . import __version__, brokenpipe, config, entrypoint, hookspec, launch_argv, livestatus
 from .adapters import ClaudeAdapter
 from .bars import (  # noqa: F401  # pylint: disable=unused-import  # re-exported
     _paint_bar_glyphs,
@@ -2033,19 +2033,11 @@ def _close_terminal(pane_id: str, iterm: str, *, ghostty: str = "") -> bool:
         return False
 
 
-def _project_slug(cwd: str) -> str:
-    """Claude Code's ``projects/`` folder name for *cwd* (resolved, every non-alphanumeric
-    character → ``-``): a dot in the path (``~/.local/…``) is a ``-`` there too."""
-    from .adapters import claude_bridge  # pylint: disable=import-outside-toplevel
-
-    return claude_bridge.project_dir_name(claude_bridge.resolve_cwd(cwd))
-
-
 def _transcript_visible_to(config_dir: str, session_id: str, cwd: str) -> bool:
     """True when *config_dir*'s OWN ``projects/`` tree holds *session_id*'s transcript for *cwd*.
 
     Exactly where ``claude --resume <id>`` run from *cwd* under that account looks —
-    ``<config_dir>/projects/<project slug of cwd>/<id>.jsonl`` (:func:`_project_slug`) — so
+    ``<config_dir>/projects/<project slug of cwd>/<id>.jsonl`` (``livestatus.project_slug``) — so
     a shared store (symlinked ``projects/``) or a copied transcript must resolve HERE;
     ``ClaudeAdapter.transcript_path`` deliberately falls back across accounts and cannot
     answer this.
@@ -2054,8 +2046,8 @@ def _transcript_visible_to(config_dir: str, session_id: str, cwd: str) -> bool:
 
     if not cwd:
         return False
-    root = Path(config_dir).expanduser() / "projects" / _project_slug(cwd)
-    return (root / f"{session_id}.jsonl").is_file()
+    projects = Path(config_dir).expanduser() / "projects"
+    return livestatus.project_transcript(projects, cwd, session_id) is not None
 
 
 def _strict_live_entries(session_id: str) -> list[Any]:
@@ -2760,11 +2752,10 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         return 1
 
     def transcripts_are_one_file() -> bool:
-        slug = _project_slug(cwd)
-        src = Path(source).expanduser() / "projects" / slug / f"{session_id}.jsonl"
-        dst = Path(target).expanduser() / "projects" / slug / f"{session_id}.jsonl"
+        src = livestatus.project_transcript(Path(source).expanduser() / "projects", cwd, session_id)
+        dst = livestatus.project_transcript(Path(target).expanduser() / "projects", cwd, session_id)
         try:
-            return src.is_file() and dst.is_file() and src.samefile(dst)
+            return src is not None and dst is not None and src.samefile(dst)
         except OSError:
             return False
 
@@ -4921,7 +4912,7 @@ def _cwd_transcript_exists(cwd: str, session_id: str, config_dir: str = "") -> b
     """Whether a transcript for *session_id* exists in the project dir for *cwd* only.
 
     The resume-aware launch check (decision 14): Claude Code stores a session's transcript
-    at ``<account>/projects/<cwd-with-/-as->/<id>.jsonl``. We probe THAT exact path
+    at ``<account>/projects/<project slug of cwd>/<id>.jsonl``. We probe THAT exact path
     (derived from the job's current cwd), deliberately not the adapter's ``*/<id>.jsonl``
     glob fallback — a job whose cwd was edited must resume in its current repo, not wherever
     an old transcript happens to sit. *config_dir* selects the job's own account (the
@@ -4930,8 +4921,7 @@ def _cwd_transcript_exists(cwd: str, session_id: str, config_dir: str = "") -> b
     from pathlib import Path
 
     base = Path(config_dir).expanduser() if config_dir else config.claude_home()
-    encoded = (cwd or "").replace("/", "-")
-    return (base / "projects" / encoded / f"{session_id}.jsonl").exists()
+    return livestatus.project_transcript(base / "projects", cwd or "", session_id) is not None
 
 
 def _resolve_job_or_report(store: Store, given: str) -> str | None:

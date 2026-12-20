@@ -76,6 +76,7 @@ from .. import (
     iterm_api,
     jumpstate,
     launchd,
+    livestatus,
     nixos_overseer,
     quota,
     refreshgate,
@@ -4407,13 +4408,13 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
     def _transcript_under(self, cwd: str, session_id: str, account_dir: Path) -> bool:
         """True if *session_id*'s transcript lives specifically under *account_dir*.
 
-        Mirrors ClaudeAdapter's layout (``<account>/projects/<cwd-slashes-as-dashes>/<id>.jsonl``)
+        Mirrors ClaudeAdapter's layout (``<account>/projects/<project slug of cwd>/<id>.jsonl``)
         but pinned to ONE account — the public ``transcript_path`` searches EVERY account
         (the D14 fallback), which would defeat the "is it under the TARGET account?" guard
         the ``tp``/``tw`` switch needs for a parked session.
         """
         projects = Path(account_dir) / "projects"
-        if (projects / cwd.replace("/", "-") / f"{session_id}.jsonl").exists():
+        if livestatus.project_transcript(projects, cwd, session_id) is not None:
             return True
         try:
             return any(projects.glob(f"*/{session_id}.jsonl"))

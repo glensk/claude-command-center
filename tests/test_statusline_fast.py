@@ -30,6 +30,7 @@ import pytest
 from leanprobe import ENTRYPOINT_PROBE_HEAD, child_pythonpath, forbidden
 
 from command_center import cli, config, entrypoint
+from command_center.livestatus import project_slug
 from command_center.models import Session
 from command_center.store import Store
 
@@ -103,7 +104,7 @@ def _dead_pid() -> int:
 
 
 def _transcript(home: Path, records: list[dict]) -> None:
-    folder = home / "projects" / CWD.replace("/", "-")
+    folder = home / "projects" / project_slug(CWD)
     folder.mkdir(parents=True, exist_ok=True)
     lines = "".join(json.dumps(r) + "\n" for r in records)
     (folder / f"{SID}.jsonl").write_text(lines, encoding="utf-8")

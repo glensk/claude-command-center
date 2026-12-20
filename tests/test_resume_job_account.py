@@ -27,6 +27,7 @@ from landingstub import (
 )
 
 from command_center import accounts, automated, bridge_cli, cli, config, landing, terminal
+from command_center.livestatus import project_slug
 from command_center.models import LiveSession
 from command_center.store import Store
 
@@ -47,7 +48,7 @@ class FakeAdapter:
     ) -> Path | None:
         order = [config_dir] if config_dir else []
         order += [str(p) for p in config.claude_config_dirs().values()]
-        slug = cwd.replace("/", "-")
+        slug = project_slug(cwd)
         for home in order:
             path = Path(home) / "projects" / slug / f"{session_id}.jsonl"
             if path.is_file():
@@ -72,7 +73,7 @@ def env_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
     repo.mkdir()
     (private / "projects").mkdir()
     (work / "projects").symlink_to(private / "projects")  # the shared transcript store
-    transcript = private / "projects" / str(repo).replace("/", "-") / f"{SID}.jsonl"
+    transcript = private / "projects" / project_slug(str(repo)) / f"{SID}.jsonl"
     transcript.parent.mkdir(parents=True)
     transcript.write_text(json.dumps({"type": "last-prompt"}) + "\n", encoding="utf-8")
     with Store() as store:
@@ -297,7 +298,7 @@ def test_not_shared_when_each_account_has_its_own_copy(
 ) -> None:
     work_projects = Path(env["work"]) / "projects"
     work_projects.unlink()  # break the shared store: work gets its own copy
-    slug = str(env["repo"]).replace("/", "-")
+    slug = project_slug(str(env["repo"]))
     (work_projects / slug).mkdir(parents=True)
     (work_projects / slug / f"{SID}.jsonl").write_text("{}\n", encoding="utf-8")
     assert _run("-A", "work", "-j") == 1
@@ -351,7 +352,7 @@ def test_live_session_without_account_still_focuses(
 
 
 def test_no_transcript(env: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> None:
-    slug = str(env["repo"]).replace("/", "-")
+    slug = project_slug(str(env["repo"]))
     (Path(env["private"]) / "projects" / slug / f"{SID}.jsonl").unlink()
     assert _run("-A", "work", "-j") == 1
     assert _error_code(capsys) == "no_transcript"
@@ -490,7 +491,7 @@ def test_namespace_without_new_flags_still_works(env: dict[str, Any]) -> None:
 # helpers: the one-file check and the usable-account listing
 # --------------------------------------------------------------------------- #
 def test_transcripts_are_one_file(env: dict[str, Any]) -> None:
-    slug = str(env["repo"]).replace("/", "-")
+    slug = project_slug(str(env["repo"]))
     found = Path(env["private"]) / "projects" / slug / f"{SID}.jsonl"
     assert accounts.transcripts_are_one_file(found, SID, str(env["private"]), str(env["work"]))
     assert not accounts.transcripts_are_one_file(found, SID)

@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import livestatus
+
 LAST_REPLY_MAX = 1500
 LAST_PROMPT_MAX = 500
 SUMMARY_MAX = 800
@@ -166,15 +168,13 @@ def load_records(path: Path) -> list[dict[str, Any]]:
     return [loc.record for loc in _parse_lines(data, 0, strict=True)]
 
 
-_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]")
-
-
 def project_dir_name(cwd: str) -> str:
     """Claude Code's ``projects/`` folder for *cwd*: every non-alphanumeric char → ``-``.
 
-    ``/private/tmp/bridge-scratch`` → ``-private-tmp-bridge-scratch`` (spike S-SEND).
+    ``/private/tmp/bridge-scratch`` → ``-private-tmp-bridge-scratch`` (spike S-SEND);
+    :func:`livestatus.project_slug`, the one slug rule every transcript lookup shares.
     """
-    return _NON_ALNUM_RE.sub("-", cwd)
+    return livestatus.project_slug(cwd)
 
 
 def resolve_cwd(cwd: str) -> str:

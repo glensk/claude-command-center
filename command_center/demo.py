@@ -46,7 +46,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
-from . import config
+from . import config, livestatus
 from .models import AIM_SET_BY_USER, Status, aim_column_first, now_ms
 from .store import Store
 
@@ -471,7 +471,7 @@ def _write_live(home: Path, session_id: str, cwd: str, spec: DemoSession) -> Non
                 },
             }
         )
-    proj = home / "projects" / cwd.replace("/", "-")
+    proj = home / "projects" / livestatus.project_slug(cwd)
     proj.mkdir(parents=True, exist_ok=True)
     (proj / f"{session_id}.jsonl").write_text(
         "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"

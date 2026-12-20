@@ -20,6 +20,7 @@ from futurestub import hermetic_ccc
 
 from command_center import cli, peek, sessioncard, sessionmd
 from command_center.adapters import ClaudeAdapter
+from command_center.livestatus import project_slug
 from command_center.models import AimRevision, Session, Status, TranscriptScan, now_ms
 from command_center.store import Store
 
@@ -84,7 +85,7 @@ def _running(store: Store, git_base: Path, aim: str) -> str:
 
 def _write_transcript(store: Store, cwd: str, sid: str, prompts: list[str]) -> Path:
     """A minimal Claude transcript (user records + one assistant reply) under CLAUDE_HOME."""
-    proj = store.path.parents[1] / "projects" / cwd.replace("/", "-")
+    proj = store.path.parents[1] / "projects" / project_slug(cwd)
     proj.mkdir(parents=True, exist_ok=True)
     path = proj / f"{sid}.jsonl"
     records: list[dict[str, object]] = [
@@ -237,6 +238,10 @@ def test_view_for_missing_transcript_is_the_empty_view(env: tuple[Store, Path]) 
     view = sessioncard.view_for(ClaudeAdapter(), _session(store, sid))
     assert view.prompts == []
     assert "".join(t for t, _ in view.segments) == sessionmd.render_session([])
+    # The expected path still uses Claude Code's slug: dots and underscores become "-".
+    dotted = Session(session_id=sid, cwd="/Users/x/.local/my_repo")
+    expected = store.path.parents[1] / "projects" / "-Users-x--local-my-repo" / f"{sid}.jsonl"
+    assert sessioncard.transcript_path(dotted) == expected
 
 
 # ---------------------------------------------------------------------------

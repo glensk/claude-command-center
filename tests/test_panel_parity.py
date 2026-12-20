@@ -35,6 +35,7 @@ import pytest
 
 from command_center import cli, park, peek, usage
 from command_center.adapters import ClaudeAdapter
+from command_center.livestatus import project_slug
 from command_center.store import Store
 
 NOW = 1_700_000_000
@@ -90,7 +91,7 @@ def _user(text: str) -> dict:
 
 
 def _transcript(home: Path, cwd: str, session_id: str, prompts: list[str]) -> Path:
-    project = home / "projects" / cwd.replace("/", "-")
+    project = home / "projects" / project_slug(cwd)
     project.mkdir(parents=True, exist_ok=True)
     path = project / f"{session_id}.jsonl"
     path.write_text("\n".join(json.dumps(_user(p)) for p in prompts) + "\n", encoding="utf-8")

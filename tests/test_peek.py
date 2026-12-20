@@ -12,6 +12,7 @@ import pytest
 from command_center import colors, peek, tabsymbol
 from command_center.adapters import ClaudeAdapter
 from command_center.adapters.claude import events_in_file
+from command_center.livestatus import project_slug
 from command_center.models import AimRevision
 from command_center.store import Store
 
@@ -36,7 +37,7 @@ def _queued(prompt: object, mode: str = "prompt", origin: object = None) -> dict
 
 
 def _transcript(home: Path, cwd: str, session_id: str, records: list[dict]) -> Path:
-    project = home / "projects" / cwd.replace("/", "-")
+    project = home / "projects" / project_slug(cwd)
     project.mkdir(parents=True, exist_ok=True)
     path = project / f"{session_id}.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")

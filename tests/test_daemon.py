@@ -27,6 +27,7 @@ from command_center.daemon import (
     run_once,
 )
 from command_center.launchd import plist_content
+from command_center.livestatus import project_slug
 from command_center.models import LiveSession, Session, Status, now_ms
 from command_center.store import Store
 
@@ -40,7 +41,7 @@ def _write_transcript(home: Path, cwd: str, session_id: str) -> None:
     one it is a *dead-launched orphan* (``core.orphan_launched_ids``) and the prune pass
     reaps it before scoring — so tests exercising the backfill passes must materialise it.
     """
-    path = home / "projects" / cwd.replace("/", "-") / f"{session_id}.jsonl"
+    path = home / "projects" / project_slug(cwd) / f"{session_id}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"type": "last-prompt"}) + "\n", encoding="utf-8")
 

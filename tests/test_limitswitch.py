@@ -26,6 +26,7 @@ import pytest
 
 from command_center import accounts, config, limitswitch
 from command_center.adapters.claude import ClaudeAdapter
+from command_center.livestatus import project_slug
 from command_center.models import Session, now_ms
 from command_center.store import Store
 
@@ -46,7 +47,7 @@ def _cfg(**kw: object) -> config.Config:
 
 def _write_transcript(home: Path, cwd: str, session_id: str, text: str, uuid: str) -> Path:
     """One transcript whose last main-chain assistant record is an API-error halt."""
-    project = home / "projects" / cwd.replace("/", "-")
+    project = home / "projects" / project_slug(cwd)
     project.mkdir(parents=True, exist_ok=True)
     path = project / f"{session_id}.jsonl"
     records = [

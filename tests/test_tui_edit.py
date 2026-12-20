@@ -19,6 +19,7 @@ from tuistub import (
 )
 
 from command_center import accounts
+from command_center.livestatus import project_slug
 from command_center.store import Store
 
 pytestmark = pytest.mark.usefixtures("tui_env")
@@ -615,7 +616,7 @@ def test_tp_switches_parked_when_transcript_present(
     store.update_fields("parked-tx", config_dir=str(work))  # last ran under work
     store.close()
     # A transcript for it exists under the PRIVATE account → tp may re-stamp to private.
-    tx = tmp_path / "projects" / cwd.replace("/", "-") / "parked-tx.jsonl"
+    tx = tmp_path / "projects" / project_slug(cwd) / "parked-tx.jsonl"
     tx.parent.mkdir(parents=True)
     tx.write_text('{"type":"x"}\n', encoding="utf-8")
 

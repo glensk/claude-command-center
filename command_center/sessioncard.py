@@ -28,7 +28,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 from pathlib import Path
 from typing import Any
 
-from . import config, transcript_cache
+from . import config, livestatus, transcript_cache
 from .adapters import ClaudeAdapter
 from .future_files import cwd_to_repo, display_hash
 from .models import (
@@ -129,8 +129,11 @@ def view_for(adapter: ClaudeAdapter, session: Session) -> TranscriptView:
 
 def transcript_path(session: Session) -> Path:
     """The cwd-scoped Claude Code transcript path of *session* (may not exist)."""
-    encoded = session.cwd.replace("/", "-")
-    return config.claude_home() / "projects" / encoded / f"{session.session_id}.jsonl"
+    projects = config.claude_home() / "projects"
+    found = livestatus.project_transcript(projects, session.cwd, session.session_id)
+    if found is not None:
+        return found
+    return projects / livestatus.project_slug(session.cwd) / f"{session.session_id}.jsonl"
 
 
 # ---------------------------------------------------------------------------

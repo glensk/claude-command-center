@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from command_center import config
+from command_center.livestatus import project_slug
 
 
 # ---------------------------------------------------------------------------
@@ -53,7 +54,7 @@ def _alive(monkeypatch: pytest.MonkeyPatch, *pids: int) -> None:
 
 def _write_transcript(home: Path, cwd: str, session_id: str) -> Path:
     """Write a minimal transcript for *session_id* under *home*'s projects dir."""
-    encoded = cwd.replace("/", "-")
+    encoded = project_slug(cwd)
     path = home / "projects" / encoded / f"{session_id}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"type": "last-prompt"}) + "\n", encoding="utf-8")

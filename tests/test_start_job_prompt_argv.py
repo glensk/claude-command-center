@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from command_center import launch_argv
+from command_center.livestatus import project_slug
 from command_center.store import Store
 from command_center.transfer_store import Transfer
 
@@ -36,7 +37,7 @@ def _start(
     store.create_draft("job-x", str(cwd), "Do the thing", prompt=SECRET)
     store.close()
     if transcript:
-        proj = tmp_path / "projects" / str(cwd).replace("/", "-")
+        proj = tmp_path / "projects" / project_slug(str(cwd))
         proj.mkdir(parents=True)
         (proj / "job-x.jsonl").write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr("command_center.cli._start_job_trust_refusal", lambda *_a, **_k: "")
@@ -220,7 +221,7 @@ def test_transfer_target_with_a_transcript_is_a_collision(
         store.create_transfer(
             Transfer(transfer_id="t-x", source_session="src-1", target_session="job-x"), 1
         )
-    proj = tmp_path / "projects" / str(cwd).replace("/", "-")
+    proj = tmp_path / "projects" / project_slug(str(cwd))
     proj.mkdir(parents=True)
     (proj / "job-x.jsonl").write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr("command_center.cli._start_job_trust_refusal", lambda *_a, **_k: "")

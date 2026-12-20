@@ -178,18 +178,65 @@ def resolve_registry_group(
     return chosen, None
 
 
+_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]")
+#: Claude Code caps a ``projects/`` folder name at this many characters; a longer slug is
+#: cut here and suffixed ``-<hash of the full path>``.
+PROJECT_SLUG_MAX = 200
+
+
+def project_slug(cwd: str) -> str:
+    """Claude Code's ``projects/`` folder name for *cwd*: every non-alphanumeric char → ``-``.
+
+    ``/Users/x/.local/a_b`` → ``-Users-x--local-a-b``. Claude Code records the
+    symlink-resolved cwd (:func:`project_transcript` probes both spellings). Past
+    :data:`PROJECT_SLUG_MAX` characters the real folder is the first ``PROJECT_SLUG_MAX``
+    characters plus ``-<hash>``, a hash this module cannot reproduce: such a slug is
+    returned whole and only :func:`project_transcript` finds its folder (by prefix).
+    """
+    return _NON_ALNUM_RE.sub("-", cwd)
+
+
+def project_transcript(projects_dir: Path, cwd: str, session_id: str) -> Path | None:
+    """*session_id*'s transcript in *cwd*'s OWN project folder under *projects_dir*, or ``None``.
+
+    Tries *cwd* as given, then symlink-resolved (Claude Code names the folder after the
+    resolved cwd: ``/tmp/x`` lands under ``-private-tmp-x``). A slug longer than
+    :data:`PROJECT_SLUG_MAX` matches ``<first PROJECT_SLUG_MAX chars>-*`` (Claude Code's
+    hash suffix). Never scans other project folders.
+    """
+    if not cwd:
+        return None
+    name = f"{session_id}.jsonl"
+    slugs = [project_slug(cwd)]
+    resolved = os.path.realpath(cwd)
+    if resolved != cwd:
+        slugs.append(project_slug(resolved))
+    for slug in slugs:
+        if len(slug) <= PROJECT_SLUG_MAX:
+            candidate = projects_dir / slug / name
+            if candidate.is_file():
+                return candidate
+            continue
+        try:
+            hits = sorted(projects_dir.glob(f"{slug[:PROJECT_SLUG_MAX]}-*/{name}"))
+        except OSError:
+            hits = []
+        if hits:
+            return hits[0]
+    return None
+
+
 def find_transcript(
     projects_dirs: Iterable[Path], cwd: str, session_id: str, *, glob: bool = True
 ) -> Path | None:
     """The JSONL transcript of *session_id*: first hit over *projects_dirs*, in order.
 
-    Per dir: the exact munged path (``<cwd with / as ->/<id>.jsonl``), then — when *glob*
+    Per dir: *cwd*'s own project folder (:func:`project_transcript`), then — when *glob*
     — any ``*/<id>.jsonl``. No memo: the adapter wraps its own around this.
     """
-    encoded = cwd.replace("/", "-")
     for projects_dir in projects_dirs:
-        candidate = projects_dir / encoded / f"{session_id}.jsonl"
-        if candidate.exists():
+        candidate = project_transcript(projects_dir, cwd, session_id)
+        if candidate is not None:
             return candidate
         if glob:
             hits = list(projects_dir.glob(f"*/{session_id}.jsonl"))

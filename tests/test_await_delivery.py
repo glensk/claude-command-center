@@ -27,6 +27,7 @@ from command_center.await_prompt import FRAMING, delivery_prompt
 from command_center.await_store import SourceSpec
 from command_center.bridge_target import PasteResult, guarded_paste
 from command_center.input_ledger import LedgerSpec
+from command_center.livestatus import project_slug
 from command_center.models import LiveSession
 from command_center.snapshot import PsTimedOut
 from command_center.store import Store
@@ -51,8 +52,8 @@ def env_fixture(tmp_path: Path) -> dict[str, Any]:
     acct = tmp_path / "acct"
     cwd = tmp_path / "repo"
     cwd.mkdir()
-    (acct / "projects" / str(cwd).replace("/", "-")).mkdir(parents=True)
-    (acct / "projects" / str(cwd).replace("/", "-") / f"{SID}.jsonl").write_text("{}\n")
+    (acct / "projects" / project_slug(str(cwd))).mkdir(parents=True)
+    (acct / "projects" / project_slug(str(cwd)) / f"{SID}.jsonl").write_text("{}\n")
     (acct / ".claude.json").write_text(
         json.dumps({"projects": {str(cwd.resolve()): {"hasTrustDialogAccepted": True}}})
     )
@@ -199,7 +200,7 @@ NEW = "99999999-8888-7777-6666-555555555555"
 def _handoff(env: dict[str, Any]) -> str:
     """A ``prepared`` handoff of SID to NEW (same account and cwd; NEW has its transcript)."""
     store: Store = env["store"]
-    projects = Path(env["acct"]) / "projects" / env["cwd"].replace("/", "-")
+    projects = Path(env["acct"]) / "projects" / project_slug(env["cwd"])
     (projects / f"{NEW}.jsonl").write_text("{}\n")
     store.ensure(NEW, cwd=env["cwd"])
     store.update_fields(NEW, config_dir=env["acct"])
@@ -448,12 +449,21 @@ def test_unknown_account_blocks_in_multi_account_mode(
     assert group.state == "blocked" and "unknown" in group.blocked_reason
 
 
-def test_account_transcript_is_account_local(env: dict[str, Any]) -> None:
+def test_account_transcript_is_account_local(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert await_delivery.account_transcript(env["acct"], env["cwd"], SID) is not None
     assert await_delivery.account_transcript(env["acct"], "/elsewhere", SID) is not None  # glob
     assert (
         await_delivery.account_transcript(str(Path(env["tmp"]) / "nope"), env["cwd"], SID) is None
     )
+    # A dotted/underscored cwd hits its exact project folder (Claude Code's slug), no glob.
+    dotted = "/Users/x/.local/my_repo"
+    exact = Path(env["acct"]) / "projects" / "-Users-x--local-my-repo" / "dotted.jsonl"
+    exact.parent.mkdir(parents=True)
+    exact.write_text("{}\n")
+    monkeypatch.setattr(Path, "glob", lambda *_a, **_k: iter(()))
+    assert await_delivery.account_transcript(env["acct"], dotted, "dotted") == exact
 
 
 # --------------------------------------------------------------------------- fire-await

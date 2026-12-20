@@ -69,7 +69,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from . import sessionmd, transcript_cache
+from . import livestatus, sessionmd, transcript_cache
 from .adapters import ClaudeAdapter
 from .models import AimRevision, Session, synthesize_aim_revision
 from .store import Store
@@ -532,7 +532,7 @@ def resolve_peek(  # pylint: disable=too-many-return-statements  # one early exi
         # per-tab caches are keyed by the full $ITERM_SESSION_ID, not the bare uuid).
         cwd = front.cwd()
         if cwd:
-            project = adapter.projects_dir / cwd.replace("/", "-")
+            project = adapter.projects_dir / livestatus.project_slug(os.path.realpath(cwd))
             if project.is_dir():
                 transcripts = sorted(project.glob("*.jsonl"), key=_safe_mtime, reverse=True)
                 for path in transcripts:

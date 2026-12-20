@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from adapterstub import _assistant_rec, _codex_marker_line, _rec, _write_session
 
+from command_center import livestatus
 from command_center.adapters import ClaudeAdapter
 from command_center.models import CODEX_WORKFLOW_NAME
 
@@ -42,15 +43,27 @@ def test_discover_skips_headless_sdk(tmp_path: Path) -> None:
     assert "legacy" in by_id
 
 
-def test_transcript_path_encoding(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("cwd", "encoded"),
+    [
+        (
+            "/home/user/projects/infra/home-assistant-sandbox",
+            "-home-user-projects-infra-home-assistant-sandbox",
+        ),
+        ("/Users/x/.local/a_b", "-Users-x--local-a-b"),
+        ("/srv/" + "d" * 250, "-srv-" + "d" * 195 + "-1h2k9z"),  # Claude caps at 200 + hash
+    ],
+)
+def test_transcript_path_encoding(tmp_path: Path, cwd: str, encoded: str) -> None:
+    """The exact probe uses Claude Code's slug (dots/underscores → ``-``, long paths capped)
+    — never the ``*/<id>.jsonl`` scan over every project folder."""
     adapter = ClaudeAdapter(claude_home=tmp_path)
-    cwd = "/home/user/projects/infra/home-assistant-sandbox"
-    encoded = "-home-user-projects-infra-home-assistant-sandbox"
     target = tmp_path / "projects" / encoded / "sid.jsonl"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("{}\n", encoding="utf-8")
 
     assert adapter.transcript_path(cwd, "sid") == target
+    assert livestatus.find_transcript([tmp_path / "projects"], cwd, "sid", glob=False) == target
 
 
 def test_transcript_path_glob_fallback(tmp_path: Path) -> None:

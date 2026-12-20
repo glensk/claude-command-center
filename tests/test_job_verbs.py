@@ -19,6 +19,7 @@ import pytest
 from futurestub import hermetic_ccc
 
 from command_center import config, futuresync
+from command_center.livestatus import project_slug
 from command_center.models import LiveSession, Session, Status, now_ms
 from command_center.store import Store
 
@@ -119,19 +120,21 @@ def test_start_job_refuses_archived_draft(
 # CLI: resume-aware + cwd-scoped transcript (decision 14)
 # ---------------------------------------------------------------------------
 def _make_transcript(env: Env, cwd: str, session_id: str) -> None:
-    munged = cwd.replace("/", "-")
+    munged = project_slug(cwd)
     proj = env.store.path.parents[1] / "projects" / munged  # CLAUDE_HOME/projects/<munged>
     proj.mkdir(parents=True, exist_ok=True)
     (proj / f"{session_id}.jsonl").write_text("{}\n", encoding="utf-8")
 
 
+@pytest.mark.parametrize("leaf", ["ccc", ".local_tools"])
 def test_start_job_resumes_when_cwd_transcript_exists(
-    env: Env, monkeypatch: pytest.MonkeyPatch
+    env: Env, monkeypatch: pytest.MonkeyPatch, leaf: str
 ) -> None:
+    """A dotted/underscored cwd still resumes: the probe uses Claude Code's project slug."""
     from command_center.cli import cmd_start_job
 
     monkeypatch.setattr("command_center.cli.config.load_config", lambda: env.cfg)
-    cwd = str(env.git_base / "home" / "ccc")
+    cwd = str(env.git_base / "home" / leaf)
     sid = "11111111-1111-1111-1111-111111111111"
     env.store.create_draft(sid, cwd, "Do the thing", prompt="run it")
     _make_transcript(env, cwd, sid)  # transcript in THIS cwd's project dir

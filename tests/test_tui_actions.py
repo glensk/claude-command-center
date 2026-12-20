@@ -21,6 +21,7 @@ from tuistub import (
 )
 
 from command_center import accounts, usage
+from command_center.livestatus import project_slug
 from command_center.store import Store
 
 pytestmark = pytest.mark.usefixtures("tui_env")
@@ -67,7 +68,7 @@ def test_inline_edit_account_restamps_parked_session_with_transcript(
     store.update_fields("parked-edit", config_dir=str(work), aim="keep me")  # last ran under work
     store.close()
     # Its transcript is visible under PRIVATE → the switch is allowed.
-    tx = tmp_path / "projects" / cwd.replace("/", "-") / "parked-edit.jsonl"
+    tx = tmp_path / "projects" / project_slug(cwd) / "parked-edit.jsonl"
     tx.parent.mkdir(parents=True)
     tx.write_text('{"type":"x"}\n', encoding="utf-8")
 

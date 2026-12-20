@@ -20,6 +20,7 @@ import pytest
 from command_center import peek, sessionmd, transcript_cache
 from command_center.adapters import ClaudeAdapter
 from command_center.adapters.claude import events_in_file
+from command_center.livestatus import project_slug
 from command_center.store import Store
 from command_center.transcript_cache import (
     TranscriptCache,
@@ -472,7 +473,7 @@ def test_concurrent_gets_on_appending_files(tmp_path: Path) -> None:
 # peek wiring
 # ---------------------------------------------------------------------------
 def _transcript(home: Path, cwd: str, session_id: str, records: list[dict]) -> Path:
-    path = home / "projects" / cwd.replace("/", "-") / f"{session_id}.jsonl"
+    path = home / "projects" / project_slug(cwd) / f"{session_id}.jsonl"
     return _write(path, ("\n".join(_lines(records)) + "\n").encode())
 
 
