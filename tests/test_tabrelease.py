@@ -912,3 +912,77 @@ def test_registry_bindings_release_only_gone_incarnations(
         )
         table.clear()
         assert tabrelease.release_terms(store, (), dry_run=dry_run).skipped == "ps unreadable"
+
+
+_SURF_START = "Sat Dec 19 13:16:53 2026"
+
+
+@pytest.mark.parametrize(
+    ("key", "procs", "gone"),
+    [
+        ("leader alive", {7: ("ttys002", _SURF_START)}, False),
+        ("leader alive", {8: ("ttys002", _SURF_START)}, True),  # leader absent
+        ("leader alive", {7: ("ttys002", "Sun Dec 20 09:00:00 2026")}, True),  # recycled pid
+        ("leader alive", None, False),  # unreadable ps proves nothing
+        ("tty-ttys002-tREQ-1", {9: ("ttys002", _SURF_START)}, False),  # tty still held
+        ("tty-ttys002-tREQ-1", {9: ("ttys003", _SURF_START)}, True),  # nothing on the tty
+        ("w0t1p0_11111111-0000-4000-8000-000000000001", {9: ("??", _SURF_START)}, False),
+    ],
+)
+def test_surface_gone_proves_a_closed_tab_from_one_ps_read(
+    key: str, procs: dict[int, tuple[str, str]] | None, gone: bool
+) -> None:
+    """tp#3515: a surface key's tab is closed when its session leader is gone or recycled
+    (launcher key: no process holds its tty); anything unprovable is kept."""
+    from command_center import surface
+
+    if key == "leader alive":
+        key = surface.surface_key("/dev/ttys002", leader=7, leader_start=_SURF_START)
+    assert surface.surface_gone(key, procs) is gone
+
+
+def test_read_procs_parses_ps_and_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ``ps -A`` reader keeps the lstart text verbatim (it is hashed into the key)."""
+    import subprocess
+
+    from command_center import surface
+
+    out = f"    1 ??       {_SURF_START}    \n  7 ttys002  Sat Dec  5 01:02:03 2026  \n"
+    done = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: done)
+    assert surface.read_procs() == {
+        1: ("??", _SURF_START),
+        7: ("ttys002", "Sat Dec  5 01:02:03 2026"),
+    }
+    done.returncode = 1
+    assert surface.read_procs() is None
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_sweep_closed_surfaces_frees_only_closed_unprotected_tabs(dry_run: bool) -> None:
+    """tp#3515: ``-G`` and the daemon free the badge (and ``.dir``, colour, title state) of
+    every surface-keyed tab whose leader is gone, on any launcher; an open tab, a protected
+    (inherited) one and an iTerm-id file stay; an unreadable ``ps`` removes nothing."""
+    from command_center import surface
+
+    key = {
+        pid: surface.surface_key("/dev/ttys002", leader=pid, leader_start=_SURF_START)
+        for pid in (11, 12, 13)
+    }
+    for name in [*key.values(), "w0t1p0_ITERM"]:
+        assert tabsymbol.assign(name, folder="/repo")
+    colors.tab_rgb_dir().mkdir(parents=True, exist_ok=True)
+    (colors.tab_rgb_dir() / key[11]).write_text("1;2;3", encoding="utf-8")
+    procs = {13: ("ttys002", _SURF_START)}  # 11 and 12 closed; 12 is protected
+    result = tabrelease.sweep_closed_surfaces(dry_run=dry_run, protected={key[12]}, procs=procs)
+    assert result.keys == [key[11]]
+    left = _names(tabsymbol.cache_dir())
+    assert (key[11] in left) is dry_run and {key[12], key[13], "w0t1p0_ITERM"} <= left
+    assert (key[11] + ".dir" in left) is dry_run
+    assert (colors.tab_rgb_dir() / key[11]).exists() is dry_run
+    verb = "would free" if dry_run else "freed"
+    assert (
+        tabrelease.surface_report_line(result) == f"{verb} the badge of 1 closed tab(s): {key[11]}"
+    )
+    skipped = tabrelease.sweep_closed_surfaces(dry_run=dry_run, procs={})
+    assert skipped.skipped == tabrelease.SKIP_PS_UNREADABLE and not skipped.removed

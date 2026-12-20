@@ -631,6 +631,94 @@ def forget_surface(
     return removed
 
 
+@dataclass
+class SurfaceSweep:
+    """What one :func:`sweep_closed_surfaces` pass (tp#3515) found and (unless dry) did."""
+
+    dry_run: bool = False
+    keys: list[str] = field(default_factory=list)  # closed surfaces' keys (dry: would go)
+    removed: list[Path] = field(default_factory=list)  # their files removed (dry: none)
+    skipped: str = ""  # SKIP_PS_UNREADABLE: nothing judged
+
+
+def closed_surface_keys(
+    directory: Path, procs: Mapping[int, tuple[str, str]] | None, protected: set[str]
+) -> list[str]:
+    """The surface keys (``tty-…`` badge files in *directory*) whose tab *procs* proves
+    closed (:func:`surface.surface_gone`), minus the *protected* ones. Pure given *procs*."""
+    from . import surface  # lazy
+    from .tabsymbol import slug  # lazy
+
+    guarded = {slug(key) for key in protected if key}
+    try:
+        names = sorted(entry.name for entry in directory.iterdir() if entry.is_file())
+    except OSError:
+        return []
+    table = dict(procs) if procs else None
+    return [
+        name
+        for name in names
+        if name.startswith("tty-")
+        and "." not in name
+        and name not in guarded
+        and surface.surface_gone(name, table)
+    ]
+
+
+def sweep_closed_surfaces(
+    *,
+    dry_run: bool,
+    protected: set[str] | None = None,
+    directory: Path | None = None,
+    procs: Mapping[int, tuple[str, str]] | None = None,
+) -> SurfaceSweep:
+    """Free the badge of every surface whose tab is closed (tp#3515), on any launcher.
+
+    The surface-generation badge files (``tty-<tty>-s<leader>-<stamp>`` and ``-t<id>``)
+    carry no iTerm UUID, so :func:`release_gone` never sweeps them, and
+    :func:`release_terms` only forgets the surfaces of rows it releases: a tab that ran no
+    claude (or whose row went earlier) kept its palette slot forever. The proof is ONE
+    ``ps -A`` read (:func:`surface.read_procs`; *procs* injects it): the session leader the
+    key names is gone or recycled, or (launcher key) nothing holds the tty. Cheaper and
+    more robust than asking Ghostty for its terminals (an Apple event per pass, may
+    launch it, needs automation consent) and launcher-neutral. Each closed key goes via
+    :func:`forget_surface` (badge, ``.dir``, colour, title state). Unreadable ``ps`` →
+    ``skipped``, nothing removed. *protected* holds tab keys a badge inheritance holds on.
+    """
+    from . import surface  # lazy
+    from .tabsymbol import cache_dir  # lazy
+
+    result = SurfaceSweep(dry_run=dry_run)
+    cache = cache_dir() if directory is None else directory
+    table = surface.read_procs() if procs is None else procs
+    if not table:
+        result.skipped = SKIP_PS_UNREADABLE
+        return result
+    result.keys = closed_surface_keys(cache, table, protected or set())
+    if dry_run:
+        return result
+    for key in result.keys:
+        result.removed.extend(forget_surface(key, directory=cache))
+    return result
+
+
+def surface_report_line(result: SurfaceSweep) -> str:
+    """The one-line human report of a :func:`sweep_closed_surfaces` pass."""
+    if result.skipped:
+        return f"closed-tab badges: skipped: {result.skipped} (fail closed: nothing removed)"
+    verb = "would free" if result.dry_run else "freed"
+    return f"{verb} the badge of {len(result.keys)} closed tab(s)" + (
+        f": {', '.join(result.keys)}" if result.keys else ""
+    )
+
+
+def inherit_keys(store: Store) -> set[str]:
+    """The tab keys a badge inheritance holds on to (none on a store error)."""
+    from .tabsymbol import inherit_protected  # lazy
+
+    return inherit_protected(store)()
+
+
 def release_gone(  # pylint: disable=too-many-arguments,too-many-locals
     store: Store,
     live: Mapping[str, LiveSession] | Iterable[str],
@@ -779,6 +867,8 @@ def cli_report(*, release: bool) -> int:
         lines = report_lines(result)
         if result.skipped == SKIP_NOT_ITERM:  # tp#3467 B9a: the registry bindings instead
             lines += term_report_lines(release_terms(store, live, dry_run=not release))
+        sweep = sweep_closed_surfaces(dry_run=not release, protected=inherit_keys(store))
+        lines.append(surface_report_line(sweep))
     for line in lines:
         print(line)
     return 0

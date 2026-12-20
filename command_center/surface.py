@@ -122,6 +122,63 @@ def _pid_start(pid: int) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+#: A surface key as :func:`surface_key` builds it: tty slug, then the launcher id or the
+#: session leader's pid and start-stamp hash.
+_SURFACE_KEY_RE = re.compile(
+    r"^tty-(tty[A-Za-z]*[0-9]+)-(?:t[A-Za-z0-9-]+|s([0-9]+)-([0-9a-f]{8}))$"
+)
+_PS_ROW_RE = re.compile(r"^\s*([0-9]+)\s+(\S+)\s+(.*?)\s*$")
+
+
+def read_procs(timeout: float = 5.0) -> dict[int, tuple[str, str]] | None:
+    """``{pid: (tty, lstart)}`` of every process from ONE ``ps -A`` read (tp#3515).
+
+    The tty is ``ps``'s ``tty`` column (``ttys004``, ``??`` for none), the start stamp the
+    same ``lstart`` text :func:`_pid_start` hashes into a key. ``None`` when ``ps`` fails,
+    times out or lists nothing: the caller then proves no surface gone (fail closed).
+    """
+    try:
+        out = subprocess.run(  # noqa: S603  (fixed argv, no shell)
+            ["/bin/ps", "-A", "-o", "pid=,tty=,lstart="],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    procs: dict[int, tuple[str, str]] = {}
+    for line in out.stdout.splitlines():
+        match = _PS_ROW_RE.match(line)
+        if match:
+            procs[int(match.group(1))] = (match.group(2), match.group(3))
+    return procs or None
+
+
+def surface_gone(key: str, procs: dict[int, tuple[str, str]] | None) -> bool:
+    """True when the process table *procs* (:func:`read_procs`) proves surface *key*'s tab
+    closed (tp#3515); anything unprovable is False (fail closed).
+
+    A leader key (``-s<pid>-<stamp>``) is gone when its session leader is absent or the pid
+    now runs with another start stamp (recycled): a closed tab's login shell exits, an open
+    tab's never does, whatever runs in it. A launcher key (``-t<id>``) has no pid, so it is
+    gone only when NO process holds its tty any more; a reused tty keeps it (unprovable).
+    Any other key shape (an iTerm session id) is never judged here.
+    """
+    match = _SURFACE_KEY_RE.match(key or "")
+    if not match or not procs:
+        return False
+    tty, leader, stamp = match.groups()
+    if leader:
+        row = procs.get(int(leader))
+        if row is None:
+            return True
+        return hashlib.md5(row[1].encode("utf-8")).hexdigest()[:8] != stamp  # noqa: S324
+    return all(proc_tty != tty for proc_tty, _start in procs.values())
+
+
 def key_for_pid(pid: int, tty: str, term_id: str = "") -> str:
     """The surface key of the tab *pid* runs in on *tty*: its session leader is
     ``getsid(pid)`` (the shell's login session the tab started). ``""`` when unknown."""

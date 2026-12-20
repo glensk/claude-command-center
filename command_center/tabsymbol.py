@@ -346,14 +346,46 @@ def _pick(
     )[0]
 
 
+def _is_surface(name: str) -> bool:
+    """True for a surface-generation claim (``tty-…``, tp#3467 B8), whose tab's liveness
+    the process table can prove; an iTerm session id's cannot be from here."""
+    return name.startswith("tty-")
+
+
+def _reap_dead(directory: Path, inv: _Inventory, protected: set[str]) -> int:
+    """Drop every surface claim (and ``.dir``) whose tab ONE ``ps`` read proves closed
+    (:func:`surface.surface_gone`, tp#3515); returns how many went. The caller holds the
+    lock. A claim in *protected* stays; an unreadable ``ps`` proves nothing, drops nothing."""
+    from . import surface  # lazy: stdlib-only, read only when the palette is full
+
+    candidates = [p for p, _v in inv.files if _is_surface(p.name) and p.name not in protected]
+    if not candidates:
+        return 0
+    procs = surface.read_procs()
+    reaped = 0
+    for path in candidates:
+        if not surface.surface_gone(path.name, procs):
+            continue
+        with contextlib.suppress(OSError):
+            path.unlink()
+            reaped += 1
+        with contextlib.suppress(OSError):
+            _folder_path(directory, path.name).unlink()
+    return reaped
+
+
 def _evict(directory: Path, inv: _Inventory, protected: set[str]) -> str | None:
     """Free the oldest evictable claim and return its badge, else None (nothing evictable).
 
     A claim in *protected* (slugs of tabs whose badge was or is being inherited) and a badge
     two files share are never taken: removing one holder of a shared badge would not free it.
+    Nor is a surface claim (tp#3515): :func:`_reap_dead` already dropped the provably closed
+    ones, so what is left is an open tab (or unprovable), and its badge stays its own.
     """
     for path, value in inv.files:
         if path.name in protected or len(inv.holders.get(value, ())) > 1:
+            continue
+        if _is_surface(path.name):
             continue
         try:
             path.unlink()
@@ -380,10 +412,12 @@ def assign(
     tab is wearing; ties fall back to palette order. Claiming is serialized with a
     directory lock so two tabs
     opening at once never grab the same emoji. When the palette is globally
-    exhausted the oldest other tab's badge is reclaimed (its file removed, so that
-    tab re-claims on its next ``cd``) — never a tab in *protected* (keys whose badge
-    is inherited) nor a badge two tabs share; with nothing evictable the tab gets no
-    badge (None) rather than a duplicate. *folder* groups tabs (typically the cwd).
+    exhausted the claims of provably closed tabs are dropped first (one ``ps`` read,
+    tp#3515); still full, the oldest other tab's badge is reclaimed (its file removed, so
+    that tab re-claims on its next ``cd``) — never a tab in *protected* (keys whose badge
+    is inherited), a badge two tabs share, nor a surface claim (``tty-…``) whose tab is
+    still open; with nothing evictable the tab gets no badge (None) rather than a
+    duplicate or a live tab's badge. *folder* groups tabs (typically the cwd).
     *protected* may be a callable, read only when an eviction is due.
     """
     if not iterm_session_id:
@@ -414,9 +448,15 @@ def assign(
             return existing
         chosen = _pick(inv.used, inv.folder_of, folder)
         if chosen is None and inv.files:
-            # Palette exhausted: steal the least-recently-touched evictable tab's badge.
+            # Palette exhausted: free the claims of closed tabs first (tp#3515), else steal
+            # the least-recently-touched evictable tab's badge (never an open surface's).
             keys = protected() if callable(protected) else protected
-            chosen = _evict(directory, inv, {slug(key) for key in keys if key})
+            guarded = {slug(key) for key in keys if key}
+            if _reap_dead(directory, inv, guarded):
+                inv = _scan(directory, own)
+                chosen = _pick(inv.used, inv.folder_of, folder)
+            if chosen is None:
+                chosen = _evict(directory, inv, guarded)
             if chosen is None:
                 return None
         if chosen is None:

@@ -572,12 +572,14 @@ def test_a_raising_tab_release_does_not_stop_the_title_sync(
 def test_tab_release_fills_the_report(monkeypatch: pytest.MonkeyPatch) -> None:
     from command_center import tabrelease
     from command_center.models import TabbedRow
-    from command_center.tabrelease import ReleaseResult
+    from command_center.tabrelease import ReleaseResult, SurfaceSweep
 
     row = TabbedRow("abcdef1234567890", "w0t1p0:11111111-0000-4000-8000-000000000001", 4_000_001)
     monkeypatch.setattr(tabrelease, "release_gone", lambda *_a, **_k: ReleaseResult(released=[row]))
+    closed = SurfaceSweep(keys=["tty-ttys002-s8022-47c3851c"])
+    monkeypatch.setattr(tabrelease, "sweep_closed_surfaces", lambda **_k: closed)
     report = _pass()
-    assert report.tabs_released == ["abcdef12 11111111"]
+    assert report.tabs_released == ["abcdef12 11111111", "badge tty-ttys002-s8022-47c3851c"]
     assert not report.is_empty()
 
 

@@ -1012,7 +1012,8 @@ def _run_tab_release(
     """One ``tabrelease.release_gone`` pass (dry: decides, writes nothing); never raises.
 
     Fills ``report.tabs_released`` with ``"<short id> <short tab UUID>"`` per released
-    (dry: releasable) row — never AIM text.
+    (dry: releasable) row — never AIM text — then ``"badge <surface key>"`` per closed tab
+    whose badge was freed (tp#3515).
     """
     from . import tabrelease  # pylint: disable=import-outside-toplevel  # module convention
     from .tab_titles import uuid_of  # pylint: disable=import-outside-toplevel
@@ -1025,6 +1026,10 @@ def _run_tab_release(
             if result.skipped == tabrelease.SKIP_NOT_ITERM
             else []
         )
+        # tp#3515: free the badges of closed surface-keyed tabs (any launcher).
+        closed = tabrelease.sweep_closed_surfaces(
+            dry_run=dry_run, protected=tabrelease.inherit_keys(store)
+        ).keys
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         print(f"ccc daemon: tab release failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return
@@ -1035,6 +1040,7 @@ def _run_tab_release(
     report.tabs_released.extend(
         f"{short_id(row.session_id).rstrip()} {row.term_tty}" for row in terms
     )
+    report.tabs_released.extend(f"badge {key}" for key in closed)
 
 
 def _run_handoff_finalize(

@@ -372,6 +372,59 @@ def test_full_palette_never_duplicates_nor_evicts_an_inherited_claim() -> None:
     assert sorted(claims.values()) == sorted(tabsymbol.PALETTE)  # no duplicate
 
 
+_START = "Sat Dec 19 13:16:53 2026"
+
+
+def _surface_palette(monkeypatch: pytest.MonkeyPatch, dead: set[int]) -> list[str]:
+    """Fill the palette with Ghostty surface claims (leader pid 1000+i); a fake ``ps`` shows
+    every leader but those in *dead* alive with its start stamp. Returns the keys, oldest
+    first."""
+    keys = [
+        surface.surface_key(f"/dev/ttys{i:03d}", leader=1000 + i, leader_start=_START)
+        for i in range(len(tabsymbol.PALETTE))
+    ]
+    procs = {1000 + i: (f"ttys{i:03d}", _START) for i in range(len(keys)) if 1000 + i not in dead}
+    monkeypatch.setattr(surface, "read_procs", lambda: procs)
+    assert {tabsymbol.assign(k, folder=f"/repo/{k}") for k in keys} == set(tabsymbol.PALETTE)
+    _age(*keys)
+    return keys
+
+
+@pytest.mark.parametrize("dead", [set(), {1003, 1007}])
+def test_full_palette_reaps_closed_tabs_and_never_evicts_an_open_one(
+    monkeypatch: pytest.MonkeyPatch, dead: set[int]
+) -> None:
+    """tp#3515: on a palette full of Ghostty surface claims a new tab first drops the claims
+    of closed tabs (leader gone) and takes a freed badge; with every tab open it gets no
+    badge (None) and the oldest open tab keeps its badge, instead of losing it by mtime."""
+    keys = _surface_palette(monkeypatch, dead)
+    before = _claims()
+    new = surface.surface_key("/dev/ttys099", leader=1099, leader_start=_START)
+    got = tabsymbol.assign(new, folder="/repo/new")
+    claims = _claims()
+    gone = {tabsymbol.slug(keys[pid - 1000]) for pid in dead}
+    assert set(before) - set(claims) == gone  # only closed tabs lost their claim
+    assert all(claims[name] == before[name] for name in set(before) - gone)
+    if dead:
+        assert got in {before[name] for name in gone}
+    else:
+        assert got is None and new not in claims
+
+
+def test_full_palette_evicts_an_iterm_claim_before_no_badge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unprovable iTerm-id claim stays evictable by age; a live surface claim never is."""
+    keys = _surface_palette(monkeypatch, set())
+    last = tabsymbol.slug(keys[-1])
+    iterm_badge = _claims()[last]
+    (tabsymbol.cache_dir() / last).unlink()
+    assert tabsymbol.assign("w0t1p0:ITERM", folder="/repo/i") == iterm_badge
+    _age("w0t1p0:ITERM", *keys[:-1])
+    assert tabsymbol.assign("w0t2p0:NEW", folder="/repo/n") == iterm_badge
+    assert "w0t1p0_ITERM" not in _claims()
+
+
 # --------------------------------------------------------------------------- #
 # title-sync: assign-if-missing + marker-preserving push to the iTerm tab
 # --------------------------------------------------------------------------- #
