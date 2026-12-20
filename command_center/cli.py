@@ -971,20 +971,10 @@ def cmd_subgoal_history(args: argparse.Namespace) -> int:
 
 def _git_toplevel(path: str) -> str | None:
     """The git repo root containing *path* (None if not in a repo / git unavailable)."""
-    import subprocess
+    from .quickrun import run_stdout
 
     start = path if os.path.isdir(path) else os.path.dirname(path)
-    try:
-        proc = subprocess.run(
-            ["git", "-C", start, "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return proc.stdout.strip() or None
+    return run_stdout(["git", "-C", start, "rev-parse", "--show-toplevel"])
 
 
 def cmd_handoff(args: argparse.Namespace) -> int:

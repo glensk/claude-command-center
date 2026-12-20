@@ -63,7 +63,6 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 # pylint: disable=too-many-lines  # one cohesive feature: resolve the tab, then draw it
 import argparse
 import os
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,6 +71,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from . import livestatus, sessionmd, transcript_cache
 from .adapters import ClaudeAdapter
 from .models import AimRevision, Session, synthesize_aim_revision
+from .quickrun import run_stdout
 from .store import Store
 
 if TYPE_CHECKING:  # annotations only
@@ -133,18 +133,7 @@ def _uuid(iterm_session_id: str | None) -> str | None:
 
 def _osascript(script: str) -> str | None:
     """Run a one-line AppleScript and return its stdout (stripped), or ``None``."""
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    out = result.stdout.strip()
-    return out or None
+    return run_stdout(["osascript", "-e", script])
 
 
 def frontmost_app() -> str:
