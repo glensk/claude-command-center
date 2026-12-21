@@ -1,20 +1,24 @@
-"""Tests for ``ccc update-window-drill`` (tp#3247 B12a): arming, the firing, the preflight."""
+"""Tests for ``ccc update-window-drill`` (tp#3247 B12a, B11x): arming, the firing, the
+preflight, the stager's tp/cc-worker contracts and the post-boot fixture relaunch."""
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import plistlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from windowstub import Fake as WindowFake
 
 from command_center import config, launchd
 from command_center import reboot_headless as rh
 from command_center import reboot_park as rp
+from command_center import update_window as uw
 from command_center import update_window_drill as d
 
 # pylint: disable=redefined-outer-name  # pytest fixtures are injected by parameter name
@@ -33,32 +37,57 @@ def _at(hour: int, minute: int = 0, day: int = 15) -> datetime:
 
 
 class FakeStager:
-    """Stages fixtures in memory; ``states`` decides each kind's proof."""
+    """Stages fixtures in memory; ``states`` decides each kind's proof (a list: one answer
+    per proof, the last one repeated)."""
 
     def __init__(self) -> None:
         self.staged: list[dict[str, Any]] = []
-        self.states = dict.fromkeys(d.KINDS, True)
+        self.states: dict[str, Any] = dict.fromkeys(d.KINDS, True)
         self.repos = {101: "sre/drill-worker-test", 102: "sre/drill-drive-test"}
+        self.ended: list[int] = []
+        self.residues: dict[str, list[str]] = {}
+        self.persisted: list[list[str]] = []  # the kinds in the run state at each write
 
     def item_repo(self, item: int) -> str | None:
         return self.repos.get(item)
 
-    def stage(self, spec: dict[str, Any], run_id: str, nonce: str, scratch: Path) -> dict[str, Any]:
-        del run_id, scratch
+    def stage(  # pylint: disable=too-many-arguments
+        self,
+        spec: dict[str, Any],
+        run_id: str,
+        nonce: str,
+        scratch: Path,
+        *,
+        until: float | None = None,
+        persist: Any = None,
+    ) -> dict[str, Any]:
+        del run_id, scratch, until
         handle: dict[str, Any] = {"kind": spec["kind"], "seat": spec["seat"], "nonce": nonce}
         ids: dict[str, dict[str, Any]] = {
             d.KIND_TYPED: {"session_id": TYPED_SID},
             d.KIND_STOP_HOOK: {"session_id": TURN_SID},
-            d.KIND_WORKER: {"launch": 501, "worker": "w-tp101-aaaaaa", "item": 101},
-            d.KIND_DRIVE: {"launch": 502, "item": 102},
-        }
+            d.KIND_WORKER: {
+                "launch": 501, "attempt": "att-501", "worker": "w-tp101-aaaaaa", "item": 101,
+            },
+            d.KIND_DRIVE: {"launch": 502, "attempt": "att-502", "item": 102},
+        }  # fmt: skip
         handle.update(ids[spec["kind"]])
         self.staged.append(handle)
+        if persist is not None:
+            persist(handle)
         return handle
 
     def prove(self, handle: dict[str, Any]) -> tuple[bool, str]:
-        ok = self.states[handle["kind"]]
+        state = self.states[handle["kind"]]
+        ok = (state.pop(0) if len(state) > 1 else state[0]) if isinstance(state, list) else state
         return ok, "in state" if ok else "never reached its state"
+
+    def end(self, handle: dict[str, Any]) -> str:
+        self.ended.append(handle["launch"])
+        return "cancelled"
+
+    def residue(self, handle: dict[str, Any]) -> list[str]:
+        return list(self.residues.get(handle["kind"], []))
 
 
 class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per seam
@@ -80,6 +109,11 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         self.stager = FakeStager()
         self.ticks: list[bool] = []
         self.ready = True
+        done = {"request": "requested", "outcome": rh.DONE_CHECKPOINT}
+        self.receipts: list[dict[str, Any]] = [
+            {"kind": "launch", "launch": 501, "attempt": "att-501", **done},
+            {"kind": "launch", "launch": 502, "attempt": "att-502", **done},
+        ]
         self.park_phase = "parked"
         self.shutdowns = 0
         self.shutdown_rc = 0
@@ -128,7 +162,12 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
             self.mono += 600
             return 0, {"action": "park", "generation": GEN, "result": {"phase": self.park_phase}}
         self.mono += 1
-        step = {"generation": GEN, "action": "wait", "headless_ready": self.ready}
+        step = {
+            "generation": GEN,
+            "action": "wait",
+            "headless_ready": self.ready,
+            "headless": {"headless_ready": self.ready, "entries": self.receipts},
+        }
         return 0, {"action": "reconcile", "manifests": [step]}
 
     def resume(self, path: Path) -> tuple[int, dict[str, Any] | str]:
@@ -532,3 +571,419 @@ def test_run_needs_exactly_one_mode(fake: Fake, capsys: pytest.CaptureFixture[st
     )
     assert d.run(args, fake.deps()) == 2
     assert "exactly one" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B11x: the stager against real-shaped tp / cc-worker replies
+# --------------------------------------------------------------------------- #
+def _row(launch: int, item: int, kind: str, state: str, attempt: str | None = None) -> dict:
+    """A ``tp_launches`` row as ``tp launch add|plan|show -j`` prints it."""
+    return {
+        "id": launch, "tp_id": item, "box_id": "B1" if kind == "box" else None, "kind": kind,
+        "model": "sonnet", "state": state, "generation": 0, "attempt_id": attempt,
+        "lease_until": None, "next_try_at": None, "ready_since": "2026-12-15T01:30:00+01:00",
+        "failures": 0, "defers": 0, "run_id": None, "admitted_at": None, "outcome": None,
+        "created_by_session": None, "key": f"{item}:{kind}:{launch}",
+        "created_at": "2026-12-15T01:30:00+01:00", "updated_at": "2026-12-15T01:30:00+01:00",
+    }  # fmt: skip
+
+
+def _plan_doc(launch: int, item: int, action: str = "queued", **verdict: Any) -> dict:
+    """``tp launch plan N -j``: ``launches[]`` holds the queued row or nothing."""
+    return {
+        "action": "plan",
+        "launches": [_row(launch, item, "box", "ready")] if action == "queued" else [],
+        "verdict": {
+            "tp_id": item, "action": action, "box_id": "B1", "model": "sonnet",
+            "reason": f"queued launch {launch}", "launch_id": launch, "state": "ready",
+            "owner": None, "waiting": None, "excluded": None, "passed": [], "replaces": None,
+            "cause": None, **verdict,
+        },
+    }  # fmt: skip
+
+
+def _add_doc(launch: int, item: int, created: bool = True, kind: str = "work") -> dict:
+    """``tp launch add N -k work -j``."""
+    row = _row(launch, item, kind, "ready")
+    return {"action": "add", "created": created, "replaced": False, "launch": row, "notes": []}
+
+
+def _show_doc(launch: int, item: int, kind: str, state: str, attempt: str | None) -> dict:
+    """``tp launch show ID -j`` (the row plus the executor facts)."""
+    row = {**_row(launch, item, kind, state, attempt), "account": "main", "attempts": []}
+    return {"action": "show", "launch": row}
+
+
+def _leased(launch: int, item: int, kind: str, attempt: str = "") -> dict:
+    """``tp dispatch -o -i -m on -c 1 -F ID -j``: a lease (tp B11y ``fixture_verdict``)."""
+    return {
+        "launch": launch, "verdict": "leased", "reason": f"leased launch {launch}",
+        "tp_id": item, "kind": kind, "attempt": attempt or f"att-{launch}", "account": "main",
+        "pid": 4242,
+    }  # fmt: skip
+
+
+def _busy(launch: int) -> dict:
+    return {"launch": launch, "verdict": "busy", "reason": "another sweep holds the lock"}
+
+
+def _worker(name: str, item: int, session: str) -> dict:
+    """One ``cc-worker.py list -n -j`` row (no launch binding of its own)."""
+    return {
+        "name": name, "item": item, "bg_id": "bg1", "protocol_state": "working",
+        "account": "main", "overseer_kind": "dispatch", "repo": "drill-worker-test",
+        "worker_session": session, "generation": 1, "capsule": None, "deadline": None,
+        "runtime_state": "running", "lease": True, "orphaned": False, "retired": None,
+        "hand_pending": None, "hand_refused": None, "activity": None,
+        "reboot_candidate": "live", "reboot_detail": "live host",
+    }  # fmt: skip
+
+
+class TpRun:
+    """``StageDeps.run``: queued replies per verb (the last one repeats); argv and env kept."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+        self.replies: dict[str, list[tuple[int, Any]]] = {}
+
+    def on(self, key: str, *replies: tuple[int, Any]) -> None:
+        self.replies.setdefault(key, []).extend(replies)
+
+    @staticmethod
+    def key(argv: list[str]) -> str:
+        name = Path(argv[0]).name
+        if name == "tp" and argv[1] == "launch":
+            return " ".join(["tp", *argv[1:4]])
+        if name == "tp" and argv[1] == "dispatch":
+            return f"tp dispatch {argv[argv.index('-F') + 1]}"
+        return f"{name} {argv[1]}"
+
+    def __call__(
+        self, argv: list[str], env: dict[str, str] | None = None, timeout: float = 0
+    ) -> tuple[int, str, str]:
+        del timeout
+        self.calls.append((argv, env))
+        queue = self.replies.get(self.key(argv)) or [(1, "")]
+        code, doc = queue.pop(0) if len(queue) > 1 else queue[0]
+        out = doc if isinstance(doc, str) else json.dumps(doc, indent=2)
+        return code, out, "" if code == 0 else "refused"
+
+    def keys(self) -> list[str]:
+        return [self.key(argv) for argv, _ in self.calls]
+
+
+def _stager(fake: Fake, run: TpRun, records: dict[str, dict] | None = None) -> d.Stager:
+    return d.Stager(
+        d.StageDeps(
+            run=run,
+            which=lambda name: f"/bin/{name}",
+            activity=lambda sid: "background task in flight",
+            sleep=fake.sleep,
+            monotonic=lambda: fake.mono,
+            worker_record=lambda row: (records or {}).get(str(row.get("worker_session"))),
+        )
+    )
+
+
+def _real(fake: Fake, run: TpRun, records: dict[str, dict] | None = None) -> d.DrillDeps:
+    """The fake's deps with the REAL stager on *run* (specs recorded with the fake one)."""
+    return dataclasses.replace(fake.deps(), stager=_stager(fake, run, records))
+
+
+_TWO_ROWS = {**_plan_doc(501, 101), "launches": [_row(501, 101, "box", "ready")] * 2}
+_REVIEW_ROW = {**_plan_doc(501, 101), "launches": [_row(501, 101, "review", "ready")]}
+
+
+@pytest.mark.parametrize(
+    ("adapter", "doc", "item", "want"),
+    [
+        (d.plan_launch, _plan_doc(501, 101), 101, 501),
+        (d.plan_launch, _plan_doc(499, 101, action="open"), 101, None),  # an existing launch
+        (d.plan_launch, {**_plan_doc(501, 101), "review": {"action": "review_queued"}}, 101, None),
+        (d.plan_launch, _plan_doc(501, 101, owner="overseer"), 101, None),  # a hand box
+        (d.plan_launch, {**_plan_doc(501, 101), "launches": []}, 101, None),
+        (d.plan_launch, _TWO_ROWS, 101, None),  # ambiguous
+        (d.plan_launch, _REVIEW_ROW, 101, None),
+        (d.plan_launch, _plan_doc(501, 999), 101, None),  # another item's row
+        (d.plan_launch, {"launch_id": 501}, 101, None),  # the old guess at the shape
+        (d.add_launch, _add_doc(502, 102), 102, 502),
+        (d.add_launch, _add_doc(498, 102, created=False), 102, None),  # an existing launch
+        (d.add_launch, _add_doc(502, 102, kind="review"), 102, None),
+        (d.add_launch, _add_doc(502, 999), 102, None),
+        (d.add_launch, {"id": 502}, 102, None),
+    ],
+)
+def test_launch_reply_contracts(adapter: Any, doc: dict, item: int, want: int | None) -> None:
+    """Regression: ``_launch_id`` read neither ``tp launch plan``'s ``launches[]``/``verdict``
+    nor ``tp launch add``'s ``created``/``launch``; existing, review or ambiguous rows refuse."""
+    launch, why = adapter(doc, item)
+    assert launch == want
+    assert bool(why) == (want is None)
+
+
+def test_item_repo_reads_the_matching_items_entry(fake: Fake) -> None:
+    """Regression: ``item_repo`` read a top-level ``repo``; ``tp show N -j`` lists ``items[]``."""
+    run = TpRun()
+    show = {"schema_version": 1, "generated_at": "2026-12-15T01:30:00+01:00", "items": [
+        {"tp_id": 7, "title": "other", "repo": "home/tp"},
+        {"tp_id": 101, "title": "fixture", "status": "open", "repo": "sre/drill-worker-test"},
+    ]}  # fmt: skip
+    run.on("tp show", (0, show))
+    stager = _stager(fake, run)
+    assert stager.item_repo(101) == "sre/drill-worker-test"
+    assert stager.item_repo(5) is None
+    run.replies["tp show"] = [(0, {"repo": "sre/x-test", "items": []})]
+    assert stager.item_repo(101) is None
+
+
+def _headless_spec(kind: str) -> dict[str, Any]:
+    return {"kind": kind, "seat": "main", "item": 101 if kind == d.KIND_WORKER else 102}
+
+
+def test_stage_retries_contention_on_the_same_launch(fake: Fake, tmp_path: Path) -> None:
+    run = TpRun()
+    run.on("tp launch plan 101", (0, _plan_doc(501, 101)))
+    run.on("tp launch say 501", (0, "said"))
+    run.on("tp dispatch 501", (1, _busy(501)), (1, _busy(501)), (0, _leased(501, 101, "box")))
+    seen: list[dict[str, Any]] = []
+    handle = _stager(fake, run).stage(
+        _headless_spec(d.KIND_WORKER), "r1", "n1", tmp_path, until=fake.mono + 300,
+        persist=lambda h: seen.append(dict(h)),
+    )  # fmt: skip
+    assert "error" not in handle
+    assert handle["launch"] == 501 and handle["attempt"] == "att-501"
+    assert handle["dispatch"]["tries"] == 3
+    assert run.keys() == ["tp launch plan 101", "tp launch say 501", *["tp dispatch 501"] * 3]
+    envs = {TpRun.key(argv): env for argv, env in run.calls}
+    assert envs["tp launch plan 101"] == {"TP_DISPATCH_NUDGE": "0"}
+    assert envs["tp dispatch 501"] == {"TP_CLAUDE_ACCOUNT": "main"}
+    dispatch = next(argv for argv, _ in run.calls if argv[1] == "dispatch")
+    assert dispatch[1:] == ["dispatch", "-o", "-i", "-m", "on", "-c", "1", "-F", "501", "-j"]
+    assert seen[0]["launch"] == 501 and "attempt" not in seen[0]  # recorded at creation
+    assert seen[1]["attempt"] == "att-501"  # the attempt recorded at the lease
+    assert fake.mono == 2 * d.STAGE_RETRY_SEC
+
+
+def test_stage_contention_past_the_deadline_fails(fake: Fake, tmp_path: Path) -> None:
+    run = TpRun()
+    run.on("tp launch add 102", (0, _add_doc(502, 102)))
+    run.on("tp launch say 502", (0, "said"))
+    run.on("tp dispatch 502", (1, _busy(502)))
+    handle = _stager(fake, run).stage(
+        _headless_spec(d.KIND_DRIVE), "r1", "n1", tmp_path, until=fake.mono + 25
+    )
+    assert "busy" in handle["error"] and handle["launch"] == 502 and "attempt" not in handle
+    assert run.keys().count("tp dispatch 502") == 3  # at 0, 10 and 20 s; never another launch
+
+
+def test_existing_launch_is_refused_and_never_touched(fake: Fake, tmp_path: Path) -> None:
+    run = TpRun()
+    run.on("tp launch add 102", (0, _add_doc(498, 102, created=False)))
+    stager = _stager(fake, run)
+    handle = stager.stage(_headless_spec(d.KIND_DRIVE), "r1", "n1", tmp_path)
+    assert "already existed" in handle["error"]
+    assert "launch" not in handle  # not ours: a cleanup never cancels it
+    assert run.keys() == ["tp launch add 102"]
+    assert stager.end(handle) == "nothing created"
+
+
+def test_worker_proof_binds_launch_and_attempt_not_the_item(fake: Fake) -> None:
+    """Regression: the proof took any live dispatch worker of the item (a stale one too)."""
+    run = TpRun()
+    run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "running", "att-501")))
+    stale = _worker("w-tp101-old", 101, "sess-old")
+    run.on("cc-worker.py list", (0, [stale]))
+    records = {
+        "sess-old": {"name": "w-tp101-old", "launch": {"id": 400, "attempt": "att-400"}},
+        "sess-new": {"name": "w-tp101-new", "launch": {"id": 501, "attempt": "att-501"}},
+    }
+    stager = _stager(fake, run, records)
+    handle = {"kind": d.KIND_WORKER, "seat": "main", "launch": 501, "attempt": "att-501"}
+    ok, detail = stager.prove(handle)
+    assert not ok and "no live dispatch-owned worker runs launch 501" in detail
+    run.replies["cc-worker.py list"] = [(0, [stale, _worker("w-tp101-new", 101, "sess-new")])]
+    ok, detail = stager.prove(handle)
+    assert ok and handle["worker"] == "w-tp101-new"
+    run.replies["tp launch show 501"] = [(0, _show_doc(501, 101, "box", "running", "att-9"))]
+    ok, detail = stager.prove(handle)
+    assert not ok and "not 'att-501'" in detail  # a new attempt is not the staged fixture
+
+
+def test_nonce_failure_after_enqueue_ends_the_launch(fake: Fake) -> None:
+    specs = d.build_specs(fake.deps(), _specs_args())
+    run = TpRun()
+    run.on("tp launch plan 101", (0, _plan_doc(501, 101)))
+    run.on("tp launch say 501", (1, "tp launch say: no such launch"))
+    run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "ready", None)))
+    cancelled = {"action": "cancel", "launch": _row(501, 101, "box", "cancelled")}
+    run.on("tp launch cancel 501", (0, cancelled))
+    rc, report = d.preflight(_real(fake, run), specs)
+    assert rc == 2 and report["verdict"] == "inconclusive"
+    assert not any(k.startswith(("tp dispatch", "ccc")) for k in run.keys())
+    assert "tp launch cancel 501" in run.keys()
+    assert report["ended"] == {"501": "cancelled"}
+    saved = json.loads((fake.home / d.RUNS_DIR / f"{report['run']}.json").read_text())
+    assert saved["fixtures"][0]["launch"] == 501 and "say" in saved["fixtures"][0]["error"]
+    assert fake.holds == [] and fake.preflight_parks == []
+
+
+def test_partial_staging_stops_the_running_fixture(fake: Fake) -> None:
+    specs = d.build_specs(fake.deps(), _specs_args())
+    run = TpRun()
+    run.on("tp launch plan 101", (0, _plan_doc(501, 101)))
+    run.on("tp launch say 501", (0, "said"))
+    run.on("tp dispatch 501", (0, _leased(501, 101, "box")))
+    run.on("tp launch add 102", (1, "tp launch add: item 102 is closed"))
+    run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "running", "att-501")))
+    run.on("cc-worker.py list", (0, []))
+    run.on("cc-worker.py stop", (0, "stopped"))
+    rc, report = d.preflight(_real(fake, run), specs)
+    assert rc == 2
+    stop = [argv for argv, _ in run.calls if TpRun.key(argv) == "cc-worker.py stop"]
+    assert stop == [["/bin/cc-worker.py", "stop", "-l", "501", "-n"]]
+    assert report["ended"] == {"501": "stopped"}  # the drive fixture created nothing
+    assert not any(k.startswith("ccc") for k in run.keys())  # no interactive turn started
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B11x: the firing's gates
+# --------------------------------------------------------------------------- #
+def test_fire_stages_headless_first_and_records_the_generation(fake: Fake) -> None:
+    deps = _record_and_arm(fake)
+    assert _fire_at(fake, deps, _at(1, 30)) == 0
+    kinds = [h["kind"] for h in fake.stager.staged]
+    assert kinds == [d.KIND_WORKER, d.KIND_DRIVE, d.KIND_TYPED, d.KIND_STOP_HOOK]
+    rec = json.loads((fake.home / d.GENERATIONS_DIR / f"{GEN}.json").read_text())
+    pairs = [(f["launch"], f["attempt"]) for f in rec["fixtures"]]
+    assert pairs == [(501, "att-501"), (502, "att-502")]
+    recheck = [ln for ln in _log(fake) if ln["step"] == "fixtures_recheck"]
+    assert recheck and recheck[0]["ok"]
+
+
+def test_fire_fixture_exits_before_the_park_is_inconclusive(fake: Fake) -> None:
+    deps = _record_and_arm(fake)
+    fake.stager.states[d.KIND_STOP_HOOK] = [True, False]  # proven, then its turn ended
+    assert _fire_at(fake, deps, _at(1, 30)) == 2
+    assert fake.ticks == [] and fake.shutdowns == 0
+    last = d.status(deps)["last_run"]
+    assert any("stop_hook" in u and "recheck" in u for u in last["unproven"])
+    assert fake.stager.ended == [501, 502]
+
+
+def test_fire_headless_ready_without_a_named_receipt_does_not_restart(fake: Fake) -> None:
+    """Regression: the shutdown gate took the aggregate ``headless_ready`` alone."""
+    deps = _record_and_arm(fake)
+    fake.receipts = [
+        fake.receipts[0],
+        {**fake.receipts[1], "attempt": "att-old"},  # the drive launch's OTHER attempt
+    ]
+    assert _fire_at(fake, deps, _at(1, 30)) == 1
+    assert fake.shutdowns == 0
+    assert fake.resumes == [rp.manifest_path(fake.root, GEN)]
+    why = d.status(deps)["last_run"]["why"]
+    assert why == "named fixture receipt missing: drive launch 502 attempt att-502"
+
+
+def test_fire_refuses_specs_changed_after_arming(fake: Fake) -> None:
+    deps = _record_and_arm(fake)
+    armed = json.loads((fake.home / d.ARMED_FILE).read_text())
+    specs = json.loads((fake.home / d.FIXTURES_FILE).read_text())
+    assert armed["fixtures_digest"] == d.specs_digest(specs)
+    specs["fixtures"][2]["seat"] = "second"
+    d._write_json(fake.home / d.FIXTURES_FILE, specs)
+    assert _fire_at(fake, deps, _at(1, 30)) == 2
+    assert fake.stager.staged == [] and fake.ticks == [] and fake.shutdowns == 0
+    last = d.status(deps)["last_run"]
+    assert last["verdict"] == "inconclusive" and "changed since the arming" in last["why"]
+
+
+def test_preflight_fails_on_residue_or_a_held_hold(fake: Fake) -> None:
+    specs = d.build_specs(fake.deps(), _specs_args())
+    fake.stager.residues[d.KIND_DRIVE] = ["launch 502 ready (a ready row)"]
+    rc, report = d.preflight(fake.deps(), specs)
+    assert rc == 1 and report["verdict"] == "fail" and report["hold_released"]
+    assert report["residue"] == ["launch 502 ready (a ready row)"]
+    assert fake.stager.ended == [501, 502]
+    fake.stager.residues.clear()
+    deps = dataclasses.replace(
+        fake.deps(),
+        release=lambda token: "refused: tp unreachable",
+        resume=lambda path: (0, {"manifests": [{"hold_release": None}]}),
+    )
+    rc, report = d.preflight(deps, specs)
+    assert rc == 1 and not report["hold_released"] and report["residue"] == []
+
+
+# --------------------------------------------------------------------------- #
+# tp#3247 B11x: the post-boot relaunch
+# --------------------------------------------------------------------------- #
+def _generation_record(fake: Fake) -> None:
+    worker = {"kind": "worker", "launch": 501, "attempt": "att-501", "seat": "second", "item": 101}
+    drive = {"kind": "drive", "launch": 502, "attempt": "att-502", "seat": "main", "item": 102}
+    d._write_json(
+        fake.home / d.GENERATIONS_DIR / f"{GEN}.json",
+        {"generation": GEN, "run": "r1", "fixtures": [worker, drive], "relaunch": {}},
+    )
+
+
+def test_post_boot_relaunch_is_idempotent_across_ticks(fake: Fake) -> None:
+    _generation_record(fake)
+    run = TpRun()
+    run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "ready", None)))
+    run.on("tp launch show 502", (0, _show_doc(502, 102, "work", "ready", None)))
+    run.on("tp dispatch 501", (1, _busy(501)), (0, _leased(501, 101, "box", "att-new1")))
+    run.on("tp dispatch 502", (0, _leased(502, 102, "work", "att-new2")))
+    deps = _real(fake, run)
+    out = d.relaunch_fixtures(deps, GEN)
+    assert out is not None
+    verdicts = {k: v["verdict"] for k, v in out["relaunch"].items()}
+    assert verdicts == {"501": "leased", "502": "leased"}
+    assert out["relaunch"]["501"]["tries"] == 2
+    envs = [env for argv, env in run.calls if argv[1] == "dispatch"]
+    assert envs == [{"TP_CLAUDE_ACCOUNT": "second"}] * 2 + [{"TP_CLAUDE_ACCOUNT": "main"}]
+    before = len(run.calls)
+    again = d.relaunch_fixtures(deps, GEN)  # B12b's repeated tick
+    assert again is not None and len(run.calls) == before  # nothing read, nothing started
+    saved = json.loads((fake.home / d.GENERATIONS_DIR / f"{GEN}.json").read_text())
+    assert saved["relaunch"]["502"]["attempt"] == "att-new2"
+    assert d.relaunch_fixtures(deps, "20261215T000000Z-other") is None  # no drill generation
+
+
+def test_post_boot_relaunch_sees_an_admitted_successor(fake: Fake) -> None:
+    _generation_record(fake)
+    run = TpRun()
+    run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "running", "att-succ")))
+    run.on("tp launch show 502", (0, _show_doc(502, 102, "work", "done", "att-502")))
+    out = d.relaunch_fixtures(_real(fake, run), GEN)
+    assert out is not None
+    assert out["relaunch"]["501"]["verdict"] == "admitted"
+    assert out["relaunch"]["502"]["verdict"] == "ended"
+    assert not any(argv[1] == "dispatch" for argv, _ in run.calls)
+
+
+def test_update_window_relaunches_only_after_a_changed_boot_release(tmp_path: Path) -> None:
+    wf = WindowFake(tmp_path, datetime(2026, 12, 15, 3, 30, tzinfo=ZRH).astimezone(UTC))
+    calls: list[str] = []
+    release = {"value": "refused: tp unreachable"}  # the hold still stands at first
+
+    def resume(path: Path) -> tuple[int, dict[str, Any] | str]:
+        return 0, {"manifests": [{"generation": path.stem, "hold_release": release["value"]}]}
+
+    def relaunch(gen: str) -> dict[str, Any]:
+        calls.append(gen)
+        return {"generation": gen, "relaunch": {}}
+
+    deps = dataclasses.replace(wf.deps(), resume=resume, drill_relaunch=relaunch)
+    created = datetime(2026, 12, 15, 1, 0, tzinfo=ZRH).astimezone(UTC)
+    wf.manifest("gpost", boot="1764000000.9", created=created)
+    rc, rec = uw.tick(deps)
+    assert rc == 0 and not calls and "drill_relaunch" not in rec["manifests"][0]
+    release["value"] = "released"
+    rc, rec = uw.tick(deps)
+    assert calls == ["gpost"] and rec["manifests"][0]["drill_relaunch"]["generation"] == "gpost"
+    rp.manifest_path(wf.root, "gpost").unlink()
+    wf.now = datetime(2026, 12, 15, 7, 0, tzinfo=ZRH).astimezone(UTC)
+    wf.manifest("gsame", created=wf.now - timedelta(hours=6))  # same boot, window over
+    rc, rec = uw.tick(deps)
+    assert rec["manifests"][0]["action"] == "resume_same_boot"
+    assert calls == ["gpost"]  # same-boot reconciliation never relaunches

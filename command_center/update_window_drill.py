@@ -47,6 +47,32 @@ one-shot job of 2026-12-13 (only its log is left) with a verb:
 
 Every step appends one JSON line to ``update-window-drill.log`` in the drill's state dir
 (``$CCC_HOME/command-center/update-window-drill/``, ``0600``).
+
+tp#3247 B11x (the runner fixes):
+
+* **Staging** — the headless fixtures go first: ``tp launch plan W -j`` must answer a newly
+  queued ``box`` row of W (:func:`plan_launch`), ``tp launch add D -k work -j`` a created
+  ``work`` row of D (:func:`add_launch`); an existing, review or ambiguous row refuses. Both
+  run with ``TP_DISPATCH_NUDGE=0``; each launch id (and later its attempt) lands in the run
+  state file the moment it exists. The nonce note (``tp launch say``) goes out before the
+  exact selector ``tp dispatch -o -i -m on -c 1 -F <launch> -j`` (tp B11y) leases the row
+  with ``TP_CLAUDE_ACCOUNT`` pinned; ``busy`` is retried against the SAME launch until the
+  staging deadline. Only once both headless fixtures are proven do the interactive ones
+  start (the five-minute Stop-hook turn), and all four are rechecked right before the
+  park. A failed staging ends what it created (``tp launch cancel`` for a ready row,
+  ``cc-worker.py stop -l ID -n`` for a running one).
+* **Proof** — the worker fixture is the dispatch-owned cc-worker row whose registry record
+  runs that launch and attempt (never "a worker of the item"); the night's shutdown needs
+  ``checkpointed_exited`` for BOTH named fixture launches (launch and attempt) of the
+  generation, not just ``headless_ready``.
+* **Arming** binds the digest of ``fixtures.json`` (:func:`specs_digest`); a firing whose
+  specs changed since is ``inconclusive``.
+* **Post-boot** — the firing records the generation's fixture launches
+  (``generations/<gen>.json``); the changed-boot reconciliation of that generation, once the
+  hold is released, submits each requeued fixture launch through the exact selector pinned
+  to its recorded seat (:func:`relaunch_fixtures`; nothing else would start it), retries
+  ``busy`` within :data:`RECOVERY_BUDGET_SEC` and records each launch's verdict, so a
+  repeated tick sees the admitted successor and starts nothing.
 """
 
 from __future__ import annotations
@@ -64,6 +90,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 # pylint: disable=too-many-lines  # one runner: arming, firing, preflight and its fixtures
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -71,12 +98,14 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
+from . import reboot_headless as rh
 from . import reboot_park as rp
 from . import update_window as uw
 
@@ -109,6 +138,21 @@ PREFLIGHT_SLACK = timedelta(minutes=15)
 PREFLIGHT_HOLD_REASON = "update-window drill preflight"
 SUBPROCESS_TIMEOUT_SEC = 120
 TEST_REPO_SUFFIX = "-test"
+#: tp#3247 B11x: the exact selector's contention retry (same launch) and the post-boot
+#: relaunch's recovery budget.
+STAGE_RETRY_SEC = 10.0
+RECOVERY_BUDGET_SEC = 300.0
+#: The exact selector's verdicts worth another try against the same launch.
+RETRY_VERDICTS = frozenset({"busy"})
+LEASED = "leased"
+#: tp launch states: a row the dispatcher may still lease, a live executor, ended.
+READY_STATES = frozenset({"ready", "waiting"})
+LIVE_STATES = frozenset({"leased", "running"})
+ENDED_STATES = frozenset({"done", "failed", "dead", "cancelled"})
+#: A post-boot relaunch verdict that never starts anything again.
+RELAUNCH_FINAL = frozenset({LEASED, "admitted", "ended"})
+NO_NUDGE = {"TP_DISPATCH_NUDGE": "0"}
+CC_WORKER = "cc-worker.py"
 
 SHUTDOWN_ARGV = ("sudo", "-n", "/sbin/shutdown", "-r", "now")
 CAFFEINATE = "/usr/bin/caffeinate"
@@ -120,6 +164,7 @@ LOG_FILE = "update-window-drill.log"
 OUT_FILE = "update-window-drill.out"
 CLAIMS_DIR = "claims"
 RUNS_DIR = "runs"
+GENERATIONS_DIR = "generations"
 SCRATCH_DIR = "scratch"
 
 #: Interactive park states that end a running entry's park (anything else = not parked).
@@ -508,14 +553,29 @@ def build_specs(deps: DrillDeps, args: argparse.Namespace) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # The fixture stager
 # --------------------------------------------------------------------------- #
+def _default_worker_record(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The cc-worker registry record behind a ``cc-worker.py list -j`` row (``None``:
+    unreadable). ``list -j`` carries no launch binding; the record (keyed by the worker
+    session, else the name, under ``$CC_WORKERS_DIR`` or ``~/.local/state/cc-workers``)
+    holds ``launch.id`` and ``launch.attempt``."""
+    key = str(row.get("worker_session") or row.get("name") or "")
+    if not key or "/" in key or key.startswith("."):
+        return None
+    root = Path(os.environ.get("CC_WORKERS_DIR") or Path.home() / ".local/state/cc-workers")
+    return _read_json(root.expanduser() / f"{key}.json")
+
+
 @dataclass
 class StageDeps:
-    """The stager's side effects: argv runs (``ccc``, ``tp``, ``cc-worker.py``) and the
-    session activity read."""
+    """The stager's side effects: argv runs (``ccc``, ``tp``, ``cc-worker.py``), the
+    session activity read, the clock of the contention retry and the worker registry read."""
 
     run: Callable[..., tuple[int, str, str]] = _run
     which: Callable[[str], str | None] = shutil.which
     activity: Callable[[str], str | None] = _default_activity
+    sleep: Callable[[float], None] = time.sleep
+    monotonic: Callable[[], float] = time.monotonic
+    worker_record: Callable[[dict[str, Any]], dict[str, Any] | None] = _default_worker_record
 
 
 def _json_doc(out: str) -> Any:
@@ -529,16 +589,62 @@ def _json_doc(out: str) -> Any:
             return None
 
 
-def _launch_id(doc: Any) -> int | None:
-    """The launch id of a ``tp launch add|plan -j`` reply."""
-    if isinstance(doc, dict):
-        for key in ("launch_id", "id"):
-            if isinstance(doc.get(key), int):
-                return int(doc[key])
-        inner = doc.get("launch")
-        if isinstance(inner, dict) and isinstance(inner.get("id"), int):
-            return int(inner["id"])
-    return None
+def _int_id(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _tail(code: int, out: str, err: str) -> str:
+    return (err or out).strip()[:200] or f"exit {code}"
+
+
+def plan_launch(doc: Any, item: int) -> tuple[int | None, str]:  # pylint: disable=too-many-return-statements  # one exit per refusal
+    """``tp launch plan W -j`` → ``(launch id, "")`` of the box row it newly queued for W,
+    else ``(None, why)``: the verdict must be ``queued`` and ``launches[]`` exactly that one
+    ``box`` row of W (an existing row, a review or an ambiguous reply refuses)."""
+    if not isinstance(doc, dict):
+        return None, "unreadable reply"
+    found = doc.get("verdict")
+    verdict: dict[str, Any] = found if isinstance(found, dict) else {}
+    if verdict.get("action") != "queued":
+        why = verdict.get("reason") or "no new row"
+        return None, f"verdict {verdict.get('action')!r} ({why}), not a newly queued box"
+    if doc.get("review"):
+        return None, "the reply carries a review verdict"
+    if verdict.get("owner"):
+        return None, f"the queued box is a {verdict['owner']} hand box, not a dispatch box"
+    rows = doc.get("launches")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        count = len(rows) if isinstance(rows, list) else "no"
+        return None, f"{count} launch rows in the reply, expected exactly one"
+    row = rows[0]
+    launch = _int_id(row.get("id"))
+    if launch is None or launch != _int_id(verdict.get("launch_id")):
+        return None, "the queued row and the verdict name different launches"
+    if row.get("kind") != "box":
+        return None, f"launch {launch} is a {row.get('kind')!r} row, not a box"
+    if _int_id(row.get("tp_id")) != item:
+        return None, f"launch {launch} belongs to tp#{row.get('tp_id')}, not tp#{item}"
+    return launch, ""
+
+
+def add_launch(doc: Any, item: int) -> tuple[int | None, str]:  # pylint: disable=too-many-return-statements  # one exit per refusal
+    """``tp launch add D -k work -j`` → ``(launch id, "")`` of the ``work`` row it created
+    for D, else ``(None, why)`` (``created: false`` — an existing row — refuses)."""
+    if not isinstance(doc, dict):
+        return None, "unreadable reply"
+    row = doc.get("launch")
+    if not isinstance(row, dict):
+        return None, "no launch row in the reply"
+    launch = _int_id(row.get("id"))
+    if doc.get("created") is not True:
+        return None, f"launch {launch} already existed (created: {doc.get('created')!r})"
+    if launch is None:
+        return None, "the created row has no id"
+    if row.get("kind") != "work":
+        return None, f"launch {launch} is a {row.get('kind')!r} row, not work"
+    if _int_id(row.get("tp_id")) != item:
+        return None, f"launch {launch} belongs to tp#{row.get('tp_id')}, not tp#{item}"
+    return launch, ""
 
 
 def _prompt(kind: str, run_id: str, nonce: str) -> str:
@@ -569,8 +675,12 @@ def _headless_note(nonce: str) -> str:
     )
 
 
+#: The stager's run-state callback: the handle whose ids just changed.
+Persist = Callable[[dict[str, Any]], None]
+
+
 class Stager:
-    """Stage the fixtures at fire time and prove each one's required state."""
+    """Stage the fixtures at fire time, prove each one's required state, end them."""
 
     def __init__(self, deps: StageDeps) -> None:
         self.deps = deps
@@ -582,24 +692,38 @@ class Stager:
         return exe
 
     def item_repo(self, item: int) -> str | None:
-        """The tp item's repo (``tp show N -j``), ``None`` when unreadable."""
+        """The tp item's repo: the one ``items[]`` entry of ``tp show N -j`` whose
+        ``tp_id`` is N (``None``: unreadable or ambiguous)."""
         code, out, _ = self.deps.run([self._exe("tp"), "show", str(item), "-j"])
         doc = _json_doc(out) if code == 0 else None
-        if isinstance(doc, dict):
-            inner: dict[str, Any] = doc["item"] if isinstance(doc.get("item"), dict) else doc
-            return str(inner.get("repo") or "") or None
-        return None
+        rows = doc.get("items") if isinstance(doc, dict) else None
+        found = [r for r in rows or () if isinstance(r, dict) and _int_id(r.get("tp_id")) == item]
+        if len(found) != 1:
+            return None
+        return str(found[0].get("repo") or "") or None
 
-    def stage(self, spec: dict[str, Any], run_id: str, nonce: str, scratch: Path) -> dict[str, Any]:
-        """Start one fixture → its handle (ids, seat, nonce; ``error`` when it failed)."""
+    def stage(  # pylint: disable=too-many-arguments  # the run's ids, its clock and its state
+        self,
+        spec: dict[str, Any],
+        run_id: str,
+        nonce: str,
+        scratch: Path,
+        *,
+        until: float | None = None,
+        persist: Persist | None = None,
+    ) -> dict[str, Any]:
+        """Start one fixture → its handle (ids, seat, nonce; ``error`` when it failed).
+        *persist* gets the handle as soon as an id of it exists (the run state file)."""
         handle: dict[str, Any] = {"kind": spec["kind"], "seat": spec["seat"], "nonce": nonce}
+        keep = persist or (lambda _h: None)
         try:
             if spec["kind"] in INTERACTIVE:
                 handle.update(self._interactive(spec, run_id, nonce, scratch))
             else:
-                handle.update(self._headless(spec, nonce))
+                self._headless(spec, nonce, handle, until, keep)
         except DrillError as exc:
             handle["error"] = str(exc)
+        keep(handle)
         return handle
 
     def _interactive(
@@ -632,28 +756,66 @@ class Stager:
         launcher = doc.get("launcher") if isinstance(doc, dict) else None
         return {"session_id": sid, "launcher": launcher}
 
-    def _headless(self, spec: dict[str, Any], nonce: str) -> dict[str, Any]:
+    def _headless(
+        self,
+        spec: dict[str, Any],
+        nonce: str,
+        handle: dict[str, Any],
+        until: float | None,
+        persist: Persist,
+    ) -> None:
+        """Enqueue (no nudge), record, deliver the nonce, lease through the exact selector."""
         tp = self._exe("tp")
-        item = str(spec["item"])
+        item = int(spec["item"])
         if spec["kind"] == KIND_WORKER:
-            argv = [tp, "launch", "plan", item, "-j"]  # the next unlanded box: a box launch
+            verb, adapt = "plan", plan_launch  # the next unlanded box: a box launch
+            argv = [tp, "launch", "plan", str(item), "-j"]
         else:
-            argv = [tp, "launch", "add", item, "-k", "work", "-m", "sonnet", "-j"]
-        code, out, err = self.deps.run(argv)
-        launch = _launch_id(_json_doc(out)) if code == 0 else None
+            verb, adapt = "add", add_launch
+            argv = [tp, "launch", "add", str(item), "-k", "work", "-m", "sonnet", "-j"]
+        code, out, err = self.deps.run(argv, env=dict(NO_NUDGE))
+        launch, why = adapt(_json_doc(out), item) if code == 0 else (None, _tail(code, out, err))
         if launch is None:
-            raise DrillError(f"{' '.join(argv[1:3])} {item} failed: {(err or out).strip()[:200]}")
+            raise DrillError(f"tp launch {verb} {item} refused: {why}")
+        handle.update(launch=launch, item=item)
+        persist(handle)  # the id is ours from now on: a failed stage ends it
         code, out, err = self.deps.run(
             [tp, "launch", "say", str(launch), "-t", _headless_note(nonce)]
         )
         if code != 0:
-            raise DrillError(f"tp launch say {launch} failed: {(err or out).strip()[:200]}")
-        # One in-process sweep with the fixture's seat pinned (tp's TP_CLAUDE_ACCOUNT pin).
-        code, out, err = self.deps.run(
-            [tp, "dispatch", "-o", "-i", "-m", "on", "-c", "1"],
-            env={"TP_CLAUDE_ACCOUNT": str(spec["seat"])},
-        )
-        return {"launch": launch, "item": spec["item"], "sweep_rc": code}
+            raise DrillError(f"tp launch say {launch} failed: {_tail(code, out, err)}")
+        lease = self.submit(launch, str(spec["seat"]), until)
+        handle["dispatch"] = {k: lease.get(k) for k in ("verdict", "reason", "guard", "tries")}
+        if lease.get("verdict") != LEASED or not lease.get("attempt"):
+            raise DrillError(
+                f"tp dispatch -F {launch}: {lease.get('verdict')}: {lease.get('reason')}"
+            )
+        handle["attempt"] = str(lease["attempt"])
+        persist(handle)
+        if lease.get("error"):
+            raise DrillError(f"tp dispatch -F {launch} leased but failed: {lease['error']}")
+
+    def submit(self, launch: int, seat: str, until: float | None) -> dict[str, Any]:
+        """``tp dispatch -o -i -m on -c 1 -F <launch> -j`` with ``TP_CLAUDE_ACCOUNT`` pinned
+        to *seat*; ``busy`` retried against the same launch until *until* → the verdict
+        (``tries`` added)."""
+        argv = [self._exe("tp"), "dispatch", "-o", "-i", "-m", "on", "-c", "1"]
+        argv += ["-F", str(launch), "-j"]
+        tries = 0
+        while True:
+            tries += 1
+            code, out, err = self.deps.run(argv, env={"TP_CLAUDE_ACCOUNT": seat})
+            doc = _json_doc(out)
+            if not isinstance(doc, dict) or _int_id(doc.get("launch")) != launch:
+                doc = {"launch": launch, "verdict": "unreadable", "reason": _tail(code, out, err)}
+            verdict = {**doc, "tries": tries}
+            if (
+                verdict.get("verdict") not in RETRY_VERDICTS
+                or until is None
+                or self.deps.monotonic() + STAGE_RETRY_SEC > until
+            ):
+                return verdict
+            self.deps.sleep(STAGE_RETRY_SEC)
 
     # ------------------------------------------------------------------ proof
     def prove(self, handle: dict[str, Any]) -> tuple[bool, str]:
@@ -674,26 +836,15 @@ class Stager:
         ok = why.startswith("mid-turn (busy")
         return ok, why or "idle (its turn already ended)"
 
-    def _launch_show(self, tp: str, launch: int) -> dict[str, Any]:
-        code, out, _ = self.deps.run([tp, "launch", "show", str(launch), "-j"])
+    def launch_row(self, launch: int) -> dict[str, Any]:
+        """``tp launch show <launch> -j``'s ``launch`` row (``{}``: unreadable)."""
+        code, out, _ = self.deps.run([self._exe("tp"), "launch", "show", str(launch), "-j"])
         doc = _json_doc(out) if code == 0 else None
         inner = doc.get("launch") if isinstance(doc, dict) else None
         return inner if isinstance(inner, dict) else {}
 
-    def _prove_headless(self, handle: dict[str, Any]) -> tuple[bool, str]:  # pylint: disable=too-many-return-statements  # one exit per refusal
-        tp = self._exe("tp")
-        row = self._launch_show(tp, int(handle["launch"]))
-        state, seat = str(row.get("state") or ""), str(row.get("account") or "")
-        handle["attempt"] = row.get("attempt_id")
-        if state != "running":
-            return False, f"launch {handle['launch']} {state or 'unreadable'}"
-        if seat.removeprefix("claude:") != str(handle["seat"]).removeprefix("claude:"):
-            return False, f"launch {handle['launch']} leased on seat {seat!r}, not the pinned one"
-        if handle["kind"] == KIND_DRIVE:
-            if str(row.get("kind")) == "box":
-                return False, f"launch {handle['launch']} is a box launch, not a drive step"
-            return True, f"drive child running on {seat} (attempt {row.get('attempt_id')})"
-        code, out, _ = self.deps.run([self._exe("cc-worker.py"), "list", "-n", "-j"])
+    def _worker_rows(self) -> list[dict[str, Any]] | None:
+        code, out, _ = self.deps.run([self._exe(CC_WORKER), "list", "-n", "-j"])
         doc = _json_doc(out) if code == 0 else None
         rows = (
             doc
@@ -702,33 +853,91 @@ class Stager:
             if isinstance(doc, dict)
             else None
         )
-        for worker in rows or ():
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else None
+
+    def _bound(self, row: dict[str, Any], launch: int, attempt: str | None) -> bool:
+        """Does the worker *row*'s registry record run *launch* (and *attempt*)?"""
+        record = self.deps.worker_record(row) or {}
+        found = record.get("launch")
+        bound: dict[str, Any] = found if isinstance(found, dict) else {}
+        if _int_id(bound.get("id")) != launch:
+            return False
+        return attempt is None or str(bound.get("attempt") or "") == attempt
+
+    def _prove_headless(self, handle: dict[str, Any]) -> tuple[bool, str]:  # pylint: disable=too-many-return-statements  # one exit per refusal
+        launch, attempt = int(handle["launch"]), str(handle.get("attempt") or "")
+        row = self.launch_row(launch)
+        state, seat = str(row.get("state") or ""), str(row.get("account") or "")
+        if state != "running":
+            return False, f"launch {launch} {state or 'unreadable'}"
+        if str(row.get("attempt_id") or "") != attempt:
+            return False, f"launch {launch} runs attempt {row.get('attempt_id')!r}, not {attempt!r}"
+        if seat.removeprefix("claude:") != str(handle["seat"]).removeprefix("claude:"):
+            return False, f"launch {launch} leased on seat {seat!r}, not the pinned one"
+        want = "box" if handle["kind"] == KIND_WORKER else "work"
+        if str(row.get("kind")) != want:
+            return False, f"launch {launch} is a {row.get('kind')!r} row, not {want}"
+        if handle["kind"] == KIND_DRIVE:
+            return True, f"drive child running on {seat} (attempt {attempt})"
+        for worker in self._worker_rows() or ():
             if (
-                isinstance(worker, dict)
-                and worker.get("item") == handle["item"]
-                and worker.get("overseer_kind") == "dispatch"
+                worker.get("overseer_kind") == "dispatch"
                 and worker.get("lease")
                 and worker.get("reboot_candidate") == "live"
+                and self._bound(worker, launch, attempt)
             ):
                 handle["worker"] = worker.get("name")
                 if str(worker.get("account")) != str(handle["seat"]).removeprefix("claude:"):
                     return False, f"worker {worker.get('name')} on seat {worker.get('account')!r}"
                 return True, f"worker {worker.get('name')} live on {worker.get('account')}"
-        return False, f"no live dispatch-owned worker for tp#{handle['item']} yet"
+        return False, f"no live dispatch-owned worker runs launch {launch} attempt {attempt} yet"
+
+    # ------------------------------------------------------------------ cleanup
+    def end(self, handle: dict[str, Any]) -> str:
+        """End the headless fixture this run created: ``tp launch cancel`` for a ready
+        row, ``cc-worker.py stop -l ID -n`` for a live one → what happened."""
+        launch = _int_id(handle.get("launch"))
+        if launch is None:
+            return "nothing created"
+        state = str(self.launch_row(launch).get("state") or "")
+        if state in READY_STATES:
+            argv = [self._exe("tp"), "launch", "cancel", str(launch), "-j"]
+            done = "cancelled"
+        elif state in LIVE_STATES:
+            argv = [self._exe(CC_WORKER), "stop", "-l", str(launch), "-n"]
+            done = "stopped"
+        else:
+            return f"already {state or 'unreadable'}"
+        code, out, err = self.deps.run(argv)
+        return done if code == 0 else f"{done.removesuffix('ed')} failed: {_tail(code, out, err)}"
+
+    def residue(self, handle: dict[str, Any]) -> list[str]:
+        """What of this run's headless fixture is still ready or live (``[]``: nothing)."""
+        launch = _int_id(handle.get("launch"))
+        if launch is None:
+            return []
+        out: list[str] = []
+        state = str(self.launch_row(launch).get("state") or "")
+        if state in READY_STATES:
+            out.append(f"launch {launch} {state} (a ready row)")
+        elif state in LIVE_STATES:
+            out.append(f"launch {launch} {state} (a live executor)")
+        elif not state:
+            out.append(f"launch {launch} unreadable")
+        if handle["kind"] == KIND_WORKER:
+            rows = self._worker_rows()
+            if rows is None:
+                out.append("cc-worker list unreadable")
+            for row in rows or ():
+                if row.get("reboot_candidate") == "live" and self._bound(row, launch, None):
+                    out.append(f"worker {row.get('name')} live (launch {launch})")
+        return out
 
 
-def _stage_all(
-    deps: DrillDeps, specs: dict[str, Any], run_id: str, log: _Log
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Stage every fixture, then prove each one's state within :data:`PROVE_TIMEOUT_SEC`
-    → ``(handles, unproven details)``."""
-    stager = deps.the_stager()
-    scratch = Path(str(specs.get("scratch") or deps.home() / SCRATCH_DIR))
-    handles = [
-        stager.stage(spec, run_id, secrets.token_hex(8), scratch) for spec in specs["fixtures"]
-    ]
-    log("fixtures_staged", fixtures=[_public(h) for h in handles])
-    until = deps.monotonic() + PROVE_TIMEOUT_SEC
+def _prove_until(
+    deps: DrillDeps, stager: Stager, handles: list[dict[str, Any]], until: float
+) -> list[str]:
+    """Prove *handles* until each holds or *until* → the unproven details."""
     while True:
         open_ = []
         for handle in handles:
@@ -741,10 +950,97 @@ def _stage_all(
             else:
                 open_.append(f"{handle['kind']}: {detail}")
         if not open_ or deps.monotonic() >= until or any(h.get("error") for h in handles):
-            break
+            return open_
         deps.sleep(PROVE_POLL_SEC)
-    log("fixtures_proven", ok=not open_, unproven=open_, fixtures=[_public(h) for h in handles])
-    return handles, open_
+
+
+def _stage_all(
+    deps: DrillDeps,
+    specs: dict[str, Any],
+    run_id: str,
+    log: _Log,
+    save: Callable[[list[dict[str, Any]]], None],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Stage and prove the headless fixtures, then (only then) the interactive ones, each
+    group within :data:`PROVE_TIMEOUT_SEC`; *save* gets the handles whenever an id appears
+    → ``(handles, unproven details)``."""
+    stager = deps.the_stager()
+    scratch = Path(str(specs.get("scratch") or deps.home() / SCRATCH_DIR))
+    by_kind = {f["kind"]: f for f in specs["fixtures"] if isinstance(f, dict)}
+    handles: list[dict[str, Any]] = []
+
+    def persist(handle: dict[str, Any]) -> None:
+        if not any(h is handle for h in handles):
+            handles.append(handle)
+        save(handles)
+
+    for group in (HEADLESS, INTERACTIVE):
+        until = deps.monotonic() + PROVE_TIMEOUT_SEC
+        staged: list[dict[str, Any]] = []
+        for kind in group:
+            if kind not in by_kind:
+                continue
+            handle = stager.stage(
+                by_kind[kind], run_id, secrets.token_hex(8), scratch, until=until, persist=persist
+            )
+            persist(handle)
+            staged.append(handle)
+            if handle.get("error"):
+                break  # nothing more is started once one fixture failed
+        log("fixtures_staged", group=group[0], fixtures=[_public(h) for h in staged])
+        open_ = _prove_until(deps, stager, staged, until)
+        if len(staged) < sum(kind in by_kind for kind in group) and not open_:
+            open_ = [f"{group[0]}: not every fixture of the group was staged"]
+        log("fixtures_proven", group=group[0], ok=not open_, unproven=open_,
+            fixtures=[_public(h) for h in staged])  # fmt: skip
+        if open_:
+            return handles, open_
+    return handles, []
+
+
+def _recheck(deps: DrillDeps, handles: list[dict[str, Any]], log: _Log) -> list[str]:
+    """Every fixture's state once more, right before the park → the failures."""
+    stager = deps.the_stager()
+    failed = []
+    for handle in handles:
+        ok, detail = stager.prove(handle)
+        handle["recheck"] = detail
+        if not ok:
+            failed.append(f"{handle['kind']}: {detail} (at the recheck)")
+    log("fixtures_recheck", ok=not failed, failed=failed)
+    return failed
+
+
+def _end_fixtures(deps: DrillDeps, handles: list[dict[str, Any]], log: _Log) -> dict[str, str]:
+    """End every headless fixture this run created → ``{launch: what happened}``."""
+    stager = deps.the_stager()
+    ended = {}
+    for handle in handles:
+        if handle["kind"] in HEADLESS and handle.get("launch") is not None:
+            handle["ended"] = ended[str(handle["launch"])] = stager.end(handle)
+    if ended:
+        log("fixtures_ended", ended=ended)
+    return ended
+
+
+def named_receipts(readout: dict[str, Any] | None, handles: list[dict[str, Any]]) -> list[str]:
+    """The named headless fixture launches without a ``checkpointed_exited`` entry for
+    their launch AND attempt in *readout* (``[]``: both receipts present)."""
+    entries = [e for e in (readout or {}).get("entries") or () if isinstance(e, dict)]
+    missing = []
+    for handle in handles:
+        if handle["kind"] not in HEADLESS:
+            continue
+        launch, attempt = handle.get("launch"), str(handle.get("attempt") or "")
+        if not any(
+            e.get("kind") == rh.KIND_LAUNCH
+            and e.get("launch") == launch
+            and str(e.get("attempt") or "") == attempt
+            and e.get("outcome") == rh.DONE_CHECKPOINT
+            for e in entries
+        ):
+            missing.append(f"{handle['kind']} launch {launch} attempt {attempt or '?'}")
+    return missing
 
 
 def _public(handle: dict[str, Any]) -> dict[str, Any]:
@@ -773,9 +1069,17 @@ def next_occurrence(window: uw.Window, hhmm: tuple[int, int], now_local: datetim
     return at
 
 
+def specs_digest(specs: dict[str, Any]) -> str:
+    """The SHA-256 of the recorded fixture specs (canonical JSON), bound by the arming."""
+    text = json.dumps(specs, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def arm(deps: DrillDeps, at_text: str | None) -> dict[str, Any]:
-    """``-a``: write and load the one-shot agent, bound to this boot, date and window."""
-    if _read_json(deps.home() / FIXTURES_FILE) is None:
+    """``-a``: write and load the one-shot agent, bound to this boot, date, window and the
+    digest of the recorded fixture specs."""
+    specs = _read_json(deps.home() / FIXTURES_FILE)
+    if specs is None:
         raise DrillError("no fixture specs recorded: run `ccc update-window-drill -F` first")
     power = deps.power()
     if power != "ac":
@@ -805,6 +1109,7 @@ def arm(deps: DrillDeps, at_text: str | None) -> dict[str, Any]:
         "at": when.isoformat(timespec="minutes"),
         "window": str(window),
         "label": label,
+        "fixtures_digest": specs_digest(specs),
         "disarmed_at": None,
     }
     path = deps.plist_path()
@@ -977,22 +1282,26 @@ def _manifest(deps: DrillDeps, gen: str) -> tuple[Path, dict[str, Any] | None]:
         return path, None
 
 
-def _wait_headless(job: _Fire, gen: str) -> str:
-    """Ticks of the open generation (each rescans and polls) until ``headless_ready`` →
-    why not (``""``: ready, nothing newly running)."""
+def _wait_headless(job: _Fire, gen: str, handles: list[dict[str, Any]]) -> str:
+    """Ticks of the open generation (each rescans and polls) until ``headless_ready`` AND
+    both named fixture launches show ``checkpointed_exited`` → why not (``""``: ready,
+    nothing newly running)."""
     deps = job.deps
     until = deps.monotonic() + HEADLESS_WAIT_SEC
+    missing: list[str] = []
     while True:
         rc, record = deps.tick(False)
         step = next((m for m in record.get("manifests", []) if m.get("generation") == gen), None)
         late = [f for f in record.get("coverage_failures", []) if f.get("kind") == "late_session"]
         ready = bool(step and step.get("headless_ready"))
         rescanned = bool(step and step.get("action") == "rescan_park")
+        missing = named_receipts((step or {}).get("headless"), handles)
         job.log(
             "headless_wait",
             rc=rc,
             action=(step or {}).get("action"),
             headless_ready=ready,
+            named_missing=missing,
             headless=(step or {}).get("headless"),
             late_sessions=(step or {}).get("late_sessions"),
             coverage_failures=record.get("coverage_failures"),
@@ -1001,9 +1310,11 @@ def _wait_headless(job: _Fire, gen: str) -> str:
             return f"session discovered after the deadline: {late[0].get('detail')}"
         if step is None:
             return f"generation {gen} not open any more ({record.get('action')})"
-        if ready and not rescanned:
+        if ready and not rescanned and not missing:
             return ""
         if deps.monotonic() >= until:
+            if ready and missing:
+                return f"named fixture receipt missing: {', '.join(missing)}"
             return "headless_ready false after the wait"
         deps.sleep(HEADLESS_POLL_SEC)
 
@@ -1035,6 +1346,31 @@ def _veto(job: _Fire, why: str) -> int:
     return job.finish("vetoed", 1, why=why)
 
 
+def _run_state(deps: DrillDeps, report: dict[str, Any]) -> Callable[[list[dict[str, Any]]], None]:
+    """The run state writer: the report with its fixture handles (launch and attempt ids
+    the moment they exist) into ``runs/<run>.json``."""
+    path = deps.home() / RUNS_DIR / f"{report['run']}.json"
+
+    def save(handles: list[dict[str, Any]]) -> None:
+        report["fixtures"] = handles
+        _write_json(path, report)
+
+    return save
+
+
+def _record_generation(
+    deps: DrillDeps, generation: str, run_id: str, handles: list[dict[str, Any]]
+) -> None:
+    """The parked generation's fixture launches, for the post-boot relaunch."""
+    fixtures = [
+        {k: h.get(k) for k in ("kind", "launch", "attempt", "seat", "item")}
+        for h in handles
+        if h["kind"] in HEADLESS and h.get("launch") is not None
+    ]
+    record = {"generation": generation, "run": run_id, "fixtures": fixtures, "relaunch": {}}
+    _write_json(deps.home() / GENERATIONS_DIR / f"{generation}.json", record)
+
+
 def fire(deps: DrillDeps) -> int:
     """``-r``: the armed firing (see the module doc)."""
     stop = deps.caffeinate()
@@ -1044,7 +1380,7 @@ def fire(deps: DrillDeps) -> int:
         stop()
 
 
-def _fire(deps: DrillDeps) -> int:  # pylint: disable=too-many-return-statements
+def _fire(deps: DrillDeps) -> int:  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements  # the firing's steps in order
     home = deps.home()
     armed = _read_json(home / ARMED_FILE)
     run_id = f"{_local(deps, deps.now()):%Y%m%dT%H%M%S}-{secrets.token_hex(3)}"
@@ -1064,17 +1400,23 @@ def _fire(deps: DrillDeps) -> int:  # pylint: disable=too-many-return-statements
     specs = _read_json(home / FIXTURES_FILE)
     if not specs:
         return job.finish("inconclusive", 2, why="no fixture specs recorded")
+    if armed.get("fixtures_digest") != specs_digest(specs):
+        why = "the fixture specs changed since the arming (re-arm with -a)"
+        log("specs_changed", armed=armed.get("fixtures_digest"), now=specs_digest(specs))
+        return job.finish("inconclusive", 2, why=why)
     why = _pre_checks(job)
     if why:
         return _veto(job, why)
     idle_state = deps.activity(str(specs.get("idle_session")))
     log("idle_session", session_id=specs.get("idle_session"), activity=idle_state)
-    handles, unproven = _stage_all(deps, specs, run_id, log)
-    report["fixtures"] = handles
-    _write_json(home / RUNS_DIR / f"{run_id}.json", report)
+    handles, unproven = _stage_all(deps, specs, run_id, log, _run_state(deps, report))
     if idle_state != "":
         unproven.append(f"idle session {specs.get('idle_session')}: {idle_state or 'not live'}")
+    if not unproven:
+        unproven = _recheck(deps, handles, log)  # right before the park
+    _run_state(deps, report)(handles)
     if unproven:
+        report["ended"] = _end_fixtures(deps, handles, log)
         _reconcile(job, "inconclusive: " + "; ".join(unproven))
         return job.finish("inconclusive", 2, unproven=unproven)
     rc, record = deps.tick(True)
@@ -1093,12 +1435,13 @@ def _fire(deps: DrillDeps) -> int:  # pylint: disable=too-many-return-statements
     report["generation"] = job.generation
     if rc != 0 or not job.generation:
         return _veto(job, f"update-window -F did not park ({record.get('action')}, rc {rc})")
+    _record_generation(deps, job.generation, run_id, handles)
     _, data = _manifest(deps, job.generation)
     why = park_outcome(data) if data is not None else "manifest unreadable"
     log("manifest", generation=job.generation, outcome=why or "parked", counts=record.get("result"))
     if why:
         return _veto(job, why)
-    why = _wait_headless(job, job.generation)
+    why = _wait_headless(job, job.generation, handles)
     if why:
         return _veto(job, why)
     why = _probe(job, "probe_again") or _input_since_first(job)
@@ -1118,6 +1461,7 @@ def _fire(deps: DrillDeps) -> int:  # pylint: disable=too-many-return-statements
 # --------------------------------------------------------------------------- #
 # The preflight (-P)
 # --------------------------------------------------------------------------- #
+# pylint: disable-next=too-many-statements  # the dry run's steps in order
 def preflight(deps: DrillDeps, specs: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """``-P``: the fixture-scoped dry run (own fixtures, own hold, ``only`` park, no
     shutdown) → ``(exit status, report)``."""
@@ -1126,11 +1470,15 @@ def preflight(deps: DrillDeps, specs: dict[str, Any]) -> tuple[int, dict[str, An
     log = _Log(deps, run_id)
     report: dict[str, Any] = {"run": run_id, "preflight": True, "started_at": _stamp(deps)}
     log("preflight_start", boot_id=deps.boot_id())
-    handles, unproven = _stage_all(deps, specs, run_id, log)
-    report["fixtures"] = handles
-    _write_json(deps.home() / RUNS_DIR / f"{run_id}.json", report)
+    save = _run_state(deps, report)
+    handles, unproven = _stage_all(deps, specs, run_id, log, save)
+    if not unproven:
+        unproven = _recheck(deps, handles, log)  # right before the park
+    save(handles)
     if unproven:
+        report["ended"] = _end_fixtures(deps, handles, log)
         report.update(verdict="inconclusive", unproven=unproven)
+        save(handles)
         return 2, report
     by_kind = {h["kind"]: h for h in handles}
     only = [str(by_kind[k]["session_id"]) for k in INTERACTIVE]
@@ -1140,6 +1488,7 @@ def preflight(deps: DrillDeps, specs: dict[str, Any]) -> tuple[int, dict[str, An
     token, detail = deps.hold(until, PREFLIGHT_HOLD_REASON)
     log("preflight_hold", hold=detail, until=until.isoformat(timespec="seconds"))
     if not token:
+        report["ended"] = _end_fixtures(deps, handles, log)
         report.update(verdict="hold_refused", hold=detail)
         return 1, report
     gen = rp.new_generation(deps.now())
@@ -1163,6 +1512,7 @@ def preflight(deps: DrillDeps, specs: dict[str, Any]) -> tuple[int, dict[str, An
             report["hold_release"] = deps.release(token)
         else:
             report["reconcile"] = deps.resume(path)[0]
+        report["ended"] = _end_fixtures(deps, handles, log)
         report.update(verdict="park_failed", why=str(exc)[:300])
         return 1, report
     log("preflight_park", result={"phase": summary.get("phase"), "counts": summary.get("counts")})
@@ -1174,17 +1524,34 @@ def preflight(deps: DrillDeps, specs: dict[str, Any]) -> tuple[int, dict[str, An
     _, data = _manifest(deps, gen)
     report.update(_preflight_receipts(data or {}, gen, by_kind, readout or {}, deps.root()))
     rc, out = deps.resume(path)  # same boot: reconciles the generation, releases the hold
-    report["reconcile"] = {
-        "rc": rc,
-        "hold_release": [m.get("hold_release") for m in out.get("manifests", [])]
-        if isinstance(out, dict)
-        else out,
-    }
-    if rc != 0:
+    releases = (
+        [m.get("hold_release") for m in out.get("manifests", [])] if isinstance(out, dict) else []
+    )
+    report["reconcile"] = {"rc": rc, "hold_release": releases if isinstance(out, dict) else out}
+    released = any(isinstance(r, str) and uw.rr.release_terminal(r) for r in releases)
+    if rc != 0 or not released:
         report["hold_release"] = deps.release(token)
-    ok = report["typed_clean_close"]["ok"] and all(r["ok"] for r in report["receipts"])
+        released = uw.rr.release_terminal(str(report["hold_release"]))
+    report["hold_released"] = released
+    # the run's own rows (a requeued fixture included) end here; none may stay ready or live
+    report["ended"] = _end_fixtures(deps, handles, log)
+    stager = deps.the_stager()
+    report["residue"] = [r for h in handles if h["kind"] in HEADLESS for r in stager.residue(h)]
+    ok = (
+        report["typed_clean_close"]["ok"]
+        and all(r["ok"] for r in report["receipts"])
+        and released
+        and not report["residue"]
+    )
     report["verdict"] = "pass" if ok else "fail"
-    log("preflight_verdict", verdict=report["verdict"], reconcile=report["reconcile"])
+    log(
+        "preflight_verdict",
+        verdict=report["verdict"],
+        reconcile=report["reconcile"],
+        hold_released=released,
+        residue=report["residue"],
+    )
+    save(handles)
     return (0 if ok else 1), report
 
 
@@ -1233,6 +1600,56 @@ def _preflight_receipts(
         "headless_ready": bool(readout.get("headless_ready")),
         "scope": {"only": data.get("only"), "headless_only": data.get("headless_only")},
     }
+
+
+# --------------------------------------------------------------------------- #
+# Post-boot relaunch (ccc update-window, changed boot)
+# --------------------------------------------------------------------------- #
+def relaunch_fixtures(deps: DrillDeps, generation: str) -> dict[str, Any] | None:
+    """Submit each requeued fixture launch of the drill *generation* through the exact
+    selector, pinned to its recorded seat (``None``: not a drill generation).
+
+    Called by the changed-boot reconciliation of ``ccc update-window`` once the hold is
+    released (never on the same boot). ``busy`` is retried within
+    :data:`RECOVERY_BUDGET_SEC`; each launch's verdict is persisted before and after its
+    submission, and a launch already ``leased`` / ``admitted`` (a new attempt running) /
+    ``ended`` is never submitted again."""
+    path = deps.home() / GENERATIONS_DIR / f"{generation}.json"
+    record = _read_json(path)
+    if not record or not isinstance(record.get("fixtures"), list):
+        return None
+    stager = deps.the_stager()
+    state: dict[str, Any] = record.setdefault("relaunch", {})
+    until = deps.monotonic() + RECOVERY_BUDGET_SEC
+    for fixture in record["fixtures"]:
+        launch = _int_id((fixture or {}).get("launch"))
+        if launch is None:
+            continue
+        key = str(launch)
+        if (state.get(key) or {}).get("verdict") in RELAUNCH_FINAL:
+            continue  # a repeated tick: the successor is admitted, nothing starts
+        row = stager.launch_row(launch)
+        st, attempt = str(row.get("state") or ""), str(row.get("attempt_id") or "")
+        entry: dict[str, Any] = {"at": _stamp(deps), "state": st or None}
+        if st in LIVE_STATES and attempt and attempt != str(fixture.get("attempt") or ""):
+            entry.update(verdict="admitted", attempt=attempt)
+        elif st in ENDED_STATES:
+            entry.update(verdict="ended")
+        elif st != "ready":
+            entry.update(verdict="not_requeued")  # retried by a later tick
+        else:
+            state[key] = {**entry, "verdict": "submitting"}
+            _write_json(path, record)
+            lease = stager.submit(launch, str(fixture.get("seat") or ""), until)
+            entry.update(
+                verdict=str(lease.get("verdict")),
+                reason=lease.get("reason"),
+                attempt=lease.get("attempt"),
+                tries=lease.get("tries"),
+            )
+        state[key] = entry
+        _write_json(path, record)
+    return {"generation": generation, "relaunch": state}
 
 
 # --------------------------------------------------------------------------- #

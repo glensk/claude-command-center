@@ -7,7 +7,9 @@ open ``ccc reboot-park`` manifests:
 
 * **An open manifest exists** (any time) — never parks again:
 
-  - boot id changed → ``ccc reboot-resume`` for it (post-reboot mode);
+  - boot id changed → ``ccc reboot-resume`` for it (post-reboot mode); once its hold is
+    released, a night drill generation's requeued fixture launches are submitted
+    (``update_window_drill.relaunch_fixtures``, tp#3247 B11x);
   - same boot, park finished (``phase = parked``) and the manifest's window is over →
     ``ccc reboot-resume`` for it (same-boot mode: the restart did not happen);
     still inside its window → rescans the registry (B5d): a session started after the
@@ -439,6 +441,14 @@ def _default_drill_armed() -> bool:
     return drill_armed(path, datetime.now().astimezone().date().isoformat())
 
 
+def _default_drill_relaunch(generation: str) -> dict[str, Any] | None:
+    """tp#3247 B11x: the night drill's post-boot relaunch of its requeued fixture launches
+    (``None``: *generation* is no drill generation)."""
+    from . import update_window_drill  # pylint: disable=import-outside-toplevel,cyclic-import
+
+    return update_window_drill.relaunch_fixtures(update_window_drill.DrillDeps(), generation)
+
+
 def _default_log_path() -> Path:
     from . import config
 
@@ -468,6 +478,8 @@ class TickDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     probe: Callable[[], dict[str, Any]] = _default_probe
     notify: Callable[[str], None] = _default_notify
     drill_armed: Callable[[], bool] = _default_drill_armed
+    #: tp#3247 B11x: the drill generation's post-boot fixture relaunch.
+    drill_relaunch: Callable[[str], dict[str, Any] | None] = _default_drill_relaunch
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     tz: tzinfo | None = None  # None = the system's local zone
 
@@ -674,7 +686,10 @@ def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str,
     step: dict[str, Any] = {"generation": gen, "phase": data.get("phase")}
     if ctx.boot and data.get("boot_id") and data.get("boot_id") != ctx.boot:
         step["action"] = "resume_post_reboot"
-        return step, _resume(deps, path, step, dry_run)
+        rc = _resume(deps, path, step, dry_run)
+        if not dry_run:
+            _drill_relaunch(ctx, gen, step)
+        return step, rc
     rc = 0
     if data.get("phase") != "parked":
         step["action"] = "continue_park"
@@ -697,6 +712,28 @@ def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str,
         return step, rc
     step["action"] = "resume_same_boot"
     return step, _resume(deps, path, step, dry_run)
+
+
+def _drill_relaunch(ctx: _Ctx, gen: str, step: dict[str, Any]) -> None:
+    """tp#3247 B11x: after the changed-boot reconciliation released the hold of *gen*, the
+    night drill submits its requeued fixture launches (the dispatcher job is not running, so
+    nothing else would start them). Never on the same boot."""
+    results = step.get("result")
+    released = isinstance(results, list) and any(
+        isinstance(m, dict)
+        and m.get("generation") == gen
+        and isinstance(m.get("hold_release"), str)
+        and rr.release_terminal(m["hold_release"])
+        for m in results
+    )
+    if not released:
+        return
+    try:
+        out = ctx.deps.drill_relaunch(gen)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        out = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    if out is not None:
+        step["drill_relaunch"] = out
 
 
 def _gate(deps: TickDeps, force: bool, record: dict[str, Any]) -> tuple[bool, str]:
