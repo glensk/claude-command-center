@@ -449,7 +449,7 @@ def test_seed_title_assigns_badge_and_pushes_core(monkeypatch: pytest.MonkeyPatc
     assert badge in tabsymbol.PALETTE
     assert tabsymbol.read(SURFACE) == badge  # persisted for the TUI row to read
     _cat, leaf = colors.folder_split("/Users/x/repo")
-    assert writes == [(TTY, f"\033]2;🔴 {badge} {leaf}\007")]  # the marker is kept
+    assert writes == [(TTY, f"\033]2;🔴 {leaf}\007")]  # the marker is kept, in the badge slot
 
 
 def test_seed_title_noop_without_a_tab_key(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -221,4 +221,4 @@ def test_a_staff_tab_is_written_whole_so_no_wait_marker_survives(
         )
     assert not writes
     tabsymbol.apply_titles(plans)
-    assert titles(writes) == ["zoho-agent", f"🔴 🟧 {LEAF}"]
+    assert titles(writes) == ["zoho-agent", f"🔴 {LEAF}"]  # the marker in the badge slot

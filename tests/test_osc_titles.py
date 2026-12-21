@@ -76,14 +76,32 @@ def test_a_wait_marker_racing_set_aim_keeps_both(monkeypatch: pytest.MonkeyPatch
     assert surface.apply(key, TTY, surface.Change(core="🟧 new aim"), force=True) == "🟧 new aim"
     racer[0].join(5)
     assert not racer[0].is_alive()
-    assert shown == ["🔴 🟧 new aim"]
-    assert titles([(TTY, payload) for payload in writes]) == ["🟧 new aim", "🔴 🟧 new aim"]
-    assert surface.load(key).written == "🔴 🟧 new aim"
+    assert shown == ["🔴 new aim"]
+    assert titles([(TTY, payload) for payload in writes]) == ["🟧 new aim", "🔴 new aim"]
+    assert surface.load(key).written == "🔴 new aim"
+
+
+@pytest.mark.parametrize(
+    ("wait", "done", "core", "bare", "title"),
+    [
+        ("🔴 ", "", "🟧 x", False, "🔴 x"),  # a palette badge gives up its slot
+        ("", "✅ ", "🟧 x", False, "✅ x"),
+        ("", "✅ ", " x", False, "✅ x"),  # a badge-less core: no double space
+        ("", "✅ ", "📧 x", False, "✅ 📧 x"),  # not a palette badge: kept whole
+        ("", "✅ ", "🟧 x", True, "🟧 x"),  # a bare (staff) core is never marked
+        ("", "", "🟧 x", False, "🟧 x"),  # no marker: the badge stays
+    ],
+)
+def test_marker_takes_the_badge_slot(
+    wait: str, done: str, core: str, bare: bool, title: str
+) -> None:
+    """tp#3593: a tab title starts with ONE symbol, the marker in place of the badge."""
+    assert surface.compose(wait, core, bare=bare, done=done) == title
 
 
 def test_a_title_cannot_carry_control_characters() -> None:
     assert surface.clean_title("🟧 a\x1b]2;evil\x07b\x9c\x7f\n") == "🟧 a]2;evilb"
-    assert surface.compose("🔴 ", "🟧 x\x07") == "🔴 🟧 x"
+    assert surface.compose("🔴 ", "🟧 x\x07") == "🔴 x"  # the marker takes the badge slot
     assert surface.compose("🔴 ", "zoho-agent", bare=True) == "zoho-agent"
     assert surface.compose("🔴 ", "") == ""
     assert surface.osc_title("a\x07b") == "\x1b]2;ab\x07"
@@ -160,8 +178,8 @@ def test_tab_symbol_wait_flag_marks_the_named_tty(
     surface.apply(key, TTY, surface.Change(core="🟧 repo"))
     assert cli.main(["tab-symbol", "-W", "on", "-T", TTY]) == 0
     assert cli.main(["tab-symbol", "-W", "off", "-T", TTY]) == 0
-    assert capsys.readouterr().out.splitlines() == ["🔴 🟧 repo", "🟧 repo"]
-    assert titles(writes) == ["🟧 repo", "🔴 🟧 repo", "🟧 repo"]
+    assert capsys.readouterr().out.splitlines() == ["🔴 repo", "🟧 repo"]
+    assert titles(writes) == ["🟧 repo", "🔴 repo", "🟧 repo"]
     assert cli.main(["tab-symbol", "-k", "-T", TTY]) == 0
     assert capsys.readouterr().out.strip() == key
 
@@ -184,17 +202,17 @@ def test_the_done_marker_survives_a_recompose_and_excludes_the_wait_marker(
     assert cli.main(["tab-symbol", "-D", "on", "-W", "on", "-T", TTY]) == 0  # wait wins
     assert cli.main(["tab-symbol", "-W", "off", "-T", TTY]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "✅ 🟧 repo",
-        "🔴 🟧 new aim",
-        "🔴 🟧 new aim",
-        "🔴 🟧 new aim",
+        "✅ repo",
+        "🔴 new aim",
+        "🔴 new aim",
+        "🔴 new aim",
         "🟧 new aim",
     ]
     assert titles(writes) == [
         "🟧 repo",
-        "✅ 🟧 repo",
-        "✅ 🟧 new aim",
-        "🔴 🟧 new aim",
+        "✅ repo",
+        "✅ new aim",
+        "🔴 new aim",
         "🟧 new aim",
     ]
     assert surface.load(key).done == ""
@@ -237,5 +255,7 @@ def test_an_inherited_badge_retitles_a_waiting_tab_once_and_rejects_a_stale_plan
     assert surface.apply(key, TTY, stale) is None  # planned before the switch: rejected
     assert surface.load(key).core == core
     writes = osc_writes(monkeypatch)
-    assert surface.apply(key, TTY, surface.Change(), force=True) == f"🔴 {core}"
-    assert titles(writes)[-1] == f"🔴 {core}"
+    # the wait marker takes the new badge's slot (tp#3593); the core keeps the badge
+    marked = f"🔴 {core.removeprefix('🟪 ')}"
+    assert surface.apply(key, TTY, surface.Change(), force=True) == marked
+    assert titles(writes)[-1] == marked

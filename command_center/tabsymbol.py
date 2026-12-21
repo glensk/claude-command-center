@@ -684,7 +684,9 @@ _TAB_AIM_W = 40  # chars of the AIM appended to a tab title
 
 
 def title_core(badge: str, cwd: str, aim: str | None = None, *, name: str | None = None) -> str:
-    """The non-marker part of a tab title — ``"<badge> <leaf>"``, matching the zsh hook.
+    """The non-marker part of a tab title — ``"<badge> <leaf>"``, the badge in the same
+    leading slot as the zsh hook's shell title; an active marker takes that slot
+    (:func:`surface.compose`, tp#3593).
 
     Precedence is left to right, so a narrow tab truncates the least important part
     first: the badge, then *name* (the AIM words; the folder leaf without one), then —
@@ -832,8 +834,19 @@ def apply_titles(plans: Iterable[TitlePlan], *, force: bool = False) -> dict[str
 
 
 def _shows(title: str | None, core: str) -> bool:
-    """True when the tab *title* is *core*, a leading wait marker aside."""
-    return bool(title) and bool(core) and str(title).endswith(core)
+    """True when the tab *title* shows *core*: it ends with *core*, or it is what the
+    composer writes under a marker (tp#3593: the wait or done marker followed by *core*
+    minus its leading badge, :func:`surface.strip_badge`)."""
+    if not title or not core:
+        return False
+    if title.endswith(core):
+        return True
+    from . import surface  # lazy
+
+    rest = surface.strip_badge(core)
+    return (
+        bool(rest) and title.endswith(rest) and title.startswith((_wait_marker(None), DONE_MARKER))
+    )
 
 
 def record_titles(store: object, plans: Iterable[TitlePlan], shown: dict[str, str]) -> None:
@@ -1179,8 +1192,9 @@ def set_wait(  # pylint: disable=too-many-arguments
     The hooks and the shell call this (``ccc tab-symbol -W on|off`` / ``-D on|off``)
     instead of writing a competing OSC 2: the markers are state of the title composer, so
     a marker racing ``ccc set-aim`` keeps both. *on* / *done* ``None`` leave that marker
-    as it is; setting one clears the other (the wait marker wins when both are set).
-    *color* (a status colour name) goes to the launcher's ``color`` verb when
+    as it is; setting one clears the other (the wait marker wins when both are set). A set
+    marker takes the badge's slot in the title, clearing it brings the badge back
+    (tp#3593). *color* (a status colour name) goes to the launcher's ``color`` verb when
     ``launcher = "term-open"`` (best effort). Returns the title now shown, else None.
     """
     from . import surface  # lazy

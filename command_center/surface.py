@@ -14,8 +14,10 @@ it: the launcher's ``TERM_OPEN_ID`` when the tab was opened by ``term-open``, el
 tty's session-leader pid and its start time. A reused tty therefore starts with no badge,
 no colour and no title state, never a stale one.
 
-**Title composer** (:func:`apply`). The title is ``<marker?><core>``, the core being
-``"<badge> <AIM words>"`` (``tabsymbol``). The parts come from different writers: ccc sets
+**Title composer** (:func:`apply`). The title is ``<marker | badge> <rest>``, the core
+being ``"<badge> <AIM words>"`` (``tabsymbol``): a tab shows ONE leading symbol, so an
+active marker takes the core's palette badge slot (tp#3593, :func:`strip_badge`) and the
+badge comes back when the marker clears. The parts come from different writers: ccc sets
 the core (``ccc set-aim``, the SessionStart hook, the daemon's sync), hooks and the shell
 set the marker (``ccc tab-symbol -W on|off`` for the wait marker, ``-D on|off`` for the
 done marker). Each writer changes ITS part of the state under one lock and the composer
@@ -61,6 +63,8 @@ import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from .rolemark import PALETTE
 
 #: Env override of the title state directory (tests, ``ccc demo``).
 TITLE_DIR_ENV = "CCC_TAB_TITLE_DIR"
@@ -255,12 +259,34 @@ def clean_title(text: str) -> str:
     return _CONTROL_RE.sub("", text or "")
 
 
+#: The palette glyphs, longest first: a leading badge is matched by its exact prefix.
+_BADGES_LONGEST_FIRST: tuple[str, ...] = tuple(sorted(PALETTE, key=len, reverse=True))
+
+
+def strip_badge(core: str) -> str:
+    """*core* without its leading palette badge and the single space after it (tp#3593).
+
+    A badge-less core (``" <name>"``, a leading space) loses that space; a core whose
+    first glyph is not a palette badge is returned whole.
+    """
+    for badge in _BADGES_LONGEST_FIRST:
+        if core.startswith(badge):
+            rest = core[len(badge) :]
+            return rest[1:] if rest.startswith(" ") else rest
+    return core[1:] if core.startswith(" ") else core
+
+
 def compose(wait: str, core: str, *, bare: bool = False, done: str = "") -> str:
-    """The whole title: ``<wait or done marker><core>`` (a *bare* core is never marked)."""
+    """The whole title: *core*, or ``<wait or done marker><core minus its badge>``.
+
+    An active marker takes the badge's slot (:func:`strip_badge`), so the tab keeps ONE
+    leading symbol; the marker is used as given (the defaults carry their trailing
+    space). A *bare* core (a staff tab) is never marked.
+    """
     if not core:
         return ""
     marker = wait or done
-    return clean_title(core if bare or not marker else f"{marker}{core}")
+    return clean_title(core if bare or not marker else f"{marker}{strip_badge(core)}")
 
 
 @dataclass

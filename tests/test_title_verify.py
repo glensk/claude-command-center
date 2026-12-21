@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 from titlestub import SURFACE, TTY, osc_writes, titles
 
-from command_center import config, tabsymbol
+from command_center import config, surface, tabsymbol
 from command_center.store import Store
 
 
@@ -69,8 +69,26 @@ def test_an_explicit_aim_overrides_drift_and_records_the_written_title(
     assert (got.tab_badge, got.tab_badge_gen) == (tabsymbol.read(SURFACE), SURFACE)
 
 
+def test_shown_under_done_marker(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """tp#3593: the done marker takes the badge's slot, and `push_title` still confirms the
+    core (no raw-write fallback in `bin/tab-title`, `ccc set-aim` reports the tab titled)."""
+    _row(store, "s1", aim="decide history improvements")
+    surface.apply(SURFACE, TTY, surface.Change(done=tabsymbol.DONE_MARKER))
+    writes = osc_writes(monkeypatch)
+    monkeypatch.setattr("command_center.store.Store", lambda *a, **k: store)
+    monkeypatch.setattr(store, "close", lambda: None)
+    session = store.get("s1")
+    assert session is not None
+    core = tabsymbol.push_title(session)
+    assert core is not None and core.split(" ", 1)[0] in tabsymbol.PALETTE
+    assert titles(writes) == [f"✅ {surface.strip_badge(core)}"]  # one symbol, no badge
+    got = store.get("s1")
+    assert got is not None and got.title_written == core
+
+
 def test_a_marked_title_still_shows_the_core() -> None:
     assert tabsymbol._shows("🔴 🟫 x", "🟫 x")
+    assert tabsymbol._shows("✅ x", "🟫 x")  # the marker in the badge slot (tp#3593)
     assert not tabsymbol._shows("x", "🟫 x")
     assert not tabsymbol._shows(None, "🟫 x")
 
