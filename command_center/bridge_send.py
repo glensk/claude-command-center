@@ -41,11 +41,12 @@ fresh tab; never typed by ccc, tp#1836) is accepted too, with
 ``data.stray_prefix`` and the row's ``reason`` = ``stray_prefix`` saying so.
 The outcome — ``accepted`` / ``failed`` (nothing typed) /
 ``unknown`` (typed, but no matching record within :data:`CORRELATE_SEC`, or a paste
-whose submitting CR did not go out) — is known within 8 s and never auto-retried. Every
-send leaves a ``deliveries`` row the state machine (``ccc delivery``) follows up, and
-an input-ledger row (:mod:`input_ledger`, kind ``send``, never the text) written right
-before the first byte: ``failed`` when nothing was typed, ``matched`` with the
-consuming record's offset and ``uuid`` when accepted, else ``pending``.
+whose submitting CR did not go out) — is known within 8 s of the send returning and
+never auto-retried. Every send leaves a ``deliveries`` row the state machine
+(``ccc delivery``) follows up, and an input-ledger row (:mod:`input_ledger`, kind
+``send``, never the text) written right before the first byte: ``failed`` when nothing
+was typed, ``matched`` with the consuming record's offset and ``uuid`` when accepted,
+else ``pending``.
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ from .bridge_target import (
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
 
-#: The send-time correlation window (seconds from the first byte).
+#: The send-time correlation window (seconds from the moment the send returned).
 CORRELATE_SEC = 8.0
 #: Poll interval of the correlation scan.
 POLL_SEC = 0.1
@@ -328,8 +329,10 @@ def run_send(  # pylint: disable=too-many-statements
             delivery_id=d.delivery_id,
             now_ms=deps.now_ms(),
         )
-        deadline = deps.monotonic() + CORRELATE_SEC
         channel, sent = deps.send_text(tab, text)
+        # The window counts from the moment the text is in: a send slowed by load (the
+        # launcher may take up to its drive bound) must not eat the correlation time.
+        deadline = deps.monotonic() + CORRELATE_SEC
         data: dict[str, Any] = {
             "delivery_id": d.delivery_id,
             "outcome": "failed",

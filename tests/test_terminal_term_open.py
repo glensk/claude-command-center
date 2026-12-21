@@ -137,6 +137,36 @@ def test_open_tab_failures(
     assert len(run.calls) == (0 if which is None else 1)
 
 
+def test_pre_begin_timeout_refusal_reads_refused() -> None:
+    """The launcher's timeout before acting (exit 3, ``not_sent``) is a refusal: safe to
+    re-run, never ``uncertain``."""
+    out = json.dumps({"version": 1, "verb": "input", "outcome": "refused", "not_sent": True})
+    assert termopen.classify_drive(3, out + "\n", "").outcome == termopen.REFUSED
+
+
+@pytest.mark.parametrize(
+    ("env", "bound"),
+    [(None, 45.0), ("20", 35.0), ("0.5", 15.5), ("120", 75.0), ("-1", 45.0), ("x", 45.0)],
+)
+@pytest.mark.usefixtures("launcher_on_path")
+def test_input_waits_for_the_launchers_drive_bound(
+    monkeypatch: pytest.MonkeyPatch, env: str | None, bound: float
+) -> None:
+    """``input`` waits the launcher's ``TERM_OPEN_DRIVE_TIMEOUT_S`` bound (default 30 s,
+    cap 60 s) plus 15 s, ``keys`` that plus its waits and delays; ``close`` keeps 20 s."""
+    if env is None:
+        monkeypatch.delenv(termopen.DRIVE_TIMEOUT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(termopen.DRIVE_TIMEOUT_ENV, env)
+    run = _Run((0, json.dumps({"outcome": "delivered"})))
+    monkeypatch.setattr(termopen.subprocess, "run", run)
+    termopen.send_input("/dev/ttys007", "ghostty", "hi", cmd="term-open")
+    termopen.send_keys("/dev/ttys007", "ghostty", ["wait:2", "enter"], delay=0.5, cmd="term-open")
+    termopen.close_tab("/dev/ttys007", "ghostty", cmd="term-open")
+    timeouts = [kwargs["timeout"] for _argv, kwargs in run.calls]
+    assert timeouts == [bound, bound + 3.0, 20.0]
+
+
 def _fixed_uuid() -> Any:
     return SimpleNamespace(hex=_RID)
 

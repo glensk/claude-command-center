@@ -235,8 +235,35 @@ PARTIAL = "partial"
 OK = "ok"
 #: The launcher's exit code for "some of it went out" (``input``: the paste without Enter).
 _PARTIAL_EXIT = 5
-#: Bound on one ``input`` / ``close`` run (the launcher's own AppleScript bound is 10 s).
+#: Bound on one ``close`` / ``color`` run (the launcher's own AppleScript bound for these
+#: verbs is 10 s). ``input`` / ``keys`` wait longer: :func:`drive_bound`.
 DRIVE_TIMEOUT_S = 20.0
+#: The launcher's environment knob for its ``input`` / ``keys`` AppleScript bound.
+DRIVE_TIMEOUT_ENV = "TERM_OPEN_DRIVE_TIMEOUT_S"
+#: The launcher's ``input`` / ``keys`` bound when :data:`DRIVE_TIMEOUT_ENV` is unset or bad.
+LAUNCHER_DRIVE_TIMEOUT_S = 30.0
+#: The launcher's ceiling for :data:`DRIVE_TIMEOUT_ENV`.
+LAUNCHER_DRIVE_TIMEOUT_MAX_S = 60.0
+#: Extra seconds ccc waits on top of the launcher's own ``input`` / ``keys`` bound, so the
+#: launcher's clean timeout verdict (``refused`` before acting) arrives before ccc's kill.
+DRIVE_GRACE_S = 15.0
+
+
+def drive_bound() -> float:
+    """The ``subprocess`` bound on one ``input`` run: the launcher's drive bound plus
+    :data:`DRIVE_GRACE_S`.
+
+    The launcher's bound is :data:`DRIVE_TIMEOUT_ENV` when it is a positive number (at most
+    :data:`LAUNCHER_DRIVE_TIMEOUT_MAX_S`), else :data:`LAUNCHER_DRIVE_TIMEOUT_S`: the same
+    parsing as the launcher's own, so both read one knob.
+    """
+    raw = os.environ.get(DRIVE_TIMEOUT_ENV, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    launcher = min(value, LAUNCHER_DRIVE_TIMEOUT_MAX_S) if value > 0 else LAUNCHER_DRIVE_TIMEOUT_S
+    return launcher + DRIVE_GRACE_S
 
 
 @dataclass(frozen=True)
@@ -320,7 +347,7 @@ def send_input(
     if not text:
         return DriveResult(REFUSED, "empty text")
     extra = [] if submit else ["-n"]
-    return drive("input", tty, backend, extra, stdin_text=text, cmd=cmd)
+    return drive("input", tty, backend, extra, stdin_text=text, timeout=drive_bound(), cmd=cmd)
 
 
 def send_keys(
@@ -328,11 +355,11 @@ def send_keys(
 ) -> DriveResult:
     """Send the key tokens *keys* (``terminal.key_payloads`` vocabulary) to *tty*.
 
-    The bound grows with the waits and the per-key *delay* so a long picker sequence is
-    not cut off as ``uncertain``.
+    The bound (:func:`drive_bound`) grows with the waits and the per-key *delay* so a long
+    picker sequence is not cut off as ``uncertain``.
     """
     waits = sum(float(k[5:]) for k in keys if k.startswith("wait:"))
-    bound = DRIVE_TIMEOUT_S + waits + delay * len(keys)
+    bound = drive_bound() + waits + delay * len(keys)
     extra = ["-D", f"{delay:g}", "--", *keys]
     return drive("keys", tty, backend, extra, timeout=bound, cmd=cmd)
 

@@ -374,6 +374,32 @@ def test_no_matching_record_within_eight_seconds_is_unknown(
     assert d.reason == "no_matching_record"
 
 
+def test_slow_send_still_gets_the_full_correlation_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A send that took 20 s under load (the launcher's longer drive bound) and whose
+    record lands right after is ``accepted``: the window starts when the send returns,
+    not when it was called (the old deadline had already passed: ``unknown``)."""
+    world = _idle_world(tmp_path)
+    pending: list[str] = []
+
+    def slow_send(w: World, text: str) -> None:
+        w.mono += 20.0
+        pending.append(text)
+
+    def sleep(seconds: float) -> None:
+        world.mono += seconds
+        if pending:
+            world.write(user(pending.pop()))
+
+    world.on_text = slow_send
+    monkeypatch.setattr(world, "sleep", sleep)
+    code, env, _err = _send(world, monkeypatch, capsys, "hello")
+    assert code == 0 and env is not None and env["data"]["outcome"] == "accepted", env
+    (d,) = _deliveries(world)
+    assert d.state == "accepted"
+
+
 #: The tp#1785 canary3 message (2026-11-07 11:14): the record began with a stray ``y``.
 CANARY3 = (
     "Run exactly this one command and nothing else: CLAUDE_EFFORT=none decide ask -f "
