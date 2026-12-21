@@ -43,6 +43,8 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from . import config
+
 #: The config ``launcher`` value and the rung name ``ccc open-job -j`` reports.
 LAUNCHER = "term-open"
 #: The default launcher command (config ``term_open_cmd``), looked up on PATH.
@@ -114,8 +116,6 @@ def command_argv(cmd: str) -> list[str] | None:
 
 def configured_cmd() -> str:
     """The config ``term_open_cmd`` (``term-open`` when unset or blank)."""
-    from . import config  # local import: this module is used by lightweight CLI paths
-
     raw = str(getattr(config.load_config(), "term_open_cmd", DEFAULT_CMD) or "").strip()
     return raw or DEFAULT_CMD
 
