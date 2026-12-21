@@ -44,11 +44,17 @@ report, so there is exactly one implementation of it.
 
 from __future__ import annotations
 
-if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
-    import os as _os
-    import sys as _sys
+import json
+import os
+import sys
+import time
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any
 
-    _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from command_center._direct import run as _direct_run
 
     _direct_run(__file__)
@@ -59,15 +65,8 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 # the Codex seat ranking share the WindowState/ProviderQuota vocabulary and the fail-open
 # rules documented above, and splitting them would put the rules a reader must hold in
 # their head in three places. It crossed 1000 lines with the `fill` seat policy (tp#212).
-import json
-import sys
-import time
-from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
-from typing import Any
-
-from . import codex_ledger, config, seat_rota, usage
+# The relative import must follow the direct-run bootstrap above (it fails without a package).
+from . import codex_ledger, config, seat_rota, usage  # pylint: disable=wrong-import-position
 
 # Schema version of the ``snapshot()`` payload / ``ccc quota --json`` contract. Consumers
 # (notably the ``ai.py`` commit-message ladder) MUST refuse a version they do not know
@@ -449,7 +448,8 @@ def seat_color(  # pylint: disable=too-many-return-statements
     "" for a kind with no card (none today), which consumers leave unpainted.
     """
     if kind == "claude":
-        return usage._CLAUDE_WORK_ACCENT if account == "work" else usage._CLAUDE_ACCENT  # noqa: SLF001
+        work = account == "work"
+        return usage._CLAUDE_WORK_ACCENT if work else usage._CLAUDE_ACCENT  # noqa: SLF001
     if kind == "codex":
         return usage._CODEX_FILL  # noqa: SLF001
     if kind == "copilot":
@@ -480,7 +480,7 @@ def seat_command(pid: str) -> str:
 
 
 @dataclass
-class ProviderQuota:
+class ProviderQuota:  # pylint: disable=too-many-instance-attributes  # flat report record
     """One provider (or one Claude account) resolved to a state, with its evidence."""
 
     # "copilot" | "codex[:private]" | "agy[:gpt]" | "opencode:<seat>" | "muse" | "claude:<account>"
@@ -3351,7 +3351,6 @@ def _retire_outdated_pick(path: Path, aside: Path) -> None:
     Renamed (not unlinked) first: when a concurrent re-decider already replaced it, the
     file just moved is CURRENT and is linked straight back, so its decision still wins.
     """
-    import os  # pylint: disable=import-outside-toplevel
 
     try:
         os.rename(path, aside)
@@ -3378,7 +3377,6 @@ def freeze_pick(path: Path, doc: dict[str, Any]) -> dict[str, Any]:
     agree on ONE decision: the loser reads and returns the winner's. A frozen pick of an
     older :data:`PICK_VERSION` is not a winner: it is retired and replaced once.
     """
-    import os  # pylint: disable=import-outside-toplevel  # os is used only by the pick freeze
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
