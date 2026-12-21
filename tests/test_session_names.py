@@ -136,7 +136,7 @@ def test_reset_drops_a_hand_set_name_and_unfreezes_the_tab(store: Store) -> None
         "s1",
         canonical_name="obsidian",
         canonical_name_origin="manual-tab",
-        title_written="🟧 voice",
+        title_written="🟨 voice",
     )
     before = store.get("s1")
     assert before is not None and session_names.titles_frozen(before)

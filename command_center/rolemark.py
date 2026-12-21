@@ -30,13 +30,14 @@ from pathlib import Path
 # shapes (circle / square / diamond / triangle / heart / star) before any shape
 # repeats, the first 8 are 8 well-separated, high-contrast colors before any hue
 # repeats, with only ONE red and ONE warm-yellow up front (the look-alike glyphs
-# — extra reds 🔻🟥, warm 🟨🟧🧡, dark ⚫ — are pushed to the tail). No two
+# — extra red 🔻, warm 🟨🧡, dark ⚫ — are pushed to the tail). No two
 # adjacent badges share a shape or a color family. Width-2 emoji throughout
 # (uniform cell width); only widely-supported, no-variation-selector glyphs.
 #
 # Never 🔴 (tp#1988): it IS the wait marker ("🔴 ") that set-iterm-wait-marker.sh
 # strips from the front of a title, so a 🔴-badged tab lost its badge on the next
 # prompt and every later compare-and-swap took the badge for the marker.
+# Never 🟧 or 🟦 either (tp#3593): they were the retired work/private markers.
 #
 # Each entry is (emoji, shape, color-family); ``color`` groups look-alike hues
 # ("warm" = yellow/gold/orange) so the ordering rules are testable.
@@ -56,17 +57,21 @@ BADGES: tuple[tuple[str, str, str], ...] = (
     ("🔵", "circle", "blue"),
     ("🟫", "square", "brown"),
     ("💜", "heart", "purple"),
-    ("🟧", "square", "warm"),
     ("🔻", "triangle", "red"),
     ("🤍", "heart", "white"),
     ("🟤", "circle", "brown"),
-    ("🟦", "square", "blue"),
     ("🧡", "heart", "warm"),
     ("⚫", "circle", "black"),
     ("💚", "heart", "green"),
 )
 
 PALETTE: tuple[str, ...] = tuple(emoji for emoji, _shape, _color in BADGES)
+
+
+def badge_cache_dir() -> Path:
+    """Directory holding one ``<slug>`` badge file per tab (env-overridable for tests)."""
+    env = os.environ.get("CCC_TAB_SYMBOL_DIR")
+    return Path(env) if env else Path.home() / ".cache" / "iterm-tab-symbol"
 
 
 def role_mark_dir() -> Path:

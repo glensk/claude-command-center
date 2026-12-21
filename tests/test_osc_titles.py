@@ -73,23 +73,23 @@ def test_a_wait_marker_racing_set_aim_keeps_both(monkeypatch: pytest.MonkeyPatch
         return True
 
     monkeypatch.setattr(surface, "_write_tty", write)
-    assert surface.apply(key, TTY, surface.Change(core="🟧 new aim"), force=True) == "🟧 new aim"
+    assert surface.apply(key, TTY, surface.Change(core="🟨 new aim"), force=True) == "🟨 new aim"
     racer[0].join(5)
     assert not racer[0].is_alive()
     assert shown == ["🔴 new aim"]
-    assert titles([(TTY, payload) for payload in writes]) == ["🟧 new aim", "🔴 new aim"]
+    assert titles([(TTY, payload) for payload in writes]) == ["🟨 new aim", "🔴 new aim"]
     assert surface.load(key).written == "🔴 new aim"
 
 
 @pytest.mark.parametrize(
     ("wait", "done", "core", "bare", "title"),
     [
-        ("🔴 ", "", "🟧 x", False, "🔴 x"),  # a palette badge gives up its slot
-        ("", "✅ ", "🟧 x", False, "✅ x"),
+        ("🔴 ", "", "🟨 x", False, "🔴 x"),  # a palette badge gives up its slot
+        ("", "✅ ", "🟨 x", False, "✅ x"),
         ("", "✅ ", " x", False, "✅ x"),  # a badge-less core: no double space
         ("", "✅ ", "📧 x", False, "✅ 📧 x"),  # not a palette badge: kept whole
-        ("", "✅ ", "🟧 x", True, "🟧 x"),  # a bare (staff) core is never marked
-        ("", "", "🟧 x", False, "🟧 x"),  # no marker: the badge stays
+        ("", "✅ ", "🟨 x", True, "🟨 x"),  # a bare (staff) core is never marked
+        ("", "", "🟨 x", False, "🟨 x"),  # no marker: the badge stays
     ],
 )
 def test_marker_takes_the_badge_slot(
@@ -100,8 +100,8 @@ def test_marker_takes_the_badge_slot(
 
 
 def test_a_title_cannot_carry_control_characters() -> None:
-    assert surface.clean_title("🟧 a\x1b]2;evil\x07b\x9c\x7f\n") == "🟧 a]2;evilb"
-    assert surface.compose("🔴 ", "🟧 x\x07") == "🔴 x"  # the marker takes the badge slot
+    assert surface.clean_title("🟨 a\x1b]2;evil\x07b\x9c\x7f\n") == "🟨 a]2;evilb"
+    assert surface.compose("🔴 ", "🟨 x\x07") == "🔴 x"  # the marker takes the badge slot
     assert surface.compose("🔴 ", "zoho-agent", bare=True) == "zoho-agent"
     assert surface.compose("🔴 ", "") == ""
     assert surface.osc_title("a\x07b") == "\x1b]2;ab\x07"
@@ -112,14 +112,14 @@ def test_an_unchanged_title_is_not_rewritten_unless_forced_and_a_guard_vetoes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     writes = osc_writes(monkeypatch)
-    key, change = "tty-ttys041-tk", surface.Change(core="🟧 x")
-    assert surface.apply(key, TTY, change) == "🟧 x"
-    assert surface.apply(key, TTY, change) == "🟧 x"  # still shown, not written again
+    key, change = "tty-ttys041-tk", surface.Change(core="🟨 x")
+    assert surface.apply(key, TTY, change) == "🟨 x"
+    assert surface.apply(key, TTY, change) == "🟨 x"  # still shown, not written again
     assert len(writes) == 1
-    assert surface.apply(key, TTY, change, force=True) == "🟧 x"
+    assert surface.apply(key, TTY, change, force=True) == "🟨 x"
     assert len(writes) == 2
-    assert surface.apply(key, TTY, surface.Change(core="🟧 y"), guard=lambda: False) is None
-    assert len(writes) == 2 and surface.load(key).written == "🟧 x"
+    assert surface.apply(key, TTY, surface.Change(core="🟨 y"), guard=lambda: False) is None
+    assert len(writes) == 2 and surface.load(key).written == "🟨 x"
     assert surface.apply("", TTY, change) is None  # nothing to key on
 
 
@@ -128,12 +128,12 @@ def test_the_real_writer_puts_osc_2_on_the_tty(tmp_path: Path) -> None:
     master, slave = os.openpty()
     try:
         device = os.ttyname(slave)
-        assert surface.write_title(device, "🟧 ship\x07it")
+        assert surface.write_title(device, "🟨 ship\x07it")
         got = os.read(master, 1024)
     finally:
         os.close(master)
         os.close(slave)
-    assert got == "\033]2;🟧 shipit\007".encode()
+    assert got == "\033]2;🟨 shipit\007".encode()
     target = tmp_path / "not-a-tty"
     assert not surface.write_title(str(target), "x")
     assert not target.exists()
@@ -173,13 +173,14 @@ def test_tab_symbol_wait_flag_marks_the_named_tty(
     monkeypatch.delenv("CLAUDE_WAIT_MARKER", raising=False)
     monkeypatch.setattr(surface, "tty_leader", lambda _tty: 100)
     monkeypatch.setattr(surface, "_pid_start", lambda _pid: _START)
+    monkeypatch.setattr(surface, "_ancestor_ttys", lambda: {"ttys041"})  # a hook in the tab
     writes = osc_writes(monkeypatch)
     key = surface.surface_key(TTY, leader=100, leader_start=_START)
-    surface.apply(key, TTY, surface.Change(core="🟧 repo"))
+    surface.apply(key, TTY, surface.Change(core="🟨 repo"))
     assert cli.main(["tab-symbol", "-W", "on", "-T", TTY]) == 0
     assert cli.main(["tab-symbol", "-W", "off", "-T", TTY]) == 0
-    assert capsys.readouterr().out.splitlines() == ["🔴 repo", "🟧 repo"]
-    assert titles(writes) == ["🟧 repo", "🔴 repo", "🟧 repo"]
+    assert capsys.readouterr().out.splitlines() == ["🔴 repo", "🟨 repo"]
+    assert titles(writes) == ["🟨 repo", "🔴 repo", "🟨 repo"]
     assert cli.main(["tab-symbol", "-k", "-T", TTY]) == 0
     assert capsys.readouterr().out.strip() == key
 
@@ -192,11 +193,12 @@ def test_the_done_marker_survives_a_recompose_and_excludes_the_wait_marker(
     monkeypatch.delenv("CLAUDE_WAIT_MARKER", raising=False)
     monkeypatch.setattr(surface, "tty_leader", lambda _tty: 100)
     monkeypatch.setattr(surface, "_pid_start", lambda _pid: _START)
+    monkeypatch.setattr(surface, "_ancestor_ttys", lambda: {"ttys041"})  # a hook in the tab
     writes = osc_writes(monkeypatch)
     key = surface.surface_key(TTY, leader=100, leader_start=_START)
-    surface.apply(key, TTY, surface.Change(core="🟧 repo"))
+    surface.apply(key, TTY, surface.Change(core="🟨 repo"))
     assert cli.main(["tab-symbol", "-D", "on", "-T", TTY]) == 0
-    surface.apply(key, TTY, surface.Change(core="🟧 new aim"))  # e.g. `ccc set-aim`
+    surface.apply(key, TTY, surface.Change(core="🟨 new aim"))  # e.g. `ccc set-aim`
     assert cli.main(["tab-symbol", "-W", "on", "-T", TTY]) == 0  # wait clears done
     assert cli.main(["tab-symbol", "-D", "off", "-T", TTY]) == 0  # leaves the wait marker
     assert cli.main(["tab-symbol", "-D", "on", "-W", "on", "-T", TTY]) == 0  # wait wins
@@ -206,16 +208,61 @@ def test_the_done_marker_survives_a_recompose_and_excludes_the_wait_marker(
         "🔴 new aim",
         "🔴 new aim",
         "🔴 new aim",
-        "🟧 new aim",
+        "🟨 new aim",
     ]
     assert titles(writes) == [
-        "🟧 repo",
+        "🟨 repo",
         "✅ repo",
         "✅ new aim",
         "🔴 new aim",
-        "🟧 new aim",
+        "🟨 new aim",
     ]
     assert surface.load(key).done == ""
+
+
+def test_tab_symbol_on_another_tab_uses_that_tabs_key_never_the_callers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`ccc tab-symbol -T <tty>` from a process in ANOTHER tab: the key is the one the
+    named tab stored, never one built from the caller's own $TERM_OPEN_ID (tp#3593)."""
+    monkeypatch.setenv("TERM_OPEN_ID", "caller-id")
+    monkeypatch.setattr(surface, "own_tty", lambda: "/dev/ttys099")
+    monkeypatch.setattr(surface, "_ancestor_ttys", lambda: {"ttys099"})
+    monkeypatch.setattr(surface, "read_procs", lambda: {7: ("ttys041", _START)})
+    writes = osc_writes(monkeypatch)
+    target = "tty-ttys041-ttarget-id"
+    assert cli.main(["tab-symbol", "-k", "-T", TTY]) == 1  # nothing stored: an error
+    out = capsys.readouterr()
+    assert out.out == "" and "no tab key" in out.err
+    badge = tabsymbol.assign(target, folder="/r/repo")
+    surface.apply(target, TTY, surface.Change(core=f"{badge} repo"))
+    assert cli.main(["tab-symbol", "-k", "-T", TTY]) == 0
+    assert cli.main(["tab-symbol", "-r", "-T", TTY]) == 0
+    assert cli.main(["tab-symbol", "-D", "on", "-T", TTY]) == 0
+    assert capsys.readouterr().out.splitlines() == [target, badge, "✅ repo"]
+    assert titles(writes)[-1] == "✅ repo"
+    assert surface.load(target).done == tabsymbol.DONE_MARKER
+    assert not list(surface.title_dir().glob("*caller-id*"))
+    # A hook whose claude ancestor runs on the tab inherited its id: that builds the key.
+    monkeypatch.setattr(surface, "_ancestor_ttys", lambda: {"ttys041"})
+    assert surface.key_for_tty(TTY) == "tty-ttys041-tcaller-id"
+
+
+def test_stored_key_prefers_the_live_badge_claim_of_the_named_tty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """:func:`surface.stored_key`: a closed generation is skipped, a badge claim beats a
+    bare title state, and another tty's claim never matches."""
+    procs = {100: ("ttys041", "Mon Dec  1 09:00:00 2026")}  # pid 100 restarted: s100 gone
+    monkeypatch.setattr(surface, "read_procs", lambda: procs)
+    gone = surface.surface_key(TTY, leader=100, leader_start=_START)
+    tabsymbol.assign(gone, folder="/r/a")
+    tabsymbol.assign("tty-ttys0411-tother", folder="/r/b")
+    assert surface.stored_key(TTY) == ""
+    surface.apply("tty-ttys041-ttitle-only", TTY, surface.Change(core="x"))
+    assert surface.stored_key(TTY) == "tty-ttys041-ttitle-only"
+    tabsymbol.assign("tty-ttys041-tclaimed", folder="/r/c")
+    assert surface.stored_key(TTY) == "tty-ttys041-tclaimed"
 
 
 def test_an_inherited_badge_retitles_a_waiting_tab_once_and_rejects_a_stale_plan(

@@ -81,6 +81,7 @@ from typing import TYPE_CHECKING
 from .rolemark import (  # noqa: F401  # pylint: disable=unused-import  # re-exported
     BADGES,
     PALETTE,
+    badge_cache_dir,
     role_mark_dir,
     sync_role_mark,
 )
@@ -106,8 +107,7 @@ _CELL_PAD = "   "
 
 def cache_dir() -> Path:
     """Directory holding one ``<slug>`` file per tab (env-overridable for tests)."""
-    env = os.environ.get("CCC_TAB_SYMBOL_DIR")
-    return Path(env) if env else Path.home() / ".cache" / "iterm-tab-symbol"
+    return badge_cache_dir()
 
 
 def slug(iterm_session_id: str) -> str:
@@ -1186,6 +1186,7 @@ def set_wait(  # pylint: disable=too-many-arguments
     marker: str | None = None,
     color: str = "",
     done: bool | None = None,
+    key: str | None = None,
 ) -> str | None:
     """Set (or clear) the wait and/or done marker of the tab on *tty*, recompose its title.
 
@@ -1195,11 +1196,13 @@ def set_wait(  # pylint: disable=too-many-arguments
     as it is; setting one clears the other (the wait marker wins when both are set). A set
     marker takes the badge's slot in the title, clearing it brings the badge back
     (tp#3593). *color* (a status colour name) goes to the launcher's ``color`` verb when
-    ``launcher = "term-open"`` (best effort). Returns the title now shown, else None.
+    ``launcher = "term-open"`` (best effort). *key* is the tab's surface key when the
+    caller already resolved it (else :func:`surface.key_for_tty`). Returns the title now
+    shown, else None.
     """
     from . import surface  # lazy
 
-    key = surface.key_for_tty(tty)
+    key = key or surface.key_for_tty(tty)
     if not key:
         return None
     change = surface.Change(

@@ -11,23 +11,23 @@ from titlestub import ListStore, osc_writes, tab_session, titles
 from command_center import config, surface, tab_titles, tabsymbol
 from command_center.models import Session
 
-LEAF = tabsymbol.title_core("🟧", "/Users/x/repo").split(" ", 1)[1]
+LEAF = tabsymbol.title_core("🟨", "/Users/x/repo").split(" ", 1)[1]
 
 
 def test_without_a_name_the_folder_leaf_shows() -> None:
-    assert tabsymbol.title_core("🟧", "/Users/x/repo") == f"🟧 {LEAF}"
-    assert tabsymbol.title_core("🟧", "/Users/x/repo", name="  ") == f"🟧 {LEAF}"
+    assert tabsymbol.title_core("🟨", "/Users/x/repo") == f"🟨 {LEAF}"
+    assert tabsymbol.title_core("🟨", "/Users/x/repo", name="  ") == f"🟨 {LEAF}"
 
 
 def test_name_replaces_the_leaf_and_precedes_the_aim() -> None:
-    assert tabsymbol.title_core("🟧", "/Users/x/repo", name="voice bridge") == "🟧 voice bridge"
+    assert tabsymbol.title_core("🟨", "/Users/x/repo", name="voice bridge") == "🟨 voice bridge"
     assert (
-        tabsymbol.title_core("🟧", "/Users/x/repo", "ship X", name="voice bridge")
-        == "🟧 voice bridge 🎯 ship X"
+        tabsymbol.title_core("🟨", "/Users/x/repo", "ship X", name="voice bridge")
+        == "🟨 voice bridge 🎯 ship X"
     )
     # left-to-right precedence: a narrow tab truncates the AIM first
-    title = tabsymbol.title_core("🟧", "/Users/x/repo", "a" * 80, name="voice bridge")
-    assert title.index("🟧") < title.index("voice bridge") < title.index("🎯")
+    title = tabsymbol.title_core("🟨", "/Users/x/repo", "a" * 80, name="voice bridge")
+    assert title.index("🟨") < title.index("voice bridge") < title.index("🎯")
 
 
 @pytest.fixture(name="writes")
@@ -57,7 +57,7 @@ def test_generated_or_unnamed_shows_the_aim_words(origin: str) -> None:
         canonical_name=name,
         canonical_name_origin=origin,
     )
-    assert tabsymbol._session_core(session, "🟧", cfg) == "🟧 ship X"
+    assert tabsymbol._session_core(session, "🟨", cfg) == "🟨 ship X"
 
 
 @pytest.mark.parametrize("origin", ["manual", "llm", ""])
@@ -72,7 +72,7 @@ def test_aim_in_tab_title_off_never_shows_the_aim(origin: str) -> None:
         canonical_name_origin=origin,
     )
     assert (
-        tabsymbol._session_core(session, "🟧", cfg) == f"🟧 {LEAF}"
+        tabsymbol._session_core(session, "🟨", cfg) == f"🟨 {LEAF}"
     )  # a name is never shown (tp#1808)
 
 
@@ -86,7 +86,7 @@ def test_manual_name_with_names_off_shows_the_aim_words() -> None:
         canonical_name="zoho ticket solver",
         canonical_name_origin="manual",
     )
-    assert tabsymbol._session_core(session, "🟧", cfg) == "🟧 ship X"
+    assert tabsymbol._session_core(session, "🟨", cfg) == "🟨 ship X"
 
 
 def test_names_off_keeps_the_leaf(
@@ -99,7 +99,7 @@ def test_names_off_keeps_the_leaf(
 
 def test_manual_tab_is_never_overwritten(writes: list[tuple[str, str]]) -> None:
     session = tab_session(
-        canonical_name="sauna talk", canonical_name_origin="manual-tab", title_written="🟧 old"
+        canonical_name="sauna talk", canonical_name_origin="manual-tab", title_written="🟨 old"
     )
     assert tabsymbol.push_title(session) is None
     tabsymbol.seed_title(session.term_surface, "/Users/x/repo", session=session)
@@ -134,10 +134,10 @@ def test_an_unverified_tty_gets_no_title(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_reader_parses_records() -> None:
-    raw = "U1\x1f/dev/ttys001\x1f🔴 🟧 voice\x1eu2\x1f/dev/ttys002\x1fx\x1e\n"
+    raw = "U1\x1f/dev/ttys001\x1f🔴 🟨 voice\x1eu2\x1f/dev/ttys002\x1fx\x1e\n"
     panes = tab_titles.parse_panes(raw)
     assert panes == [
-        tab_titles.ItermPane("U1", "/dev/ttys001", "🔴 🟧 voice"),
+        tab_titles.ItermPane("U1", "/dev/ttys001", "🔴 🟨 voice"),
         tab_titles.ItermPane("U2", "/dev/ttys002", "x"),
     ]
 
@@ -158,17 +158,17 @@ def test_one_owner_per_tab_prefers_the_live_pid(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.parametrize(
     ("aim", "title"),
     [
-        ("fix decide: tp#1363, #1364", "🟧 fix decide"),
-        ("tp#1363, #1364: fix decide", "🟧 fix decide"),
-        ("review the hook of tp#5: tp#9", "🟧 review the hook of tp#5"),
-        ("tp#1363", "🟧 tp#1363"),  # tp#2211: an ids-only AIM shows its ids, not the leaf
+        ("fix decide: tp#1363, #1364", "🟨 fix decide"),
+        ("tp#1363, #1364: fix decide", "🟨 fix decide"),
+        ("review the hook of tp#5: tp#9", "🟨 review the hook of tp#5"),
+        ("tp#1363", "🟨 tp#1363"),  # tp#2211: an ids-only AIM shows its ids, not the leaf
     ],
 )
 def test_the_tab_shows_the_aim_words_without_the_item_run(aim: str, title: str) -> None:
     """tp#1366: `<few words>: tp#N` titles the tab `<badge> <few words>`."""
     cfg = config.Config(aim_in_tab_title=True)
     session = Session(session_id="s", cwd="/Users/x/repo", aim=aim)
-    assert tabsymbol._session_core(session, "🟧", cfg) == title
+    assert tabsymbol._session_core(session, "🟨", cfg) == title
 
 
 def test_a_staff_session_title_is_its_agent_symbol_and_name(
@@ -217,7 +217,7 @@ def test_a_staff_tab_is_written_whole_so_no_wait_marker_survives(
         session = tab_session(sid, term_tty=tty, term_surface=key)
         surface.apply(key, tty, surface.Change(wait="🔴 "))  # the marker alone: no write
         plans.append(
-            tabsymbol._plan(session, key, tabsymbol._session_core(session, "🟧", config.Config()))
+            tabsymbol._plan(session, key, tabsymbol._session_core(session, "🟨", config.Config()))
         )
     assert not writes
     tabsymbol.apply_titles(plans)

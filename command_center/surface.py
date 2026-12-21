@@ -64,7 +64,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .rolemark import PALETTE
+from .rolemark import PALETTE, badge_cache_dir
 
 #: Env override of the title state directory (tests, ``ccc demo``).
 TITLE_DIR_ENV = "CCC_TAB_TITLE_DIR"
@@ -240,11 +240,98 @@ def own_term_id() -> str:
     return value if valid_request_id(value) else ""
 
 
+def _ancestor_ttys() -> set[str]:
+    """The tty slugs of this process and its ancestors, from ONE ``ps -A`` read.
+
+    A hook has no terminal of its own, but its ``claude`` ancestor runs on the tab, and
+    the hook inherited that tab's environment (``$TERM_OPEN_ID``) through it. Empty when
+    ``ps`` fails.
+    """
+    try:
+        out = subprocess.run(  # noqa: S603  (fixed argv, no shell)
+            ["/bin/ps", "-A", "-o", "pid=,ppid=,tty="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    rows: dict[int, tuple[int, str]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+            rows[int(parts[0])] = (int(parts[1]), parts[2])
+    ttys: set[str] = set()
+    pid = os.getpid()
+    seen: set[int] = set()
+    while pid > 1 and pid in rows and pid not in seen:
+        seen.add(pid)
+        pid, tty = rows[pid]
+        if tty_slug(f"/dev/{tty}"):
+            ttys.add(tty)
+    return ttys
+
+
+def _caller_on(tty: str) -> bool:
+    """True when this process runs in the tab on *tty*: its terminal, or an ancestor's."""
+    return tty == own_tty() or tty_slug(tty) in _ancestor_ttys()
+
+
+def _newest(path: Path, *extra: Path) -> float:
+    stamps = []
+    for item in (path, *extra):
+        with contextlib.suppress(OSError):
+            stamps.append(item.stat().st_mtime)
+    return max(stamps, default=0.0)
+
+
+def stored_key(tty: str) -> str:
+    """The key some writer IN the tab on *tty* already stored, ``""`` when none is known.
+
+    A process naming another tab (``ccc tab-symbol -T``) cannot see that tab's
+    ``$TERM_OPEN_ID``, so the key is found where the tab put it: its badge claim (the shell
+    hook, running in the tab), else its title state. A claim the process table proves
+    closed (:func:`surface_gone`) is skipped; among the rest a badge claim beats a title
+    state, then the most recently touched wins (an older claim is a reused tty's
+    predecessor).
+    """
+    slug = tty_slug(tty)
+    if not slug:
+        return ""
+    prefix = f"tty-{slug}-"
+    procs = read_procs()
+    best: tuple[int, float, str] = (-1, 0.0, "")
+    badges = badge_cache_dir()
+    for directory, suffix, rank in ((badges, "", 1), (title_dir(), ".json", 0)):
+        try:
+            names = [p.name for p in directory.iterdir()]
+        except OSError:
+            continue
+        for name in names:
+            if not name.startswith(prefix) or not name.endswith(suffix):
+                continue
+            key = name[: len(name) - len(suffix)]
+            if not _SURFACE_KEY_RE.match(key) or surface_gone(key, procs):
+                continue
+            extra = (directory / f"{key}.dir",) if rank else ()
+            candidate = (rank, _newest(directory / name, *extra), key)
+            best = max(best, candidate)
+    return best[2]
+
+
 def key_for_tty(tty: str) -> str:
-    """The surface key of *tty* as seen from a process running on it (the shell hook) or
-    naming it (``-T``): ``$TERM_OPEN_ID``, else the tty's session leader."""
+    """The surface key of the tab on *tty*, ``""`` when it cannot be proven.
+
+    A process running in that tab (the shell hook; a hook whose ``claude`` ancestor runs
+    there) builds it: its ``$TERM_OPEN_ID``, else the tty's session leader. A process
+    naming ANOTHER tab (``-T``) must not use its own ``$TERM_OPEN_ID``: it looks up the
+    key that tab stored (:func:`stored_key`, tp#3593).
+    """
     if not tty_slug(tty):
         return ""
+    if not _caller_on(tty):
+        return stored_key(tty)
     term_id = own_term_id()
     if term_id:
         return surface_key(tty, term_id)

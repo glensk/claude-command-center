@@ -26,6 +26,8 @@ def test_palette_is_unique_and_ample() -> None:
     assert len(set(tabsymbol.PALETTE)) == len(tabsymbol.PALETTE)  # no duplicate badges
     assert len(tabsymbol.PALETTE) >= 20  # enough distinct badges for many concurrent tabs
     assert len(tabsymbol.PALETTE) == len(tabsymbol.BADGES)  # PALETTE derived from BADGES
+    # Never the wait marker, nor the retired work/private markers (tp#3593).
+    assert not {"🔴", "🟧", "🟦"} & set(tabsymbol.PALETTE)
 
 
 def test_palette_front_loads_shape_and_color_diversity() -> None:
@@ -94,7 +96,7 @@ def test_new_tab_avoids_shapes_and_colors_used_by_other_folders() -> None:
         "w0tS1:S1": ("🟣", "/repo/1"),  # circle   / purple
         "w0tS2:S2": ("🔵", "/repo/2"),  # circle   / blue
         "w0tS3:S3": ("🟩", "/repo/3"),  # square   / green
-        "w0tS4:S4": ("🟦", "/repo/4"),  # square   / blue
+        "w0tS4:S4": ("🟪", "/repo/4"),  # square   / purple
     }
     for iid, (badge, folder) in seeded.items():
         _seed_badge(iid, badge, folder)
@@ -431,7 +433,7 @@ def test_full_palette_evicts_an_iterm_claim_before_no_badge(
 def test_title_core_matches_zsh_hook_format() -> None:
     """The core is ``"<badge> <leaf>"`` — the same shape the zsh chpwd hook sets."""
     _cat, leaf = colors.folder_split("/Users/x/repo")
-    assert tabsymbol.title_core("🟧", "/Users/x/repo") == f"🟧 {leaf}"
+    assert tabsymbol.title_core("🟨", "/Users/x/repo") == f"🟨 {leaf}"
 
 
 def test_wait_marker_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -499,8 +501,8 @@ def test_sync_live_no_write_when_nothing_to_badge(monkeypatch: pytest.MonkeyPatc
 
 def test_title_core_appends_clipped_aim() -> None:
     _cat, leaf = colors.folder_split("/Users/x/repo")
-    assert tabsymbol.title_core("🟧", "/Users/x/repo", "ship X") == f"🟧 {leaf} 🎯 ship X"
-    long = tabsymbol.title_core("🟧", "/Users/x/repo", "a" * 80 + "\nsecond line")
+    assert tabsymbol.title_core("🟨", "/Users/x/repo", "ship X") == f"🟨 {leaf} 🎯 ship X"
+    long = tabsymbol.title_core("🟨", "/Users/x/repo", "a" * 80 + "\nsecond line")
     assert long.endswith("…") and "second" not in long
 
 

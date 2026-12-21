@@ -7742,25 +7742,33 @@ def _tab_symbol_this_tab(args: argparse.Namespace) -> int:
     else claim."""
     from . import surface, tabsymbol  # light: stdlib only
 
-    tty = getattr(args, "tty", None) or surface.own_tty()
+    named = getattr(args, "tty", None)
+    tty = named or surface.own_tty()
+    # The tab key: an explicit -i, else this tty's surface-generation key (tp#3467 B8),
+    # else $ITERM_SESSION_ID (a shell without a tty). A named tab (-T) never falls back to
+    # this process's own ids: no key found for it is an error, not a wrong tab (tp#3593).
     wait = getattr(args, "wait", None)
     done = getattr(args, "done", None)
+    marking = bool(wait or done or getattr(args, "status_color", None))
+    key = surface.key_for_tty(tty) if marking or not args.session_id else args.session_id
+    if named and not key:
+        print(f"ccc tab-symbol: no tab key known for {named}", file=sys.stderr)
+        return 1
     if wait or done:
         title = tabsymbol.set_wait(
             tty,
             None if not wait else wait == "on",
             color=getattr(args, "status_color", "") or "",
             done=None if not done else done == "on",
+            key=key or None,
         )
         if title:
             print(title)
         return 0
     if getattr(args, "status_color", None):
-        surface.set_status_color(surface.key_for_tty(tty), tty, args.status_color)
+        surface.set_status_color(key, tty, args.status_color)
         return 0
-    # The tab key: an explicit -i, else this tty's surface-generation key (tp#3467 B8),
-    # else $ITERM_SESSION_ID (a shell without a tty).
-    key = args.session_id or surface.key_for_tty(tty) or os.environ.get("ITERM_SESSION_ID")
+    key = key or os.environ.get("ITERM_SESSION_ID")
     if getattr(args, "key", False):
         if key:
             print(key)
