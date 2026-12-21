@@ -1659,11 +1659,16 @@ def _codex_quotas(
     sees one answer. *summary* is the caller's single ledger pass; without one it is read
     only when a model needs it.
     """
+    return codex_seat_eligibility(_codex_seat_rows(now, cooldowns), now, model, summary=summary)
+
+
+def _codex_seat_rows(now: int, cooldowns: dict[str, dict]) -> list[ProviderQuota]:
+    """:func:`_codex_quotas` before :func:`codex_seat_eligibility`: one row per seat."""
     rows = []
     for label, home in _canonical_codex_homes().items():
         pid = "codex" if label == "default" else f"codex:{label}"
         rows.append(_codex_seat_quota(pid, label, home, now, cooldowns))
-    return codex_seat_eligibility(rows, now, model, summary=summary)
+    return rows
 
 
 def _attach_last_runs(

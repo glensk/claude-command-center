@@ -2954,7 +2954,12 @@ def _pinned_candidate(
 
 
 def codex_homes_in_order(
-    now: int | None = None, *, probe: bool = True, model: str = "", canary: bool = False
+    now: int | None = None,
+    *,
+    probe: bool = True,
+    model: str = "",
+    canary: bool = False,
+    memo: _SeatVerdictMemo | None = None,
 ) -> list[SeatCandidate]:
     """The Codex seats to TRY, best first — the single source of truth for every runner.
 
@@ -2991,6 +2996,9 @@ def codex_homes_in_order(
     the cost history and re-confirms a block that is already recorded. Any failure of
     the oracle itself also yields ``[]`` plus one stderr line — fail CLOSED, because
     the failure mode of guessing here is billing a seat the user reserved away.
+
+    *memo* (tp#3598 B2): one seat-check verdict's :class:`_SeatVerdictMemo`; the rows
+    come from it (one ledger read and one row build per verdict) instead of a fresh pass.
     """
     if os.environ.get("CCC_NO_CODEX"):
         return []
@@ -3000,10 +3008,17 @@ def codex_homes_in_order(
     try:
         from . import quota  # pylint: disable=import-outside-toplevel  # cycle: quota needs the pin
 
-        now_ts = int(time.time()) if now is None else int(now)
+        if now is not None:
+            now_ts = int(now)
+        else:
+            now_ts = memo.now if memo is not None else int(time.time())
         homes = quota._canonical_codex_homes()  # noqa: SLF001
-        rows = quota._codex_quotas(  # noqa: SLF001
-            now_ts, quota.read_cooldowns(now_ts), model=model
+        rows = (
+            memo.rows(now_ts, model)
+            if memo is not None
+            else quota._codex_quotas(  # noqa: SLF001
+                now_ts, quota.read_cooldowns(now_ts), model=model
+            )
         )
         order = quota.codex_seat_order_labels(homes)
         pin = quota._codex_pin_label(homes)  # noqa: SLF001
@@ -4728,7 +4743,12 @@ def _debate_fresh_five(
     return win
 
 
-def _debate_refresh(candidates: list[SeatCandidate], stale_after: int, budget: float) -> None:
+def _debate_refresh(
+    candidates: list[SeatCandidate],
+    stale_after: int,
+    budget: float,
+    memo: _SeatVerdictMemo | None = None,
+) -> None:
     """Fetch live usage for every candidate WITHOUT a fresh five-hour reading.
 
     Best effort inside *budget*: a seat that still has no fresh reading afterwards stays
@@ -4748,11 +4768,20 @@ def _debate_refresh(candidates: list[SeatCandidate], stale_after: int, budget: f
     every other REGISTERED seat (:func:`_refresh_targets`), before eligibility
     filtering; a seat whose fresh reading is windowless (``live_meta``, a free plan)
     counts as measured and is not re-fetched.
+
+    *memo* (tp#3598 B2): the verdict's :class:`_SeatVerdictMemo`; the staleness check
+    then reads its rows at the verdict's own ``now``. Passed POSITIONALLY by the
+    verdicts, so a replacement taking ``(candidates, *args)`` still fits. The caller
+    invalidates the memo's rows afterwards. Without one, a local memo still builds the
+    rows once for every staleness check (each seat's row is its own home's evidence, so
+    a fetch started for one seat never changes another's).
     """
-    now = int(time.time())
+    if memo is None:
+        memo = _SeatVerdictMemo(int(time.time()))
+    now = memo.now
 
     def _stale(cand: SeatCandidate) -> bool:
-        row = _candidate_row(cand, now)
+        row = _candidate_row(cand, now, memo=memo)
         if _debate_fresh_five(row, now, stale_after) is not None:
             return False
         return not _fresh_live_meta(row, now, stale_after)
@@ -5341,12 +5370,13 @@ def _debate_ghost_entry(  # pylint: disable=too-many-arguments
     stale_after: int,
     five_reserve: float,
     weekly_floor: float,
+    memo: _SeatVerdictMemo | None = None,
 ) -> dict[str, Any]:
     """The ``blocked`` entry of a registered seat the ranking dropped (never chosen)."""
     ghost = SeatCandidate(label=label, home=home, email="", pid=_seat_pid(label), model=model)
     entry = _debate_seat_entry(
         ghost,
-        _candidate_row(ghost, now_ts),
+        _candidate_row(ghost, now_ts, memo=memo),
         cap,
         now_ts,
         stale_after,
@@ -5387,13 +5417,14 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
         return _debate_result("not_allowed", tier, f"seat {seat} is not a registered seat")
     stale_after = _debate_stale_after()
     inherited = bool(os.environ.get("CODEX_HOME")) and not forced
+    memo = _SeatVerdictMemo(now_ts)
 
     def _select() -> list[SeatCandidate]:
         if forced:
             # tp#2689 B1: the inherited $CODEX_HOME must not narrow the pool to ITSELF
             # (codex_homes_in_order returns only that pin), so rank as if it were unset.
-            return _confined(_without_codex_home(model), forced)
-        cands = codex_homes_in_order(now_ts, probe=False, model=model, canary=True)
+            return _confined(_without_codex_home(model, memo=memo), forced)
+        cands = codex_homes_in_order(now_ts, probe=False, model=model, canary=True, memo=memo)
         return cands if inherited else _debate_preferred(cands, policy.seats)
 
     candidates = _select()
@@ -5410,12 +5441,13 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
         # own pre-selection refresh; without it the rollout readings are the evidence.
         # Every registered seat is refreshed (tp#2672 B2), so a seat no ranking offers
         # (a free plan) is still measured and comes back once it is paid.
-        _debate_refresh(candidates, stale_after, _DEBATE_REFRESH_BUDGET_SEC)
+        _debate_refresh(candidates, stale_after, _DEBATE_REFRESH_BUDGET_SEC, memo)
+        memo.invalidate_rows()
         candidates = _select()
     seats = []
     rows: list[quota.ProviderQuota] = []
     for cand in candidates:
-        rows.append(_candidate_row(cand, now_ts))
+        rows.append(_candidate_row(cand, now_ts, memo=memo))
         seats.append(
             _debate_seat_entry(
                 cand,
@@ -5439,6 +5471,7 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
             stale_after=stale_after,
             five_reserve=policy.five_hour_reserve_pct,
             weekly_floor=policy.weekly_floor_pct,
+            memo=memo,
         )
         why = _seat_eligibility_why(forced, model)
         reason = str(entry.get("reason") or "")
@@ -5463,6 +5496,7 @@ def _debate_start_verdict(  # pylint: disable=too-many-locals,too-many-return-st
                     stale_after=stale_after,
                     five_reserve=policy.five_hour_reserve_pct,
                     weekly_floor=policy.weekly_floor_pct,
+                    memo=memo,
                 )
             )
     verdict = _debate_pick(seats, tier)
@@ -5559,16 +5593,19 @@ def _debate_retry(
     return False, None
 
 
-def _without_codex_home(model: str = "") -> list[SeatCandidate]:
+def _without_codex_home(
+    model: str = "", *, memo: _SeatVerdictMemo | None = None
+) -> list[SeatCandidate]:
     """:func:`codex_homes_in_order` (``probe=False``) as if ``$CODEX_HOME`` were unset.
 
     A TOOL pin must not narrow the pool to itself (regime 2), or the debate could never
     fail over. The variable is restored whatever happens. Judged for *model*, with a
-    due refusal canary offered last (a debate round is read-only).
+    due refusal canary offered last (a debate round is read-only). *memo*: the verdict's
+    :class:`_SeatVerdictMemo` (its ``now`` then stands in for the wall clock).
     """
     saved = os.environ.pop("CODEX_HOME", None)
     try:
-        return codex_homes_in_order(probe=False, model=model, canary=True)
+        return codex_homes_in_order(probe=False, model=model, canary=True, memo=memo)
     finally:
         if saved is not None:
             os.environ["CODEX_HOME"] = saved
@@ -5652,23 +5689,26 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
     stale_after = _debate_stale_after()
     if current not in registered:
         return _out("unknown", f"--continue {current!r} is not a registered seat")
+    memo = _SeatVerdictMemo(now_ts)
 
     if pin == "human":
         env = os.environ.get("CODEX_HOME")
         if not env:
             return _out("unknown", "-p human needs the inherited $CODEX_HOME")
-        pinned = codex_homes_in_order(now_ts, probe=False, model=model, canary=True)
+        pinned = codex_homes_in_order(now_ts, probe=False, model=model, canary=True, memo=memo)
         if not pinned or pinned[0].label != current:
             got = pinned[0].label if pinned else "nothing"
             return _out("unknown", f"$CODEX_HOME pins {got or env}, not the current seat {current}")
 
         def _select() -> list[SeatCandidate]:
-            return codex_homes_in_order(now_ts, probe=False, model=model, canary=True)[:1]
+            return codex_homes_in_order(now_ts, probe=False, model=model, canary=True, memo=memo)[
+                :1
+            ]
 
     else:
 
         def _select() -> list[SeatCandidate]:
-            return _debate_preferred(_without_codex_home(model), policy.seats)
+            return _debate_preferred(_without_codex_home(model, memo=memo), policy.seats)
 
     def _ghost(label: str) -> SeatCandidate:
         return SeatCandidate(
@@ -5681,7 +5721,8 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
         if current not in {cand.label for cand in targets}:
             routed_current = [cand for cand in candidates if cand.label == current]
             targets.insert(0, routed_current[0] if routed_current else _ghost(current))
-        _debate_refresh(targets, stale_after, _DEBATE_REFRESH_BUDGET_SEC)
+        _debate_refresh(targets, stale_after, _DEBATE_REFRESH_BUDGET_SEC, memo)
+        memo.invalidate_rows()
         candidates = _select()
     routed = {cand.label: cand for cand in candidates}
     rows: dict[str, quota.ProviderQuota] = {}
@@ -5691,7 +5732,7 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
     # and the weekly floor). A week that runs out mid-round is the runner's failover.
     floor = policy.weekly_floor_pct
     cur_cand = routed.get(current) or _ghost(current)
-    rows[current] = _candidate_row(cur_cand, now_ts)
+    rows[current] = _candidate_row(cur_cand, now_ts, memo=memo)
     cur = _debate_seat_entry(
         cur_cand,
         rows[current],
@@ -5720,7 +5761,7 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
     for cand in candidates:
         if cand.label == current:
             continue
-        rows[cand.label] = _candidate_row(cand, now_ts)
+        rows[cand.label] = _candidate_row(cand, now_ts, memo=memo)
         entry = _debate_seat_entry(
             cand,
             rows[cand.label],
@@ -5739,7 +5780,7 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
             if label in routed or label == current:
                 continue
             ghost = _ghost(label)
-            rows[label] = _candidate_row(ghost, now_ts)
+            rows[label] = _candidate_row(ghost, now_ts, memo=memo)
             entry = _debate_seat_entry(
                 ghost,
                 rows[label],
@@ -5972,23 +6013,26 @@ def debate_scope_verdict(  # pylint: disable=too-many-locals,too-many-return-sta
     stale_after = _debate_stale_after()
     floor = policy.weekly_floor_pct
     estimate = base["estimate"]
+    memo = _SeatVerdictMemo(now_ts)
 
     if pin == "human":
         env = os.environ.get("CODEX_HOME")
         if not env:
             return _out("unknown", "-p human needs the inherited $CODEX_HOME")
-        pinned = codex_homes_in_order(now_ts, probe=False, model=model, canary=True)
+        pinned = codex_homes_in_order(now_ts, probe=False, model=model, canary=True, memo=memo)
         if not pinned or pinned[0].label != current:
             got = pinned[0].label if pinned else "nothing"
             return _out("unknown", f"$CODEX_HOME pins {got or env}, not the current seat {current}")
 
         def _select() -> list[SeatCandidate]:
-            return codex_homes_in_order(now_ts, probe=False, model=model, canary=True)[:1]
+            return codex_homes_in_order(now_ts, probe=False, model=model, canary=True, memo=memo)[
+                :1
+            ]
 
     else:
 
         def _select() -> list[SeatCandidate]:
-            return _debate_preferred(_without_codex_home(model), policy.seats)
+            return _debate_preferred(_without_codex_home(model, memo=memo), policy.seats)
 
     def _ghost(label: str) -> SeatCandidate:
         return SeatCandidate(
@@ -6001,7 +6045,8 @@ def debate_scope_verdict(  # pylint: disable=too-many-locals,too-many-return-sta
         if current not in {cand.label for cand in targets}:
             routed_current = [cand for cand in candidates if cand.label == current]
             targets.insert(0, routed_current[0] if routed_current else _ghost(current))
-        _debate_refresh(targets, stale_after, _DEBATE_REFRESH_BUDGET_SEC)
+        _debate_refresh(targets, stale_after, _DEBATE_REFRESH_BUDGET_SEC, memo)
+        memo.invalidate_rows()
         candidates = _select()
     routed = {cand.label: cand for cand in candidates}
 
@@ -6016,7 +6061,7 @@ def debate_scope_verdict(  # pylint: disable=too-many-locals,too-many-return-sta
         )
 
     cur_cand = routed.get(current) or _ghost(current)
-    cur_row = _candidate_row(cur_cand, now_ts)
+    cur_row = _candidate_row(cur_cand, now_ts, memo=memo)
     cur = _debate_seat_entry(
         cur_cand,
         cur_row,
@@ -6046,7 +6091,7 @@ def debate_scope_verdict(  # pylint: disable=too-many-locals,too-many-return-sta
         for cand in candidates:
             if cand.label == current:
                 continue
-            row = _candidate_row(cand, now_ts)
+            row = _candidate_row(cand, now_ts, memo=memo)
             entry = _debate_seat_entry(
                 cand,
                 row,
@@ -7445,21 +7490,86 @@ def write_floor_percent() -> float:
     return _round_reserve()[0]
 
 
-def _candidate_row(cand: SeatCandidate, now: int) -> quota.ProviderQuota:
+class _SeatVerdictMemo:
+    """ONE seat-check verdict's ledger summary and seat rows (tp#3598 B2).
+
+    A verdict (start, continuation, scoped) used to read the run ledger and rebuild every
+    seat's row once per candidate; this memo holds, for the verdict's lifetime only (a
+    local instance, never module-level): the ledger summary
+    (:func:`codex_ledger.seat_model_summary`, read once), the cooldown store, the
+    PRE-eligibility rows and the rows judged per model (``""`` included). Every row leaves
+    the memo as a copy (``dataclasses.replace``): :func:`quota.codex_seat_eligibility`
+    mutates ``row.note`` and :func:`quota.refusal_canary_view` derives from a row, so no
+    caller ever shares a mutable row with another. Everything is keyed by the ``now`` it
+    was built for, so a caller with another clock gets exactly the rows it got before.
+
+    :meth:`invalidate_rows` after a refresh: the refresh may write new live readings that
+    the next selection must see; the ledger summary stays (a refresh never writes it).
+    """
+
+    def __init__(self, now: int) -> None:
+        self.now = now
+        self._summaries: dict[int, codex_ledger.SeatModelSummary] = {}
+        self._cooldowns: dict[int, dict[str, dict]] = {}
+        self._raw: dict[int, list[quota.ProviderQuota]] = {}
+        self._rows: dict[tuple[int, str], list[quota.ProviderQuota]] = {}
+
+    def cooldowns(self, now: int) -> dict[str, dict]:
+        """The cooldown store as :func:`quota.read_cooldowns` reads it at *now* (once)."""
+        from . import quota  # pylint: disable=import-outside-toplevel  # cycle: quota needs the pin
+
+        if now not in self._cooldowns:
+            self._cooldowns[now] = quota.read_cooldowns(now)
+        return self._cooldowns[now]
+
+    def rows(self, now: int, model: str) -> list[quota.ProviderQuota]:
+        """Copies of ``quota._codex_quotas(now, cooldowns, model=model)``, built once."""
+        from . import quota  # pylint: disable=import-outside-toplevel  # cycle: quota needs the pin
+
+        key = (now, quota.normalize_model(model))
+        if key not in self._rows:
+            if now not in self._raw:
+                self._raw[now] = quota._codex_seat_rows(now, self.cooldowns(now))  # noqa: SLF001
+            summary = None
+            if key[1]:
+                if now not in self._summaries:
+                    self._summaries[now] = codex_ledger.seat_model_summary(now=now)
+                summary = self._summaries[now]
+            self._rows[key] = quota.codex_seat_eligibility(
+                [replace(row) for row in self._raw[now]], now, key[1], summary=summary
+            )
+        return [replace(row) for row in self._rows[key]]
+
+    def invalidate_rows(self) -> None:
+        """Forget the rows and cooldowns (not the ledger summary): a refresh just ran."""
+        self._cooldowns.clear()
+        self._raw.clear()
+        self._rows.clear()
+
+
+def _candidate_row(
+    cand: SeatCandidate, now: int, *, memo: _SeatVerdictMemo | None = None
+) -> quota.ProviderQuota:
     """*cand*'s quota row — the SAME evidence the ranking used (plan D5, debate O4).
 
     The runner used to preflight with a bare rollout read, which could veto a seat whose
     newer live snapshot said it was fine. Going through the row means selection and
     preflight can never disagree; an unregistered ``$CODEX_HOME`` gets a row built for
-    its own path rather than a second code path.
+    its own path rather than a second code path. *memo*: the verdict's
+    :class:`_SeatVerdictMemo` (tp#3598 B2), else a fresh pass.
     """
     from . import quota  # pylint: disable=import-outside-toplevel  # cycle: quota needs the pin
 
-    cooldowns = quota.read_cooldowns(now)
+    cooldowns = memo.cooldowns(now) if memo is not None else quota.read_cooldowns(now)
     if cand.pid:
         # Judged for the candidate's own model (tp#2672 B1); a refusal canary runs against
         # the pre-refusal row, exactly as the ranking that offered it saw it.
-        for row in quota._codex_quotas(now, cooldowns, model=cand.model):  # noqa: SLF001
+        rows = (
+            memo.rows(now, cand.model)
+            if memo is not None
+            else quota._codex_quotas(now, cooldowns, model=cand.model)  # noqa: SLF001
+        )
+        for row in rows:
             if row.id == cand.pid:
                 if cand.probe_kind == "refusal_canary":
                     return quota.refusal_canary_view(row)

@@ -36,7 +36,9 @@ from debatestub import (
 from seatfixture import live_reading
 
 from command_center import codex_in_claude as cic
-from command_center import config, quota, usage
+from command_center import codex_ledger, config, quota, usage
+
+_REAL_DEBATE_REFRESH = cic._debate_refresh  # noqa: SLF001  # the `seats` fixture stubs it
 
 
 def test_allowed_below_the_default_cap(seats: SeatFixture) -> None:
@@ -727,3 +729,54 @@ def test_continue_parser_short_flags() -> None:
         ["debate-seat", "-c", "private", "-p", "human", "-x", "de", "-x", "default"]
     )
     assert (args.continue_from, args.pin, args.exclude) == ("private", "human", ["de", "default"])
+
+
+def test_debate_seat_single_pass(seats: SeatFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A verdict reads the ledger once and builds each seat's row once per side of the refresh.
+
+    Regression: every candidate used to re-read the run ledger and rebuild every seat's
+    row (start, continuation, the refresh's staleness check), seconds of CPU per verdict.
+    """
+    now = int(time.time())
+    for label in seats.seats:
+        _live(seats.seats[label], 10.0, now=now, age=_HOUR)
+    path = seats.ccc_home / "command-center" / "config.toml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("codex_usage = false", "codex_usage = true"),
+        encoding="utf-8",
+    )
+    config.invalidate_config_cache()
+    monkeypatch.setattr(cic, "_debate_refresh", _REAL_DEBATE_REFRESH)
+    checked: list[str] = []
+
+    def _no_network(targets: list[cic.SeatCandidate], _budget: float, stale: Any, _n: str) -> None:
+        checked.extend(cand.label for cand in targets if stale(cand))
+
+    monkeypatch.setattr(cic, "_concurrent_refresh", _no_network)
+    calls = {"runs": 0, "rows": 0}
+    real_runs, real_row = codex_ledger.read_runs, quota._codex_seat_quota  # noqa: SLF001
+
+    def _runs(*a: Any, **k: Any) -> list[dict[str, Any]]:
+        calls["runs"] += 1
+        return real_runs(*a, **k)
+
+    def _row(*a: Any, **k: Any) -> quota.ProviderQuota:
+        calls["rows"] += 1
+        return real_row(*a, **k)
+
+    monkeypatch.setattr(codex_ledger, "read_runs", _runs)
+    monkeypatch.setattr(quota, "_codex_seat_quota", _row)
+    model = "gpt-5.6-sol"  # offline catalog: no background model-catalog refresh
+    catalog = [{"slug": model, "visibility": "list", "default_reasoning_level": "medium"}]
+    monkeypatch.setattr(cic, "list_models", lambda **_: catalog)
+    for verdict in (
+        lambda: cic.debate_seat_verdict(now=now, model=model),
+        lambda: cic.debate_continue_verdict("private", now=now, model=model),
+    ):
+        calls.update(runs=0, rows=0)
+        checked.clear()
+        result = verdict()
+        assert result["state"] in ("allowed", "continue"), json.dumps(result)
+        assert sorted(checked) == sorted(seats.seats)  # the refresh really judged every seat
+        assert calls["runs"] <= 1, calls
+        assert calls["rows"] <= 2 * len(seats.seats), calls
