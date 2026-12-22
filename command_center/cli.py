@@ -10000,7 +10000,12 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
             "the fixtures staged and proven (else inconclusive), `ccc update-window -F`, the\n"
             "park outcome and headless_ready required, the probe and the HID idle again, then\n"
             "sudo -n /sbin/shutdown -r now. A veto or a failed shutdown reconciles the\n"
-            "generation on the same boot (the hold's release), reported once."
+            "generation on the same boot (the hold's release), reported once.\n"
+            "The worker fixture is the cc-worker list -j row whose launch_id/launch_attempt\n"
+            "name its launch (a row without launch_id binds nothing: upgrade cc-worker). A\n"
+            "fixture ends by `tp launch cancel ID -j` (a ready or leased row; a running drive:\n"
+            "ended only on gone: true) or `cc-worker.py stop -l ID -n` (a running worker); a\n"
+            "cancelled drive whose attempt pid is still alive is residue."
         ),
         epilog=(
             "examples:\n"

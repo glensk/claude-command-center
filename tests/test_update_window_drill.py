@@ -22,6 +22,7 @@ from command_center import update_window as uw
 from command_center import update_window_drill as d
 
 # pylint: disable=redefined-outer-name  # pytest fixtures are injected by parameter name
+# pylint: disable=too-many-lines  # one runner's tests: arming, firing, preflight, the stager
 
 ZRH = ZoneInfo("Europe/Zurich")
 BOOT = "1765000000.1"
@@ -627,9 +628,13 @@ def _busy(launch: int) -> dict:
     return {"launch": launch, "verdict": "busy", "reason": "another sweep holds the lock"}
 
 
-def _worker(name: str, item: int, session: str) -> dict:
-    """One ``cc-worker.py list -n -j`` row (no launch binding of its own)."""
+def _worker(
+    name: str, item: int, session: str, launch: int | None = None, attempt: str | None = None
+) -> dict:
+    """One ``cc-worker.py list -n -j`` row; ``launch_id`` / ``launch_attempt`` (B11u) bind
+    its launch (null: none)."""
     return {
+        "launch_id": launch, "launch_attempt": attempt,
         "name": name, "item": item, "bg_id": "bg1", "protocol_state": "working",
         "account": "main", "overseer_kind": "dispatch", "repo": "drill-worker-test",
         "worker_session": session, "generation": 1, "capsule": None, "deadline": None,
@@ -672,7 +677,7 @@ class TpRun:
         return [self.key(argv) for argv, _ in self.calls]
 
 
-def _stager(fake: Fake, run: TpRun, records: dict[str, dict] | None = None) -> d.Stager:
+def _stager(fake: Fake, run: TpRun) -> d.Stager:
     return d.Stager(
         d.StageDeps(
             run=run,
@@ -680,14 +685,13 @@ def _stager(fake: Fake, run: TpRun, records: dict[str, dict] | None = None) -> d
             activity=lambda sid: "background task in flight",
             sleep=fake.sleep,
             monotonic=lambda: fake.mono,
-            worker_record=lambda row: (records or {}).get(str(row.get("worker_session"))),
         )
     )
 
 
-def _real(fake: Fake, run: TpRun, records: dict[str, dict] | None = None) -> d.DrillDeps:
+def _real(fake: Fake, run: TpRun) -> d.DrillDeps:
     """The fake's deps with the REAL stager on *run* (specs recorded with the fake one)."""
-    return dataclasses.replace(fake.deps(), stager=_stager(fake, run, records))
+    return dataclasses.replace(fake.deps(), stager=_stager(fake, run))
 
 
 _TWO_ROWS = {**_plan_doc(501, 101), "launches": [_row(501, 101, "box", "ready")] * 2}
@@ -787,26 +791,86 @@ def test_existing_launch_is_refused_and_never_touched(fake: Fake, tmp_path: Path
     assert stager.end(handle) == "nothing created"
 
 
-def test_worker_proof_binds_launch_and_attempt_not_the_item(fake: Fake) -> None:
-    """Regression: the proof took any live dispatch worker of the item (a stale one too)."""
+def test_b11w_worker_proof_binds_the_list_rows_launch_fields(fake: Fake) -> None:
+    """Regression: the proof read the worker registry record behind a ``list -j`` row; it
+    now reads the row's own ``launch_id`` / ``launch_attempt`` (cc-worker B11u): an unbound
+    row of the same item or another attempt is not the fixture, an old row fails closed."""
     run = TpRun()
     run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "running", "att-501")))
-    stale = _worker("w-tp101-old", 101, "sess-old")
-    run.on("cc-worker.py list", (0, [stale]))
-    records = {
-        "sess-old": {"name": "w-tp101-old", "launch": {"id": 400, "attempt": "att-400"}},
-        "sess-new": {"name": "w-tp101-new", "launch": {"id": 501, "attempt": "att-501"}},
-    }
-    stager = _stager(fake, run, records)
+    unbound = _worker("w-tp101-old", 101, "sess-old")
+    bound = _worker("w-tp101-new", 101, "sess-new", 501, "att-501")
+    run.on("cc-worker.py list", (0, [unbound]))
+    stager = _stager(fake, run)
     handle = {"kind": d.KIND_WORKER, "seat": "main", "launch": 501, "attempt": "att-501"}
     ok, detail = stager.prove(handle)
     assert not ok and "no live dispatch-owned worker runs launch 501" in detail
-    run.replies["cc-worker.py list"] = [(0, [stale, _worker("w-tp101-new", 101, "sess-new")])]
+    listing = next(argv for argv, _ in run.calls if TpRun.key(argv) == "cc-worker.py list")
+    assert listing == ["/bin/cc-worker.py", "list", "-n", "-j"]
+    run.replies["cc-worker.py list"] = [(0, [_worker("w-tp101-x", 101, "s", 501, "att-9")])]
+    assert not stager.prove(handle)[0]  # another attempt of the launch
+    run.replies["cc-worker.py list"] = [(0, [unbound, bound])]
     ok, detail = stager.prove(handle)
     assert ok and handle["worker"] == "w-tp101-new"
+    old = {k: v for k, v in bound.items() if not k.startswith("launch_")}
+    run.replies["cc-worker.py list"] = [(0, [old])]
+    assert stager.prove(handle) == (False, d.NO_BINDING)
     run.replies["tp launch show 501"] = [(0, _show_doc(501, 101, "box", "running", "att-9"))]
     ok, detail = stager.prove(handle)
     assert not ok and "not 'att-501'" in detail  # a new attempt is not the staged fixture
+
+
+def _aborted(launch: int, gone: bool | None) -> dict:
+    """``tp launch cancel ID -j`` on a running (or aborted) fixture drive (tp B11v)."""
+    return {"launch": launch, "state": "cancelled", "signalled": True, "gone": gone}
+
+
+@pytest.mark.parametrize(
+    ("kind", "state", "reply", "want"),
+    [
+        (d.KIND_WORKER, "leased", (0, {"action": "cancel"}), "cancelled"),
+        (d.KIND_DRIVE, "ready", (0, {"action": "cancel"}), "cancelled"),
+        (d.KIND_WORKER, "running", (0, "stopped"), "stopped"),
+        (d.KIND_DRIVE, "running", (0, _aborted(501, True)), "aborted"),
+        (d.KIND_DRIVE, "running", (1, _aborted(501, False)), "abort failed: drive not gone"),
+        (d.KIND_DRIVE, "running", (1, "tp launch cancel: no abort verb"), "abort failed: refused"),
+    ],
+)  # fmt: skip
+def test_b11w_end_routes_by_state_and_kind(
+    fake: Fake, kind: str, state: str, reply: tuple[int, Any], want: str
+) -> None:
+    """Regression: ``end`` sent every live row (a leased one, a running drive too) to
+    ``cc-worker.py stop``; a running drive counts as ended only on ``gone: true``."""
+    argv = ["/bin/tp", "launch", "cancel", "501", "-j"]
+    if want == "stopped":
+        argv = ["/bin/cc-worker.py", "stop", "-l", "501", "-n"]
+    run = TpRun()
+    row_kind = "box" if kind == d.KIND_WORKER else "work"
+    run.on("tp launch show 501", (0, _show_doc(501, 101, row_kind, state, "att-501")))
+    run.on("tp launch cancel 501", reply)
+    run.on("cc-worker.py stop", reply)
+    handle = {"kind": kind, "seat": "main", "launch": 501, "attempt": "att-501"}
+    assert _stager(fake, run).end(handle).startswith(want)
+    assert [a for a, _ in run.calls if TpRun.key(a) != "tp launch show 501"] == [argv]
+
+
+def test_b11w_residue_names_a_cancelled_drive_still_alive(fake: Fake) -> None:
+    """Regression: a drive the abort cancelled but whose attempt pid survived was no
+    residue; the same verb, re-asked, says ``gone: false``. A bound worker row is one."""
+    run = TpRun()
+    run.on("tp launch show 502", (0, _show_doc(502, 102, "work", "cancelled", "att-502")))
+    run.on("tp launch cancel 502", (1, _aborted(502, False)), (0, _aborted(502, True)))
+    stager = _stager(fake, run)
+    drive = {"kind": d.KIND_DRIVE, "seat": "main", "launch": 502, "attempt": "att-502"}
+    assert stager.residue(drive) == [
+        "launch 502 cancelled but its drive attempt pid is still alive"
+    ]
+    assert not stager.residue(drive)
+    run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "cancelled", "att-501")))
+    rows = [_worker("w-old", 101, "s0"), _worker("w-new", 101, "s1", 501, "att-501")]
+    run.on("cc-worker.py list", (0, rows))
+    worker = {"kind": d.KIND_WORKER, "seat": "main", "launch": 501, "attempt": "att-501"}
+    assert stager.residue(worker) == ["worker w-new live (launch 501)"]
+    assert run.keys().count("tp launch cancel 501") == 0  # a worker row is never re-asked
 
 
 def test_nonce_failure_after_enqueue_ends_the_launch(fake: Fake) -> None:

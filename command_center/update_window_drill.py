@@ -59,10 +59,16 @@ tp#3247 B11x (the runner fixes):
   with ``TP_CLAUDE_ACCOUNT`` pinned; ``busy`` is retried against the SAME launch until the
   staging deadline. Only once both headless fixtures are proven do the interactive ones
   start (the five-minute Stop-hook turn), and all four are rechecked right before the
-  park. A failed staging ends what it created (``tp launch cancel`` for a ready row,
-  ``cc-worker.py stop -l ID -n`` for a running one).
-* **Proof** — the worker fixture is the dispatch-owned cc-worker row whose registry record
-  runs that launch and attempt (never "a worker of the item"); the night's shutdown needs
+  park. A failed staging (and the preflight's end) ends what it created: ``tp launch
+  cancel ID -j`` for a ready or ``leased`` row of either kind, ``cc-worker.py stop -l ID
+  -n`` for a running worker, ``tp launch cancel ID -j`` for a running drive (tp B11v's
+  fixture abort; ended only when its reply says ``gone: true``). The preflight's residue
+  also names a drive row ``cancelled`` whose attempt pid is still alive (the same verb,
+  re-asked, answers ``gone: false``).
+* **Proof** — the worker fixture is the dispatch-owned cc-worker row whose ``launch_id`` /
+  ``launch_attempt`` (``cc-worker.py list -n -j``, cc-worker B11u) name that launch and
+  attempt (never "a worker of the item"); a row without ``launch_id`` (an older cc-worker)
+  binds nothing and the proof fails closed (:data:`NO_BINDING`). The night's shutdown needs
   ``checkpointed_exited`` for BOTH named fixture launches (launch and attempt) of the
   generation, not just ``headless_ready``.
 * **Arming** binds the digest of ``fixtures.json`` (:func:`specs_digest`); a firing whose
@@ -153,6 +159,8 @@ ENDED_STATES = frozenset({"done", "failed", "dead", "cancelled"})
 RELAUNCH_FINAL = frozenset({LEASED, "admitted", "ended"})
 NO_NUDGE = {"TP_DISPATCH_NUDGE": "0"}
 CC_WORKER = "cc-worker.py"
+#: tp#3247 B11w: the worker proof's refusal when ``cc-worker.py list -j`` predates B11u.
+NO_BINDING = "cc-worker list has no launch binding: upgrade cc-worker"
 
 SHUTDOWN_ARGV = ("sudo", "-n", "/sbin/shutdown", "-r", "now")
 CAFFEINATE = "/usr/bin/caffeinate"
@@ -553,29 +561,16 @@ def build_specs(deps: DrillDeps, args: argparse.Namespace) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # The fixture stager
 # --------------------------------------------------------------------------- #
-def _default_worker_record(row: dict[str, Any]) -> dict[str, Any] | None:
-    """The cc-worker registry record behind a ``cc-worker.py list -j`` row (``None``:
-    unreadable). ``list -j`` carries no launch binding; the record (keyed by the worker
-    session, else the name, under ``$CC_WORKERS_DIR`` or ``~/.local/state/cc-workers``)
-    holds ``launch.id`` and ``launch.attempt``."""
-    key = str(row.get("worker_session") or row.get("name") or "")
-    if not key or "/" in key or key.startswith("."):
-        return None
-    root = Path(os.environ.get("CC_WORKERS_DIR") or Path.home() / ".local/state/cc-workers")
-    return _read_json(root.expanduser() / f"{key}.json")
-
-
 @dataclass
 class StageDeps:
     """The stager's side effects: argv runs (``ccc``, ``tp``, ``cc-worker.py``), the
-    session activity read, the clock of the contention retry and the worker registry read."""
+    session activity read and the clock of the contention retry."""
 
     run: Callable[..., tuple[int, str, str]] = _run
     which: Callable[[str], str | None] = shutil.which
     activity: Callable[[str], str | None] = _default_activity
     sleep: Callable[[float], None] = time.sleep
     monotonic: Callable[[], float] = time.monotonic
-    worker_record: Callable[[dict[str, Any]], dict[str, Any] | None] = _default_worker_record
 
 
 def _json_doc(out: str) -> Any:
@@ -855,14 +850,14 @@ class Stager:
         )
         return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else None
 
-    def _bound(self, row: dict[str, Any], launch: int, attempt: str | None) -> bool:
-        """Does the worker *row*'s registry record run *launch* (and *attempt*)?"""
-        record = self.deps.worker_record(row) or {}
-        found = record.get("launch")
-        bound: dict[str, Any] = found if isinstance(found, dict) else {}
-        if _int_id(bound.get("id")) != launch:
+    @staticmethod
+    def _bound(row: dict[str, Any], launch: int, attempt: str | None) -> bool:
+        """Does the ``cc-worker.py list -j`` *row* run *launch* (and *attempt*)? Its
+        ``launch_id`` / ``launch_attempt`` (cc-worker B11u) say so; a row without
+        ``launch_id`` (null, or an older cc-worker without the key) is never bound."""
+        if _int_id(row.get("launch_id")) != launch:
             return False
-        return attempt is None or str(bound.get("attempt") or "") == attempt
+        return attempt is None or str(row.get("launch_attempt") or "") == attempt
 
     def _prove_headless(self, handle: dict[str, Any]) -> tuple[bool, str]:  # pylint: disable=too-many-return-statements  # one exit per refusal
         launch, attempt = int(handle["launch"]), str(handle.get("attempt") or "")
@@ -879,7 +874,12 @@ class Stager:
             return False, f"launch {launch} is a {row.get('kind')!r} row, not {want}"
         if handle["kind"] == KIND_DRIVE:
             return True, f"drive child running on {seat} (attempt {attempt})"
-        for worker in self._worker_rows() or ():
+        rows = self._worker_rows()
+        if rows is None:
+            return False, "cc-worker list unreadable"
+        if any("launch_id" not in worker for worker in rows):
+            return False, NO_BINDING
+        for worker in rows:
             if (
                 worker.get("overseer_kind") == "dispatch"
                 and worker.get("lease")
@@ -893,23 +893,46 @@ class Stager:
         return False, f"no live dispatch-owned worker runs launch {launch} attempt {attempt} yet"
 
     # ------------------------------------------------------------------ cleanup
+    def _cancel(self, launch: int) -> tuple[int, str, str]:
+        return self.deps.run([self._exe("tp"), "launch", "cancel", str(launch), "-j"])
+
     def end(self, handle: dict[str, Any]) -> str:
-        """End the headless fixture this run created: ``tp launch cancel`` for a ready
-        row, ``cc-worker.py stop -l ID -n`` for a live one → what happened."""
+        """End the headless fixture this run created → what happened: ``tp launch cancel
+        ID -j`` for a ready or ``leased`` row of either kind, ``cc-worker.py stop -l ID -n``
+        for a running worker, ``tp launch cancel ID -j`` for a running drive (tp B11v's
+        fixture abort: ``aborted`` only when its JSON says ``gone: true``)."""
         launch = _int_id(handle.get("launch"))
         if launch is None:
             return "nothing created"
         state = str(self.launch_row(launch).get("state") or "")
-        if state in READY_STATES:
-            argv = [self._exe("tp"), "launch", "cancel", str(launch), "-j"]
-            done = "cancelled"
-        elif state in LIVE_STATES:
+        if state in READY_STATES or state == LEASED:
+            code, out, err = self._cancel(launch)
+            return "cancelled" if code == 0 else f"cancel failed: {_tail(code, out, err)}"
+        if state == "running" and handle["kind"] == KIND_WORKER:
             argv = [self._exe(CC_WORKER), "stop", "-l", str(launch), "-n"]
-            done = "stopped"
-        else:
-            return f"already {state or 'unreadable'}"
-        code, out, err = self.deps.run(argv)
-        return done if code == 0 else f"{done.removesuffix('ed')} failed: {_tail(code, out, err)}"
+            code, out, err = self.deps.run(argv)
+            return "stopped" if code == 0 else f"stop failed: {_tail(code, out, err)}"
+        if state == "running":
+            return self._abort_drive(launch)
+        return f"already {state or 'unreadable'}"
+
+    def _abort_drive(self, launch: int) -> str:
+        """tp B11v's fixture drive abort → ``aborted`` only when its JSON says ``gone:
+        true`` (``false``: still alive, ``null``: no pid recorded; a refusal: no JSON)."""
+        code, out, err = self._cancel(launch)
+        doc = _json_doc(out)
+        if not isinstance(doc, dict) or "gone" not in doc:
+            return f"abort failed: {_tail(code, out, err)}"
+        return (
+            "aborted" if doc["gone"] is True else f"abort failed: drive not gone ({doc['gone']!r})"
+        )
+
+    def _drive_alive(self, launch: int) -> bool:
+        """Is a ``cancelled`` drive row's attempt pid still alive? tp B11v's abort reply,
+        re-asked by the same verb, says ``gone: false`` (its exit 1 is expected)."""
+        _code, out, _err = self._cancel(launch)
+        doc = _json_doc(out)
+        return isinstance(doc, dict) and doc.get("gone") is False
 
     def residue(self, handle: dict[str, Any]) -> list[str]:
         """What of this run's headless fixture is still ready or live (``[]``: nothing)."""
@@ -924,6 +947,8 @@ class Stager:
             out.append(f"launch {launch} {state} (a live executor)")
         elif not state:
             out.append(f"launch {launch} unreadable")
+        elif state == "cancelled" and handle["kind"] == KIND_DRIVE and self._drive_alive(launch):
+            out.append(f"launch {launch} cancelled but its drive attempt pid is still alive")
         if handle["kind"] == KIND_WORKER:
             rows = self._worker_rows()
             if rows is None:
