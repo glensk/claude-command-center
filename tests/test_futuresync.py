@@ -143,16 +143,16 @@ def test_llm_models_export_and_import(env: Env) -> None:
     futuresync.run_sync(env.store, env.cfg)  # bootstrap export
     path = _abs(env, sid)
 
-    # Export: the bootstrapped file carries the opus-5.5 defaults.
+    # Export: the bootstrapped file carries the opus defaults.
     text = path.read_text(encoding="utf-8")
-    assert 'llm_overseer: "opus-5.5"' in text and 'llm_exec: "opus-5.5"' in text
+    assert 'llm_overseer: "opus"' in text and 'llm_exec: "opus"' in text
 
     # Import (file wins): editing llm_exec in the file lands in the DB.
-    path.write_text(text.replace('llm_exec: "opus-5.5"', 'llm_exec: "sonnet-5"'), encoding="utf-8")
+    path.write_text(text.replace('llm_exec: "opus"', 'llm_exec: "sonnet-5"'), encoding="utf-8")
     report = futuresync.run_sync(env.store, env.cfg)
     assert report.imported == [sid]
     assert _session(env, sid).llm_exec == "sonnet-5"
-    assert _session(env, sid).llm_overseer == "opus-5.5"
+    assert _session(env, sid).llm_overseer == "opus"
     # Canonical rewrite makes the next pass a no-op (echo suppression).
     assert futuresync.run_sync(env.store, env.cfg).total() == 0
 
@@ -160,9 +160,9 @@ def test_llm_models_export_and_import(env: Env) -> None:
 def test_db_model_edit_exports_to_file_frontmatter(env: Env) -> None:
     """A DB-side llm_overseer/llm_exec change (as the TUI details pane makes) reaches the file."""
     sid = _new_draft(env, "Ship the thing")
-    futuresync.run_sync(env.store, env.cfg)  # bootstrap export (opus-5.5 defaults)
+    futuresync.run_sync(env.store, env.cfg)  # bootstrap export (opus defaults)
     path = _abs(env, sid)
-    assert 'llm_overseer: "opus-5.5"' in path.read_text(encoding="utf-8")
+    assert 'llm_overseer: "opus"' in path.read_text(encoding="utf-8")
 
     # Mirror the details-pane save: store.update_fields bumps updated_at → next sync re-exports.
     env.store.update_fields(sid, llm_overseer="opus-4.8", llm_exec="sonnet-5")
@@ -200,7 +200,7 @@ def test_a_raw_model_id_survives_export_and_import(
 
 
 def test_retired_model_in_file_imports_as_replacement(env: Env) -> None:
-    """tp#2036: a vault file holding the retired ``opus-5`` syncs, stored as ``opus-5.5``."""
+    """tp#2036: a vault file holding the retired ``opus-5`` syncs, stored as ``opus``."""
     sid = _new_draft(env, "Ship the thing")
     futuresync.run_sync(env.store, env.cfg)
     env.store.update_fields(sid, llm_overseer="opus-4.8", llm_exec="opus-4.8")
@@ -212,8 +212,8 @@ def test_retired_model_in_file_imports_as_replacement(env: Env) -> None:
     path.write_text(text, encoding="utf-8")
     report = futuresync.run_sync(env.store, env.cfg)
     assert report.imported == [sid]
-    assert _session(env, sid).llm_overseer == "opus-5.5"
-    assert _session(env, sid).llm_exec == "opus-5.5"
+    assert _session(env, sid).llm_overseer == "opus"
+    assert _session(env, sid).llm_exec == "opus"
     assert "<!-- ccc-sync-error -->" not in path.read_text(encoding="utf-8")
 
 
@@ -224,8 +224,8 @@ def test_edit_job_with_retired_model_stores_replacement(env: Env) -> None:
     job = parse_job_file(_abs(env, sid).read_text(encoding="utf-8"))
     job = replace(job, llm_overseer="opus-5", llm_exec="opus-5")
     futuresync.apply_job_fields(env.store, env.cfg, _session(env, sid), job, env.git_base)
-    assert _session(env, sid).llm_overseer == "opus-5.5"
-    assert _session(env, sid).llm_exec == "opus-5.5"
+    assert _session(env, sid).llm_overseer == "opus"
+    assert _session(env, sid).llm_exec == "opus"
 
 
 def test_repo_change_moves_file_and_updates_cwd(env: Env) -> None:

@@ -111,8 +111,8 @@ class DemoDraft:
     short_aim: str
     aim_score: int
     job_type: str = "claude"
-    overseer: str = "opus-5.5"
-    executor: str = "opus-5.5"
+    overseer: str = "opus"
+    executor: str = "opus"
     start_when: str = ""
     start_date: str = ""  # ISO YYYY-MM-DD; set → SCHEDULED bucket
     deadline_days: int | None = None
@@ -324,7 +324,7 @@ def _drafts() -> list[DemoDraft]:
             short_aim="lint TODO without issue link",
             aim_score=79,
             job_type="codex",  # → the OAI badge in the ver column, [codex] in `ccc jobs`
-            overseer="opus-5.5",
+            overseer="opus",
             executor="opus-4.8",
             start_when="next sprint",
         ),

@@ -605,7 +605,7 @@ def test_draft_head_shows_scheduled_for_and_models_on_status_line(
             assert isinstance(rendered, Content)
             lines = rendered.plain.splitlines()
             # Status line carries the draft's model pair (account: single-account → hidden).
-            assert "/overseer: opus-5" in lines[0]
+            assert "/overseer: opus" in lines[0]
             assert "/executor: opus-4.8" in lines[0]
             # Scheduled for: directly under Status, above the FUTURE JOB banner, in blue.
             assert lines[1].startswith("Scheduled for: 2.1.99")

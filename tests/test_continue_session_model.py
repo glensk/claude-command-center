@@ -155,11 +155,11 @@ def test_a_synthetic_source_model_falls_back_with_a_notice(
     _source_model("<synthetic>")
     assert harness.start() == 0
     err = capsys.readouterr().err
-    assert "source model '<synthetic>' is not a model id; the successor runs on opus-5.5" in err
+    assert "source model '<synthetic>' is not a model id; the successor runs on opus" in err
     [target] = harness.launches
     with Store() as store:
         job = store.get(target)
-    assert job is not None and job.llm_overseer == "opus-5.5" and job.llm_exec == "opus-5.5"
+    assert job is not None and job.llm_overseer == "opus" and job.llm_exec == "opus"
 
 
 @pytest.mark.parametrize(
@@ -167,8 +167,8 @@ def test_a_synthetic_source_model_falls_back_with_a_notice(
     [
         (("haiku-4.5", "haiku-4.5"), ("haiku-4.5", "haiku-4.5")),  # tp#2339: not the default
         (("haiku-4.5", "sonnet-5"), ("haiku-4.5", "sonnet-5")),  # each role keeps its own
-        (("opus-5", "opus-5"), ("opus-5.5", "opus-5.5")),  # a retired row model: its replacement
-        (("opus-5.5", "opus-5.5"), ("opus-5.5", "opus-5.5")),  # a default row stays the default
+        (("opus-5", "opus-5"), ("opus", "opus")),  # a retired row model: its replacement
+        (("opus-5.5", "opus-5.5"), ("opus", "opus")),  # an old-default row: the floating opus
     ],
 )
 def test_an_unobserved_source_model_falls_back_to_the_source_row(
@@ -221,7 +221,7 @@ def test_an_explicit_executor_wins_over_the_split(harness: _Harness) -> None:
     [target] = harness.launches
     with Store() as store:
         job = store.get(target)
-    assert job is not None and (job.llm_overseer, job.llm_exec) == ("sonnet-5", "opus-5.5")
+    assert job is not None and (job.llm_overseer, job.llm_exec) == ("sonnet-5", "opus")
 
 
 def test_an_explicit_overseer_sets_both_despite_the_split(harness: _Harness) -> None:
@@ -315,15 +315,37 @@ def test_an_outside_relay_keeps_the_transcript_model(
     assert job is not None and job.llm_overseer == job.llm_exec == "claude-haiku-5-5"
 
 
-def test_a_retired_transcript_model_maps_to_its_replacement(harness: _Harness) -> None:
-    """tp#1513 + tp#2032: a transcript's ``claude-opus-5`` relays as ``opus-5.5``."""
+@pytest.mark.parametrize(
+    "observed", ["claude-opus-5", "claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-7"]
+)
+def test_an_opus_5_transcript_model_relays_on_the_floating_opus(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    observed: str,
+) -> None:
+    """tp#1513 + tp#2032: a source on any Opus 5.x (even an unknown newer one) relays to a
+    successor that launches ``--model opus``, the newest Opus, never the pinned old id."""
     _source_model("")
-    _model_transcript(harness, "claude-opus-5")
+    _model_transcript(harness, observed)
     assert harness.start() == 0
+    assert "notice: source model" not in capsys.readouterr().err
     [target] = harness.launches
     with Store() as store:
         job = store.get(target)
-    assert job is not None and job.llm_overseer == "opus-5.5"
+    assert job is not None and job.llm_overseer == job.llm_exec == "opus"
+    assert _model_flag(_successor_argv(monkeypatch, target)) == "opus"
+
+
+def test_an_opus_4_8_transcript_model_stays_pinned(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opus 4.8 is a deliberate pin: its successor keeps ``claude-opus-4-8``."""
+    _source_model("")
+    _model_transcript(harness, "claude-opus-4-8")
+    assert harness.start() == 0
+    [target] = harness.launches
+    assert _model_flag(_successor_argv(monkeypatch, target)) == "claude-opus-4-8"
 
 
 def test_state_json_reports_the_transcript_model(
@@ -368,13 +390,16 @@ def test_an_explicit_non_token_model_is_refused() -> None:
         ("fable-5.2", None, "fable-5.2"),
         ("claude-fable-5-2", None, "fable-5.2"),
         ("claude-haiku-4-5-20251001", None, "haiku-4.5"),  # a raw known id maps too
-        ("opus-5.5", None, "opus-5.5"),
-        ("", None, "opus-5.5"),  # nothing observed: the default
+        ("opus-5.5", None, "opus"),  # retired 5.5: the floating opus
+        ("", None, "opus"),  # nothing observed: the default
         ("claude-brand-new-9", None, "claude-brand-new-9"),  # tp#2335: raw id kept
         ("nova-12.5-preview", None, "nova-12.5-preview"),
-        ("<synthetic>", None, "opus-5.5"),  # no model id: the default
-        ("opus-5", None, "opus-5.5"),  # retired: its replacement
-        ("claude-opus-5", None, "opus-5.5"),
+        ("<synthetic>", None, "opus"),  # no model id: the default
+        ("opus-5", None, "opus"),  # retired: its replacement
+        ("claude-opus-5", None, "opus"),
+        ("claude-opus-5-6", None, "opus"),  # an Opus 5.x floats to the newest Opus
+        ("claude-opus-4-8", None, "opus-4.8"),  # Opus 4.8 stays pinned
+        ("fable-5.2", "claude-opus-5-7", "opus"),  # an explicit 5.x floats too
         ("claude-opus-4-8[1m]", None, "opus-4.8"),  # tp#2036: retired 1M id
         ("fable-5.2", "haiku-4.5", "haiku-4.5"),  # -O/-E wins
         ("fable-5.2", "claude-brand-new-9", "claude-brand-new-9"),
@@ -390,10 +415,10 @@ def test_job_model_resolution(observed: str, explicit: str | None, expected: str
     [
         ("", None, "haiku-4.5", "haiku-4.5"),  # tp#2339: nothing observed → the row's model
         ("", None, "claude-haiku-4-5-20251001", "haiku-4.5"),
-        ("", None, "opus-5", "opus-5.5"),  # a retired row model: its replacement
-        ("", None, "", "opus-5.5"),  # no row model either: the default
+        ("", None, "opus-5", "opus"),  # a retired row model: its replacement
+        ("", None, "", "opus"),  # no row model either: the default
         ("fable-5.2", None, "haiku-4.5", "fable-5.2"),  # an observed model wins
-        ("<synthetic>", None, "haiku-4.5", "opus-5.5"),  # non-token observed: the default
+        ("<synthetic>", None, "haiku-4.5", "opus"),  # non-token observed: the default
         ("", "sonnet-5", "haiku-4.5", "sonnet-5"),  # -O/-E wins over the row
     ],
 )

@@ -373,8 +373,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     no_codex          INTEGER NOT NULL DEFAULT 0,
     launch_profile    TEXT,
     lean_start        INTEGER NOT NULL DEFAULT 0,
-    llm_overseer      TEXT    NOT NULL DEFAULT 'opus-5.5',
-    llm_exec          TEXT    NOT NULL DEFAULT 'opus-5.5',
+    llm_overseer      TEXT    NOT NULL DEFAULT 'opus',
+    llm_exec          TEXT    NOT NULL DEFAULT 'opus',
     model             TEXT    NOT NULL DEFAULT '',
     effort            TEXT    NOT NULL DEFAULT '',
     idempotency_key   TEXT,
@@ -772,8 +772,8 @@ class Store(  # pylint: disable=too-many-public-methods
         "launch_profile": "TEXT",
         # Quiet SessionStart hooks for this launch (tp#1681 L7w): CC_LEAN_START=1.
         "lean_start": "INTEGER NOT NULL DEFAULT 0",
-        "llm_overseer": "TEXT NOT NULL DEFAULT 'opus-5.5'",
-        "llm_exec": "TEXT NOT NULL DEFAULT 'opus-5.5'",
+        "llm_overseer": "TEXT NOT NULL DEFAULT 'opus'",
+        "llm_exec": "TEXT NOT NULL DEFAULT 'opus'",
         # OBSERVED runtime values (distinct from the llm_overseer/llm_exec job config):
         # the model the session actually ran on + its --effort reasoning level.
         "model": "TEXT NOT NULL DEFAULT ''",

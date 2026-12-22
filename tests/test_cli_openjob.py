@@ -291,11 +291,12 @@ def test_new_job_offers_and_defaults_to_opus_never_fable() -> None:
     """tp#392 D8: `new-job -O/-E` no longer offers Fable; stored fable rows still launch."""
     parser = cli.build_parser()
     args = parser.parse_args(["new-job", "--aim", "x"])
-    assert (args.overseer, args.executor) == ("opus-5.5", "opus-5.5")
+    assert (args.overseer, args.executor) == ("opus", "opus")
     with pytest.raises(SystemExit):
         parser.parse_args(["new-job", "--aim", "x", "-O", "fable-5"])
     assert "fable-5" not in models.NEW_JOB_LLM_CHOICES
     assert "opus-5" not in models.NEW_JOB_LLM_CHOICES  # tp#2032: retired like fable-5
+    assert "opus-5.5" not in models.NEW_JOB_LLM_CHOICES  # pinned 5.5 retired: opus floats
     assert "fable-5" not in models.LLM_CHOICES
     assert "fable-5" not in models.LLM_MODEL_IDS
     assert "fable-5" not in models.LLM_AGENT_ALIAS

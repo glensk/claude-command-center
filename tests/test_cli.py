@@ -254,19 +254,17 @@ def test_start_job_argv_default_models_no_delegation(
 def test_start_job_argv_delegates_when_exec_differs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    argv, prompt = _start_job_launch(
-        tmp_path, monkeypatch, overseer="opus-5.5", executor="sonnet-5"
-    )
+    argv, prompt = _start_job_launch(tmp_path, monkeypatch, overseer="opus", executor="sonnet-5")
     assert argv == [
         "claude",
         "--model",
-        "claude-opus-5-5",
+        "opus",
         "--session-id",
         "job-x",
         "--effort",
         "xhigh",
     ]
-    assert prompt.startswith("[orchestration] You are the overseer running as opus-5.")
+    assert prompt.startswith("[orchestration] You are the overseer running as opus.")
     assert "model 'sonnet'" in prompt  # Agent-tool alias for the executor
     assert prompt.endswith("run it")
 
@@ -279,8 +277,8 @@ def test_start_job_raw_executor_delegates_without_a_table_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, executor: str, named: str
 ) -> None:
     """tp#2335: a raw executor id builds the delegation line (family alias, else the id)."""
-    _argv, prompt = _start_job_launch(tmp_path, monkeypatch, overseer="opus-5.5", executor=executor)
-    assert prompt.startswith("[orchestration] You are the overseer running as opus-5.5.")
+    _argv, prompt = _start_job_launch(tmp_path, monkeypatch, overseer="opus", executor=executor)
+    assert prompt.startswith("[orchestration] You are the overseer running as opus.")
     assert named in prompt and prompt.endswith("run it")
 
 
@@ -299,11 +297,11 @@ def test_start_job_argv_codex_keeps_model_but_no_delegation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     argv, prompt = _start_job_launch(
-        tmp_path, monkeypatch, overseer="opus-5.5", executor="opus-4.8", job_type="codex"
+        tmp_path, monkeypatch, overseer="opus", executor="opus-4.8", job_type="codex"
     )
     # --model still applies (Claude oversees), but a codex job gets no delegation prefix —
     # instead the job_launch_prefix routes it into /codex-implement-task-and-claude-review.
-    assert argv[:3] == ["claude", "--model", "claude-opus-5-5"]
+    assert argv[:3] == ["claude", "--model", "opus"]
     assert "--" not in argv and "[orchestration]" not in prompt
     assert prompt.startswith("/codex-implement-task-and-claude-review ")
 
@@ -315,27 +313,30 @@ def test_start_job_legacy_fable_row_maps_once_to_opus(
 ) -> None:
     """A pre-retirement row never puts Fable in argv/delegation and warns only once."""
     argv = _start_job_argv(tmp_path, monkeypatch, overseer="fable-5", executor="fable-5")
-    assert argv[:3] == ["claude", "--model", "claude-opus-5-5"]
+    assert argv[:3] == ["claude", "--model", "opus"]
     assert "fable" not in " ".join(argv).lower()
     assert "[orchestration]" not in argv[-1]
     notices = [line for line in capsys.readouterr().err.splitlines() if "retired model" in line]
     assert notices == [
-        "notice: job job-x requested retired model fable-5; launching on opus-5.5 instead"
+        "notice: job job-x requested retired model fable-5; launching on opus instead"
     ]
 
 
-def test_start_job_legacy_opus5_row_launches_on_opus55(
+@pytest.mark.parametrize("stored", ["opus-5", "opus-5.5"])
+def test_start_job_legacy_opus5_row_launches_on_floating_opus(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    stored: str,
 ) -> None:
-    """tp#2032: a stored opus-5 job (or relay successor draft) never launches claude-opus-5."""
-    argv = _start_job_argv(tmp_path, monkeypatch, overseer="opus-5", executor="opus-5")
-    assert argv[:3] == ["claude", "--model", "claude-opus-5-5"]
-    assert "claude-opus-5" not in argv
+    """tp#2032: a stored opus-5 or old-default opus-5.5 job (or relay successor draft) never
+    launches a pinned 5.x id: it runs on the floating ``--model opus``."""
+    argv = _start_job_argv(tmp_path, monkeypatch, overseer=stored, executor=stored)
+    assert argv[:3] == ["claude", "--model", "opus"]
+    assert not any(arg.startswith("claude-opus-5") for arg in argv)
     notices = [line for line in capsys.readouterr().err.splitlines() if "retired model" in line]
     assert notices == [
-        "notice: job job-x requested retired model opus-5; launching on opus-5.5 instead"
+        f"notice: job job-x requested retired model {stored}; launching on opus instead"
     ]
 
 
@@ -344,14 +345,14 @@ def test_start_job_raw_retired_id_row_maps_with_notice(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """tp#2036: a stored raw claude-opus-5 maps to opus-5.5 and says so once."""
+    """tp#2036: a stored raw claude-opus-5 maps to the floating opus and says so once."""
     argv = _start_job_argv(
         tmp_path, monkeypatch, overseer="claude-opus-5", executor="claude-opus-5"
     )
-    assert argv[:3] == ["claude", "--model", "claude-opus-5-5"]
+    assert argv[:3] == ["claude", "--model", "opus"]
     notices = [line for line in capsys.readouterr().err.splitlines() if "retired model" in line]
     assert notices == [
-        "notice: job job-x requested retired model claude-opus-5; launching on opus-5.5 instead"
+        "notice: job job-x requested retired model claude-opus-5; launching on opus instead"
     ]
 
 

@@ -1234,17 +1234,22 @@ future job), **cancelled** (the dependency was `mark-done`-on-draft or `delete-j
   byte-identical.
 
 Each future job also picks **which models it runs on**: `-O/--overseer` and `-E/--executor`
-(choices `opus-5.5` / `opus-4.8` / `sonnet-5` / `haiku-4.5` / `fable-5.2`, both
-defaulting to `opus-5.5`; `fable-5.2` launches as `claude-fable-5-2` and delegates to `fable`; sonnet-5 is natively 1M). At launch the session
+(choices `opus` / `opus-4.8` / `sonnet-5` / `haiku-4.5` / `fable-5.2`, both
+defaulting to `opus`; `opus` floats: it launches as `claude --model opus`, Claude Code's alias for
+the newest Opus, so a new Opus release needs no ccc edit, while `opus-4.8` stays pinned; `fable-5.2` launches as `claude-fable-5-2` and delegates to `fable`; sonnet-5 is natively 1M). At launch the session
 runs on the **overseer's** model (`claude --model …`) with an **explicit reasoning effort**
 (`claude --effort <level>`, config key `launch_effort`, default `xhigh`; set it to `""` to omit the
 flag and let `~/.claude/settings.json`'s `effortLevel` decide — whose own absence means `high`).
 Jobs stored with a retired choice are resolved through one table
-(`models.RETIRED_LLM_REPLACEMENTS`: `fable-5` and `opus-5` → `opus-5.5`; `opus-4.8-1m` → `opus-4.8`) at launch, with one
+(`models.RETIRED_LLM_REPLACEMENTS`: `fable-5` → `opus`; `opus-5` and the formerly pinned
+default `opus-5.5` → `opus`; `opus-4.8-1m` → `opus-4.8`) at launch, with one
 notice on stderr; the retired model is never passed to Claude or offered by a model selector.
 The same table covers raw ids: `claude_argv` never emits `--model claude-opus-5`, and a
 `continue-session` successor never inherits its predecessor's retired observed model — a
-chain started on Opus 5 moves to `claude-opus-5-5` at its next relay (tp#2032).
+chain started on Opus 5 moves to the newest Opus at its next relay (tp#2032). Any raw Opus id
+of generation 5 or newer (`claude-opus-5-5`, `claude-opus-5-6`, an unknown `claude-opus-5-7`)
+also launches as `--model opus` (`models.current_model`); the display still shows the
+observed id (`opus-5-6·xhigh`). Opus 4.x ids stay pinned.
 The choices are the offered menu (labels, colours, CLI choices), not a gate (tp#2335): a job may
 also hold a **raw model id** ccc has no row for — any plain token (`models.is_raw_model_id`:
 letters, digits, `._:/[]-`, no leading `-`, never `<synthetic>`), e.g. a model released after
@@ -1253,7 +1258,7 @@ argv element), shown without a colour, and offered as an extra option by the TUI
 the Meta Bind selects of the job that holds it (Meta Bind only for ids of letters, digits,
 `._-`); its Agent-tool alias is the family word in the id (`opus`, `sonnet`, `haiku`,
 `fable`), and without one the delegation line names the id itself. Only an empty or non-token
-value falls back to `opus-5.5`. `ccc new-job`/`edit-job -O/-E` still accept the choices only.
+value falls back to `opus`. `ccc new-job`/`edit-job -O/-E` still accept the choices only.
 If the **executor** differs, the launch
 prompt tells the overseer to delegate implementation to Agent-tool subagents on the executor's model
 (e.g. Opus oversees, Sonnet executes) while keeping planning, review and integration itself. Both fields
@@ -2933,8 +2938,9 @@ snapshot and composed handoff without recollecting — so `start` → exit 3 →
 `no_codex`, the observed model unless `-O`/`-E` say otherwise — a retired one such as `opus-5`
 is replaced through `models.RETIRED_LLM_REPLACEMENTS`, tp#2032; a raw observed id is mapped
 to its ccc choice, tp#2330, and one ccc has no row for passes through unchanged, so the
-successor runs on the same model whatever its name or version, tp#2335; only an empty or
-non-token observation such as `<synthetic>` falls back to `opus-5.5`, the latter with a stderr
+successor runs on the same model whatever its name or version, tp#2335 — except an Opus of
+generation 5 or newer, which moves to the floating `opus` (the newest Opus); only an empty or
+non-token observation such as `<synthetic>` falls back to `opus`, the latter with a stderr
 notice; an explicit `-O`/`-E` takes a choice or a raw id —, the unchecked sub-goals)
 launched through `start-job` in a new tab; its prompt is a short preamble (take over from
 session X, transfer T, FIRST run `ccc continue-session accept T`, then relaunch the agents

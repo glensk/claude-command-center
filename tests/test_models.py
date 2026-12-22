@@ -7,6 +7,7 @@ from datetime import date
 import pytest
 
 from command_center.models import (
+    DEFAULT_LLM,
     LLM_AGENT_ALIAS,
     LLM_CHOICES,
     LLM_MODEL_IDS,
@@ -60,13 +61,12 @@ def test_expand_llm_choice() -> None:
     makes invalid input impossible in the TUI, but the function must stay correct.
     """
     assert expand_llm_choice("opus-4.8") == "opus-4.8"  # exact
-    assert expand_llm_choice("opus-5") == "opus-5.5"  # retired: the prefix hits 5.5 only
+    assert expand_llm_choice("opus-5") == "opus"  # retired: its replacement
+    assert expand_llm_choice("opus-5.5") == "opus"  # retired 5.5: the floating Opus
     assert expand_llm_choice("fable") == "fable-5.2"  # tp#2330: the current Fable model
     assert expand_llm_choice("SONNET") == "sonnet-5"  # case-insensitive
-    # Bare "opus" prefixes opus-5.5 and opus-4.8, so shortest-wins
-    # cannot decide it — LLM_PREFIX_ALIASES pins it to the current Opus generation.
-    assert expand_llm_choice("  opus ") == "opus-5.5"  # trimmed; explicit alias
-    assert expand_llm_choice("opus-5.") == "opus-5.5"  # unique prefix
+    assert expand_llm_choice("  opus ") == "opus"  # trimmed; the floating choice itself
+    assert expand_llm_choice("op") == "opus"  # shortest-wins over opus-4.8
     assert expand_llm_choice("haiku") == "haiku-4.5"  # unique prefix
     assert expand_llm_choice("opus-4") == "opus-4.8"  # unique prefix
     assert expand_llm_choice("opus-4.8-") is None  # the retired -1m is no choice
@@ -113,6 +113,12 @@ def test_model_label() -> None:
     """A raw model id reverse-maps to its ccc choice; unknown → unchanged; empty → ""."""
     assert model_label("claude-fable-5") == "fable-5"
     assert model_label("claude-opus-5") == "opus-5"  # retired: display stays truthful
+    assert model_label("claude-opus-5-5") == "opus-5.5"  # retired 5.5: still its version
+    # A newer Opus ccc has no row for shows its real id, never the floating "opus".
+    assert model_label("claude-opus-5-6") == "claude-opus-5-6"
+    assert model_label("claude-opus-5-7") == "claude-opus-5-7"
+    assert model_effort_cell(model_label("claude-opus-5-7"), "xhigh") == "opus-5-7·xhigh"
+    assert model_effort_cell(model_label("claude-opus-5-5"), "xhigh") == "opus-5.5·xhigh"
     assert model_label("claude-opus-4-8") == "opus-4.8"
     assert model_label("claude-opus-4-8[1m]") == "opus-4.8-1m"
     assert model_label("claude-fable-5-2") == "fable-5.2"  # tp#2330: never the retired fable-5
@@ -468,20 +474,50 @@ def test_current_model_replaces_superseded_ids() -> None:
     """tp#2032: one table maps a retired choice or raw id to the current one, same form."""
     assert "opus-5" not in LLM_CHOICES
     assert "claude-opus-5" not in LLM_MODEL_IDS.values()
-    assert RETIRED_LLM_REPLACEMENTS["opus-5"] == "opus-5.5"
-    assert current_model("opus-5") == "opus-5.5"  # ccc choice form
-    assert current_model("claude-opus-5") == "claude-opus-5-5"  # raw --model form
-    assert current_model("fable-5") == "opus-5.5"
-    assert current_model("claude-fable-5") == "claude-opus-5-5"
-    # Current, unknown and empty values pass through unchanged.
-    assert current_model("opus-5.5") == "opus-5.5"
-    assert current_model("claude-opus-5-5") == "claude-opus-5-5"
+    assert RETIRED_LLM_REPLACEMENTS["opus-5"] == "opus"
+    assert current_model("opus-5") == "opus"  # ccc choice form
+    assert current_model("claude-opus-5") == "opus"  # raw --model form: the floating alias
+    assert current_model("fable-5") == "opus"
+    assert current_model("claude-fable-5") == "opus"
+    # Current, Opus 4.x, unknown and empty values pass through unchanged.
+    assert current_model("opus") == "opus"
     assert current_model("claude-opus-4-8") == "claude-opus-4-8"
+    assert current_model("opus-4.8") == "opus-4.8"
     assert current_model("claude-brand-new-9") == "claude-brand-new-9"
     assert current_model("") == ""
     assert current_model(None) == ""
     # Every replacement is itself launchable (no chain ends on a retired value).
     assert set(RETIRED_LLM_REPLACEMENTS.values()) <= set(LLM_CHOICES)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "opus-5.5",
+        "claude-opus-5",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-opus-5-7",
+        "Claude-Opus-6",
+    ],
+)
+def test_opus_5_and_newer_float_to_the_newest_opus(value: str) -> None:
+    """Opus 5.x, stored as the retired 5.5 choice or observed raw (even an unknown newer
+    one), launches as the floating ``opus`` alias, so no Opus release needs a code edit."""
+    assert current_model(value) == "opus"
+    assert llm_model_id(current_model(value)) == "opus"
+
+
+def test_opus_5_5_is_retired_and_the_default_floats() -> None:
+    """The pinned 5.5 choice left the menu; old rows and transcripts still load as ``opus``."""
+    assert DEFAULT_LLM == "opus" and LLM_MODEL_IDS["opus"] == "opus"
+    assert "opus-5.5" not in LLM_CHOICES and "opus-5.5" not in LLM_MODEL_IDS
+    assert resolve_job_llm("opus-5.5") == ("opus", True)
+    assert resolve_job_llm("claude-opus-5-5") == ("opus", True)
+    assert launchable_llm_or("opus-5.5", "X") == "opus"
+    assert not is_raw_model_id("claude-opus-5-5")
+    # Opus 4.8 stays pinned.
+    assert llm_model_id(current_model("opus-4.8")) == "claude-opus-4-8"
 
 
 # ------------------------------------------- tp#2335: raw model ids pass through generically
@@ -507,8 +543,10 @@ def test_is_raw_model_id_accepts_plain_tokens(value: str) -> None:
         "-claude-x",
         "--model",
         "a;b",
-        "opus-5.5",  # a ccc choice is no RAW id (but launchable)
-        "OPUS-5.5",
+        "opus",  # a ccc choice is no RAW id (but launchable)
+        "OPUS",
+        "opus-5.5",  # retired choice
+        "claude-opus-5-5",  # retired raw id
         "opus-5",  # retired choice
         "claude-opus-5",  # retired raw id
         "fable-5",
@@ -552,15 +590,15 @@ def test_resolve_job_llm_keeps_a_raw_id() -> None:
     assert resolve_job_llm("claude-brand-new-9") == ("claude-brand-new-9", False)
     assert resolve_job_llm(" nova-12.5-preview ") == ("nova-12.5-preview", False)
     assert resolve_job_llm("sonnet-5") == ("sonnet-5", False)
-    assert resolve_job_llm("opus-5") == ("opus-5.5", True)
-    assert resolve_job_llm("<synthetic>") == ("opus-5.5", False)
-    assert resolve_job_llm(None) == ("opus-5.5", False)
+    assert resolve_job_llm("opus-5") == ("opus", True)
+    assert resolve_job_llm("<synthetic>") == ("opus", False)
+    assert resolve_job_llm(None) == ("opus", False)
 
 
 def test_launchable_llm_or_and_select_options() -> None:
     assert launchable_llm_or("claude-brand-new-9", "x") == "claude-brand-new-9"
     assert launchable_llm_or("sonnet-5", "x") == "sonnet-5"
-    assert launchable_llm_or("opus-5", "x") == "opus-5.5"  # retired: its replacement
+    assert launchable_llm_or("opus-5", "x") == "opus"  # retired: its replacement
     assert launchable_llm_or("<synthetic>", "x") == "x"
     assert launchable_llm_or(None, "x") == "x"
     plain = model_select_options()
@@ -572,11 +610,11 @@ def test_launchable_llm_or_and_select_options() -> None:
 
 def test_retired_raw_ids_map_to_replacement() -> None:
     """tp#2036: a retired raw id resolves like its choice, case-insensitively."""
-    assert resolve_job_llm("claude-opus-5") == ("opus-5.5", True)
-    assert resolve_job_llm("claude-fable-5") == ("opus-5.5", True)
-    assert resolve_job_llm("Claude-Opus-5") == ("opus-5.5", True)
-    assert launchable_llm_or("claude-opus-5", "X") == "opus-5.5"
-    assert current_model("Claude-Opus-5") == "claude-opus-5-5"
+    assert resolve_job_llm("claude-opus-5") == ("opus", True)
+    assert resolve_job_llm("claude-fable-5") == ("opus", True)
+    assert resolve_job_llm("Claude-Opus-5") == ("opus", True)
+    assert launchable_llm_or("claude-opus-5", "X") == "opus"
+    assert current_model("Claude-Opus-5") == "opus"
 
 
 def test_opus_4_8_1m_is_retired() -> None:

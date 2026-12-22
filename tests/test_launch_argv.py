@@ -129,10 +129,14 @@ def test_builder_shapes() -> None:
     ]
 
 
-def test_builder_never_emits_a_superseded_model_id() -> None:
-    """tp#2032: ``--model claude-opus-5`` launches as ``claude-opus-5-5``, on every path."""
-    argv = launch_argv.claude_argv(session_id="s1", model="claude-opus-5", name="")
-    assert argv == ["claude", "--model", "claude-opus-5-5", "--session-id", "s1"]
+@pytest.mark.parametrize(
+    "model", ["claude-opus-5", "claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-7", "opus"]
+)
+def test_builder_never_emits_a_superseded_model_id(model: str) -> None:
+    """tp#2032: an Opus 5.x id (even an unknown newer one) launches as the floating
+    ``--model opus``, on every path; Opus 4.8 stays pinned."""
+    argv = launch_argv.claude_argv(session_id="s1", model=model, name="")
+    assert argv == ["claude", "--model", "opus", "--session-id", "s1"]
     kept = launch_argv.claude_argv(session_id="s1", model="claude-opus-4-8", name="")
     assert kept[:3] == ["claude", "--model", "claude-opus-4-8"]
 

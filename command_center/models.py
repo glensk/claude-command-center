@@ -406,14 +406,16 @@ class MirrorHealth:
 # Future-job model choices: which Claude model a job's overseer / executor runs on.
 # The session runs ON the overseer's model; when the executor differs, the overseer is
 # told to delegate implementation to Agent-tool subagents on the executor's model.
+# ``opus`` FLOATS: it launches ``claude --model opus``, Claude Code's own alias for the
+# newest Opus, so a new Opus release needs no edit here. ``opus-4.8`` stays a pinned version.
 LLM_CHOICES: tuple[str, ...] = (
-    "opus-5.5",
+    "opus",
     "opus-4.8",
     "sonnet-5",
     "haiku-4.5",
     "fable-5.2",
 )
-DEFAULT_LLM = "opus-5.5"
+DEFAULT_LLM = "opus"
 # Kept as named CLI constants because the new-job parser imports this public surface. All
 # job-creation/edit surfaces now share the same retired-model-free choices and default.
 NEW_JOB_LLM_CHOICES: tuple[str, ...] = LLM_CHOICES
@@ -421,7 +423,7 @@ NEW_JOB_DEFAULT_LLM = DEFAULT_LLM
 # Full model ids for ``claude --model`` (the overseer the session runs on).
 # sonnet-5 is natively 1M.
 LLM_MODEL_IDS: dict[str, str] = {
-    "opus-5.5": "claude-opus-5-5",
+    "opus": "opus",  # Claude Code's alias: the newest Opus, whatever its version
     "opus-4.8": "claude-opus-4-8",
     "sonnet-5": "claude-sonnet-5",
     "haiku-4.5": "claude-haiku-4-5-20251001",
@@ -429,7 +431,7 @@ LLM_MODEL_IDS: dict[str, str] = {
 }
 # The Agent-tool ``model`` enum used in the delegation instruction (executor subagents).
 LLM_AGENT_ALIAS: dict[str, str] = {
-    "opus-5.5": "opus",
+    "opus": "opus",
     "opus-4.8": "opus",
     "sonnet-5": "sonnet",
     "haiku-4.5": "haiku",
@@ -445,7 +447,10 @@ LLM_AGENT_ALIAS: dict[str, str] = {
 # successor inheriting its predecessor's observed model, and a raw transcript id alike.
 RETIRED_LLM_REPLACEMENTS: dict[str, str] = {
     "fable-5": DEFAULT_LLM,
-    "opus-5": "opus-5.5",
+    "opus-5": "opus",
+    # The pinned 5.5 choice was the default before ``opus`` floated: stored rows carrying
+    # it (the old column default) launch on the newest Opus.
+    "opus-5.5": "opus",
     "opus-4.8-1m": "opus-4.8",
 }
 
@@ -454,14 +459,20 @@ RETIRED_LLM_REPLACEMENTS: dict[str, str] = {
 _RETIRED_MODEL_LABELS: dict[str, str] = {
     "claude-fable-5": "fable-5",
     "claude-opus-5": "opus-5",
+    "claude-opus-5-5": "opus-5.5",
     "claude-opus-4-8[1m]": "opus-4.8-1m",
 }
+# A raw Opus id of generation 5 or newer (``claude-opus-5-6``, a future ``claude-opus-5-7``
+# or ``claude-opus-6``): a stored or observed one launches on the floating ``opus`` choice
+# (:func:`current_model`), so a relay chain follows the newest Opus without a table row per
+# release. Opus 4.x and a bracketed variant (``[1m]``) stay pinned. Display is untouched:
+# :func:`model_label` still shows the raw id.
+_FLOATING_OPUS_RE = re.compile(r"^claude-opus-(\d+)(?:-\d+)*$")
+_FLOATING_OPUS_MIN_MAJOR = 5
 # Shorthands whose prefix match is genuinely ambiguous and so must be pinned explicitly.
-# ``"opus"`` prefixes two choices (opus-5.5, opus-4.8) and the shortest of
-# them (opus-5.5) is not a prefix of the 4.8 ones, so :func:`expand_llm_choice`'s
-# shortest-wins rule cannot decide and would reject the input. Bare ``"opus"`` means the
-# CURRENT Opus generation; an older generation needs its version (``"opus-4"`` → opus-4.8).
-LLM_PREFIX_ALIASES: dict[str, str] = {"opus": "opus-5.5"}
+# Empty while bare ``"opus"`` is itself a choice (the floating newest Opus) and so wins
+# outright; an older generation needs its version (``"opus-4"`` → opus-4.8).
+LLM_PREFIX_ALIASES: dict[str, str] = {}
 # Separator glyph between the overseer and executor model in a draft's models readout.
 LLM_ARROW = "▸"
 
@@ -603,7 +614,7 @@ def model_effort_cell(model: str, effort: str) -> str:
 def expand_llm_choice(value: str) -> str | None:
     """Canonicalize a model choice, accepting a unique prefix.
 
-    ``"opus"`` → ``"opus-5.5"``, ``"sonnet"`` → ``"sonnet-5"``;
+    ``"op"`` → ``"opus"``, ``"sonnet"`` → ``"sonnet-5"``;
     an exact choice passes through unchanged. When one choice is itself a prefix of the
     others it matches, the shortest wins — the longer variant needs its own longer prefix.
     Shorthands whose
@@ -618,8 +629,10 @@ def expand_llm_choice(value: str) -> str | None:
         return None
     if needle in LLM_CHOICES:
         return needle
-    if needle in LLM_PREFIX_ALIASES:
-        return LLM_PREFIX_ALIASES[needle]
+    # A pinned shorthand, or a retired choice (opus-5.5) → its replacement.
+    pinned = LLM_PREFIX_ALIASES.get(needle) or RETIRED_LLM_REPLACEMENTS.get(needle)
+    if pinned:
+        return pinned
     matches = [choice for choice in LLM_CHOICES if choice.startswith(needle)]
     if len(matches) == 1:
         return matches[0]
@@ -655,12 +668,15 @@ def resolve_job_llm(value: str | None) -> tuple[str, bool]:
 def current_model(model: str | None) -> str:
     """*model* with a superseded value replaced by its current one, in the same form.
 
-    A retired ccc choice (``"opus-5"``) → its replacement choice (``"opus-5.5"``); a retired
-    raw ``claude --model`` id (``"claude-opus-5"``) → the replacement's raw id
-    (``"claude-opus-5-5"``). Both go through :data:`RETIRED_LLM_REPLACEMENTS`, the one
-    table. Anything else (current, unknown, ``""``) passes through unchanged. Every launch
-    path that re-uses a STORED or OBSERVED model (relay successor, job launch, handoff
-    facts) calls this first, so a chain started on a retired model never stays on it.
+    A retired ccc choice (``"opus-5.5"``) → its replacement choice (``"opus"``); a retired
+    raw ``claude --model`` id (``"claude-opus-5-5"``) → the replacement's raw id
+    (``"opus"``). Both go through :data:`RETIRED_LLM_REPLACEMENTS`, the one table. A raw
+    Opus id of generation 5 or newer (``"claude-opus-5-6"``, an unknown
+    ``"claude-opus-5-7"``; :data:`_FLOATING_OPUS_RE`) → the floating ``"opus"``, whose
+    choice name and launch id coincide. Anything else (current, Opus 4.x, unknown, ``""``)
+    passes through unchanged. Every launch path that re-uses a STORED or OBSERVED model
+    (relay successor, job launch, handoff facts) calls this first, so a chain started on a
+    superseded model never stays on it.
     """
     value = model or ""
     lowered = value.strip().lower()
@@ -669,6 +685,9 @@ def current_model(model: str | None) -> str:
     label = _RETIRED_MODEL_LABELS.get(lowered)
     if label is not None and label in RETIRED_LLM_REPLACEMENTS:
         return LLM_MODEL_IDS[RETIRED_LLM_REPLACEMENTS[label]]
+    floating = _FLOATING_OPUS_RE.match(lowered)
+    if floating is not None and int(floating.group(1)) >= _FLOATING_OPUS_MIN_MAJOR:
+        return "opus"
     return value
 
 
@@ -1193,12 +1212,12 @@ def short_date_label(when: date) -> str:
 def models_readout(session: Session) -> str:
     """Plain model label of a draft's configured pair for the ``model`` column.
 
-    When overseer and executor are the same model (the common case — ``opus-5.5 ▸ opus-5.5``
+    When overseer and executor are the same model (the common case — ``opus ▸ opus``
     is redundant noise in a narrow column) the single name is returned; otherwise the
     ``<overseer> ▸ <executor>`` pair. Shown in the ``model`` column for future-job (draft)
     rows — the TUI colour-codes each model name per
     :data:`command_center.views.tui._LLM_STYLE`; ``ccc ls`` renders it plain. Both names
-    come straight from the row (default ``opus-5.5`` for each).
+    come straight from the row (default ``opus`` for each).
     """
     if session.llm_overseer == session.llm_exec:
         return session.llm_overseer

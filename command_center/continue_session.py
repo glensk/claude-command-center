@@ -566,21 +566,20 @@ def _job_model(observed: str, explicit: str | None, configured: str = "") -> str
     from .models import (
         NEW_JOB_DEFAULT_LLM,
         NEW_JOB_LLM_CHOICES,
-        RETIRED_LLM_REPLACEMENTS,
+        current_model,
         is_launchable_llm,
         model_label,
     )
 
     if explicit:
-        label = model_label(explicit)
+        label = current_model(model_label(explicit))  # -O opus-5.5 → the floating opus
         if not is_launchable_llm(label):
             raise StartRefused(
                 f"unknown model {explicit!r} (choices: {', '.join(NEW_JOB_LLM_CHOICES)}, "
                 "or a model id)"
             )
         return label
-    label = model_label(observed or configured)
-    label = RETIRED_LLM_REPLACEMENTS.get(label, label)
+    label = current_model(model_label(observed or configured))  # a 5.x Opus floats
     return label if is_launchable_llm(label) else NEW_JOB_DEFAULT_LLM
 
 
