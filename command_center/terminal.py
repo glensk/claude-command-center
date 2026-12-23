@@ -941,6 +941,8 @@ def resume_in_new_tab_outcome(
     no_codex: bool = False,
     launch_profile: str = "",
     prompt: str | None = None,
+    backend: str | None = None,
+    new_session: bool = False,
 ) -> str:
     """:func:`resume_in_new_tab` returning the launcher's outcome instead of a bool.
 
@@ -968,7 +970,14 @@ def resume_in_new_tab_outcome(
     Its input-ledger row (tp#2170 kind ``resume_prompt``, origin ``caller``; the sha only,
     never the text) is written right before the tab opens and marked ``failed`` when none
     did; no prompt, no row.
+
+    *backend* pins the GUI terminal (``iterm`` / ``ghostty``, :func:`pinned_backend`) instead
+    of resolving the configured launcher again. *new_session* opens an EMPTY session under
+    *session_id* (``--session-id``, never ``--resume``): a tab that never had a conversation;
+    it takes no *prompt*.
     """
+    if new_session and prompt is not None:
+        raise ValueError("a new empty session takes no prompt")
     from . import automated, launch_argv, repo_resolver, repos
     from .accounts import LaunchTarget, ensure_trusted
     from .config import LaunchProfileError
@@ -981,15 +990,21 @@ def resume_in_new_tab_outcome(
         print(f"not resuming {session_id}: {exc}", file=sys.stderr)
         return ""
     target = LaunchTarget(config_dir, no_codex, launch_profile)
-    argv = launch_argv.claude_argv(resume=session_id)
+    argv = launch_argv.claude_argv(
+        resume="" if new_session else session_id, session_id=session_id if new_session else ""
+    )
     try:
         launch_argv.claude_command(target, argv)  # resolves the profile: refuse BEFORE trust
     except LaunchProfileError:
         return ""
+    if backend is not None:
+        pinned = pinned_backend(backend)
+        if not pinned.available:
+            return LaunchOutcome("", reason=pinned.reason)
     ensure_trusted(config_dir, cwd)  # the tab's claude must not park on the trust dialog
     stdin_file = _write_prompt_file(prompt) if prompt is not None else ""
     input_id = _ledger_resume_prompt(session_id, config_dir, cwd, prompt)
-    mode = _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
+    mode = backend or _launcher_mode()  # resolved ONCE per launch (tp#3396 B3)
     if mode == LAUNCHER_TMUX:
         landed = _tmux_outcome(
             _tmux_window(launch_argv.claude_command(target, argv, stdin_file=stdin_file), cwd=cwd)

@@ -341,12 +341,23 @@ def will_auto_resume(
     return entry.fail_reason == "re-halted on the limit"  # legacy → revived next tick
 
 
+def reboot_fenced() -> frozenset[str]:
+    """Sessions an open ``reopen_idle`` manifest has not settled yet: ``ccc reboot-resume``
+    brings them back, so the watcher neither reaps nor opens them (never two openers)."""
+    from . import reboot_resume  # pylint: disable=import-outside-toplevel  # startup cost
+
+    return reboot_resume.unsettled_sessions()
+
+
 def candidates(store: Store, adapter: ClaudeAdapter) -> list[Candidate]:
     """Halted sessions eligible for auto-resume (alive HALTED or parked-after-429)."""
     from . import limitswitch  # pylint: disable=import-outside-toplevel  # cycle-free at call time
 
     out: list[Candidate] = []
+    fenced = reboot_fenced()
     for session in store.list_sessions():
+        if session.session_id in fenced:
+            continue
         if not is_resumable(session, adapter):
             continue
         if limitswitch.hold_active(session):
@@ -854,7 +865,7 @@ def reset_signals_present(accounts_in_play: set[str]) -> set[str]:
     return {account for account in accounts_in_play if _signal_path(account).exists()}
 
 
-def apply_actions(  # pylint: disable=too-many-branches  # one dispatch per action kind
+def apply_actions(  # pylint: disable=too-many-branches,too-many-statements  # one dispatch per action kind
     actions: list[Action],
     state: QueueState,
     store: Store,
@@ -892,6 +903,9 @@ def apply_actions(  # pylint: disable=too-many-branches  # one dispatch per acti
             continue
         if session_row is not None and limitswitch.hold_active(session_row):
             _log("skip", action.session_id, "a rate-limit failover owns this session")
+            continue
+        if action.kind in ("reap", "launch_resume") and action.session_id in reboot_fenced():
+            _log("skip", action.session_id, "an open reboot manifest owns this session")
             continue
         if action.kind in ("reap", "launch_resume") and not _resolve_launch_cwd(
             action, session_row.cwd if session_row is not None else "", state
@@ -1020,6 +1034,8 @@ def tick(cfg: config.Config, *, dry_run: bool = False) -> bool:
         # memory here so the revived entries are observed and planned this same tick;
         # the log rows are written only on the non-dry-run path below.
         maintenance_rows = reconcile_failed_entries(store, state)
+        # Entries of an open reboot manifest sit out this tick with their state unchanged.
+        held = {sid: state.entries.pop(sid) for sid in reboot_fenced() & state.entries.keys()}
         observed = _observe(adapter, store, candidate_ids | set(state.entries), state.entries)
         accounts_in_play = {c.account for c in cands} | {e.account for e in state.entries.values()}
         now = now_ms()
@@ -1038,9 +1054,11 @@ def tick(cfg: config.Config, *, dry_run: bool = False) -> bool:
             _log(*row)
         _log_transitions(state, new_state)
         apply_actions(actions, new_state, store, adapter, cfg)
+        drained = _is_drained(new_state, now)  # a held entry is no work for this watcher
+        new_state.entries.update(held)
         save_state(new_state)
         print(f"candidates={len(cands)} {_summary(new_state, actions)}")
-        return _is_drained(new_state, now)
+        return drained
 
 
 def watch(cfg: config.Config) -> int:
@@ -1093,7 +1111,10 @@ def has_work() -> bool:
         if any(c.session_id not in failed_ids for c in candidates(store, adapter)):
             return True
         now = now_ms()
+        fenced = reboot_fenced()
         for session_id, entry in state.entries.items():
+            if session_id in fenced:
+                continue
             if entry.state in _IN_FLIGHT:
                 return True
             if entry.state == "queued" and entry.retry_not_before <= now:

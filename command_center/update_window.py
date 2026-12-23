@@ -266,28 +266,9 @@ def _default_pending() -> tuple[bool | None, str]:
 
 def _default_hold(until: datetime, reason: str) -> tuple[str | None, str]:
     """``tp dispatch hold -U UNTIL -r REASON -j`` → ``(token, detail)``; never raises."""
-    exe = shutil.which("tp")
-    if not exe:
-        return None, "tp not found"
-    try:
-        proc = subprocess.run(  # noqa: S603  # fixed argv
-            [
-                exe,
-                "dispatch",
-                "hold",
-                "-U",
-                until.isoformat(timespec="seconds"),
-                "-r",
-                reason,
-                "-j",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"tp failed: {type(exc).__name__}"
+    proc, error = rr.run_tp_hold("-U", until.isoformat(timespec="seconds"), "-r", reason)
+    if proc is None:
+        return None, error
     if proc.returncode != 0:
         last = (proc.stderr or proc.stdout or "").strip().splitlines()
         return None, f"refused: {last[-1][:200]}" if last else f"refused: exit {proc.returncode}"

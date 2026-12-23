@@ -93,6 +93,13 @@ while the generation is open (its Stop hook fires, or a pass no longer sees it i
 permission prompt included) is promoted back to ``pending``;
 sessions found after the inventory are parked as before.
 
+**Idle sessions that reopen** (``park(reopen_idle=True)``, manifest field ``reopen_idle``,
+default false): idle sessions are recorded the same way, a scoped park's and late arrivals
+included, but ``ccc reboot-resume`` reopens each one after a proven restart. Such an entry
+also carries its ``launch_profile`` and ``idle_at``. One without a transcript under its own
+account is marked ``never_prompted`` (no account holds one and ccc recorded no prompt: it
+reopens empty) or ``conversation_missing`` with the reason (it is never opened).
+
 **Degraded mode** (tp#3247 B10a): a manifest carrying ``iterm_unresponsive`` (recorded by
 ``ccc update-window`` when its iTerm probe found iTerm2 not answering Apple events) parks
 without typing and without a SIGTERM: no park request is typed (the Stop hook still claims
@@ -263,6 +270,11 @@ COVERAGE_PANE_UNTOUCHED = "pane_untouched"
 #: read) is never parked: refused with this reason prefix, and the entry key names why.
 CLOSE_BY_HAND = "close by hand"
 CLOSE_BY_HAND_KEY = "close_by_hand"
+#: Manifest key: idle sessions reopen after a proven restart (default false).
+REOPEN_IDLE = "reopen_idle"
+#: Entry marks of an idle session without a transcript (``reopen_idle`` manifests only).
+NEVER_PROMPTED = "never_prompted"
+CONVERSATION_MISSING = "conversation_missing"
 #: Bound of the foreground-ancestry walk (a cycle or a runaway table stops it).
 _ANCESTRY_MAX = 64
 
@@ -331,6 +343,50 @@ def _default_no_codex(session_id: str) -> bool:
     with Store() as store:
         row = store.get(session_id)
     return bool(row is not None and row.no_codex)
+
+
+def _default_launch_profile(session_id: str) -> str:
+    from .accounts import session_launch_profile
+    from .store import Store
+
+    with Store() as store:
+        return session_launch_profile(store.get(session_id))
+
+
+def own_transcript(entry: dict[str, Any]) -> Path | None:
+    """*entry*'s transcript under its recorded account, never another account's."""
+    from .livestatus import find_transcript
+
+    config_dir = str(entry.get("config_dir") or "")
+    if not config_dir:
+        return None
+    projects = Path(config_dir).expanduser() / "projects"
+    return find_transcript([projects], str(entry.get("cwd") or ""), str(entry["session_id"]))
+
+
+def _default_conversation(entry: dict[str, Any]) -> str:
+    """``""`` when the session's account holds its readable transcript,
+    :data:`NEVER_PROMPTED` when no account holds one and ccc recorded no prompt or answer,
+    else why its conversation is missing (a failed lookup included: fail closed)."""
+    from . import config
+    from .livestatus import find_transcript
+    from .store import Store
+
+    sid = str(entry["session_id"])
+    try:
+        own = own_transcript(entry)
+        if own is not None:
+            return "" if os.access(own, os.R_OK) else "its transcript is unreadable"
+        homes = [Path(p).expanduser() / "projects" for p in config.claude_config_dirs().values()]
+        if find_transcript(homes, str(entry.get("cwd") or ""), sid) is not None:
+            return "its transcript lies only under another account"
+        with Store() as store:
+            row = store.get(sid)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return f"its transcript could not be looked up ({type(exc).__name__})"
+    if row is not None and (row.prompt_count or row.last_response_at):
+        return "no transcript, although ccc recorded a prompt"
+    return NEVER_PROMPTED
 
 
 def _default_account_label(config_dir: str) -> tuple[str, str]:
@@ -483,7 +539,10 @@ def _default_activity(entry: dict[str, Any]) -> str:
 
         adapter = ClaudeAdapter()
         sid, cwd = str(entry["session_id"]), str(entry["cwd"])
-        transcript = adapter.transcript_path(cwd, sid, str(entry.get("config_dir") or "") or None)
+        # an idle candidate known to have no transcript is judged by its processes alone
+        absent = bool(entry.get(NEVER_PROMPTED) or entry.get(CONVERSATION_MISSING))
+        config_dir = str(entry.get("config_dir") or "") or None
+        transcript = None if absent else adapter.transcript_path(cwd, sid, config_dir)
 
         def turn_open() -> bool | None:
             return transcript_turn_in_flight(transcript) if transcript else None
@@ -503,9 +562,11 @@ def _default_activity(entry: dict[str, Any]) -> str:
             )
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return f"activity unknown ({type(exc).__name__}: {exc})"[:300]
-    if inv.clear:
+    reasons = [r for r in inv.reasons if not (absent and r == inflight.REASON_NO_TRANSCRIPT)]
+    unknown = inv.unknown_processes()
+    if inv.clear or (absent and not reasons and not unknown):
         return ""
-    return ("in flight: " + "; ".join([*inv.reasons, *inv.unknown_processes()]))[:300]
+    return ("in flight: " + "; ".join([*reasons, *unknown]))[:300]
 
 
 #: The answers of :func:`compare_boots`.
@@ -575,6 +636,8 @@ class ParkDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     boot_id: Callable[[], str] = boot_id
     root: Callable[[], Path] = _default_root
     no_codex: Callable[[str], bool] = _default_no_codex
+    launch_profile: Callable[[str], str] = _default_launch_profile
+    conversation: Callable[[dict[str, Any]], str] = _default_conversation
     account_label: Callable[[str], tuple[str, str]] = _default_account_label
     ccc: Callable[[list[str]], tuple[int, str, str]] = _default_ccc
     inflight: Callable[[dict[str, Any]], list[str]] = _default_inflight
@@ -1065,9 +1128,27 @@ def inventory(deps: ParkDeps, bridge: BridgeDeps, only: Sequence[str] = ()) -> l
 
 #: The reason an ``idle_skipped`` entry carries.
 IDLE_REASON = "not running (idle, nothing in flight): not parked, not relaunched"
+#: The same in a ``reopen_idle`` manifest.
+REOPEN_REASON = "not running (idle, nothing in flight): not parked, reopened after a restart"
 
 
-def skip_idle(deps: ParkDeps, entries: list[dict[str, Any]], at: str) -> None:
+def _mark_conversation(deps: ParkDeps, entry: dict[str, Any]) -> None:
+    """Mark a reopenable idle candidate that has no transcript of its own."""
+    found = deps.conversation(entry)
+    if found == NEVER_PROMPTED:
+        entry[NEVER_PROMPTED] = True
+    elif found:
+        entry[CONVERSATION_MISSING] = found
+
+
+def _drop_marks(entry: dict[str, Any]) -> None:
+    for key in (NEVER_PROMPTED, CONVERSATION_MISSING):
+        entry.pop(key, None)
+
+
+def skip_idle(
+    deps: ParkDeps, entries: list[dict[str, Any]], at: str, *, reopen: bool = False
+) -> None:
     """tp#3247 A3 (2026-12-12): a session that is not RUNNING at the inventory stays
     as it is — ``idle_skipped``: never asked (a park request would re-warm a cold cache with
     its whole context), never closed, no transfer, not relaunched after the restart.
@@ -1077,18 +1158,29 @@ def skip_idle(deps: ParkDeps, entries: list[dict[str, Any]], at: str) -> None:
     included), or anything in flight (background task, ``tp wake-wait`` doorbell, subagent,
     unknown). Only ``pending`` entries with a live pid are judged; ``refused`` ones keep their
     refusal. The reason is kept as ``activity``.
+
+    *reopen* (a ``reopen_idle`` manifest): the entry also records what its reopening needs,
+    and a missing transcript alone no longer counts as running (:func:`_mark_conversation`).
     """
     for entry in entries:
         if entry["state"] != ST_PENDING or not entry.get("pid"):
             continue
+        if reopen:
+            _mark_conversation(deps, entry)
         why = deps.activity(entry)
         if why:
             entry["activity"] = why
+            _drop_marks(entry)
             continue
+        reason = IDLE_REASON
+        if reopen:
+            reason = REOPEN_REASON
+            entry["launch_profile"] = deps.launch_profile(str(entry["session_id"]))
+            entry["idle_at"] = deps.now().isoformat(timespec="milliseconds")
         entry["state"] = ST_IDLE_SKIPPED
-        entry["reason"] = IDLE_REASON
+        entry["reason"] = reason
         entry.setdefault("history", []).append(
-            {"state": ST_IDLE_SKIPPED, "at": at, "reason": IDLE_REASON}
+            {"state": ST_IDLE_SKIPPED, "at": at, "reason": reason}
         )
 
 
@@ -1502,6 +1594,7 @@ class Parker:
             if entry is None:
                 fresh = _entry(self.deps, self.bridge, lives[sid], table)
                 fresh["late"] = True
+                self._judge_late(fresh)
                 entries.append(fresh)
                 known[sid] = fresh
                 added += 1
@@ -1511,12 +1604,21 @@ class Parker:
                     fresh[key] = entry.get(key, fresh[key])
                 entry.update(fresh)
                 entry["enrolled"] = True
+                self._judge_late(entry)
                 self.save()
         added += self._enrolled(known)
         if added:
             self.save()
         self._recover_terminal()
         return added
+
+    def _judge_late(self, entry: dict[str, Any]) -> None:
+        """``reopen_idle``: a session found after the inventory is judged like the first ones
+        (one the Stop hook already asked is working)."""
+        if self.data.get(REOPEN_IDLE) and not claim_owner(
+            self.root, self.gen, str(entry["session_id"])
+        ):
+            skip_idle(self.deps, [entry], self._stamp(), reopen=True)
 
     # -- terminal recovery (tp#3247 B10b) ------------------------------------ #
     def _recover_terminal(self) -> None:
@@ -1651,6 +1753,7 @@ class Parker:
                 why = f"woke: {busy}"
             else:
                 continue
+            _drop_marks(entry)
             self.set_state(entry, ST_PENDING, why, activity=why)
             woken += 1
         return woken
@@ -2355,11 +2458,14 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
         "transfer_id",
         "coverage",
         EXIT_UNCONFIRMED,
+        NEVER_PROMPTED,
+        CONVERSATION_MISSING,
     )
     return {
         "generation": data.get("generation"),
         "manifest": str(path) if path else None,
         "phase": data.get("phase"),
+        REOPEN_IDLE: bool(data.get(REOPEN_IDLE)),
         "boot_id": data.get("boot_id"),
         "snapshot": data.get("snapshot"),
         "snapshot_error": data.get("snapshot_error"),
@@ -2417,6 +2523,7 @@ def _dry_run(  # pylint: disable=too-many-arguments
     only: Sequence[str],
     *,
     skip: bool,
+    reopen: bool = False,
 ) -> dict[str, Any]:
     """``-n``: the recorded entries of an existing manifest, else the inventory (with the
     idle skip a real run would record); changes nothing."""
@@ -2425,13 +2532,15 @@ def _dry_run(  # pylint: disable=too-many-arguments
         "phase": "dry_run",
         "boot_id": deps.boot_id(),
         "snapshot": None,
+        REOPEN_IDLE: reopen,
     }
     if path.exists():
         data["entries"] = load_manifest(path)["entries"]
     else:
         data["entries"] = inventory(deps, bridge, only)
         if skip:
-            skip_idle(deps, data["entries"], deps.now().isoformat(timespec="seconds"))
+            at = deps.now().isoformat(timespec="seconds")
+            skip_idle(deps, data["entries"], at, reopen=reopen)
     result = summary(data, None)
     result["dry_run"] = True
     return result
@@ -2449,6 +2558,7 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     on_open: Callable[[Path, dict[str, Any]], None] | None = None,
     idle: bool = True,
     on_pass: Callable[[Path, dict[str, Any]], None] | None = None,
+    reopen_idle: bool = False,
 ) -> dict[str, Any]:
     """Run (or continue) one park generation; the summary (raises ``RuntimeError``).
 
@@ -2456,6 +2566,9 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     records every session that is not running at the inventory ``idle_skipped``
     (:func:`skip_idle`); ``True`` parks every session; a scoped park (*only*) always parks
     the named ones. Recorded in a NEW manifest as ``skip_idle``.
+
+    *reopen_idle* records every idle session, a scoped park's too, for reopening after a
+    proven restart (module doc). Recorded in a NEW manifest; a continued run keeps its own.
 
     *fields* are recorded in a NEW manifest only (``ccc update-window``'s window, window
     end and hold end: a continued run never changes them); core keys win. *on_open* runs
@@ -2473,8 +2586,9 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     now = deps.now()
     gen = generation or new_generation(now)
     path = manifest_path(root, gen)
+    skip = reopen_idle or (not idle and not only)
     if dry_run:
-        return _dry_run(deps, bridge, path, gen, only, skip=not idle and not only)
+        return _dry_run(deps, bridge, path, gen, only, skip=skip, reopen=reopen_idle)
     with park_lock(root):
         boot = deps.boot_id()
         if not boot:
@@ -2515,12 +2629,13 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
                 "snapshot_error": snap_error or None,
                 "handoff_dir": str(root / gen),
                 "only": list(only),
-                "skip_idle": not idle and not only,
+                "skip_idle": skip,
+                REOPEN_IDLE: reopen_idle,
                 "phase": "parking",
                 "entries": inventory(deps, bridge, only),
             }
             if data["skip_idle"]:
-                skip_idle(deps, data["entries"], data["created_at"])
+                skip_idle(deps, data["entries"], data["created_at"], reopen=reopen_idle)
             write_manifest(path, data)  # every park request is durable BEFORE any send
             deadline_mono = started + deadline_min * 60
         _ensure_dir(root / gen)

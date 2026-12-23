@@ -14,11 +14,12 @@ import os
 import signal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import reapworld
 
-from command_center import closelog, config
+from command_center import closelog, config, reboot_park
 from command_center import resume as resume_module
 from command_center.config import Config
 from command_center.models import LiveSession, now_ms
@@ -849,3 +850,37 @@ def test_resume_reap_of_an_iterm_row_closes_its_iterm_session(
         store.update_fields(reapworld.SID, iterm_session_id="w0t1p0:LIVE", term_backend="iterm")
         _reap_fresh(adapter, store, reapworld.SID)  # type: ignore[arg-type]
     assert world.iterm_closed == ["w0t1p0:LIVE"] and not world.ghostty_closed
+
+
+@pytest.mark.parametrize("reopen", [True, False])
+def test_watcher_leaves_a_session_an_open_reboot_manifest_owns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reopen: bool
+) -> None:
+    """After a restart the watcher and ``ccc reboot-resume`` could both open one session."""
+    root = config.app_home() / "reboot-park"
+    entry = {"session_id": "s1", "state": reboot_park.ST_IDLE_SKIPPED}
+    reboot_park.write_manifest(
+        root / "g1.json",
+        {"version": 2, "generation": "g1", "phase": "parked", "reopen_idle": reopen}
+        | {"entries": [entry]},
+    )
+    launched: list[str] = []
+    monkeypatch.setattr(resume_module, "is_resumable", lambda *_a: True)
+    monkeypatch.setattr(resume_module, "_reap_fresh", lambda _a, _s, sid: launched.append(sid))
+
+    def launch(sid: str, *_a: object, **_k: object) -> bool:
+        launched.append(sid)
+        return True
+
+    monkeypatch.setattr(resume_module, "_launch_resume", launch)
+    adapter: Any = SimpleNamespace(is_halted=lambda *_a: True)
+    actions = [
+        resume_module.Action(kind, "s1", str(tmp_path)) for kind in ("reap", "launch_resume")
+    ]
+    state = resume_module.QueueState()
+    with Store() as store:
+        store.ensure("s1", str(tmp_path))
+        found = resume_module.candidates(store, adapter)
+        resume_module.apply_actions(actions, state, store, adapter, _cfg())
+    assert [c.session_id for c in found] == ([] if reopen else ["s1"])
+    assert launched == ([] if reopen else ["s1", "s1"])

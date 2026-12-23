@@ -7,8 +7,10 @@ the bounded incident, hold release and ONE notification. Every side effect is a 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
-from datetime import timedelta
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +34,11 @@ from resumestub import (
     _states,
 )
 
+from command_center import config, terminal
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
+from command_center.livestatus import project_slug
+from command_center.terminal import LaunchOutcome
 
 
 def _salvaged(machine: Machine, sid: str) -> dict[str, Any]:
@@ -497,3 +502,251 @@ def test_cli_parser_wires_the_flags() -> None:
     parser = cli.build_parser()
     args = parser.parse_args(["reboot-resume", "-n", "-f", "-m", "/x.json", "-j"])
     assert args.dry_run and args.force and args.manifest == "/x.json" and args.json
+
+
+# --------------------------------------------------------------------------- #
+# Idle sessions that reopen (manifest field ``reopen_idle``)
+# --------------------------------------------------------------------------- #
+class _Tabs:  # pylint: disable=too-many-instance-attributes  # one fake terminal app
+    """The fake terminal: which tabs the launcher opened and which processes run in them."""
+
+    def __init__(self, machine: Machine) -> None:
+        self.machine = machine
+        self.opened: list[tuple[str, str, bool]] = []
+        self.procs: dict[str, rr.SessionProcess] = {}
+        self.closed: dict[str, tuple[int, int]] = {}
+        #: created | uncertain | nothing | crash | dies (a refused ``--resume``) | other_tab
+        self.how = "created"
+
+    def process(self, tty: str, **kw: Any) -> rr.SessionProcess:
+        now = self.machine.wall.timestamp()
+        start = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(now))
+        got = rr.SessionProcess(900, start, tty, ACCOUNT, "/work", "ghostty")
+        return dataclasses.replace(got, **kw)
+
+    def reopen(self, entry: dict[str, Any], backend: str, new_session: bool) -> str:
+        sid = str(entry["session_id"])
+        self.opened.append((sid, backend, new_session))
+        if self.how == "nothing":
+            return ""
+        if self.how == "uncertain":
+            return LaunchOutcome("ghostty", uncertain=True)
+        self.procs[sid] = self.process("/dev/other" if self.how == "other_tab" else sid)
+        if self.how == "crash":
+            raise _Crash("the tab opened, killed before the answer was saved")
+        return LaunchOutcome("ghostty", terminal_id=f"term-{sid}")
+
+    def processes(self, sid: str) -> list[rr.SessionProcess]:
+        proc = self.procs.get(sid)
+        if self.how == "dies":  # seen once, gone at the next look
+            self.procs.pop(sid, None)
+        return [proc] if proc else []
+
+    def deps(self) -> rr.ResumeDeps:
+        deps = self.machine.deps()
+        deps.reopen_check = lambda e: rr.ReopenCheck(
+            cwd="/work", new_session=bool(e.get(rp.NEVER_PROMPTED))
+        )
+        deps.reopen = self.reopen
+        deps.session_processes = self.processes
+        deps.terminal_tty = lambda tid: tid.removeprefix("term-")
+        deps.closed_at = lambda sid: self.closed.get(sid, (0, 0))
+        return deps
+
+
+@pytest.fixture(name="tabs")
+def _tabs(machine: Machine) -> _Tabs:
+    machine.backends = ["ghostty"]
+    machine.probe_result = "ghostty"
+    return _Tabs(machine)
+
+
+def _reopen_manifest(machine: Machine, *entries: dict[str, Any]) -> Path:
+    for entry in entries:
+        if entry["state"] == rp.ST_IDLE_SKIPPED:
+            entry.setdefault("idle_at", "2026-12-10T06:00:00.000+00:00")
+    path = _manifest(machine.root, list(entries))
+    rp.write_manifest(path, {**_load(path), rp.REOPEN_IDLE: True})
+    return path
+
+
+def _idle(sid: str, **kw: Any) -> dict[str, Any]:
+    return {**_entry(sid, rp.ST_IDLE_SKIPPED), **kw}
+
+
+def test_idle_sessions_reopen_after_the_handoffs_and_start_the_app(
+    machine: Machine, tabs: _Tabs
+) -> None:
+    """Idle tabs used to stay closed after a restart; the app starts for them alone too."""
+    machine.iterm_up = False
+    path = _reopen_manifest(machine, _idle(SID_A), _idle(SID_B, never_prompted=True))
+    rr.resume(tabs.deps())
+    assert machine.start_backends == ["ghostty"]
+    assert tabs.opened == [(SID_A, "ghostty", False), (SID_B, "ghostty", True)]
+    assert _states(path) == {SID_A: rr.RS_REOPENED, SID_B: rr.RS_REOPENED}
+    assert _load(path)["phase"] == "done" and "2 reopened" in machine.notes[0]
+
+
+def test_handoff_successors_open_before_idle_tabs(machine: Machine, tabs: _Tabs) -> None:
+    order: list[str] = []
+    deps = tabs.deps()
+
+    def reopen(entry: dict[str, Any], backend: str, new_session: bool) -> str:
+        order.append("idle")
+        return tabs.reopen(entry, backend, new_session)
+
+    def ccc(argv: list[str]) -> tuple[int, str, str]:
+        order.append(argv[0])
+        return machine.ccc(argv)
+
+    deps.reopen, deps.ccc = reopen, ccc
+    path = _reopen_manifest(machine, _idle(SID_A), _clean(machine, SID_C))
+    rr.resume(deps)
+    assert order[:2] == ["launch", "idle"]
+    assert _states(path) == {SID_A: rr.RS_REOPENED, SID_C: rr.RS_ACCEPTED}
+
+
+@pytest.mark.parametrize(
+    ("new_session", "want"), [(False, f"--resume {SID_A}"), (True, f"--session-id {SID_A}")]
+)
+def test_the_reopen_command_carries_no_prompt(
+    monkeypatch: pytest.MonkeyPatch, new_session: bool, want: str
+) -> None:
+    """A prompt, ``--continue`` or a fork would start work in a cold conversation."""
+    seen: list[tuple[str, Any]] = []
+
+    def open_tab(command: str, **kw: Any) -> str:
+        seen.append((command, kw["backend"]))
+        return "ghostty"
+
+    monkeypatch.setattr(terminal, "_open_tab", open_tab)
+    monkeypatch.setattr(terminal, "pinned_backend", terminal.Backend)
+    monkeypatch.setattr(terminal, "_launcher_mode", lambda: pytest.fail("picked again"))
+    entry = _idle(SID_A, no_codex=True)
+    assert rr._default_reopen(entry, "ghostty", new_session) == "ghostty"  # pylint: disable=protected-access
+    assert len(seen) == 1
+    command, backend = seen[0]
+    assert backend == "ghostty" and command.rstrip().endswith(want)
+    assert ACCOUNT in command and "CCC_NO_CODEX=1" in command and "/work" in command
+    assert "--continue" not in command and "--fork-session" not in command
+
+
+def test_nothing_opens_for_a_live_closed_or_lost_session(machine: Machine, tabs: _Tabs) -> None:
+    """Live, handed off or done since, or without its conversation: no tab. A done mark from
+    before the park (the tab was still open) reopens like any other."""
+    at = int(datetime(2026, 12, 10, 6, 0, tzinfo=UTC).timestamp() * 1000)
+    sids = [f"{n:08d}-0000-0000-0000-000000000009" for n in range(5)]
+    live, handed, done, before, lost = sids
+    entries = [_idle(sid) for sid in sids]
+    entries[4][rp.CONVERSATION_MISSING] = "no transcript, although ccc recorded a prompt"
+    path = _reopen_manifest(machine, *entries)
+    machine.live.add(live)
+    tabs.closed = {handed: (at + 1, 0), done: (0, at + 1), before: (0, at - 1)}
+    rr.resume(tabs.deps())
+    assert [sid for sid, _, _ in tabs.opened] == [before]
+    states = _states(path)
+    assert [states[s] for s in (live, handed, done)] == [rr.RS_IDLE] * 3
+    assert states[before] == rr.RS_REOPENED and states[lost] == rr.RS_BLOCKED
+    assert f"not reopened: {lost} (its conversation is missing" in machine.notes[0]
+    assert f"ccc resume-job {lost}" in machine.notes[0]
+
+
+@pytest.mark.parametrize("how", ["uncertain", "dies", "other_tab"])
+def test_an_unproven_open_is_never_repeated(machine: Machine, tabs: _Tabs, how: str) -> None:
+    tabs.how = how
+    path = _reopen_manifest(machine, _idle(SID_A))
+    rr.resume(tabs.deps())
+    rr.resume(tabs.deps())  # the next tick only looks again
+    assert _states(path)[SID_A] == rr.RS_REOPEN_INTENT and len(tabs.opened) == 1
+    machine.wall += rr.INCIDENT_AFTER
+    rr.resume(tabs.deps())
+    assert _states(path)[SID_A] == rr.RS_INCIDENT and len(tabs.opened) == 1
+    assert f"ccc resume-job {SID_A}" in machine.notes[0]
+
+
+def test_a_crash_between_intent_and_answer_opens_no_second_tab(
+    machine: Machine, tabs: _Tabs
+) -> None:
+    tabs.how = "crash"
+    path = _reopen_manifest(machine, _idle(SID_A))
+    with pytest.raises(_Crash):
+        rr.resume(tabs.deps())
+    assert _states(path)[SID_A] == rr.RS_REOPEN_INTENT  # durable before the open
+    assert rr.unsettled_sessions(machine.root) == {SID_A}
+    rr.resume(tabs.deps())
+    assert _states(path)[SID_A] == rr.RS_REOPENED and len(tabs.opened) == 1
+    assert rr.unsettled_sessions(machine.root) == frozenset()
+
+
+def test_an_open_that_opened_nothing_is_retried_up_to_the_limit(
+    machine: Machine, tabs: _Tabs
+) -> None:
+    tabs.how = "nothing"
+    path = _reopen_manifest(machine, _idle(SID_A))
+    rr.resume(tabs.deps())
+    assert len(tabs.opened) == rr.MAX_LAUNCH_ATTEMPTS
+    assert _states(path)[SID_A] == rr.RS_INCIDENT
+
+
+@pytest.mark.parametrize("wrong", [{"config_dir": "/acct/other"}, {"cwd": "/elsewhere"}])
+def test_a_process_on_another_account_or_folder_is_no_proof(
+    machine: Machine, tabs: _Tabs, wrong: dict[str, Any]
+) -> None:
+    path = _reopen_manifest(machine, _idle(SID_A))
+    deps = tabs.deps()
+    deps.session_processes = lambda sid: [
+        dataclasses.replace(p, **wrong) for p in tabs.processes(sid)
+    ]
+    rr.resume(deps)
+    assert _states(path)[SID_A] == rr.RS_REOPEN_INTENT
+
+
+def test_same_boot_settles_reopenable_idle_sessions_untouched(
+    machine: Machine, tabs: _Tabs
+) -> None:
+    machine.boot = OLD_BOOT
+    path = _reopen_manifest(machine, _idle(SID_A))
+    rr.resume(tabs.deps())
+    assert _states(path)[SID_A] == rr.RS_IDLE and tabs.opened == []
+
+
+@pytest.mark.parametrize(
+    ("case", "why"),
+    [
+        ("ok", ""),
+        ("never_prompted", ""),
+        ("disabled", "disabled"),
+        ("logged_out", "logged_out"),
+        ("reassigned", "no longer points"),
+        ("other_account", "no transcript under its account"),
+        ("untrusted", "not trusted"),
+    ],
+)
+def test_the_checks_before_a_tab_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, why: str
+) -> None:
+    """Read-only: a refused session opens nothing, and no trust is granted."""
+    main, other, work = tmp_path / "main", tmp_path / "other", tmp_path / "work"
+    work.mkdir()
+    for home in (main, other):
+        home.mkdir()
+        trust = {} if case == "untrusted" else {str(tmp_path): {"hasTrustDialogAccepted": True}}
+        login = {} if case == "logged_out" else {"oauthAccount": {"emailAddress": "a@example.com"}}
+        text = json.dumps({"projects": trust, **login})
+        (home / ".claude.json").write_text(text, encoding="utf-8")
+    if case != "never_prompted":
+        folder = (other if case == "other_account" else main) / "projects" / project_slug(str(work))
+        folder.mkdir(parents=True)
+        (folder / f"{SID_A}.jsonl").write_text("{}\n", encoding="utf-8")
+    dirs = {"main": other if case == "reassigned" else main, "other": other}
+    monkeypatch.setattr(config, "claude_config_dirs", lambda *_a: dirs)
+    off = {"main"} if case == "disabled" else set()
+    monkeypatch.setattr(config, "claude_disabled_accounts", lambda *_a: off)
+    before = (main / ".claude.json").read_text(encoding="utf-8")
+    entry = _idle(SID_A, config_dir=str(main), cwd=str(work))
+    if case == "never_prompted":
+        entry[rp.NEVER_PROMPTED] = True
+    got = rr._default_reopen_check(entry)  # pylint: disable=protected-access
+    assert (why in got.refusal) if why else (got.refusal == "" and got.cwd == str(work))
+    assert got.new_session is (case == "never_prompted")
+    assert (main / ".claude.json").read_text(encoding="utf-8") == before

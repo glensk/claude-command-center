@@ -199,6 +199,10 @@ def counter_split(
     return 0, excess
 
 
+#: No transcript was found, so its launch/completion records are unknown.
+REASON_NO_TRANSCRIPT = "the session transcript could not be located — background state unknown"
+
+
 def background_work(  # pylint: disable=too-many-arguments
     adapter: ClaudeAdapter,
     live_pid: int,
@@ -282,7 +286,7 @@ def _background_work(  # pylint: disable=too-many-arguments
         if callable(scan_failed) and scan_failed() is True:
             reasons.append(REASON_PS_UNREADABLE)
     if transcript is None:
-        reasons.append("the session transcript could not be located — background state unknown")
+        reasons.append(REASON_NO_TRANSCRIPT)
     else:
         split = background_work_split(transcript, disposable_shell)
         if split is None:

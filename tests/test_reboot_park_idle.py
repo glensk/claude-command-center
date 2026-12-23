@@ -25,6 +25,7 @@ from parkstub import (
     _turn_end_handoff,
 )
 
+from command_center import config, inflight
 from command_center import reboot_park as rp
 from command_center.store import Store
 from command_center.transfer_store import DEFERRED
@@ -530,3 +531,82 @@ def test_the_default_close_of_a_tty_tab_goes_through_the_launcher(
     monkeypatch.setattr(terminal, "close_iterm_session", lambda _t: pytest.fail("iTerm"))
     assert rp.ParkDeps().close_pane(f"tty:terminal:{TTY}") == "tab"
     assert seen == [("terminal", TTY)]
+
+
+# --------------------------------------------------------------------------- #
+# Idle sessions that reopen (``reopen_idle``)
+# --------------------------------------------------------------------------- #
+def test_reopen_idle_records_what_reopening_needs(machine: Machine) -> None:
+    """A scoped park and a late arrival are judged too: idle ones wait for the restart."""
+    deps = machine.deps()
+    bridge = machine.world.deps()
+    late = dataclasses.replace(machine.world.live(), session_id=LATE_SID, pid=5000)
+    passes: list[int] = []
+
+    def discover() -> list[Any]:
+        passes.append(1)
+        return [machine.world.live(), *([late] if len(passes) > 1 else [])]
+
+    bridge.discover = discover
+    deps.bridge = lambda: bridge
+    deps.activity = _Activity({})
+    deps.launch_profile = lambda _sid: "lab"
+    deps.conversation = lambda e: "gone" if e["session_id"] == LATE_SID else ""
+    rp.park(deps, generation=GEN, only=(SID, LATE_SID), idle=False, reopen_idle=True)
+    assert machine.manifest()[rp.REOPEN_IDLE] is True and machine.world.texts == []
+    entry, found_late = machine.entry(), machine.entry(LATE_SID)
+    assert entry["state"] == found_late["state"] == rp.ST_IDLE_SKIPPED and found_late["late"]
+    assert (entry["account"], entry["launch_profile"], entry["no_codex"]) == (
+        "private",
+        "lab",
+        True,
+    )
+    assert entry["idle_at"] and rp.CONVERSATION_MISSING not in entry
+    assert found_late[rp.CONVERSATION_MISSING] == "gone"
+
+
+@pytest.mark.parametrize(
+    ("case", "want"),
+    [
+        ("own", ""),
+        ("other", "only under another account"),
+        ("prompted", "ccc recorded a prompt"),
+        ("fresh", rp.NEVER_PROMPTED),
+    ],
+)
+def test_conversation_of_an_idle_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, want: str
+) -> None:
+    """Only a session nobody ever prompted may come back empty."""
+    dirs = {"main": tmp_path / "main", "other": tmp_path / "other"}
+    monkeypatch.setattr(config, "claude_config_dirs", lambda *_a: dirs)
+    if case in ("own", "other"):
+        folder = dirs["main" if case == "own" else "other"] / "projects" / "-repo"
+        folder.mkdir(parents=True)
+        (folder / f"{SID}.jsonl").write_text("{}\n", encoding="utf-8")
+    if case == "prompted":
+        with Store() as store:
+            store.ensure(SID, "/repo")
+            store.update_fields(SID, prompt_count=1)
+    entry = {"session_id": SID, "cwd": "/repo", "config_dir": str(dirs["main"])}
+    got = rp._default_conversation(entry)  # pylint: disable=protected-access
+    assert want in got if want else got == ""
+
+
+@pytest.mark.parametrize("extra", [[], ["a child claude runs"]])
+def test_a_missing_transcript_alone_is_not_work(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch, extra: list[str]
+) -> None:
+    """A never prompted tab counted as working for its missing transcript; real work counts."""
+    reasons = [inflight.REASON_NO_TRANSCRIPT, *extra]
+    monkeypatch.setattr(rp, "registry_recheck", lambda *_a: "")
+    monkeypatch.setattr(
+        inflight,
+        "inventory",
+        lambda *_a, **_k: inflight.Inventory(items=[], reasons=reasons, stale_counter=0),
+    )
+    entry = {"session_id": SID, "cwd": "/repo", "config_dir": str(machine.root), "pid": PID}
+    entry["raw_status"] = "idle"
+    assert rp._default_activity(entry)  # pylint: disable=protected-access
+    entry[rp.NEVER_PROMPTED] = True
+    assert bool(rp._default_activity(entry)) is bool(extra)  # pylint: disable=protected-access

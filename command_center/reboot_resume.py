@@ -89,6 +89,24 @@ saved; a transfer that can still accept keeps its protection, an accepted one is
 Every non-dry run then drains the release queue (bounded), with or without an open
 manifest; the drain never holds up an outcome, ``done`` or the hold release.
 
+**Idle sessions** (manifest field ``reopen_idle``, a proven restart only): an
+``idle_skipped`` entry comes back as the SAME conversation in its own tab, without any prompt
+(:func:`terminal.resume_in_new_tab_outcome`; a ``never_prompted`` one opens empty under its
+id). Without the field, or on the same boot, such an entry is settled untouched (``idle``).
+
+* already live, handed off or marked done since it was recorded: settled (``idle``), no tab;
+* a failed read-only check (:func:`_default_reopen_check`) or a missing conversation:
+  ``blocked``, nothing opened;
+* ``reopen_intent``: saved BEFORE the one open. An open that provably opened nothing goes
+  back to ``pending`` (:data:`MAX_LAUNCH_ATTEMPTS`); any other one, a crash included, is
+  never repeated and only looked for;
+* ``reopened``: a ``claude`` process of that session id, started after the intent, on the
+  opened tab, with the recorded account and folder, seen twice :data:`REOPEN_SETTLE_SEC`
+  apart. Never proven within :data:`INCIDENT_AFTER`: ``incident``.
+
+Each pass handles the handoff successors first, then opens every idle tab, then looks for
+the proofs.
+
 **One tick, one budget** (tp#3247 B11): starting the terminal app, the probe, opening successors and
 awaiting their accepts all share :data:`TICK_SEC`. Opening a target is separate from
 awaiting its accept: one ``launch`` waits at most :data:`OPEN_WAIT_SEC` (clamped to what is
@@ -121,6 +139,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 import argparse
 import fcntl
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -176,6 +195,9 @@ ITERM_BACKOFF_MAX_SEC = 1800.0
 #: Launch calls of one entry left ``authorized`` (refused before the CAS: blocked; a tab
 #: that opened nothing, tp#3247 B11b: incident) before it gives up.
 MAX_LAUNCH_ATTEMPTS = 3
+#: A reopened session counts once its process is still there this long after the first look
+#: (a refused ``--resume`` exits within seconds).
+REOPEN_SETTLE_SEC = 10.0
 #: An entry unresolved this long after the generation's first recovery attempt: incident.
 INCIDENT_AFTER = timedelta(hours=2)
 #: Hold releases tried in one run before a transient failure is left to the next run.
@@ -193,9 +215,21 @@ RS_HEADLESS = "headless"
 RS_BLOCKED = "blocked"
 #: The park left the session alone (``idle_skipped``: not running) — nothing to launch.
 RS_IDLE = "idle"
+#: An idle session's tab may have been opened / is proven open (``reopen_idle``).
+RS_REOPEN_INTENT = "reopen_intent"
+RS_REOPENED = "reopened"
 #: Resume states no further pass changes.
 RESOLVED = frozenset(
-    {RS_ACCEPTED, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_INCIDENT, RS_HEADLESS, RS_BLOCKED, RS_IDLE}
+    {
+        RS_ACCEPTED,
+        RS_LIVE_FOUND,
+        RS_LEFT_RUNNING,
+        RS_INCIDENT,
+        RS_HEADLESS,
+        RS_BLOCKED,
+        RS_IDLE,
+        RS_REOPENED,
+    }
 )
 #: Outcomes that release every recorded reboot reservation of the entry (tp#3247 B5i).
 RELEASING = frozenset({RS_INCIDENT, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_BLOCKED})
@@ -327,21 +361,30 @@ def _default_authorize(transfer_id: str, generation: str, receipt: dict[str, Any
         return store.authorize_transfer(transfer_id, generation, receipt, now_ms())
 
 
-def _default_release(token: str) -> str:
-    """``tp dispatch hold -x -t TOKEN``; ``"released"`` or why not (never raises)."""
+def run_tp_hold(*args: str) -> tuple[subprocess.CompletedProcess[str] | None, str]:
+    """``tp dispatch hold <args> -j``: ``(process, "")``, or ``(None, why)`` when it did not
+    run (never raises)."""
     exe = shutil.which("tp")
     if not exe:
-        return "tp not found"
+        return None, "tp not found"
     try:
-        proc = subprocess.run(  # noqa: S603  # fixed argv, the token is not a shell word
-            [exe, "dispatch", "hold", "-x", "-t", token, "-j"],
+        proc = subprocess.run(  # noqa: S603  # fixed argv, no argument is a shell word
+            [exe, "dispatch", "hold", *args, "-j"],
             capture_output=True,
             text=True,
             timeout=60,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"tp failed: {type(exc).__name__}"
+        return None, f"tp failed: {type(exc).__name__}"
+    return proc, ""
+
+
+def _default_release(token: str) -> str:
+    """``tp dispatch hold -x -t TOKEN``; ``"released"`` or why not (never raises)."""
+    proc, error = run_tp_hold("-x", "-t", token)
+    if proc is None:
+        return error
     if proc.returncode == 0:
         return "released"
     last = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -364,6 +407,146 @@ def _default_notify(message: str) -> None:
     if codex_login._push(message, Path.home()):  # pylint: disable=protected-access
         return
     notify("ccc reboot-resume", message, list(config.load_config().notify))
+
+
+@dataclass(frozen=True)
+class SessionProcess:
+    """One live ``claude`` process of a session: who it is, where and on which account."""
+
+    pid: int
+    start: str  # the ``ps`` start stamp
+    tty: str
+    config_dir: str  # "" = the default account
+    cwd: str
+    backend: str  # the terminal app hosting it
+    conflict: bool = False  # the registry cannot attribute it to one account
+
+
+@dataclass(frozen=True)
+class ReopenCheck:
+    """The read-only checks before an idle session's tab opens."""
+
+    refusal: str = ""
+    cwd: str = ""  # where the launcher will run it
+    new_session: bool = False  # it never had a conversation: ``--session-id``
+
+
+def _default_session_processes(session_id: str) -> list[SessionProcess]:
+    """Every live ``claude`` process of *session_id*: by the registry, and by its exact argv
+    (a startup dialog can hold it before it registers). Raises when ``ps`` is unreadable."""
+    from . import snapshot, terminal
+    from .adapters.claude import ClaudeAdapter
+
+    table = terminal.ps_table()
+    if not table:
+        raise RuntimeError("the process table is unreadable")
+    listed = {
+        live.pid: live
+        for live in ClaudeAdapter().discover()
+        if live.alive and live.session_id == session_id
+    }
+    found: list[SessionProcess] = []
+    for pid, row in table.items():
+        live = listed.get(pid)
+        if live is not None:
+            config_dir, cwd, conflict = live.config_dir, live.cwd, live.conflict
+        elif session_id in row.command:
+            full = snapshot.procargs_full(pid)
+            if full is None or snapshot.claude_argv_session_id(full[1]) != session_id:
+                continue
+            config_dir, conflict = full[2].get("CLAUDE_CONFIG_DIR", ""), False
+            cwd = snapshot.read_cwds([pid]).get(pid, "")
+        else:
+            continue
+        found.append(
+            SessionProcess(
+                pid=pid,
+                start=terminal.pid_start(pid),
+                tty=terminal.pid_tty(pid, table),
+                config_dir=config_dir,
+                cwd=cwd,
+                backend=terminal.hosting_backend(pid, table),
+                conflict=conflict,
+            )
+        )
+    return found
+
+
+def _default_reopen_check(  # pylint: disable=too-many-return-statements  # one per refusal
+    entry: dict[str, Any],
+) -> ReopenCheck:
+    """May *entry*'s idle session open on its recorded account and folder? Read-only: it
+    grants no trust. A ``never_prompted`` session that got a conversation after all is
+    checked and resumed like any other."""
+    from . import accounts, core, repo_resolver, repos
+
+    sid, label = str(entry["session_id"]), str(entry.get("account") or "")
+    cwd, config_dir = str(entry.get("cwd") or ""), str(entry.get("config_dir") or "")
+    unusable = accounts.account_unusable_reason(label)
+    if unusable:
+        return ReopenCheck(f"account {label or '?'}: {unusable}")
+    if not config_dir or not accounts.same_config_dir(
+        accounts.account_config_dir(label), config_dir
+    ):
+        return ReopenCheck(f"account {label}: it no longer points to the recorded directory")
+    try:
+        where = repos.launch_cwd(cwd)
+    except repo_resolver.RepoHeld as exc:
+        return ReopenCheck(f"its folder is held: {exc}")
+    if not where or not os.path.isdir(where):
+        return ReopenCheck(f"its folder is gone: {where or '?'}")
+    transcript = rp.own_transcript(entry)
+    empty = bool(entry.get(rp.NEVER_PROMPTED)) and transcript is None
+    if transcript is None and not empty:
+        return ReopenCheck(f"no transcript under its account {label}")
+    # An empty session has no transcript to find: only that check is answered for it.
+    blockers = core.resume_blockers(sid, cwd, config_dir, _NoTranscriptCheck() if empty else None)
+    if blockers:
+        return ReopenCheck(blockers[0])
+    if not accounts.is_trusted(config_dir, where, ancestors=True):
+        return ReopenCheck(f"its folder is not trusted on account {label}: {where}")
+    return ReopenCheck(cwd=where, new_session=empty)
+
+
+class _NoTranscriptCheck:  # pylint: disable=too-few-public-methods  # one adapter capability
+    """The ``adapter`` of :func:`core.resume_blockers` for a session without a transcript."""
+
+    @staticmethod
+    def transcript_path(cwd: str, _session_id: str, _config_dir: str) -> Path:
+        return Path(cwd)
+
+
+def _default_reopen(entry: dict[str, Any], backend: str, new_session: bool) -> str:
+    """Open *entry*'s session in one new *backend* tab, no prompt; the launcher's outcome."""
+    from . import terminal
+
+    return terminal.resume_in_new_tab_outcome(
+        str(entry.get("cwd") or ""),
+        str(entry["session_id"]),
+        str(entry.get("config_dir") or ""),
+        no_codex=bool(entry.get("no_codex")),
+        launch_profile=str(entry.get("launch_profile") or ""),
+        backend=backend,
+        new_session=new_session,
+    )
+
+
+def _default_terminal_tty(terminal_id: str) -> str:
+    from . import terminal
+
+    return terminal.ghostty_terminal_tty(terminal_id)
+
+
+def _default_closed_at(session_id: str) -> tuple[int, int]:
+    """``(handed off at, marked done at)`` of the session's row in epoch ms (0 = not)."""
+    from .store import Store
+
+    with Store() as store:
+        row = store.get(session_id)
+    if row is None:
+        return 0, 0
+    handed = int(row.handed_off_at or 0) if row.handed_off_to else 0
+    return handed, int(row.done_at or 0) if row.done else 0
 
 
 def _default_reservations() -> Reservations:
@@ -395,6 +578,12 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
     monotonic: Callable[[], float] = time.monotonic
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     reservations: Reservations = field(default_factory=_default_reservations)
+    #: Reopening an idle session (``reopen_idle``): its checks, its one open, its proof.
+    reopen_check: Callable[[dict[str, Any]], ReopenCheck] = _default_reopen_check
+    reopen: Callable[[dict[str, Any], str, bool], str] = _default_reopen
+    session_processes: Callable[[str], list[SessionProcess]] = _default_session_processes
+    terminal_tty: Callable[[str], str] = _default_terminal_tty
+    closed_at: Callable[[str], tuple[int, int]] = _default_closed_at
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -434,6 +623,29 @@ def open_manifests(root: Path) -> list[tuple[Path, dict[str, Any]]]:
         if data.get("phase") != "done":
             found.append((path, data))
     return found
+
+
+def reopens(data: dict[str, Any], entry: dict[str, Any], mode: str | None) -> bool:
+    """*entry* is an idle session this manifest reopens (after a restart, never without)."""
+    return bool(
+        mode == MODE_POST_REBOOT
+        and data.get(rp.REOPEN_IDLE)
+        and entry.get("state") == rp.ST_IDLE_SKIPPED
+        and not entry.get("headless")
+    )
+
+
+def unsettled_sessions(root: Path | None = None) -> frozenset[str]:
+    """The sessions an open ``reopen_idle`` manifest has not settled: only this module may
+    open them (``ccc resume-halted`` leaves them alone)."""
+    folder = root if root is not None else rp._default_root()  # pylint: disable=protected-access
+    return frozenset(
+        str(entry.get("session_id"))
+        for _, data in open_manifests(folder)
+        if data.get(rp.REOPEN_IDLE)
+        for entry in data.get("entries", [])
+        if (entry.get("resume") or {}).get("state", RS_PENDING) not in RESOLVED
+    )
 
 
 def mode_error(data: dict[str, Any], boot: str, force: bool) -> str:
@@ -716,8 +928,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
 
     def _settled(self, entry: dict[str, Any]) -> bool:
         """An entry with nothing to launch: headless (its executor's checkpoint) or
-        ``idle_skipped`` (not running at the park: never relaunched, live or not; tp#3247
-        A3). True once its outcome is recorded."""
+        ``idle_skipped`` without ``reopen_idle`` or without a restart (not running at the
+        park: never relaunched, live or not; tp#3247 A3). True once its outcome is recorded."""
         if entry.get("headless"):
             self.set_state(entry, RS_HEADLESS, "settled by its executor checkpoint")
             return True
@@ -1077,7 +1289,140 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             return
         self._launch(entry, tid)  # proven unclaimed: nothing can have opened
 
+    # -- idle sessions (``reopen_idle``) ------------------------------------ #
+    def _idle_open(  # pylint: disable=too-many-return-statements  # one per outcome
+        self, entry: dict[str, Any]
+    ) -> None:
+        """Settle a pending idle entry, or open its one tab (the intent saved first)."""
+        if self._overdue(entry):
+            return
+        sid, rec = str(entry["session_id"]), self.rec(entry)
+        missing = entry.get(rp.CONVERSATION_MISSING)
+        if missing:
+            self.block(entry, f"its conversation is missing: {missing}")
+            return
+        settled = self._closed_since(entry)
+        if settled:
+            self.set_state(entry, RS_IDLE, settled)
+            return
+        if self.until - self.deps.monotonic() < OPEN_WAIT_SEC:
+            self.note(entry, "tick budget spent: the next tick opens it")
+            return
+        try:  # fresh: the opens before this one took time
+            self.refresh_live()
+            live = self.source_live(entry) or bool(self.deps.session_processes(sid))
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            self.note(entry, f"waiting: cannot tell whether it is live ({type(exc).__name__})")
+            return
+        if live:
+            self.set_state(entry, RS_IDLE, "already live: no second tab")
+            return
+        check = self.deps.reopen_check(entry)
+        if check.refusal:
+            self.block(entry, check.refusal)
+            return
+        rec["open_calls"] = int(rec.get("open_calls") or 0) + 1
+        rec["intent_at"] = self.deps.now().timestamp()
+        rec["cwd"] = check.cwd
+        rec["open"] = None
+        self.set_state(entry, RS_REOPEN_INTENT, "")
+        self._opened(entry, self.deps.reopen(entry, self.backend, check.new_session))
+
+    def _opened(self, entry: dict[str, Any], outcome: str) -> None:
+        """Record what the launcher answered; only a proven non-open is tried again."""
+        from . import terminal
+
+        rec = self.rec(entry)
+        why = terminal.launch_reason(outcome)
+        if outcome or (self.backend == BACKEND_ITERM and not why):
+            # iTerm's empty answer can hide a slow Apple event: never proof of no tab
+            rec["open"] = {
+                "launcher": str(outcome),
+                "uncertain": not outcome or terminal.launch_uncertain(outcome),
+                "terminal_id": str(getattr(outcome, "terminal_id", "") or ""),
+            }
+            self.save()
+        elif rec["open_calls"] >= MAX_LAUNCH_ATTEMPTS:
+            self.incident(
+                entry, f"no terminal tab after {MAX_LAUNCH_ATTEMPTS} attempts: {why or '-'}"
+            )
+        else:
+            self.set_state(entry, RS_PENDING, f"no tab opened: {why or '-'}")
+
+    def _closed_since(self, entry: dict[str, Any]) -> str:
+        """Why the session needs no tab any more: handed off or marked done after the park
+        recorded it. A mark from before (its tab was still open) does not count."""
+        try:
+            since = datetime.fromisoformat(str(entry.get("idle_at"))).timestamp() * 1000
+        except ValueError:
+            return ""
+        handed, done = self.deps.closed_at(str(entry["session_id"]))
+        if handed > since:
+            return "handed off since the park"
+        return "marked done since the park" if done > since else ""
+
+    def _idle_look(self, entry: dict[str, Any]) -> None:
+        """Look for the reopened session; proven at the second look, never opened again."""
+        rec = self.rec(entry)
+        try:
+            proc = self._reopened_process(entry)
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            proc = None
+            self.note(entry, f"reopen_unproven: {type(exc).__name__}: {exc}"[:300])
+        else:
+            if proc is None:
+                self.note(entry, "reopen_unproven: no process of it on the opened tab")
+        if proc is None:
+            rec.pop("seen", None)
+            self._overdue(entry)
+            return
+        now, seen = self.deps.now().timestamp(), rec.get("seen") or {}
+        if (seen.get("pid"), seen.get("start")) != (proc.pid, proc.start):
+            rec["seen"] = {"pid": proc.pid, "start": proc.start, "tty": proc.tty, "at": now}
+            self.note(entry, "reopened, waiting for the second look")
+            self.save()
+        elif now - float(seen["at"]) >= REOPEN_SETTLE_SEC:
+            self.set_state(entry, RS_REOPENED, "")
+
+    def _reopened_process(self, entry: dict[str, Any]) -> SessionProcess | None:
+        """The process that proves the reopening right now (module doc), or ``None``."""
+        from . import accounts, bridge_inputs
+
+        rec = self.rec(entry)
+        terminal_id = str((rec.get("open") or {}).get("terminal_id") or "")
+        # The id is resolved at every look: a tty is reused, a terminal id is not.
+        tty = self.deps.terminal_tty(terminal_id) if terminal_id else ""
+        if terminal_id and not tty:
+            return None
+        for proc in self.deps.session_processes(str(entry["session_id"])):
+            started = bridge_inputs.parse_lstart(proc.start)
+            if started is None or started < math.floor(float(rec["intent_at"])):
+                continue
+            # No id (iTerm, or a run that died before the answer): the tick's app hosts it.
+            on_tab = proc.tty == tty if terminal_id else proc.backend == self.backend
+            if (
+                on_tab
+                and not proc.conflict
+                and accounts.same_config_dir(proc.config_dir, str(entry.get("config_dir") or ""))
+                and os.path.realpath(proc.cwd) == os.path.realpath(str(rec.get("cwd") or ""))
+            ):
+                return proc
+        return None
+
     # -- the run ----------------------------------------------------------- #
+    def _pass(self) -> None:
+        """One pass: handoff successors, then every idle tab, then the proofs."""
+        idle = [e for e in self.pending() if reopens(self.data, e, self.mode)]
+        for entry in self.pending():
+            if not reopens(self.data, entry, self.mode):
+                self.step(entry)
+        for entry in idle:
+            if self.rec(entry)["state"] == RS_PENDING:
+                self._idle_open(entry)
+        for entry in idle:
+            if self.rec(entry)["state"] == RS_REOPEN_INTENT:
+                self._idle_look(entry)
+
     def pending(self) -> list[dict[str, Any]]:
         return [e for e in self.data["entries"] if self.rec(e)["state"] not in RESOLVED]
 
@@ -1090,8 +1435,7 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         self.save()
         while True:
             self.refresh_live()
-            for entry in self.pending():
-                self.step(entry)
+            self._pass()
             left = until_mono - self.deps.monotonic()
             if not self.pending() or left <= 0:
                 break
@@ -1176,13 +1520,13 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         self.save()
 
 
-COUNT_KEYS = ("clean", "degraded", "hard", "headless", "incident", "blocked", "idle")
+COUNT_KEYS = ("clean", "degraded", "hard", "headless", "incident", "blocked", "idle", "reopened")
 
 
 def outcome_counts(data: dict[str, Any]) -> dict[str, int]:
     """clean / degraded (accepted successors) / hard (old session left running or live
     again) / headless / incident / blocked / idle (not running at the park, not
-    relaunched)."""
+    relaunched) / reopened (an idle session back in its own tab)."""
     counts = dict.fromkeys(COUNT_KEYS, 0)
     for entry in data.get("entries", []):
         rec = entry.get("resume") or {}
@@ -1199,6 +1543,8 @@ def outcome_counts(data: dict[str, Any]) -> dict[str, int]:
             counts["blocked"] += 1
         elif state == RS_IDLE:
             counts["idle"] += 1
+        elif state == RS_REOPENED:
+            counts["reopened"] += 1
     return counts
 
 
@@ -1227,7 +1573,9 @@ def verified_counts(data: dict[str, Any]) -> dict[str, int]:
 def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str:
     what = "after the macOS update restart" if mode == MODE_POST_REBOOT else "(no restart happened)"
     text = f"ccc reboot-resume {data.get('generation')} {what}: " + ", ".join(
-        f"{counts[key]} {key}" for key in COUNT_KEYS
+        f"{counts[key]} {key}"
+        for key in COUNT_KEYS
+        if key != "reopened" or data.get(rp.REOPEN_IDLE)
     )
     ver = verified_counts(data)
     text += (
@@ -1248,6 +1596,11 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
     ]
     if missing:
         text += f"; tp reboot reservation missing (degraded): {', '.join(missing)}"
+    for entry in data.get("entries", []):
+        rec = entry.get("resume") or {}
+        if reopens(data, entry, mode) and rec.get("state") in (RS_BLOCKED, RS_INCIDENT):
+            sid = entry.get("session_id")
+            text += f"; not reopened: {sid} ({rec.get('reason')}): ccc resume-job {sid}"
     return text
 
 
@@ -1256,13 +1609,17 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
 # --------------------------------------------------------------------------- #
 def needs_terminal(data: dict[str, Any], mode: str | None) -> bool:
     """A post-reboot manifest with an unresolved entry that needs an interactive
-    successor (a headless or idle-skipped entry never does)."""
+    successor, or an idle session to reopen (a headless entry, an idle one without
+    ``reopen_idle`` and one whose conversation is missing never do)."""
     if mode != MODE_POST_REBOOT:
         return False
     return any(
         (e.get("resume") or {}).get("state", RS_PENDING) not in RESOLVED
         and not e.get("headless")
-        and e.get("state") != rp.ST_IDLE_SKIPPED
+        and (
+            e.get("state") != rp.ST_IDLE_SKIPPED
+            or (reopens(data, e, mode) and not e.get(rp.CONVERSATION_MISSING))
+        )
         for e in data.get("entries", [])
     )
 
