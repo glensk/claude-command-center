@@ -13,8 +13,10 @@ reserve silently replaces the first. This module is the only ccc code that runs 
 * **Confirmation.** A reserve counts only on exit 0 and a JSON reply whose ``kind``,
   ``from``, ``to``, ``transfer`` and ``generation`` match and whose ``expires`` lies in the
   future; the row then records ``reserved`` with tp's ``at``/``expires``, else
-  ``reserve_error``. A missing tp, a timeout, another exit, bad JSON or an expired reply
-  leave the protection unconfirmed.
+  ``reserve_error``. On a Mac without any tp database (:mod:`tp_database`) the source holds
+  nothing in tp: the row records ``no_database``, which protects as well (asked again after
+  :data:`NO_DATABASE_DAYS`), and a release has nothing to do (``none``). A missing tp, a
+  timeout, another exit, bad JSON or an expired reply leave the protection unconfirmed.
 * **Serialized per source.** Every tp reservation write of one source runs under an
   ``flock`` (``<app home>/reboot-reservations/<source>.lock``) whose descriptor the tp
   child inherits, so the lock is held until the child exits — also when the ccc parent is
@@ -52,16 +54,19 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import tp_database
 from .transfer_store import (
     REL_FOREIGN,
     REL_NONE,
     REL_PENDING,
     REL_RELEASED,
     RES_ERROR,
+    RES_NO_DATABASE,
+    RES_PROTECTED,
     RES_RESERVED,
     RebootReservation,
 )
@@ -73,6 +78,8 @@ if TYPE_CHECKING:
 TP_TIMEOUT_SEC = 30.0
 #: Below this many seconds of budget no tp call starts (it is left unconfirmed).
 MIN_BUDGET_SEC = 1.0
+#: Days a ``no_database`` answer counts (as long as tp keeps a real reservation).
+NO_DATABASE_DAYS = 7
 #: Releases one drain pass tries at most.
 DRAIN_LIMIT = 20
 #: Seconds until the next release attempt after the n-th failure (the last one repeats).
@@ -211,7 +218,8 @@ class Outcome:
     """One reserve or release attempt."""
 
     ok: bool
-    state: str  # reserved | reserve_error | released | none | foreign | pending | skipped
+    #: reserved | no_database | reserve_error | released | none | foreign | pending | skipped
+    state: str
     at: str = ""
     expires: str = ""
     error: str = ""
@@ -255,7 +263,7 @@ class Reservations:
     def confirmed(self, transfer_id: str) -> RebootReservation | None:
         """The intent when its reservation is confirmed, unexpired and not being released."""
         got = self.get(transfer_id) if transfer_id else None
-        if got is None or got.state != RES_RESERVED or got.release_state:
+        if got is None or got.state not in RES_PROTECTED or got.release_state:
             return None
         expires = _instant(got.expires)
         if expires is None or expires <= self.now():
@@ -337,6 +345,10 @@ class Reservations:
         if isinstance(got, str):
             return self._unconfirmed(transfer, got)
         code, out, err = got
+        if tp_database.missing(code, out, err):
+            at = self.now().isoformat()
+            expires = (self.now() + timedelta(days=NO_DATABASE_DAYS)).isoformat()
+            return self._protected(transfer, RES_NO_DATABASE, at, expires, late)
         if code != 0:
             return self._unconfirmed(transfer, f"tp exit {code}: {_tail(err) or _tail(out)}")
         doc = _last_json(out)
@@ -353,11 +365,14 @@ class Reservations:
         assert doc is not None
         res = doc["reservation"]
         at, expires = str(res.get("at") or ""), str(res.get("expires") or "")
+        return self._protected(transfer, RES_RESERVED, at, expires, late)
+
+    def _protected(self, transfer: str, state: str, at: str, expires: str, late: bool) -> Outcome:
         with self.store() as store:
             store.set_reservation_result(
-                transfer, RES_RESERVED, self._ms(), reserved_at=at, expires=expires, late=late
+                transfer, state, self._ms(), reserved_at=at, expires=expires, late=late
             )
-        return Outcome(True, RES_RESERVED, at=at, expires=expires, late=late)
+        return Outcome(True, state, at=at, expires=expires, late=late)
 
     def _unconfirmed(self, transfer: str, why: str) -> Outcome:
         with self.store() as store:
@@ -389,6 +404,10 @@ class Reservations:
         if isinstance(got, str):
             return self._retry(intent, got)
         code, out, err = got
+        if tp_database.missing(code, out, err):
+            with self.store() as store:
+                store.set_reservation_release(transfer_id, REL_NONE, self._ms())
+            return Outcome(True, REL_NONE)
         doc = _last_json(out)
         if code == 0 and doc is not None and doc.get("released") in (REL_RELEASED, REL_NONE):
             what = str(doc["released"])
@@ -455,7 +474,7 @@ class Reservations:
                 expires = _instant(res.expires) if res is not None else None
                 if row is None or str(row[0]) != "deferred":
                     problem = f"transfer {transfer_id} is {row[0] if row else 'missing'}"
-                elif res is None or res.state != RES_RESERVED or res.release_state:
+                elif res is None or res.state not in RES_PROTECTED or res.release_state:
                     problem = "the reboot reservation is not confirmed"
                 elif expires is None or expires <= self.now():
                     problem = "the reboot reservation expired"

@@ -110,7 +110,7 @@ from datetime import UTC, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
-from . import job_outcome
+from . import job_outcome, tp_database
 from . import reboot_headless as rh
 from . import reboot_park as rp
 from . import reboot_resume as rr
@@ -276,6 +276,8 @@ def _default_hold(until: datetime, reason: str) -> tuple[str | None, str]:
     if proc is None:
         return None, error
     if proc.returncode != 0:
+        if tp_database.missing(proc.returncode, proc.stdout, proc.stderr):
+            return None, tp_database.MISSING
         last = (proc.stderr or proc.stdout or "").strip().splitlines()
         return None, f"refused: {last[-1][:200]}" if last else f"refused: exit {proc.returncode}"
     try:
@@ -775,26 +777,34 @@ def _park_night(ctx: _Ctx) -> int:
     return _hold_and_park(ctx, until, HOLD_REASON, fields)
 
 
-def _hold_and_park(ctx: _Ctx, until: datetime, reason: str, fields: dict[str, Any]) -> int:
+def _hold_and_park(
+    ctx: _Ctx, until: datetime, reason: str, fields: dict[str, Any], *, attended: bool = False
+) -> int:
     """Take the hold until *until* (none = nothing parked), then park a new generation whose
-    manifest records *fields*; the headless ledger runs along."""
+    manifest records *fields*; the headless ledger runs along. An *attended* park goes on
+    without a hold where tp has no database (:mod:`tp_database`): the manifest then records
+    :data:`reboot_resume.HOLD_NOTE` in place of a hold."""
     deps, record = ctx.deps, ctx.record
     record["hold_until"] = until.isoformat(timespec="seconds")
     token, detail = deps.hold(until, reason)
     record["hold"] = detail
-    if not token:
+    if token:
+        fields = {**fields, "hold_until": record["hold_until"]}
+    elif attended and detail == tp_database.MISSING:
+        del record["hold_until"]
+        fields = {**fields, rr.HOLD_NOTE: f"none taken: {detail}"}
+    else:
         record.update(action="hold_refused", result="no park without the tp dispatch hold")
         return 1
     record["action"] = "park"
     generation = rp.new_generation(deps.now())
     record["generation"] = generation
-    fields = {**fields, "hold_until": record["hold_until"]}
     _park_mode(ctx, fields)
     try:
         summary = deps.park(token, generation, fields, *_headless_hooks(ctx))
     except (RuntimeError, ValueError, OSError) as exc:
         record["result"] = f"error: {exc}"
-        if not rp.manifest_path(deps.root(), generation).exists():
+        if token and not rp.manifest_path(deps.root(), generation).exists():
             record["hold_release"] = deps.release(token)  # no manifest will ever release it
         _readout(ctx, generation, record)
         return 1
@@ -814,7 +824,7 @@ def attended_park(
     record: dict[str, Any] = {"at": now.isoformat(timespec="seconds")}
     ctx = _Ctx(deps, window, now, deps.boot_id(), False, record)
     fields = {"window": str(window), "window_end": end.isoformat(timespec="seconds"), **fields}
-    return _hold_and_park(ctx, end + HOLD_GRACE, reason, fields), record
+    return _hold_and_park(ctx, end + HOLD_GRACE, reason, fields, attended=True), record
 
 
 def poll_headless(deps: TickDeps, path: Path) -> None:

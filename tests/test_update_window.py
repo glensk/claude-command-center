@@ -10,6 +10,7 @@ from windowstub import BOOT, ZRH, Fake, _at
 
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
+from command_center import tp_database
 from command_center import update_window as uw
 
 OTHER_BOOT = "BBBBBBBB-0000-4000-8000-000000000002"
@@ -102,10 +103,12 @@ def test_dry_run_decides_but_changes_nothing(fake: Fake) -> None:
     assert not fake.holds and not fake.parks
 
 
-def test_a_refused_hold_parks_nothing(fake: Fake) -> None:
-    fake.token = None
+@pytest.mark.parametrize("why", ["tp not found", tp_database.MISSING])
+def test_a_refused_hold_parks_nothing(fake: Fake, why: str) -> None:
+    """The night stays strict also where tp has no database."""
+    fake.token, fake.no_hold = None, why
     rc, rec = uw.tick(fake.deps())
-    assert rc == 1 and rec["action"] == "hold_refused" and rec["hold"] == "tp not found"
+    assert rc == 1 and rec["action"] == "hold_refused" and rec["hold"] == why
     assert not fake.parks and not fake.calls
     assert not rp.manifest_path(fake.root, "x").parent.exists()
 

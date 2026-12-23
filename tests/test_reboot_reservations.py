@@ -95,6 +95,18 @@ def test_missing_tp_and_bad_json_leave_it_unconfirmed() -> None:
     assert got.error == "no JSON reply" and intent is not None and intent.state == "reserve_error"
 
 
+def test_without_a_tp_database_nothing_needs_protection_or_release() -> None:
+    """The row protects like a reservation, for a bounded time, and its release completes."""
+    clock = [NOW]
+    tp = FakeTp(now=lambda: clock[0], absent=True)
+    res = tp.reservations()
+    got = res.reserve(transfer="t1", source=SRC, target=TGT, generation="g1", role="clean")
+    assert got.ok and got.state == "no_database" and res.confirmed("t1") is not None
+    clock[0] = NOW + timedelta(days=rr.NO_DATABASE_DAYS)
+    assert res.confirmed("t1") is None
+    assert res.enqueue_terminal("t1", "") == "pending" and res.release("t1").state == "none"
+
+
 def test_confirmed_reserve_is_never_downgraded_by_a_later_error() -> None:
     tp = FakeTp(now=lambda: NOW)
     res = tp.reservations()

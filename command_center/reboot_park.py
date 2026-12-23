@@ -1498,10 +1498,10 @@ class Parker:
         res = self.deps.reservations
         have = res.confirmed(tid)
         if have is not None:
-            if (entry.get("reservation") or {}).get("state") != "reserved":
+            if (entry.get("reservation") or {}).get("state") != have.state:
                 entry["reservation"] = {
                     "transfer": tid,
-                    "state": "reserved",
+                    "state": have.state,
                     "at": have.reserved_at,
                     "expires": have.expires,
                 }

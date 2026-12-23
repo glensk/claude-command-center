@@ -17,6 +17,14 @@ from typing import Any
 
 from command_center.reboot_reservations import Reservations
 
+#: tp's answer to every command on a Mac without a tp database (``(code, out, err)``).
+NO_DATABASE = (
+    1,
+    "",
+    "❌ tp: no tp database at /nonexistent/tp/tp.sqlite3: the one tp database lives on "
+    "another-mac, read it from here with `ssh another-mac tp …`\n",
+)
+
 
 @dataclasses.dataclass
 class FakeTp:  # pylint: disable=too-many-instance-attributes  # one knob per failure
@@ -25,6 +33,8 @@ class FakeTp:  # pylint: disable=too-many-instance-attributes  # one knob per fa
     calls: list[list[str]] = dataclasses.field(default_factory=list)
     #: tp is not installed (every call raises ``FileNotFoundError``).
     down: bool = False
+    #: This Mac has no tp database: every call is refused with tp's own line.
+    absent: bool = False
     #: The next N calls commit their write, then the reply is lost (a timeout).
     lose_reply: int = 0
     #: The next N calls fail (exit 2) without writing anything.
@@ -40,6 +50,8 @@ class FakeTp:  # pylint: disable=too-many-instance-attributes  # one knob per fa
         self.calls.append(list(argv))
         if self.down:
             raise FileNotFoundError("tp not found on PATH")
+        if self.absent:
+            return NO_DATABASE
         if self.fail:
             self.fail -= 1
             return 2, "", "error: database is locked"

@@ -42,6 +42,7 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         self.auto: tuple[bool | None, str] = (True, "AutomaticallyInstallMacOSUpdates = 1")
         self.pend: tuple[bool | None, str] = (True, "restart-required update pending")
         self.token: str | None = "tok-1"
+        self.no_hold = "tp not found"  # the hold's detail without a token
         self.holds: list[tuple[datetime, str]] = []
         self.parks: list[tuple[str | None, str]] = []
         self.fields: list[dict[str, Any] | None] = []
@@ -127,7 +128,7 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
 
     def _hold(self, until: datetime, reason: str) -> tuple[str | None, str]:
         self.holds.append((until, reason))
-        return self.token, "held" if self.token else "tp not found"
+        return self.token, "held" if self.token else self.no_hold
 
     def _release(self, token: str) -> str:
         self.releases.append(token)

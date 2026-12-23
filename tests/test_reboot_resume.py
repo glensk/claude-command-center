@@ -439,6 +439,18 @@ def test_already_expired_hold_is_a_terminal_release(machine: Machine) -> None:
     assert machine.released == ["tok-1"]
 
 
+def test_a_mac_without_a_tp_database_reopens_after_the_restart(machine: Machine) -> None:
+    """The successor starts without tp's reservation and no hold is released."""
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    note = "none taken: no tp database on this Mac"
+    rp.write_manifest(path, {**_load(path), "hold_token": None, rr.HOLD_NOTE: note})
+    machine.tp.absent = True
+    rr.resume(machine.deps())
+    data = _load(path)
+    assert _states(path)[SID_A] == rr.RS_ACCEPTED and data["phase"] == "done"
+    assert data["resume"]["hold_release"] == note and machine.released == []
+
+
 def test_transient_release_failure_is_retried_by_the_next_run(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)])
     machine.release_results = ["tp failed: TimeoutExpired"] * rr.RELEASE_TRIES

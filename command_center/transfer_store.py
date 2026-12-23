@@ -225,6 +225,11 @@ CREATE INDEX IF NOT EXISTS idx_reboot_reservations_pending ON reboot_reservation
 #: tp#3247 B5i: a reboot reservation intent's reserve state (``reboot_reservations.state``).
 RES_INTENT = "intent"  # recorded, no confirmed tp reply yet
 RES_RESERVED = "reserved"  # tp confirmed it (``reserved_at`` / ``expires`` are tp's)
+#: This Mac has no tp database: the source holds nothing in tp, so nothing needs protection
+#: (``expires`` is ccc's own, then it asks tp again).
+RES_NO_DATABASE = "no_database"
+#: The states that let a parked session close and its successor start.
+RES_PROTECTED = (RES_RESERVED, RES_NO_DATABASE)
 RES_ERROR = "reserve_error"  # the last reserve was not confirmed (``error`` says why)
 #: ... and its release state (``release_state``): ``""`` = none due.
 REL_PENDING = "pending"  # enqueued (the ``failed`` CAS or a terminal outcome), not done
@@ -638,19 +643,21 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
         error: str = "",
         late: bool = False,
     ) -> None:
-        """Record a reserve's outcome: ``reserved`` (tp's ``at``/``expires``) or
-        ``reserve_error``. A confirmed one is never downgraded by a later error."""
-        if state == RES_RESERVED:
+        """Record a reserve's outcome: ``reserved`` (tp's ``at``/``expires``),
+        ``no_database`` or ``reserve_error``. A confirmed one is never downgraded by a later
+        error."""
+        if state in RES_PROTECTED:
             self.conn.execute(
-                "UPDATE reboot_reservations SET state = 'reserved', reserved_at = ?, "
+                "UPDATE reboot_reservations SET state = ?, reserved_at = ?, "
                 "expires = ?, error = '', late = MAX(late, ?), updated_at = ? "
                 "WHERE transfer_id = ?",
-                (reserved_at, expires, int(late), now, transfer_id),
+                (state, reserved_at, expires, int(late), now, transfer_id),
             )
         else:
             self.conn.execute(
-                "UPDATE reboot_reservations SET state = CASE WHEN state = 'reserved' "
-                "THEN state ELSE ? END, error = ?, updated_at = ? WHERE transfer_id = ?",
+                "UPDATE reboot_reservations SET state = CASE "
+                "WHEN state IN ('reserved', 'no_database') THEN state ELSE ? END, "
+                "error = ?, updated_at = ? WHERE transfer_id = ?",
                 (state, error[:300], now, transfer_id),
             )
         self.conn.commit()

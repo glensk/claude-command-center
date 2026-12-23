@@ -253,6 +253,8 @@ LEGACY_EXITED = frozenset({rp.ST_EXITED, rp.ST_PANE_CLOSED})
 _UNDER_WAY = frozenset({"prepared", "opened", "accepted", "finalized"})
 #: ``continue-session launch`` refusals that waiting does not fix (``launch_refusal``).
 _FATAL_LAUNCH = ("route drift", "launch: folder", "collision", "the stored first prompt")
+#: Manifest key of an attended park without a tp hold: why none was taken.
+HOLD_NOTE = "hold_note"
 #: tp's terminal hold-release refusals (``tp_dispatch_hold._released``): the hold is gone.
 _RELEASE_TERMINAL = ("no dispatcher hold", "wrong token", "stale token")
 #: The failure note of a transfer whose tab opened nothing (``transfer_store.NO_TAB_FAILURE``;
@@ -1503,6 +1505,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         token = self.data.get("hold_token")
         if token and not self._release(meta, str(token)):
             return
+        if not token and self.data.get(HOLD_NOTE):
+            meta["hold_release"] = str(self.data[HOLD_NOTE])  # never held: nothing to release
         self._recover_headless(meta)
         counts = outcome_counts(self.data)
         meta["counts"] = counts

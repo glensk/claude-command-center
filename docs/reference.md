@@ -885,6 +885,10 @@ closed and comes back as a new session; an idle one stays open and is reopened a
 restart; headless work checkpoints. `-d` (default 20) is the time for the handoffs, `-w`
 (default 240, at most 659) the time for the restart, recorded as the manifest's `window_end`;
 the hold lasts one hour longer. While it waits it names the sessions that wait for your answer.
+On a Mac without any tp database (tp says so, the file it names does not exist and nothing beside
+it shows a lost one) there is no dispatcher to hold: preparing, `-u` and the reopening go on
+without a hold and without tp's reboot reservations, and the output and the manifest
+(`hold_note`) say so. Any other tp failure still refuses.
 
 The verdict comes from a last look: a fresh list of the open sessions of all accounts against
 the manifest, registry records that do not parse, `claude` processes with a terminal but no

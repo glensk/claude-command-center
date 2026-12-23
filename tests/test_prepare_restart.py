@@ -18,9 +18,10 @@ import pytest
 import resumestub
 from bridgestub import SID, TAB, fixture_screen
 from parkstub import BOOT, NOW, Machine
+from tpfake import NO_DATABASE
 from windowstub import ZRH, Fake
 
-from command_center import cli
+from command_center import cli, tp_database
 from command_center import prepare_restart as pr
 from command_center import reboot_headless as rh
 from command_center import reboot_park as rp
@@ -265,6 +266,11 @@ def test_records_and_processes_the_session_list_cannot_show(tmp_path: Path) -> N
         (lambda d: d.fake.manifest("old", created=NOW, reopen_idle=True), (), "already open"),
         (lambda d: setattr(d.fake, "drill", True), (), "drill is armed"),
         (lambda d: setattr(d.fake, "token", None), (), "hold"),
+        (
+            lambda d: d.fake.__dict__.update(token=None, no_hold="refused: database is locked"),
+            (),
+            "database is locked",
+        ),
         (lambda d: None, ("-o", "nobody"), "no open Claude session nobody"),
     ],
 )
@@ -347,6 +353,30 @@ def test_undo_after_an_interrupted_park_asks_and_closes_nobody(
     data = rp.load_manifest(path)
     assert data["phase"] == "done" and desk.resume.released == ["tok-1"]
     assert desk.run("-s") == 1 and "nothing is prepared" in capsys.readouterr().err
+
+
+def test_without_a_tp_database_it_prepares_and_goes_back_without_a_hold(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No tp call on the way (hold, census, reservation, release) may block such a Mac."""
+    desk.fake.token, desk.fake.no_hold = None, tp_database.MISSING
+    desk.fake.answers["dispatch hold -s"] = NO_DATABASE
+    desk.machine.tp.absent = desk.resume.tp.absent = True
+    assert desk.run() == 0
+    out = capsys.readouterr().out
+    assert out.count(pr.NO_HOLD) == 1 and pr.SAFE in out
+    (path,) = desk.manifests()
+    data = rp.load_manifest(path)
+    assert data["hold_token"] is None and "hold_until" not in data
+    assert data[rr.HOLD_NOTE] == f"none taken: {tp_database.MISSING}"
+    assert data["entries"][0]["reservation"]["state"] == "no_database"
+    assert desk.run("-s") == 0
+    desk.resume.live = {SID, IDLE}
+    capsys.readouterr()
+    assert desk.run("-u") == 0
+    assert f"tp hold: none taken: {tp_database.MISSING}" in capsys.readouterr().out
+    assert rp.load_manifest(path)["phase"] == "done"
+    assert not desk.resume.released and not desk.fake.releases
 
 
 def test_ctrl_c_before_the_manifest_gives_the_hold_back(desk: Desk) -> None:

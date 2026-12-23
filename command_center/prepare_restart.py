@@ -5,7 +5,8 @@ The daytime counterpart of the update night: the user starts it in a plain shell
 its verdict and restarts the Mac himself. It never starts an update, a restart or a logout.
 
 * **Prepare** (no mode flag): refused inside a Claude session (it would wait for itself),
-  with a park manifest already open, while the night drill is armed, or without the tp hold.
+  with a park manifest already open, while the night drill is armed, or without the tp hold
+  (a Mac without any tp database has no dispatcher to hold: it goes on, :data:`NO_HOLD`).
   Then the night's own hold-and-park step (:func:`update_window.attended_park`) with
   ``reopen_idle``: a working session writes its handoff and is closed, an idle one stays open
   and is reopened after the restart, headless work checkpoints. ``window_end`` (now +
@@ -51,6 +52,7 @@ from typing import TYPE_CHECKING, Any
 from . import reboot_headless as rh
 from . import reboot_park as rp
 from . import reboot_resume as rr
+from . import tp_database
 from . import update_window as uw
 from .bridge_json import BridgeError
 from .livestatus import pid_alive
@@ -66,6 +68,8 @@ REHEARSAL = "REHEARSAL"
 #: The hold ends one hour after the wait and ``tp`` refuses one longer than 12 h.
 WAIT_MAX_MIN = int((uw.HOLD_MAX - uw.HOLD_GRACE).total_seconds() // 60)
 HOLD_REASON = "ccc prepare-restart"
+#: Said once, instead of the hold, where tp has no database (:mod:`tp_database`).
+NO_HOLD = "No tp database on this Mac: no tp dispatcher to hold, going on without a hold."
 HEADLESS_POLL_SEC = 15.0
 RECORD_RETRY_SEC = 0.3
 EXIT_INTERRUPTED = 130
@@ -581,6 +585,8 @@ def _attended_tick(
         token, detail = tick.hold(until, reason)
         if token:
             tokens.append(token)
+        elif detail == tp_database.MISSING:
+            deps.say(NO_HOLD)
         return token, detail
 
     def park(  # the shape of TickDeps.park
@@ -659,9 +665,9 @@ def prepare(
             _wait_headless(deps, tick, path)
         result = last_look(deps, path, rp.load_manifest(path))
     except KeyboardInterrupt:
-        # A hold without a manifest: nothing else would ever release it.
-        if tokens and not rr.open_manifests(tick.root()):
-            tick.release(tokens[0])
+        if not rr.open_manifests(tick.root()):
+            if tokens:  # a hold without a manifest: nothing else would ever release it
+                tick.release(tokens[0])
             return EXIT_INTERRUPTED, {"error": "interrupted before anything was parked"}
         return EXIT_INTERRUPTED, {
             "error": "interrupted: `ccc prepare-restart -s` shows what is parked, -u goes back"

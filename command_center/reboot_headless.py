@@ -43,7 +43,8 @@ the interactive park runs and by every later tick of the open generation):
 Each pass writes the ledger's ``readout`` (``headless_ready``: true only when every census
 read and status read of the pass succeeded, every entry is done by a proven outcome and no
 coverage failure is open; ``entries``: ids, outcomes, no prompt, token or capsule content;
-``coverage_failures``). An executor that is not installed is skipped (``absent``).
+``coverage_failures``). An executor that is not installed is skipped (``absent``); so is tp's
+census on a Mac without any tp database (:mod:`tp_database`): no launch can exist there.
 
 A manifest with ``headless_only`` (``{"launches": [...], "workers": [...]}``, the night
 drill's preflight, tp#3247 B12a) scopes the ledger to those ids: no other launch or worker
@@ -72,6 +73,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+
+from . import tp_database
 
 TP = "tp"
 CC_WORKER = "cc-worker.py"
@@ -259,6 +262,9 @@ def _census(deps: HeadlessDeps, book: dict[str, Any], failures: list[str]) -> _P
             census[kind] = "absent"
             continue
         code, out, err = deps.run([exe, *argv])
+        if kind == KIND_LAUNCH and tp_database.missing(code, out, err):
+            census[kind] = tp_database.MISSING
+            continue
         rows = parse(_json(out)) if code == 0 else None
         if code != 0:
             census[kind] = f"failed: {_tail(code, out, err)}"
