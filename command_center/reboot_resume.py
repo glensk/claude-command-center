@@ -107,6 +107,11 @@ id). Without the field, or on the same boot, such an entry is settled untouched 
 Each pass handles the handoff successors first, then opens every idle tab, then looks for
 the proofs.
 
+**One owner**: for a ``reopen_idle`` manifest a run takes the park lock first, then the
+recovery lock (:func:`_owner_locks`), and reloads the manifests under both. Once its hold is
+released, the headless work of such a park is started again or named
+(:func:`reboot_headless.recover`; ``resume.headless``, one line each in the notification).
+
 **One tick, one budget** (tp#3247 B11): starting the terminal app, the probe, opening successors and
 awaiting their accepts all share :data:`TICK_SEC`. Opening a target is separate from
 awaiting its accept: one ``launch`` waits at most :data:`OPEN_WAIT_SEC` (clamped to what is
@@ -152,6 +157,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import reboot_headless as rh
 from . import reboot_park as rp
 
 if TYPE_CHECKING:
@@ -568,7 +574,7 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
     transfer: Callable[[str], dict[str, Any] | None] = _default_transfer
     authorize: Callable[[str, str, dict[str, Any]], str] = _default_authorize
     account_label: Callable[[str], tuple[str, str]] = rp._default_account_label  # pylint: disable=protected-access
-    pid_alive: Callable[[int], bool] = rp._default_pid_alive  # pylint: disable=protected-access
+    pid_alive: Callable[[int], bool] = rp.pid_alive
     pid_start: Callable[[int], str] = rp._default_pid_start  # pylint: disable=protected-access
     release: Callable[[str], str] = _default_release
     notify: Callable[[str], None] = _default_notify
@@ -584,6 +590,7 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
     session_processes: Callable[[str], list[SessionProcess]] = _default_session_processes
     terminal_tty: Callable[[str], str] = _default_terminal_tty
     closed_at: Callable[[str], tuple[int, int]] = _default_closed_at
+    headless: rh.HeadlessDeps = field(default_factory=rh.HeadlessDeps)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -608,6 +615,18 @@ def resume_lock(root: Path) -> Iterator[None]:
         yield
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _owner_locks(root: Path, work: list[tuple[Path, dict[str, Any]]]) -> Iterator[bool]:
+    """The recovery lock, behind the park lock when *work* holds a ``reopen_idle`` manifest
+    (yields whether the park lock is held)."""
+    if any(data.get(rp.REOPEN_IDLE) for _, data in work):
+        with rp.park_lock(root), resume_lock(root):
+            yield True
+    else:
+        with resume_lock(root):
+            yield False
 
 
 def open_manifests(root: Path) -> list[tuple[Path, dict[str, Any]]]:
@@ -1484,12 +1503,34 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         token = self.data.get("hold_token")
         if token and not self._release(meta, str(token)):
             return
+        self._recover_headless(meta)
         counts = outcome_counts(self.data)
         meta["counts"] = counts
         meta["verified"] = verified_counts(self.data)
         self._notify_once(meta, counts)
         self.data["phase"] = "done"
         meta["done_at"] = self._stamp()
+        self.save()
+
+    def _recover_headless(self, meta: dict[str, Any]) -> None:
+        """An attended restart (``reopen_idle``): after the hold's release its headless work
+        is started again or named, once per generation."""
+        book = self.data.get("headless")
+        if not self.data.get(rp.REOPEN_IDLE) or not book or "headless" in meta:
+            return
+        owners: dict[str, str] = {}
+        for entry in self.data["entries"]:
+            rec, sid = self.rec(entry), str(entry["session_id"])
+            if rec["state"] == RS_ACCEPTED:
+                owners.update({sid: sid, str(rec.get("target") or sid): sid})
+            elif rec["state"] in (RS_LIVE_FOUND, RS_LEFT_RUNNING):
+                owners[sid] = sid
+        try:
+            found = rh.recover(self.deps.headless, self.data, self.gen, owners, self.deps.sleep)
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+            why = f"headless recovery failed: {type(exc).__name__}: {exc}"[:300]
+            found = [{"kind": "ledger", "owner": "", "state": rh.REC_OPEN, "detail": why}]
+        meta["headless"] = found
         self.save()
 
     def _notify_once(self, meta: dict[str, Any], counts: dict[str, int]) -> None:
@@ -1601,7 +1642,19 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
         if reopens(data, entry, mode) and rec.get("state") in (RS_BLOCKED, RS_INCIDENT):
             sid = entry.get("session_id")
             text += f"; not reopened: {sid} ({rec.get('reason')}): ccc resume-job {sid}"
+    for line in headless_lines(data):
+        text += f"; {line}"
     return text
+
+
+def headless_lines(data: dict[str, Any]) -> list[str]:
+    """One line per headless entry of an attended park: who owns it, what became of it."""
+    lines = []
+    for item in (data.get("resume") or {}).get("headless") or []:
+        ident = item.get("worker") or item.get("launch") or item.get("pid") or "?"
+        owner = f", owner {item['owner']}" if item.get("owner") else ""
+        lines.append(f"headless {item['kind']} {ident}{owner}: {item['state']} ({item['detail']})")
+    return lines
 
 
 # --------------------------------------------------------------------------- #
@@ -1742,9 +1795,13 @@ def resume(
         return result
     lock_root = manifest.parent if manifest is not None else root
     until = deps.monotonic() + TICK_SEC  # ONE budget: start, probe, opening, accept
-    with resume_lock(lock_root):
+    with _owner_locks(lock_root, _picked(root, manifest)) as park_held:
         # Reloaded UNDER the lock: a run that waited out another sees its writes.
-        work = [(p, d, mode_for(d, boot, force)) for p, d in _picked(root, manifest)]
+        work = [
+            (p, d, mode_for(d, boot, force))
+            for p, d in _picked(root, manifest)
+            if park_held or not d.get(rp.REOPEN_IDLE)  # one opened since: the next run
+        ]
         backend = ""
         if any(m for _, _, m in work):
             # ONCE per tick (tp#3396 B3): the start, the probe and every child's `-V` agree,

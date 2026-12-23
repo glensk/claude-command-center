@@ -7510,6 +7510,13 @@ def cmd_reboot_park(args: argparse.Namespace) -> int:
     return reboot_park.run(args)
 
 
+def cmd_prepare_restart(args: argparse.Namespace) -> int:
+    """``ccc prepare-restart`` — see :mod:`command_center.prepare_restart`."""
+    from . import prepare_restart
+
+    return prepare_restart.run(args)
+
+
 def cmd_reboot_resume(args: argparse.Namespace) -> int:
     """``ccc reboot-resume`` — see :mod:`command_center.reboot_resume`."""
     from . import reboot_resume
@@ -9902,6 +9909,62 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     )
     p_rpark.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
     p_rpark.set_defaults(func=cmd_reboot_park)
+
+    p_prep = sub.add_parser(
+        "prepare-restart",
+        help="park every open Claude session before you restart the Mac, and say when it is safe",
+        description=(
+            "Run it in a plain terminal tab, wait for SAFE TO RESTART, then restart the Mac "
+            "yourself; ccc never starts an update, a restart or a logout. A working session "
+            "writes its handoff, is closed and comes back as a NEW session; an idle one stays "
+            "open and is reopened after the restart; headless work checkpoints. NOT YET names "
+            "each session and what to do about it. Exit 0 only when safe (rehearsal: when "
+            "nothing is left to do). Codex sessions and plain shells do not come back."
+        ),
+    )
+    p_prep.add_argument(
+        "-d",
+        "--deadline",
+        type=float,
+        default=20,
+        metavar="MIN",
+        help="minutes the working sessions get to write their handoff (default 20)",
+    )
+    p_prep.add_argument(
+        "-w",
+        "--wait",
+        type=float,
+        default=240,
+        metavar="MIN",
+        help="minutes you have for the restart; without one everything is brought back then "
+        "(default 240, at most 659)",
+    )
+    p_prep.add_argument(
+        "-o",
+        "--only",
+        action="append",
+        default=[],
+        metavar="SID",
+        help="rehearsal: only this session id (repeatable), no headless work, never SAFE",
+    )
+    p_prep_mode = p_prep.add_mutually_exclusive_group()
+    p_prep_mode.add_argument(
+        "-s", "--status", action="store_true", help="look again and repeat the verdict, no change"
+    )
+    p_prep_mode.add_argument(
+        "-u",
+        "--undo",
+        action="store_true",
+        help="no restart after all: bring the closed sessions back and release the tp hold",
+    )
+    p_prep_mode.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="print what would happen to each session, change nothing",
+    )
+    p_prep.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
+    p_prep.set_defaults(func=cmd_prepare_restart)
 
     p_rresume = sub.add_parser(
         "reboot-resume",

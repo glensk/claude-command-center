@@ -149,7 +149,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc rm` · `ccc prune` — drop a tracked row / delete leftovers (contentless, headless `claude -p`, and dead-launched jobs that never had a turn).
 - `ccc peek` (`--print`) · `ccc jump` — the macOS peek panel / the ccc↔session toggle.
 - `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards (other launchers: the live Claude session list, reopened through the launcher without window geometry).
-- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) · `ccc update-window-drill` (`-P`, `-F`, `-a`, `-t HH:MM`, `-s`, `-u`, `-r`, `-i UUID`, `-W N`, `-D N`, `-S KIND=LABEL`, `-j`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
+- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc prepare-restart` (`-d/--deadline MIN`, `-w/--wait MIN`, `-o/--only SID`, `-s/--status`, `-u/--undo`, `-n/--dry-run`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) · `ccc update-window-drill` (`-P`, `-F`, `-a`, `-t HH:MM`, `-s`, `-u`, `-r`, `-i UUID`, `-W N`, `-D N`, `-S KIND=LABEL`, `-j`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
 - `ccc sessions` · `ccc inspect` · `ccc send` · `ccc answer` · `ccc close` · `ccc lineage` · `ccc user-aims` · `ccc delivery` · `ccc events` · `ccc sent` · `ccc name` (all `-j`) — the voice-bridge JSON CLI: list, read, message, answer and close live sessions, list a session's predecessors, every session's hand-set AIM and done flag, what ccc itself typed into a session; see "The voice-bridge JSON CLI" below.
 - `ccc input-ledger [-S | -A [-F] | -D] [-j]` — show, arm or disarm the input ledger's coverage watermark (the read side of `ccc sent`); see "The input ledger" below.
 
@@ -666,6 +666,7 @@ at the opening). `ccc install-update-window [-n] [-u]` writes its plist to
 | open manifest, boot ids not comparable (one unreadable, or an old `kern.boottime` value) | an error for that manifest (exit 1), nothing changed in it |
 | open manifest, same boot, still inside its window | rescan for sessions started since the inventory, park them in the same generation, wait |
 | open manifest, same boot, park interrupted | continue it (`ccc reboot-park -g <generation>`) |
+| open manifest another process parks or resumes right now | wait (no error) |
 | open manifest, same boot, its window over | `ccc reboot-resume` (same-boot mode: the restart did not happen) |
 
 The **gate** is `AutomaticallyInstallMacOSUpdates = 1` in
@@ -872,6 +873,41 @@ per-source lock, inherited by the tp child, serializes the writes.
   complete a row; "belongs to another transfer" completes it with the owner kept; anything
   else is retried with back-off. The drain never holds up an outcome, `done` or the hold
   release.
+
+**An attended restart: `ccc prepare-restart`.** The daytime counterpart, run by hand in a
+plain terminal tab: `ccc prepare-restart [-d MIN] [-w MIN] [-o SID] [-j]`, wait for
+`SAFE TO RESTART`, then restart the Mac yourself. It never starts an update, a restart or a
+logout; a pending macOS update is only named. It refuses inside a Claude session, with a park
+manifest already open, while the night drill is armed, or without the tp hold. It then takes
+the night's hold-and-park step with `reopen_idle`: a working session writes its handoff, is
+closed and comes back as a new session; an idle one stays open and is reopened after the
+restart; headless work checkpoints. `-d` (default 20) is the time for the handoffs, `-w`
+(default 240, at most 659) the time for the restart, recorded as the manifest's `window_end`;
+the hold lasts one hour longer. While it waits it names the sessions that wait for your answer.
+
+The verdict comes from a last look: a fresh list of the open sessions of all accounts against
+the manifest, registry records that do not parse, `claude` processes with a terminal but no
+record, the input box of every open session, and the headless ledger. `SAFE TO RESTART`
+(exit 0) needs every working session closed with its handoff stored, `headless_ready`, no
+missing conversation, no idle session that is working, would not reopen or has a non-empty or
+unreadable input box, and no session the manifest does not know. Otherwise `NOT YET` (exit 1)
+with one line per session and what to do. Typed text is never printed, only its length. Codex
+sessions and plain shells do not come back.
+
+| Option | What it does |
+| :-- | :-- |
+| `-s/--status` | the last look and the verdict again; changes nothing |
+| `-u/--undo` | no restart after all: an interrupted park is finished without asking or closing anyone, then the same-boot resume runs and the hold is released; refused while another process parks or resumes |
+| `-n/--dry-run` | which sessions would write a handoff, reopen or be refused; reads no input box, takes no hold |
+| `-o/--only SID` | rehearsal: only these sessions, no headless work; the verdict is `REHEARSAL` |
+
+Without a restart the tick does the same as `-u` once `window_end` is over. For a
+`reopen_idle` manifest a resume takes the park lock before its own, and once it has begun no
+park touches the manifest again; a tick that finds the lock taken logs `wait`. After the hold
+is released a checkpointed worker whose owner session did not come back is started again
+(`cc-worker.py reboot-checkpoint -r`); one with a continued owner is left to it, and a requeued
+`tp` launch is reported open (only the dispatcher runs it again). The notification names every
+headless entry.
 
 **Rollback.** `ccc install-update-window -u` boots the agent out and removes its plist; no
 tick runs after that. An open manifest can still be finished by hand with `ccc

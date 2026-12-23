@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
-from windowstub import ZRH, Fake, _at
+from windowstub import BOOT, ZRH, Fake, _at
 
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
@@ -428,3 +428,25 @@ def test_diagnose_under_term_open_follows_its_probe(
     assert seen == ([ran] if ran else [])
     if not ran:
         assert capsys.readouterr().err.strip() == uw.TERM_OPEN_UNKNOWN_REFUSAL
+
+
+@pytest.mark.parametrize(
+    ("hour", "boot", "action"),
+    [
+        (12, BOOT, "wait"),
+        (15, BOOT, "resume_same_boot"),
+        (12, OTHER_BOOT, "resume_post_reboot"),
+    ],
+)
+def test_a_daytime_tick_keeps_to_the_attended_wait(
+    fake: Fake, hour: int, boot: str, action: str
+) -> None:
+    """``ccc prepare-restart`` at 11:00 with a wait until 14:00: the noon tick must not bring
+    the sessions back early, although the night window is long over."""
+    path = fake.manifest(
+        "day", created=_at(11), reopen_idle=True, window_end=_at(14).isoformat(timespec="seconds")
+    )
+    fake.now, fake.boot = _at(hour), boot
+    rc, record = uw.tick(fake.deps())
+    assert rc == 0 and record["manifests"][0]["action"] == action
+    assert fake.resumes == ([] if action == "wait" else [path]) and fake.parks == []

@@ -420,32 +420,30 @@ def test_invalidate_reset_unlinks_signal_and_forgets_dead_detector(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
-    signal = _signal_path(ACCT)
-    signal.parent.mkdir(parents=True, exist_ok=True)
-    signal.write_text("stale", encoding="utf-8")
+    marker = _signal_path(ACCT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("stale", encoding="utf-8")
     state = QueueState(reset_wait_pid={ACCT: 99_999_999})  # long-dead detector pid
     _invalidate_reset(state, ACCT)
-    assert not signal.exists()
+    assert not marker.exists()
     assert ACCT not in state.reset_wait_pid
 
 
 def test_invalidate_reset_leaves_live_detector_alone(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
-    signal = _signal_path(ACCT)
-    signal.parent.mkdir(parents=True, exist_ok=True)
-    signal.write_text("pending", encoding="utf-8")
+    marker = _signal_path(ACCT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("pending", encoding="utf-8")
     state = QueueState(reset_wait_pid={ACCT: os.getpid()})  # "detector" is alive
     _invalidate_reset(state, ACCT)
-    assert signal.exists()  # a live detector's pending work is not clobbered
+    assert marker.exists()  # a live detector's pending work is not clobbered
     assert state.reset_wait_pid == {ACCT: os.getpid()}
 
 
 def test_resume_log_records_launch(tmp_path: Path, monkeypatch) -> None:
     """Every dispatched restart lands in resume.log with session id + path + account."""
-    import command_center.resume as resume_mod
-
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
-    monkeypatch.setattr(resume_mod, "_launch_resume", lambda *a, **k: True)
+    monkeypatch.setattr(resume_module, "_launch_resume", lambda *a, **k: True)
     store = Store(tmp_path / "s.db")
     store.ensure("abc-123")
     actions = [Action("launch_resume", "abc-123", cwd="/repo/x", account=ACCT)]
@@ -694,11 +692,13 @@ class _StubAdapter:
         return []
 
     def is_halted(self, cwd: str, session_id: str) -> bool:
+        del cwd
         return session_id in self._halted
 
     def transcript_path(
         self, cwd: str, session_id: str, config_dir: str | None = None
     ) -> Path | None:
+        del cwd, config_dir
         return Path(self._cwd) / f"{session_id}.jsonl"  # treated as present
 
 

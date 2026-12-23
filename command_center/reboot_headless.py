@@ -410,11 +410,14 @@ def _requests(
 # Proof
 # --------------------------------------------------------------------------- #
 def _status(deps: HeadlessDeps, exe: str | None, argv: list[str]) -> list[dict[str, Any]] | None:
-    """A ``-s -g PARK -j`` status list (``None`` = unreadable)."""
+    """The rows of a ``-s -g PARK -j`` status (``None`` = unreadable): tp wraps its list in
+    ``{"park", "launches"}``, cc-worker prints it bare."""
     if not exe:
         return None
     code, out, _ = deps.run([exe, *argv])
     doc = _json(out) if code == 0 else None
+    if isinstance(doc, dict):
+        doc = doc.get("launches")
     if not isinstance(doc, list):
         return None
     return [row for row in doc if isinstance(row, dict)]
@@ -627,11 +630,14 @@ def checkpoint(
     data: dict[str, Any],
     generation: str,
     save: Callable[[], None] | None = None,
+    *,
+    ask: bool = True,
 ) -> list[str]:
     """One ledger pass for park *generation*: census, request, prove, readout.
 
     Mutates ``data["headless"]``; *save* persists the manifest after every request (the
     caller saves once more after the pass). Returns the coverage failures of this pass.
+    *ask* ``False`` only reads: work not asked yet stays unasked (and not ready).
     """
     book = data.setdefault("headless", {})
     book.pop("requests", None)  # the B5d list, superseded by the entries
@@ -641,9 +647,101 @@ def checkpoint(
     got = _census(deps, book, failures)
     _scope(got, data.get("headless_only"))
     _merge_census(book, got, now)
-    _requests(deps, book, got, generation, save or (lambda: None))
+    if ask:
+        _requests(deps, book, got, generation, save or (lambda: None))
     _prove(deps, book, got, generation, failures)
     _failures(book, failures)
     book["polled_at"] = now
     book["readout"] = readout(book, generation, got.reads_ok, failures)
     return failures
+
+
+# --------------------------------------------------------------------------- #
+# After the hold is released (attended restart)
+# --------------------------------------------------------------------------- #
+#: What became of a headless entry once the park is over.
+REC_DONE = "finished"
+REC_RECOVERED = "recovered"
+REC_OWNER = "owner"
+REC_OPEN = "open"
+#: One recovery is tried this often; cc-worker asks for a retry 30 s after a lost launch.
+RECOVER_TRIES = 2
+RECOVER_RETRY_SEC = 35.0
+
+
+def _worker_owners(deps: HeadlessDeps, exe: str, sessions: list[str]) -> dict[str, Any] | None:
+    """``{worker: owner session or None}`` among *sessions* (``None``: unreadable)."""
+    code, out, _ = deps.run([exe, "list", "-n", "-j", "-O", ",".join(sessions)])
+    rows = _json(out) if code == 0 else None
+    if not isinstance(rows, list):
+        return None
+    return {str(r["name"]): r.get("owner_session") for r in rows if isinstance(r, dict)}
+
+
+def _recover_worker(
+    deps: HeadlessDeps, exe: str, worker: str, park: str, sleep: Callable[[float], None]
+) -> tuple[str, str]:
+    """``cc-worker.py reboot-checkpoint -r`` (safe to repeat); recovered only by its reply."""
+    why = ""
+    for attempt in range(RECOVER_TRIES):
+        if attempt:
+            sleep(RECOVER_RETRY_SEC)
+        code, out, err = deps.run([exe, "reboot-checkpoint", "-r", "-w", worker, "-g", park, "-j"])
+        doc = _json(out)
+        doc = doc if isinstance(doc, dict) else {}
+        if code == 0 and doc.get("result") == "recovered" and doc.get("successor"):
+            return REC_RECOVERED, f"started again as {doc['successor']}"
+        why = str(doc.get("result") or _tail(code, out, err))[:200]
+    return REC_OPEN, f"not started again: {why}"
+
+
+def recover(
+    deps: HeadlessDeps,
+    data: dict[str, Any],
+    park: str,
+    owners: dict[str, str],
+    sleep: Callable[[float], None],
+) -> list[dict[str, Any]]:
+    """What became of every ledger entry of *park*, with the relay-owned workers started again.
+
+    *owners* maps each session that goes on by itself (a successor, or an old session left
+    running) to its park entry: its workers are its own business. A dispatch launch or worker
+    is requeued by its checkpoint and runs again only through the dispatcher, so it is
+    reported open here, never started.
+    """
+    entries = (data.get("headless") or {}).get("entries") or []
+    exe = deps.which(CC_WORKER)
+    workers = [e for e in entries if e["kind"] == KIND_WORKER]
+    sessions = sorted({*owners, *(str(e.get("session_id")) for e in data.get("entries", []))})
+    known: dict[str, Any] | None = None
+    overseers: dict[str, str] = {}
+    if exe and any(e.get("outcome") == DONE_CHECKPOINT for e in workers):
+        known = _worker_owners(deps, exe, sessions) if sessions else {}
+        rows = _status(deps, exe, ["reboot-checkpoint", "-s", "-g", park, "-j"])
+        overseers = {str(r.get("worker")): str(r.get("overseer") or "") for r in rows or ()}
+    found: list[dict[str, Any]] = []
+    for entry in entries:
+        owner, state = "", REC_OPEN
+        why = f"not proven done: {entry.get('detail') or '-'}"
+        if entry.get("outcome") in (DONE_COMPLETED, DONE_LEASE_RETURN):
+            state, why = REC_DONE, str(entry.get("detail") or entry["outcome"])
+        elif entry["kind"] == KIND_LOCAL:
+            why = "a local tp drive: start it again by hand"
+        elif entry.get("outcome") == DONE_CHECKPOINT and entry["kind"] == KIND_LAUNCH:
+            owner, why = "dispatcher", "requeued: runs again only through the tp dispatcher"
+        elif entry.get("outcome") == DONE_CHECKPOINT:
+            name = str(entry["worker"])
+            session = (known or {}).get(name)
+            if overseers.get(name) == "dispatch":
+                owner, why = "dispatcher", "requeued: runs again only through the tp dispatcher"
+            elif known is None or not overseers.get(name) or not exe:
+                why = "its owner could not be read: not started again"
+            elif session in owners:
+                owner, state, why = str(session), REC_OWNER, "left to its owner session"
+            else:
+                owner = str(session or "")
+                state, why = _recover_worker(deps, exe, name, park, sleep)
+        found.append(
+            {"kind": entry["kind"], **_ident(entry), "owner": owner, "state": state, "detail": why}
+        )
+    return found

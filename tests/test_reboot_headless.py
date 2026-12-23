@@ -64,7 +64,7 @@ class Exec:  # pylint: disable=too-many-instance-attributes  # one reply per exe
             if args[:3] == ["dispatch", "reboot-checkpoint", "-s"]:
                 if self.tp_status is None:
                     return 1, "", "status unreadable"
-                return self._reply(0, self.tp_status)
+                return self._reply(0, {"park": PARK, "launches": self.tp_status})
             if args[:3] == ["dispatch", "reboot-checkpoint", "-l"]:
                 launch = int(args[3])
                 code, doc = self.launch_replies.get(launch, (0, {"action": "requested"}))

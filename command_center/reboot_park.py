@@ -137,6 +137,11 @@ file) goes on to the deadline. Without terminal proof (``no_tab`` / ``iterm_unre
   acknowledgment (incarnation gone, transcript unchanged, reservation confirmed) is
   ``exited`` with its receipt; its pane may stay open.
 
+**One owner** (``reopen_idle`` manifests): once ``ccc reboot-resume`` has begun on one
+(:func:`resume_begun`) no park touches it again. ``park(finish_only=True)`` is the first half
+of ``ccc prepare-restart -u`` on an interrupted park: the leftovers are recorded, no session
+is asked, signalled or closed (:meth:`Parker.close_book`).
+
 ``-g ID`` naming an existing manifest of THIS boot continues it from its recorded states (no
 new snapshot, no new inventory) — the recovery path after an interrupted run.
 ``ccc reboot-resume`` consumes the manifest.
@@ -177,6 +182,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .bridge_json import BridgeError
+from .livestatus import pid_alive
 from .relay_burst import REFUSAL_LINE
 
 if TYPE_CHECKING:
@@ -313,16 +319,6 @@ def _default_close_pane(iterm_session_id: str) -> str:
     if ref is not None:
         return "tab" if terminal.term_close(ref[0], ref[1]) else ""
     return terminal.close_iterm_session(iterm_session_id)
-
-
-def _default_pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
 
 
 def _default_pid_start(pid: int) -> str:
@@ -631,7 +627,7 @@ class ParkDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     send: Callable[[BridgeDeps, str, str], dict[str, Any]] = _default_send
     close_pane: Callable[[str], str] = _default_close_pane
     kill: Callable[[int, int], None] = os.kill
-    pid_alive: Callable[[int], bool] = _default_pid_alive
+    pid_alive: Callable[[int], bool] = pid_alive
     pid_start: Callable[[int], str] = _default_pid_start
     boot_id: Callable[[], str] = boot_id
     root: Callable[[], Path] = _default_root
@@ -744,6 +740,15 @@ def load_manifest(path: Path) -> dict[str, Any]:
     return data
 
 
+class ParkBusy(RuntimeError):
+    """Another process owns the manifests right now (:func:`park_lock` is held)."""
+
+
+def resume_begun(data: dict[str, Any]) -> bool:
+    """``ccc reboot-resume`` has begun on this ``reopen_idle`` manifest: it alone goes on."""
+    return bool(data.get(REOPEN_IDLE) and (data.get("resume") or {}).get("started_at"))
+
+
 @contextmanager
 def park_lock(root: Path) -> Iterator[None]:
     """One parker at a time (``flock`` on ``<root>/.lock``; refuses when held)."""
@@ -753,7 +758,7 @@ def park_lock(root: Path) -> Iterator[None]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError("another `ccc reboot-park` is running") from exc
+            raise ParkBusy("another `ccc reboot-park` is running") from exc
         yield
     finally:
         os.close(fd)
@@ -2413,6 +2418,21 @@ class Parker:
     def _running(self) -> bool:
         return any(e["state"] in RUNNING_STATES for e in self.data["entries"])
 
+    def close_book(self) -> None:
+        """Finish an interrupted park without another round over the sessions: an exit that
+        already happened is recorded, everything else is a leftover (:meth:`finish`). Nothing
+        is asked, signalled or closed."""
+        self._until = self.deps.monotonic() + FINISH_BUDGET_SEC
+        for entry in self.data["entries"]:
+            if entry["state"] == ST_CLOSE_INTENT:
+                if not self.deps.pid_alive(int(entry["ack"]["pid"])):
+                    self._terminate(entry)  # gone: its receipt or ``hard``, no signal
+            elif entry["state"] == ST_TRANSFER_DEFERRED and self._unproven(entry):
+                self._exited_unsignalled(entry)
+        self.finish()
+        self.data["phase"] = "parked"
+        self.save()
+
     def _poll(self) -> None:
         if self.on_pass is not None:
             self.on_pass(self.path, self.data)
@@ -2455,8 +2475,10 @@ def summary(data: dict[str, Any], path: Path | None) -> dict[str, Any]:
         "pane",
         "pid",
         "tty",
+        "cwd",
         "transfer_id",
         "coverage",
+        CLOSE_BY_HAND_KEY,
         EXIT_UNCONFIRMED,
         NEVER_PROMPTED,
         CONVERSATION_MISSING,
@@ -2546,7 +2568,8 @@ def _dry_run(  # pylint: disable=too-many-arguments
     return result
 
 
-def park(  # pylint: disable=too-many-arguments,too-many-locals
+# pylint: disable-next=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
+def park(
     deps: ParkDeps,
     *,
     generation: str | None = None,
@@ -2559,6 +2582,7 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     idle: bool = True,
     on_pass: Callable[[Path, dict[str, Any]], None] | None = None,
     reopen_idle: bool = False,
+    finish_only: bool = False,
 ) -> dict[str, Any]:
     """Run (or continue) one park generation; the summary (raises ``RuntimeError``).
 
@@ -2569,6 +2593,9 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
 
     *reopen_idle* records every idle session, a scoped park's too, for reopening after a
     proven restart (module doc). Recorded in a NEW manifest; a continued run keeps its own.
+
+    *finish_only* closes the book of an existing, interrupted generation
+    (:meth:`Parker.close_book`) instead of continuing it.
 
     *fields* are recorded in a NEW manifest only (``ccc update-window``'s window, window
     end and hold end: a continued run never changes them); core keys win. *on_open* runs
@@ -2604,10 +2631,18 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
                     f"manifest {gen} is a version-{data.get('version')} manifest — "
                     "`ccc reboot-resume` owns it"
                 )
+            if resume_begun(data):
+                raise RuntimeError(f"the resume of {gen} has begun — no park touches it again")
+            if finish_only:
+                active_path(root).unlink(missing_ok=True)  # the Stop hook asks no one any more
+                Parker(deps, bridge, path, data).close_book()
+                return summary(data, path)
             deadline_mono = started + max(
                 0.0,
                 (datetime.fromisoformat(str(data["deadline_at"])) - now).total_seconds(),
             )
+        elif finish_only:
+            raise RuntimeError(f"no manifest {gen} to finish")
         else:
             try:
                 snap = deps.snapshot()

@@ -181,6 +181,11 @@ A few features that don't fit in a one-liner but are the reason people keep it r
   (`ccc reboot-park` / `ccc reboot-resume`). Sessions that could not park cleanly keep
   running and get a facts-only salvage successor; headless work checkpoints itself, and
   `headless_ready` says when every headless entry is proven done.
+- **Restart the Mac by day without losing a session.** `ccc prepare-restart`, in a plain
+  terminal tab, has every working Claude session write its handoff and closes it, keeps the
+  idle ones, and prints `SAFE TO RESTART`, or `NOT YET` with what to do per session (typed
+  text in an input box included). After the restart and login the working ones continue as new
+  sessions and the idle ones reopen. `-s` looks again, `-u` goes back, `-n` only shows.
 
 ## Commands
 

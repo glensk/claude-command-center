@@ -22,6 +22,10 @@ open ``ccc reboot-park`` manifests:
     (``ccc reboot-park -g``; past its deadline that only records the leftovers ``hard``),
     then resumed as above once the window is over.
 
+  A park or resume that runs in another process is waited for (``wait``), never an error. A
+  ``reopen_idle`` manifest (``ccc prepare-restart``) whose resume has begun is only resumed
+  further, never parked, rescanned or polled again (:func:`reboot_park.resume_begun`).
+
 * **No open manifest, inside the night window** (``update_window`` in ccc config,
   ``"01:00-06:00"`` local time): the gate — ``AutomaticallyInstallMacOSUpdates = 1`` in
   ``/Library/Preferences/com.apple.SoftwareUpdate`` and a restart-required update pending
@@ -118,6 +122,8 @@ HOLD_GRACE = timedelta(hours=1)
 #: ``tp dispatch hold`` refuses an end more than 12 h ahead.
 HOLD_MAX = timedelta(hours=12) - timedelta(minutes=1)
 HOLD_REASON = "macOS update window"
+#: Another process parks or resumes the generation right now: this tick only waits.
+WAITING = "waiting"
 SOFTWAREUPDATE_TIMEOUT_SEC = 120
 SOFTWAREUPDATE_PREFS = "/Library/Preferences/com.apple.SoftwareUpdate"
 #: The headless ledger is polled at most this often while the interactive park runs.
@@ -318,6 +324,8 @@ def _default_resume(manifest: Path) -> tuple[int, dict[str, Any] | str]:
         return (1, f"error: {'; '.join(errors)}") if errors else (0, result)
     except rr.NotReady as exc:
         return rr.EXIT_NOT_READY, f"not ready: {exc}"
+    except rp.ParkBusy as exc:
+        return 0, f"{WAITING}: {exc}"
     except (RuntimeError, ValueError, OSError) as exc:
         return 1, f"error: {exc}"
 
@@ -513,6 +521,8 @@ def _resume(deps: TickDeps, path: Path, step: dict[str, Any], dry_run: bool) -> 
         ]
     else:
         step["result"] = out
+        if out.startswith(WAITING):
+            step["action"] = "wait"
     return rc
 
 
@@ -575,7 +585,9 @@ def _final_poll(ctx: _Ctx, path: Path) -> None:
     the lock: the last pass inside the park stands)."""
     try:
         with rp.park_lock(path.parent):
-            _poll(ctx, path, rp.load_manifest(path))
+            data = rp.load_manifest(path)
+            if not rp.resume_begun(data):
+                _poll(ctx, path, data)
     except (RuntimeError, ValueError, OSError):
         pass
 
@@ -595,6 +607,9 @@ def _run_park(ctx: _Ctx, step: dict[str, Any], token: str | None, gen: str) -> i
     """Continue the park of generation *gen* (its recorded deadline, token and window)."""
     try:
         summary = ctx.deps.park(token, gen, None, *_headless_hooks(ctx))
+    except rp.ParkBusy as exc:
+        step.update(action="wait", result=f"{WAITING}: {exc}")
+        return 0
     except (RuntimeError, ValueError, OSError) as exc:
         step["result"] = f"error: {exc}"
         return 1
@@ -617,6 +632,8 @@ def _record_late(ctx: _Ctx, path: Path, data: dict[str, Any], late: list[str]) -
     try:
         with rp.park_lock(path.parent):
             current = rp.load_manifest(path)
+            if rp.resume_begun(current):
+                return
             merged = set(current.get("late_after_deadline") or ()) | set(fresh)
             current["late_after_deadline"] = sorted(merged)
             rp.write_manifest(path, current)
@@ -664,7 +681,9 @@ def _rescan(ctx: _Ctx, path: Path, data: dict[str, Any], step: dict[str, Any]) -
     return _run_park(ctx, step, data.get("hold_token"), str(data.get("generation") or path.stem))
 
 
-def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+def _handle_open(  # pylint: disable=too-many-return-statements  # one per situation
+    ctx: _Ctx, path: Path, data: dict[str, Any]
+) -> tuple[dict[str, Any], int]:
     """One open manifest: resume, continue its park, rescan, or wait for its window to end."""
     deps, now_local, dry_run = ctx.deps, ctx.now_local, ctx.dry_run
     gen = str(data.get("generation") or path.stem)
@@ -680,6 +699,9 @@ def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str,
         if not dry_run:
             _drill_relaunch(ctx, gen, step)
         return step, rc
+    if rp.resume_begun(data):
+        step["action"] = "resume_same_boot"
+        return step, _resume(deps, path, step, dry_run)
     rc = 0
     if data.get("phase") != "parked":
         step["action"] = "continue_park"
@@ -687,7 +709,7 @@ def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str,
             step["result"] = "would continue the park"
             return step, 0
         rc = _run_park(ctx, step, data.get("hold_token"), gen)
-        if rc:
+        if rc or step["action"] == "wait":
             return step, rc
         data = rp.load_manifest(path)
     end = _manifest_window_end(deps, ctx.window, data)
@@ -742,14 +764,23 @@ def _gate(deps: TickDeps, force: bool, record: dict[str, Any]) -> tuple[bool, st
 
 def _park_night(ctx: _Ctx) -> int:
     """The gate is open, nothing is parked yet: hold tp (required), then park everything."""
-    deps, window, now_local, record = ctx.deps, ctx.window, ctx.now_local, ctx.record
+    window, now_local, record = ctx.window, ctx.now_local, ctx.record
     window_end = window.end_after(now_local)
     until = min(window_end + HOLD_GRACE, now_local + HOLD_MAX)
     record["hold_until"] = until.isoformat(timespec="seconds")
     if ctx.dry_run:
         record["action"] = "would_park"
         return 0
-    token, detail = deps.hold(until, HOLD_REASON)
+    fields = {"window": str(window), "window_end": window_end.isoformat(timespec="seconds")}
+    return _hold_and_park(ctx, until, HOLD_REASON, fields)
+
+
+def _hold_and_park(ctx: _Ctx, until: datetime, reason: str, fields: dict[str, Any]) -> int:
+    """Take the hold until *until* (none = nothing parked), then park a new generation whose
+    manifest records *fields*; the headless ledger runs along."""
+    deps, record = ctx.deps, ctx.record
+    record["hold_until"] = until.isoformat(timespec="seconds")
+    token, detail = deps.hold(until, reason)
     record["hold"] = detail
     if not token:
         record.update(action="hold_refused", result="no park without the tp dispatch hold")
@@ -757,11 +788,7 @@ def _park_night(ctx: _Ctx) -> int:
     record["action"] = "park"
     generation = rp.new_generation(deps.now())
     record["generation"] = generation
-    fields = {
-        "window": str(window),
-        "window_end": window_end.isoformat(timespec="seconds"),
-        "hold_until": record["hold_until"],
-    }
+    fields = {**fields, "hold_until": record["hold_until"]}
     _park_mode(ctx, fields)
     try:
         summary = deps.park(token, generation, fields, *_headless_hooks(ctx))
@@ -775,6 +802,25 @@ def _park_night(ctx: _Ctx) -> int:
     _final_poll(ctx, rp.manifest_path(deps.root(), generation))
     _readout(ctx, generation, record)
     return 0
+
+
+def attended_park(
+    deps: TickDeps, window_end: datetime, reason: str, fields: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    """``ccc prepare-restart``: the night's hold-and-park step by day, *window_end* recorded →
+    ``(exit status, record)``."""
+    now, end = _local(deps, deps.now()), _local(deps, window_end)
+    window = Window(now.time(), end.time())
+    record: dict[str, Any] = {"at": now.isoformat(timespec="seconds")}
+    ctx = _Ctx(deps, window, now, deps.boot_id(), False, record)
+    fields = {"window": str(window), "window_end": end.isoformat(timespec="seconds"), **fields}
+    return _hold_and_park(ctx, end + HOLD_GRACE, reason, fields), record
+
+
+def poll_headless(deps: TickDeps, path: Path) -> None:
+    """One more headless ledger pass over the parked manifest *path* (under the park lock)."""
+    now = _local(deps, deps.now())
+    _final_poll(_Ctx(deps, Window(now.time(), now.time()), now, "", False, {}), path)
 
 
 def _probe(ctx: _Ctx) -> dict[str, Any]:

@@ -58,6 +58,7 @@ from pathlib import Path
 from . import config
 from .adapters.claude import ClaudeAdapter
 from .core import reconcile
+from .livestatus import pid_alive as _pid_alive
 from .models import LiveSession, Session, now_ms
 from .notify import notify
 from .store import Store
@@ -685,20 +686,6 @@ def plan(  # pylint: disable=too-many-branches,too-many-locals,too-many-statemen
 # ---------------------------------------------------------------------------
 # executor
 # ---------------------------------------------------------------------------
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
 def _notify_once(cfg: config.Config, message: str) -> None:
     if message in _NOTIFIED:
         return
