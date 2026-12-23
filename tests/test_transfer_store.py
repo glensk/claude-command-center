@@ -472,3 +472,24 @@ def test_reservation_intent_on_an_already_failed_transfer_is_queued_at_once(
         store.record_reservation_intent(other.transfer_id, "src-2", "tgt-1", GEN, "salvage", NOW)
         assert store.enqueue_terminal_release(other.transfer_id, DEFERRED, NOW) == "retained"
         assert store.enqueue_terminal_release(other.transfer_id, "", NOW) == "pending"
+
+
+def test_an_unhooked_abort_and_the_hooks_phase_exclude_each_other(tmp_path: Path) -> None:
+    """A planned-break refusal must never fail a transfer whose accept may already have moved
+    ownership (tp#3656): the two CASes have one winner, in either order."""
+    fields = {"origin": "break", "break_policy": "/p.json", "break_anchor": "u1"}
+    with Store(tmp_path / "s.db") as store:
+        first = store.create_transfer(_transfer("a", **fields), NOW)
+        second = store.create_transfer(_transfer("b", target_session="tgt-2", **fields), NOW)
+        stored = store.get_transfer(first.transfer_id)
+        assert stored is not None
+        assert {name: getattr(stored, name) for name in fields} == fields
+
+        assert store.begin_accept_hooks(first.transfer_id, NOW)
+        assert not store.begin_accept_hooks(first.transfer_id, NOW)
+        assert not store.transition_transfer(first.transfer_id, FAILED, NOW, unhooked=True)
+        assert store.transition_transfer(first.transfer_id, OPENED, NOW)
+        assert store.transition_transfer(first.transfer_id, ACCEPTED, NOW)
+
+        assert store.transition_transfer(second.transfer_id, FAILED, NOW, unhooked=True)
+        assert not store.begin_accept_hooks(second.transfer_id, NOW)

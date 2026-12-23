@@ -957,6 +957,12 @@ class Store(  # pylint: disable=too-many-public-methods
         "authorized_at": "INTEGER NOT NULL DEFAULT 0",
         "launch_at": "INTEGER NOT NULL DEFAULT 0",
         "exit_receipt": "TEXT",
+        # tp#3656: a planned-break handoff (``start -b``) and what its later checks read.
+        "origin": "TEXT NOT NULL DEFAULT ''",
+        "break_policy": "TEXT NOT NULL DEFAULT ''",
+        "break_anchor": "TEXT NOT NULL DEFAULT ''",
+        "break_replaces": "TEXT NOT NULL DEFAULT ''",
+        "hooks_at": "INTEGER NOT NULL DEFAULT 0",
     }
 
     def _add_column(self, table: str, column: str, decl: str) -> None:

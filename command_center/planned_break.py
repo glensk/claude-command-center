@@ -1,0 +1,397 @@
+"""The guards of a planned-break handoff (``continue-session start -b``, tp#3656).
+
+A Stop hook may ask a main session to hand its work to a successor at a planned break. The
+person can come back at any moment, so the same questions are asked at three points: by
+``start -b`` (before it touches a transfer and again at the launcher call), by the successor's
+``accept`` (before the first ownership hook) and by the closer (before the signal):
+
+* **mode** — ``break_handoff.mode`` of the relay policy file (:func:`policy_path`). Only
+  ``enforce`` goes on; an unreadable file, a missing key or an unknown value is ``off``;
+* **transcript** — nothing new since the Stop block that asked (:func:`transcript_refusal`):
+  no prompt, no queued message, no agent or background task;
+* **input box** — provably empty (:func:`bridge_target.draft_check`).
+
+Everything that is not proven refuses. A reason never quotes the transcript or the input box.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .bridge_target import DraftCheck
+
+OFF, SHADOW, ENFORCE = "off", "shadow", "enforce"
+_RANK = {OFF: 0, SHADOW: 1, ENFORCE: 2}
+
+POLICY_ENV = "CC_RELAY_MODES_FILE"  # the policy file (default: the relay hooks' own)
+MODE_ENV = "CC_RELAY_BREAK"  # 0 | off | shadow | enforce
+KILL_ENV = "CC_NO_CONTEXT_RELAY"  # 1 = no context relay at all
+
+SCAN_BYTES = 32 * 1024 * 1024  # how much of the transcript's end is read
+PARTIAL_READS = 3  # a half-written last line is read again this often
+PARTIAL_WAIT_SEC = 0.1
+
+ACCEPT_READS = 4  # one draft read, and up to 3 more while it answers ``unknown``
+ACCEPT_READ_UNTIL_SEC = 8.0  # no new read after this
+ACCEPT_LIMIT_SEC = 12.0  # the accept hook has 60 s and the ownership hooks need 45 s
+ACCEPT_RETRY_SEC = 0.5
+
+_STOP_HEAD = "Stop hook feedback"
+_START_RE = re.compile(r"continue-session start\b[^\n]*?\s(?:-b|--planned-break)(?![\w-])")
+_NOTICE_HEAD = "<task-notification>"
+#: Origins Claude Code writes on a turn nobody typed (``turnOrigin`` / ``origin.kind``).
+_MACHINE_ORIGINS = frozenset({"task_notification", "task-notification", "scheduled"})
+_WORK_TOOLS = frozenset({"Agent", "Task", "Workflow", "Monitor", "SendMessage"})
+#: Facts whose warning makes a handoff incomplete: held items, plans, the to-do list.
+_FACT_RE = re.compile(r"\b(?:held|holdings?|plans?|to-?dos?|todo[-_ ]?list)\b", re.IGNORECASE)
+
+
+class Unproven(Exception):
+    """A question that could not be answered; the message is the reason (never content)."""
+
+
+# ------------------------------------------------------------------------------- mode
+
+
+def policy_path() -> str:
+    """The absolute policy file ``start -b`` reads and stores on the transfer."""
+    raw = os.environ.get(POLICY_ENV, "").strip()
+    path = Path(raw).expanduser() if raw else Path.home() / ".claude/hooks/cc_relay_modes.json"
+    return str(path.absolute())
+
+
+def _file_mode(path: str) -> str:
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        value = doc["break_handoff"]["mode"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return OFF
+    return value if isinstance(value, str) and value in _RANK else OFF
+
+
+def mode(path: str, *, starting: bool = False) -> str:
+    """``off`` | ``shadow`` | ``enforce`` now. The file's ``off`` beats every env value.
+
+    The env only lowers the file's mode; at the start (*starting*) ``CC_RELAY_BREAK=enforce``
+    also lifts a ``shadow`` file. The accept and the closer never lift: neither the
+    successor's tab nor the daemon has the source's env, so the stored file must agree.
+    """
+    found = _file_mode(path) if path else OFF
+    if found == OFF or os.environ.get(KILL_ENV, "").strip() == "1":
+        return OFF
+    env = os.environ.get(MODE_ENV, "").strip().lower()
+    if not env:
+        return found
+    if env not in _RANK:  # "0" and every unknown value
+        return OFF
+    if starting and env == ENFORCE:
+        return ENFORCE
+    return min(found, env, key=lambda name: _RANK[name])
+
+
+def mode_refusal(path: str, *, starting: bool = False) -> str:
+    """Why the mode forbids a planned-break handoff now ("" = ``enforce``)."""
+    now = mode(path, starting=starting)
+    return "" if now == ENFORCE else f"the break handoff mode is {now}"
+
+
+# ------------------------------------------------------------------------- transcript
+
+
+def _read_rows(path: Path) -> tuple[list[dict[str, Any]], bool]:
+    """``(rows, partial last line)`` of the transcript's last :data:`SCAN_BYTES`."""
+    with path.open("rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        start = max(0, size - SCAN_BYTES)
+        handle.seek(start)
+        lines = handle.read().split(b"\n")
+    if start:
+        lines = lines[1:]  # it may begin mid-line
+    rows: list[dict[str, Any]] = []
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            if index == len(lines) - 1:
+                return rows, True
+            raise Unproven("the transcript has an unreadable line") from exc
+        if not isinstance(row, dict):
+            raise Unproven("the transcript has an unreadable line")
+        rows.append(row)
+    return rows, False
+
+
+def read_rows(path: Path | None) -> list[dict[str, Any]]:
+    """The transcript's rows, or :class:`Unproven`; a half-written last line is awaited."""
+    if path is None:
+        raise Unproven("the source transcript was not found")
+    for attempt in range(PARTIAL_READS + 1):
+        if attempt:
+            time.sleep(PARTIAL_WAIT_SEC)
+        try:
+            rows, partial = _read_rows(path)
+        except OSError as exc:
+            raise Unproven("the source transcript is unreadable") from exc
+        if not partial:
+            return rows
+    raise Unproven("the transcript's last line stayed incomplete")
+
+
+def _blocks(row: dict[str, Any]) -> list[dict[str, Any]]:
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def _text(row: dict[str, Any]) -> str:
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content
+    return "\n".join(str(b.get("text") or "") for b in _blocks(row) if b.get("type") == "text")
+
+
+def find_anchor(rows: list[dict[str, Any]]) -> str:
+    """The uuid of the last Stop block that asked for ``start -b``, or :class:`Unproven`."""
+    for row in reversed(rows):
+        if row.get("type") != "user" or not row.get("isMeta") or row.get("isSidechain"):
+            continue
+        text = _text(row).lstrip()
+        if text.startswith(_STOP_HEAD) and _START_RE.search(text):
+            uid = row.get("uuid")
+            if isinstance(uid, str) and uid:
+                return uid
+            break
+    raise Unproven("no Stop block of this session asked for a planned-break handoff")
+
+
+def _machine(row: dict[str, Any], origin: object, command_mode: object = None) -> bool:
+    """Does the row's own metadata prove that nobody typed it? Contradicting or missing
+    metadata counts as typed."""
+    kind = origin.get("kind") if isinstance(origin, dict) else origin
+    named = [value for value in (row.get("turnOrigin"), kind) if value is not None]
+    if command_mode == "task-notification":
+        named.append(command_mode)
+    return bool(named) and all(
+        isinstance(value, str) and value in _MACHINE_ORIGINS for value in named
+    )
+
+
+def _is_notice(content: object) -> bool:
+    return isinstance(content, str) and content.lstrip().startswith(_NOTICE_HEAD)
+
+
+def _typed(row: dict[str, Any]) -> bool:
+    """A prompt row or a delivered queued message that is not proven machine-made."""
+    if row.get("isSidechain"):
+        return False
+    if row.get("type") == "attachment":
+        attachment = row.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+            return False
+        return not _machine(row, attachment.get("origin"), attachment.get("commandMode"))
+    if row.get("type") != "user" or row.get("isMeta"):
+        return False
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if (
+        isinstance(content, list)
+        and content
+        and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    ):
+        return False
+    return not _machine(row, row.get("origin"))
+
+
+def _queue_waits(rows: list[dict[str, Any]]) -> bool:
+    """Replay the prompt queue: is a message left that is no task notification?"""
+    queue: list[object] = []
+    for row in rows:
+        if row.get("type") != "queue-operation":
+            continue
+        operation, content = row.get("operation"), row.get("content")
+        if operation == "enqueue":
+            queue.append(content)
+        elif operation == "popAll":
+            queue.clear()
+        elif operation == "dequeue":
+            del queue[:1]
+        elif operation == "remove":
+            if content in queue:
+                queue.remove(content)
+            elif content is None and len(queue) == 1:
+                queue.clear()  # an older row without its text: only one can be meant
+        else:
+            raise Unproven("the transcript has an unknown queue operation")
+    return any(not _is_notice(content) for content in queue)
+
+
+def _started_work(row: dict[str, Any], disposable: Callable[[str], bool], timers: set[str]) -> bool:
+    """Did *row* start an agent or a background task? (*timers*: the tool calls of the
+    session's own waits and keep-warm timers so far; they are no work.)"""
+    from .adapters import claude
+
+    # pylint: disable=protected-access  # the one reader of these transcript shapes
+    timers |= claude._keepwarm_tool_use_ids(row, disposable)
+    if any(b.get("type") == "tool_use" and b.get("name") in _WORK_TOOLS for b in _blocks(row)):
+        return True
+    if claude._launched_task_id(row) is None:
+        return False
+    uses = claude._tool_result_use_ids(row)
+    return not uses or not uses <= timers
+
+
+def rows_refusal(rows: list[dict[str, Any]], session_id: str, anchor: str) -> str:
+    """Why *rows* forbid the handoff: something new after the *anchor* row ("" = nothing)."""
+    from . import inflight
+
+    at = next((n for n, row in enumerate(rows) if row.get("uuid") == anchor), -1)
+    if not anchor or at < 0:
+        raise Unproven("the Stop block that asked is not in the transcript")
+    disposable = inflight.own_wake_wait(session_id)
+    timers: set[str] = set()
+    for row in rows[at + 1 :]:
+        if _typed(row):
+            return "a prompt came in after the Stop block"
+        if row.get("type") == "queue-operation" and row.get("operation") == "enqueue":
+            if not _is_notice(row.get("content")):
+                return "a message was queued after the Stop block"
+        if _started_work(row, disposable, timers):
+            return "an agent or a background task was started after the Stop block"
+    return "a queued message is still unanswered" if _queue_waits(rows) else ""
+
+
+def transcript_refusal(path: Path | None, session_id: str, anchor: str) -> str:
+    """:func:`rows_refusal` of the transcript at *path*; unreadable is a refusal."""
+    try:
+        return rows_refusal(read_rows(path), session_id, anchor)
+    except Unproven as exc:
+        return str(exc)
+
+
+# ------------------------------------------------------------------- facts and the box
+
+
+def facts_refusal(failed_required: list[tuple[str, str]], doc: dict[str, Any] | None) -> str:
+    """Why the frozen facts are no safe base for a handoff nobody asked for ("" = fine)."""
+    if failed_required:
+        return f"the required facts provider {failed_required[0][0] or '?'} failed"
+    facts = doc.get("facts") if isinstance(doc, dict) else None
+    if not isinstance(facts, list):
+        return "the facts snapshot is unreadable"
+    for fact in facts:
+        if not isinstance(fact, dict) or fact.get("kind") != "warning":
+            continue
+        fields = fact.get("fields")
+        fields = fields if isinstance(fields, dict) else {}
+        source = str(fields.get("source") or "")
+        if source in ("collector", "handoff_facts") or _FACT_RE.search(
+            f"{source} {fields.get('message') or ''}"
+        ):
+            return f"the facts source {source or '?'} warned"
+    return ""
+
+
+def _draft_check(session_id: str) -> DraftCheck:
+    """The one screen read of all planned-break guards (a seam for the tests)."""
+    from . import bridge_target
+
+    return bridge_target.draft_check(bridge_target.default_deps(), session_id)
+
+
+def box_refusal(check: DraftCheck) -> str:
+    """Why *check* forbids the handoff ("" = the input box is proven empty)."""
+    from .bridge_target import DRAFT_EMPTY
+
+    if check.state == DRAFT_EMPTY:
+        return ""
+    return f"the input box is not proven empty ({check.state}: {check.reason})"
+
+
+# ---------------------------------------------------------------------- the three points
+
+
+@dataclass
+class StartGuard:
+    """One ``start -b`` call: what its admission needs, asked as often as it is needed."""
+
+    policy: str
+    session_id: str = ""
+    transcript: Path | None = None
+    anchor: str = ""
+    facts: str = "the facts were not checked"  # facts_refusal's answer
+    in_flight: Callable[[], str] = lambda: "the running work was not checked"
+
+    def bind(self, session_id: str, transcript: Path | None, anchor: str) -> str:
+        """Bind to the source; the first cheap check. *anchor*: the active transfer's stored
+        one, else the last Stop block's (a later block must not hide an earlier reply)."""
+        self.session_id, self.transcript = session_id, transcript
+        why = mode_refusal(self.policy, starting=True)
+        if why:
+            return why
+        try:
+            self.anchor = anchor or find_anchor(read_rows(transcript))
+        except Unproven as exc:
+            return str(exc)
+        return transcript_refusal(transcript, session_id, self.anchor)
+
+    def refusal(self) -> str:
+        """The full admission, cheap to dear ("" = go on). The transcript and the mode come
+        again after the box: a message sent while the box was read leaves it empty."""
+        return (
+            mode_refusal(self.policy, starting=True)
+            or self.facts
+            or transcript_refusal(self.transcript, self.session_id, self.anchor)
+            or self.in_flight()
+            or box_refusal(_draft_check(self.session_id))
+            or transcript_refusal(self.transcript, self.session_id, self.anchor)
+            or mode_refusal(self.policy, starting=True)
+        )
+
+
+def accept_refusal(transfer: Any, transcript: Path | None) -> str:
+    """The successor's check before its first ownership hook ("" = go on), inside the
+    prompt hook's time budget; an ``unknown`` input box is read again."""
+    from .bridge_target import DRAFT_UNKNOWN
+
+    started = time.monotonic()
+    source, anchor = transfer.source_session, transfer.break_anchor
+    why = mode_refusal(transfer.break_policy) or transcript_refusal(transcript, source, anchor)
+    if why:
+        return why
+    check = _draft_check(source)
+    for _again in range(ACCEPT_READS - 1):
+        if check.state != DRAFT_UNKNOWN:
+            break
+        time.sleep(ACCEPT_RETRY_SEC)
+        if time.monotonic() - started > ACCEPT_READ_UNTIL_SEC:
+            break
+        check = _draft_check(source)
+    why = (
+        box_refusal(check)
+        or transcript_refusal(transcript, source, anchor)
+        or mode_refusal(transfer.break_policy)
+    )
+    if not why and time.monotonic() - started > ACCEPT_LIMIT_SEC:
+        return "the checks took too long"
+    return why
+
+
+def close_refusal(transfer: Any) -> tuple[str, str]:
+    """The closer's check directly before its signal: ``(code, reason)``, ``("", "")`` =
+    close. The caller compares the transcript's identity after it."""
+    why = mode_refusal(transfer.break_policy)
+    if why:
+        return "mode", why
+    why = box_refusal(_draft_check(transfer.source_session))
+    return ("draft", why) if why else ("", "")

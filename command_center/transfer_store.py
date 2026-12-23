@@ -106,6 +106,9 @@ ACTIVE_STATES = (PREPARED, OPENED, ACCEPTED)
 #: States waiting for a later launch: exclusive per source, never timed out (tp#3247 B5a).
 DEFERRED_STATES = (DEFERRED, AUTHORIZED)
 
+#: ``Transfer.origin`` of ``start -b/--planned-break`` (tp#3656); "" = every other start.
+ORIGIN_BREAK = "break"
+
 #: The failure of a launch whose terminal tab never opened (``continue-session``).
 NO_TAB_FAILURE = "launch: no terminal tab"
 #: The note :meth:`TransferStoreMixin.reauthorize_unopened` leaves (tp#3247 B11b).
@@ -184,7 +187,12 @@ CREATE TABLE IF NOT EXISTS transfers (
     park_generation   TEXT,
     authorized_at     INTEGER NOT NULL DEFAULT 0,
     launch_at         INTEGER NOT NULL DEFAULT 0,
-    exit_receipt      TEXT
+    exit_receipt      TEXT,
+    origin            TEXT    NOT NULL DEFAULT '',
+    break_policy      TEXT    NOT NULL DEFAULT '',
+    break_anchor      TEXT    NOT NULL DEFAULT '',
+    break_replaces    TEXT    NOT NULL DEFAULT '',
+    hooks_at          INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_active_source ON transfers(source_session)
     WHERE state IN ('prepared', 'opened', 'accepted');
@@ -288,6 +296,16 @@ class Transfer:  # pylint: disable=too-many-instance-attributes
     authorized_at: int = 0
     launch_at: int = 0
     exit_receipt: str = ""
+    # tp#3656: a planned-break handoff. ``origin`` = :data:`ORIGIN_BREAK` or "";
+    # ``break_policy`` = the policy file ``start -b`` read (accept and closer read the same
+    # one); ``break_anchor`` = the uuid of the Stop block's transcript row; ``break_replaces``
+    # = the transfer this one replaced (one replacement at most); ``hooks_at`` = when the
+    # accept passed its last check and may run ownership hooks.
+    origin: str = ""
+    break_policy: str = ""
+    break_anchor: str = ""
+    break_replaces: str = ""
+    hooks_at: int = 0
 
     @property
     def clock_start(self) -> int:
@@ -822,24 +840,34 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
 
     @_locked_retried(writes=True)
     def transition_transfer(
-        self, transfer_id: str, to_state: str, now: int, *, failure: str = ""
+        self,
+        transfer_id: str,
+        to_state: str,
+        now: int,
+        *,
+        failure: str = "",
+        unhooked: bool = False,
     ) -> bool:
         """CAS *transfer_id* into *to_state* from any state with that legal edge.
 
         ``False`` when the row is missing or not in a state that may move to *to_state*
         (another caller won, or the edge is illegal). ``failure`` is recorded on ``failed``,
         and a ``failed`` transition releases the transfer's await reservations in the same
-        transaction (a fired group is then delivered to the source as usual).
+        transaction (a fired group is then delivered to the source as usual). *unhooked*
+        (tp#3656): the CAS also needs ``hooks_at = 0``, so it never crosses an accept that
+        may already move ownership.
         """
         if to_state == FAILED:
             with immediate(self.conn):
-                won = self._cas_transfer(transfer_id, to_state, now, failure=failure)
+                won = self._cas_transfer(
+                    transfer_id, to_state, now, failure=failure, unhooked=unhooked
+                )
                 if won:
                     release_groups(self.conn, transfer_id, now // 1000)
                     # tp#3247 B5i: every failed transfer's reboot reservation is released
                     enqueue_reservation_release(self.conn, transfer_id, now)
             return won
-        won = self._cas_transfer(transfer_id, to_state, now, failure=failure)
+        won = self._cas_transfer(transfer_id, to_state, now, failure=failure, unhooked=unhooked)
         self.conn.commit()
         return won
 
@@ -938,8 +966,26 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
             return None
         return moved
 
+    def begin_accept_hooks(self, transfer_id: str, now: int) -> bool:
+        """Stamp ``hooks_at`` on a still ``prepared``/``opened`` transfer (tp#3656): from here
+        on ownership may move, so a planned-break refusal no longer aborts it. A CAS on the
+        state and on "not begun"; ``False`` = the caller must judge the transfer again."""
+        cur = self.conn.execute(
+            "UPDATE transfers SET hooks_at = ?, updated_at = ? "
+            "WHERE transfer_id = ? AND hooks_at = 0 AND state IN ('prepared', 'opened')",
+            (now, now, transfer_id),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
     def _cas_transfer(
-        self, transfer_id: str, to_state: str, now: int, *, failure: str = ""
+        self,
+        transfer_id: str,
+        to_state: str,
+        now: int,
+        *,
+        failure: str = "",
+        unhooked: bool = False,
     ) -> bool:
         """The CAS of :meth:`transition_transfer`, without a commit (the caller owns it)."""
         sources = tuple(s for s, targets in TRANSITIONS.items() if to_state in targets)
@@ -956,7 +1002,8 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
         marks = ", ".join("?" for _ in sources)
         cur = self.conn.execute(
             f"UPDATE transfers SET {', '.join(sets)} "  # noqa: S608 - fixed column names
-            f"WHERE transfer_id = ? AND state IN ({marks})",
+            f"WHERE transfer_id = ? AND state IN ({marks})"
+            + (" AND hooks_at = 0" if unhooked else ""),
             (*params, transfer_id, *sources),
         )
         return cur.rowcount == 1

@@ -135,6 +135,7 @@ JSON_COMMANDS: frozenset[str] = frozenset(
         "user-aims",
         "sent",
         "input-ledger",
+        "draft-check",
     }
 )
 
@@ -694,6 +695,25 @@ def cmd_sent(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_draft_check(args: argparse.Namespace) -> int:
+    """``ccc draft-check -s SID [-j]`` — is the session's input box empty? Read-only."""
+    from . import bridge_inputs
+
+    def body(deps: bridge_target.BridgeDeps) -> dict[str, Any]:
+        sid = bridge_inputs.parse_session(args.session)
+        return {"session_id": sid, **bridge_target.draft_check(deps, sid).to_dict()}
+
+    if getattr(args, "json", False):
+        return _run(args, body)
+    try:
+        data = body(bridge_target.default_deps())
+    except BridgeError as err:
+        log(f"❌ {err.code}: {err.message}")
+        return err.exit_code
+    print(f"{data['state']}: {data['reason']}")
+    return EXIT_OK
+
+
 def cmd_input_ledger(args: argparse.Namespace) -> int:
     """``ccc input-ledger [-S | -A [-F] | -D] [-j]`` — show, arm or disarm the watermark."""
     from . import bridge_inputs
@@ -892,7 +912,27 @@ def _add_transcript_parsers(sub: Any) -> None:
 
 
 def _add_input_parsers(sub: Any) -> None:
-    """Register ``sent`` and ``input-ledger`` (the input ledger, tp#2170)."""
+    """Register ``draft-check`` (tp#3656), ``sent`` and ``input-ledger`` (tp#2170)."""
+    p_draft = sub.add_parser(
+        "draft-check",
+        help="is a session's input box empty? empty | text | typing | unknown (read-only)",
+        description=(
+            "Reads the input box of one live session and prints its state with a short\n"
+            "reason, never the text. empty = proven empty; text = something is typed there;\n"
+            "typing = keys were pressed in that tab in the last seconds; unknown = not\n"
+            "provable (no draft read on this terminal, config bridge_draft_read off, an\n"
+            "ambiguous tab, any error). The session may be busy. Exit 0 for every state,\n"
+            "2 for wrong usage. On Ghostty the read borrows the clipboard for a moment."
+        ),
+        epilog="example:\n  ccc draft-check -s SID -j",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_draft.add_argument(
+        "-s", "--session", required=True, help="full Claude session id (36-char UUID)"
+    )
+    _json_flag(p_draft)
+    p_draft.set_defaults(func=cmd_draft_check)
+
     p = sub.add_parser(
         "sent",
         help="what ccc typed or launched into a session: input-ledger rows (read-only)",

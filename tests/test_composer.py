@@ -331,3 +331,36 @@ def test_tail_from_top_rule_keeps_the_titled_rule() -> None:
 def test_input_guard_parse_malformed_read_is_unreadable() -> None:
     bad = ScreenRead(_COLS, (0, 0), (None,))  # type: ignore[arg-type]
     assert parse_screen(bad).state == "unreadable"
+
+
+@pytest.mark.parametrize(("name", "state"), [(r[0], r[1]) for r in _README])
+def test_strict_keeps_every_captured_state(name: str, state: str) -> None:
+    """The strict reading of ``ccc draft-check`` must not call a real empty box ``text``."""
+    assert read_composer(_load(name), strict=True).state == state
+
+
+@pytest.mark.parametrize(
+    ("line", "faint", "inverse", "cursor", "plain", "strict"),
+    [
+        ("❯ y", "", "001", (2, 1), "empty", "text"),  # one typed character under the cursor
+        ("❯ y", "", "001", (0, -1), "text", "text"),
+        ("❯ ", "", "001", (2, 1), "empty", "empty"),
+        ("❯ Try", "00011", "001", (2, 1), "empty", "empty"),  # a dim placeholder
+        ("❯    ", "", "00001", (4, 1), "empty", "text"),  # typed spaces
+        ("❯    ", "", "00001", (0, -1), "empty", "text"),  # the same without a cursor position
+        ("❯ ", "", "", (5, 1), "empty", "text"),
+    ],
+)
+def test_strict_reads_the_cursor_as_evidence(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    line: str, faint: str, inverse: str, cursor: tuple[int, int], plain: str, strict: str
+) -> None:
+    """A one-character draft and typed spaces read ``empty`` for ``ccc send``; only the
+    strict reading sees them."""
+    read = _screen(_line(_RULE), _line(line, faint, inverse), _line(_RULE), cursor=cursor)
+    assert (read_composer(read).state, parse_screen(read, strict=True).state) == (plain, strict)
+
+
+def test_strict_reads_a_cursor_on_a_later_blank_line_as_text() -> None:
+    """Typed line breaks leave only blank cells; the cursor is off the first line."""
+    read = _screen(_line(_RULE), _line("❯ "), _line("", inverse="001"), _line(_RULE))
+    assert (read_composer(read).state, read_composer(read, strict=True).state) == ("empty", "text")

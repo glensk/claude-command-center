@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import planned_break
 from .foreground import ForegroundChild, terminal_ok
 
 if TYPE_CHECKING:
@@ -381,6 +382,10 @@ ACCEPT_WAIT_FLOOR_SEC = 120  # the clamp never cuts the accept wait below this
 
 class StartRefused(Exception):
     """A fail-closed preflight refusal; the message is printed, nothing was written."""
+
+
+class BreakRefused(StartRefused):
+    """A planned-break start (``-b``, tp#3656) met a reason not to hand off now."""
 
 
 class InFlightRefused(StartRefused):
@@ -790,7 +795,7 @@ def _candidate(  # pylint: disable=too-many-arguments,too-many-positional-argume
     facts_snapshot: str = "",
 ) -> Transfer:
     """The snapshot this ``start`` would write (target id and transfer id still unset)."""
-    from .transfer_store import Transfer
+    from .transfer_store import ORIGIN_BREAK, Transfer
 
     session = store.get(src.session_id)
     profile = _checked_profile((session.launch_profile if session else "") or "")
@@ -829,6 +834,7 @@ def _candidate(  # pylint: disable=too-many-arguments,too-many-positional-argume
         capped=bool(getattr(args, "capped", False)),
         facts_snapshot=facts_snapshot,
         account_pick=str(getattr(args, "account_pick", "") or ""),
+        origin=ORIGIN_BREAK if getattr(args, "planned_break", False) else "",
     )
 
 
@@ -1190,6 +1196,9 @@ class SuccessorWatch:  # pylint: disable=too-many-instance-attributes  # knobs +
     ``GONE_POLLS`` polls in a row; ``transcript_size`` / ``grown_at`` record the successor
     transcript's growth for ``dead:no-accept``; ``launched_ms`` is when this call
     (re)launched a still-draft successor (the never-started grace restarts there).
+    ``target_pid`` / ``target_start`` (planned-break transfers only, tp#3656) are the
+    successor's process at the first live poll: only that very process gone from ``ps``
+    proves its exit (:meth:`exit_proven`), missed registry polls do not.
     """
 
     start_grace_s: int = START_GRACE_DEFAULT_S
@@ -1199,6 +1208,27 @@ class SuccessorWatch:  # pylint: disable=too-many-instance-attributes  # knobs +
     missing_polls: int = 0
     transcript_size: int = -1
     grown_at: int = 0
+    target_pid: int = 0
+    target_start: str = ""
+
+    def note_process(self, pid: int) -> None:
+        """Record the live successor's pid and start time once (an unreadable start time
+        is asked again at the next live poll)."""
+        from . import terminal
+
+        if self.target_pid or pid <= 0:
+            return
+        start = terminal.pid_start(pid)
+        if start:
+            self.target_pid, self.target_start = pid, start
+
+    def exit_proven(self) -> bool:
+        """Is the recorded successor process gone (``handoff_close``'s own proof)?"""
+        from . import handoff_close, terminal
+
+        return bool(self.target_pid) and handoff_close._gone(  # pylint: disable=protected-access
+            self.target_pid, self.target_start, terminal.ps_table()
+        )
 
     @classmethod
     def from_env(cls) -> SuccessorWatch:
@@ -1301,10 +1331,12 @@ def successor_state(
         return DEAD_PREFIX + NEVER_STARTED if now - since >= LAUNCH_GRACE_S * 1000 else STARTING
     launched = transfer.target_launched_at or transfer.opened_at or _clock_start(transfer)
     try:
-        alive = any(e.session_id == target and e.alive for e in adapter.discover())
+        entry = next((e for e in adapter.discover() if e.session_id == target and e.alive), None)
+        if entry is not None and _is_break(transfer):
+            watch.note_process(entry.pid)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return LIVE if watch.seen_registered else STARTING
-    if not alive:
+    if entry is None:
         if watch.seen_registered:
             watch.missing_polls += 1
             return DEAD_PREFIX + "process-gone" if watch.missing_polls >= GONE_POLLS else LIVE
@@ -1454,6 +1486,103 @@ class _NotAdmitted(Exception):
         self.code = code
 
 
+def _is_break(transfer: Any) -> bool:
+    """Is *transfer* a planned-break handoff (``start -b``, tp#3656)?"""
+    from .transfer_store import ORIGIN_BREAK
+
+    return getattr(transfer, "origin", "") == ORIGIN_BREAK
+
+
+def _origin_conflict(active: Any, planned: bool) -> str:
+    """Why this start may not touch *active* ("" = it may): transfers of a planned break
+    and all others never adopt or replace each other (tp#3656 Design 12)."""
+    if active is None or _is_break(active) == planned:
+        return ""
+    if planned:
+        return (
+            f"transfer {active.transfer_id} of this session is {active.state} and is no "
+            "planned-break handoff; start -b leaves it alone"
+        )
+    return (
+        f"transfer {active.transfer_id} of this session is {active.state} from a planned "
+        "break (start -b); wait for it, or run `ccc continue-session abort "
+        f"{active.transfer_id}` first"
+    )
+
+
+def _admit_break(guard: planned_break.StartGuard | None) -> None:
+    """The full admission of ``start -b``; :class:`BreakRefused` with the reason."""
+    why = guard.refusal() if guard is not None else ""
+    if why:
+        raise BreakRefused(f"planned-break handoff refused: {why}")
+
+
+def _give_up_break(store: Store, source_session: str, reason: str) -> None:
+    """Fail the source's active planned-break transfer, unless its accept may already have
+    moved ownership. The second call aborts a successor that claimed its draft first; its
+    accept then refuses and the sweep closes its tab."""
+    active = store.active_transfer(source_session)
+    if active is None or not _is_break(active) or active.hooks_at:
+        return
+    for _attempt in range(2):
+        done = _abort(store, active.transfer_id, reason, _now_ms(), unhooked=True)
+        if done.code == 0:
+            return
+    print(f"note: {done.message}", file=sys.stderr)
+
+
+def _replaceable(store: Store, dead: Any, why: str, exit_proven: Callable[[], bool]) -> bool:
+    """May the aborted planned-break transfer *dead* get its one replacement (Design 8)?
+
+    Only when it is none itself, no ownership hook began, and its first process provably
+    never started (this call withdrew the draft) or provably exited."""
+    from .transfer_store import FAILED
+
+    current = store.get_transfer(dead.transfer_id)
+    if (
+        current is None
+        or current.state != FAILED
+        or current.failure != f"{ABORT_PREFIX}successor dead: {why}"
+        or current.break_replaces
+        or current.hooks_at
+    ):
+        return False
+    if why == NEVER_STARTED:
+        return int(current.target_launched_at) == 0
+    return why == "process-gone" and exit_proven()
+
+
+def _settle_dead_break(  # pylint: disable=too-many-arguments
+    store: Store,
+    active: Any,
+    candidate: Any,
+    verdict: str,
+    *,
+    ignored: list[str],
+    admit: Callable[[], int | None] | None,
+) -> _Chosen | None:
+    """:func:`_settle_active` for a planned-break transfer with a dead successor: replaced
+    once and only on proof, else aborted and :class:`SuccessorDied`."""
+    refused = admit() if admit is not None else None
+    if refused is not None:
+        raise _NotAdmitted(refused)
+    why = verdict.removeprefix(DEAD_PREFIX)
+    if _abort_dead(store, active, verdict) is not None:  # it started or accepted meanwhile
+        return _Chosen(active, ignored)
+    if not _replaceable(store, active, why, lambda: False):
+        raise SuccessorDied(_no_replacement(active.target_session, why))
+    candidate.break_replaces = active.transfer_id
+    return None
+
+
+def _no_replacement(target: str, why: str) -> str:
+    """The ``start -b`` error of a dead successor that gets no replacement."""
+    return (
+        f"successor {target} died ({why}); a planned-break handoff starts no further one; "
+        "nothing moved and THIS session stays authoritative"
+    )
+
+
 def _settle_active(
     store: Store,
     adapter: ClaudeAdapter,
@@ -1467,6 +1596,9 @@ def _settle_active(
     and leaves the old transfer untouched."""
     from .transfer_store import OPENED, PREPARED
 
+    conflict = _origin_conflict(active, _is_break(candidate))
+    if conflict:
+        raise StartRefused(conflict)
     ignored = _ignored_fields(active, candidate)
     if not ignored:
         return _Chosen(active)  # the identical re-run: drive it as before
@@ -1474,6 +1606,8 @@ def _settle_active(
     if active.state in (PREPARED, OPENED):
         verdict = successor_state(store, adapter, active, _now_ms())
     tid = active.transfer_id
+    if verdict.startswith(DEAD_PREFIX) and _is_break(active):
+        return _settle_dead_break(store, active, candidate, verdict, ignored=ignored, admit=admit)
     if verdict.startswith(DEAD_PREFIX):  # dead or never started: no successor will accept it
         refused = admit() if admit is not None else None
         if refused is not None:
@@ -1565,6 +1699,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     visible_tab: str = "",
     opener: Callable[..., str] | None = None,
     policy: LaunchPolicy | None = None,
+    guard: planned_break.StartGuard | None = None,
 ) -> int | None:
     """Write the handoff, create and (re)launch a still-draft successor: ``None`` = go on
     waiting, else the exit code of a refused or failed launch (already reported).
@@ -1594,7 +1729,10 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
 
     A launcher that reports ``""`` is not trusted (tp#2449): the store's draft claim is the
     ground truth, polled for a grace inside *deadline* (the call's accept window); a still
-    ``prepared`` transfer is failed only after an atomic ``withdraw_draft`` won."""
+    ``prepared`` transfer is failed only after an atomic ``withdraw_draft`` won.
+
+    *guard* (``start -b``, tp#3656): asked directly before the launcher; a refusal is
+    :class:`BreakRefused` and nothing opens."""
     from .transfer_store import OPENED, PREPARED, REAUTHORIZED_NOTE
 
     if transfer.state not in (PREPARED, OPENED):
@@ -1622,6 +1760,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         if refused is not None:
             return refused
     tab_policy = policy if policy is not None and opener is None and not visible_tab else None
+    _admit_break(guard)
     launched = _pick_opener(opener, visible_tab, tab_policy)(  # never started: (re)launch it
         transfer.target_session, timeout=_launch_timeout(deadline)
     )
@@ -1936,6 +2075,8 @@ def _relaunch_candidate(dead: Any) -> Any:
         target_launched_at=0,
         start_pid=0,
         start_heartbeat_at=0,
+        break_replaces=dead.transfer_id if _is_break(dead) else "",
+        hooks_at=0,
     )
 
 
@@ -1949,7 +2090,7 @@ def _no_first_turn_message(target: str) -> str:
     )
 
 
-def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-return-statements,too-many-branches
+def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-return-statements,too-many-branches,too-many-statements
     store: Store,
     transfer: Any,
     src: Source,
@@ -1961,6 +2102,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     deferred: DeferredLaunch | None = None,
     here: ForegroundChild | None = None,
     policy: LaunchPolicy | None = None,
+    guard: planned_break.StartGuard | None = None,
 ) -> int:
     """Launch (or re-launch) the successor, wait for ``accepted``, finalize.
 
@@ -1983,6 +2125,9 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     ``rewrite=False`` keeps *transfer*'s stored handoff file as it is (D6); a relaunch
     writes its own new file. *sidecars* (tp#2172 D1/D2) are written next to every handoff
     file this call writes: they exist only once the transfer id does.
+
+    A planned-break transfer (tp#3656) is replaced once at most and only on proof
+    (:func:`_replaceable`); *guard* is asked before the replacement and before each launch.
     """
     from .transfer_store import ACCEPTED, FAILED, FINALIZED
 
@@ -2002,6 +2147,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
         visible_tab=deferred.visible_tab if deferred is not None else "",
         opener=here.launch if here is not None else None,
         policy=policy,
+        guard=guard,
     )
     if code is not None:
         return code
@@ -2037,6 +2183,10 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
                 f"successor {first} died ({why}); a successor in this terminal is never "
                 "relaunched; nothing moved"
             )
+        if _is_break(current):
+            if not _replaceable(store, current, why, watch.exit_proven):
+                raise SuccessorDied(_no_replacement(first, why))
+            _admit_break(guard)
         try:
             chosen = _reuse_or_create(store, adapter, _relaunch_candidate(current), _now_ms())
         except StartRefused as exc:
@@ -2054,6 +2204,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
             rewrite=not chosen.ignored,
             sidecars=sidecars,
             policy=policy,
+            guard=guard,
         )
         if code is not None:
             return code
@@ -2580,6 +2731,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     (:class:`foreground.ForegroundChild`) instead of a new tab; refused (exit 2, nothing
     written) without a terminal on stdin and stdout, and with ``-L``/``-C``. The call returns
     once that session has exited, with the transfer's exit code."""
+    if getattr(args, "planned_break", False):
+        return _start_planned_break(args)
     if not getattr(args, "this_terminal", False):
         return _cmd_start(args, None)
     if getattr(args, "later", False) or getattr(args, "capped", False):
@@ -2596,6 +2749,66 @@ def cmd_start(args: argparse.Namespace) -> int:
         return _cmd_start(args, here)
     finally:
         here.finish()
+
+
+def _start_planned_break(args: argparse.Namespace) -> int:
+    """``start -b`` (tp#3656): :func:`_cmd_start` behind a :class:`planned_break.StartGuard`.
+
+    Every end but "handed off" and "still waiting" gives the session's planned-break
+    transfer up: the source stays authoritative with no transfer pending behind it."""
+    from .store import Store
+
+    for name, flag in _BREAK_EXCLUDES.items():
+        if getattr(args, name, False):
+            print(f"error: -b/--planned-break excludes {flag}", file=sys.stderr)
+            return 2
+    guard = planned_break.StartGuard(policy=planned_break.policy_path())
+    code = _cmd_start(args, None, guard)
+    if code not in (0, EXIT_WAITING) and guard.session_id and not args.dry_run:
+        with Store() as store:
+            _give_up_break(store, guard.session_id, "planned-break start refused")
+    return code
+
+
+#: What ``start -b`` does not combine with (argparse name → how the error names it).
+_BREAK_EXCLUDES = {
+    "later": "-L/--later",
+    "capped": "-C/--capped",
+    "this_terminal": "-T/--this-terminal",
+    "outside": "-X/--outside",
+}
+
+
+def _bind_break(
+    store: Store, adapter: ClaudeAdapter, src: Source, active: Any, guard: planned_break.StartGuard
+) -> str:
+    """Bind *guard* to the source and ask the cheap questions first ("" = go on).
+
+    A repeated call keeps the stored anchor. One Stop block starts one successor (and its
+    one proven replacement): after that only a later break may ask again."""
+    if not src.inside:
+        return "start -b must run inside the source session (its own Bash tool)"
+    guard.in_flight = lambda: _in_flight_reason(adapter, store, src)
+    why = guard.bind(src.session_id, src.transcript, active.break_anchor if active else "")
+    if why:
+        return f"planned-break handoff refused: {why}"
+    if active is None and any(
+        t.break_anchor == guard.anchor and (t.opened_at or t.target_launched_at)
+        for t in store.transfers_of(src.session_id)
+    ):
+        return (
+            "planned-break handoff refused: this Stop block already started a successor; "
+            "only a later break may ask again"
+        )
+    return ""
+
+
+def _in_flight_reason(adapter: ClaudeAdapter, store: Store, src: Source) -> str:
+    """Why work of the source still runs ("" = provably none; an unreadable ps counts)."""
+    inv = peek_inventory(adapter, store, src)
+    if inv.clear:
+        return ""
+    return "work is still in flight: " + "; ".join(inv.reasons + inv.unknown_processes())
 
 
 def _burst_refusal(store: Store, src: Source, args: argparse.Namespace) -> int | None:
@@ -2630,9 +2843,12 @@ def _burst_refusal(store: Store, src: Source, args: argparse.Namespace) -> int |
 
 
 def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
-    args: argparse.Namespace, here: ForegroundChild | None
+    args: argparse.Namespace,
+    here: ForegroundChild | None,
+    guard: planned_break.StartGuard | None = None,
 ) -> int:
-    """:func:`cmd_start`'s body; *here* = the ``-T`` foreground launcher or ``None``."""
+    """:func:`cmd_start`'s body; *here* = the ``-T`` foreground launcher or ``None``,
+    *guard* = the admission of ``start -b`` or ``None``."""
     from .models import now_ms
     from .transfer_store import ACCEPTED
 
@@ -2683,6 +2899,9 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
             return 1
         _clamp_wait(args)
         active = store.active_transfer(src.session_id)
+        conflict = _origin_conflict(active, guard is not None)
+        if conflict:
+            return _fail(args, src.session_id, conflict)
         pending = _deferred_conflict(store, src.session_id, active, later)
         if pending:
             return _fail(args, src.session_id, pending)
@@ -2691,6 +2910,11 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
         session = store.get(src.session_id)
         if session is not None and session.handed_off_to:
             return _fail(args, src.session_id, f"{src.session_id} was already handed off")
+        if active is not None and active.hooks_at:
+            guard = None  # its accept is past the last check: only wait for it
+        problem = _bind_break(store, adapter, src, active, guard) if guard is not None else ""
+        if problem:
+            return _fail(args, src.session_id, problem)
         refused = _burst_refusal(store, src, args) if active is None else None
         if refused is not None:
             return refused
@@ -2738,6 +2962,14 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
                 return _dry_run(candidate, src, composed.text, args.json, composed.sidecars)
             if later:
                 return _store_deferred(store, candidate, src, composed, args)
+            if guard is not None:
+                candidate.break_policy, candidate.break_anchor = guard.policy, guard.anchor
+                snapshot = composed.snapshot
+                guard.facts = planned_break.facts_refusal(
+                    composed.failed_required,
+                    _stored_snapshot(src.session_id, snapshot) if snapshot else None,
+                )
+                _admit_break(guard)
             chosen = _reuse_or_create(
                 store,
                 adapter,
@@ -2763,7 +2995,10 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
                 sidecars=composed.sidecars,
                 here=here,
                 policy=policy,
+                guard=guard,
             )
+        except BreakRefused as exc:  # nothing opened; the caller gives the transfer up
+            return _fail(args, src.session_id, str(exc))
         except SuccessorDied as exc:  # both successors died: two failed rows, nothing moved
             return _fail(args, src.session_id, str(exc))
         except TabRefused as exc:  # a tab-only relay opened no tab: its line comes last
@@ -3527,6 +3762,11 @@ def accept_as(  # pylint: disable=too-many-return-statements
             file=sys.stderr,
         )
         return 1
+    if _is_break(transfer) and not transfer.hooks_at:
+        admitted = _admit_break_accept(store, transfer, caller)
+        if admitted is None:
+            return 1
+        transfer = admitted
     hooks = _publish_steps(store, transfer, cfg)  # Design 3 steps 1-3 (store on), or hooks
     if isinstance(hooks, int):
         return hooks
@@ -3545,6 +3785,40 @@ def accept_as(  # pylint: disable=too-many-return-statements
     source = _after_accept(store, transfer)
     _print_accepted(transfer, steps, source, as_json)
     return 0
+
+
+def _admit_break_accept(store: Store, transfer: Any, caller: str) -> Any | None:
+    """A planned-break transfer's last check before the first ownership hook (tp#3656).
+
+    The transfer to go on with, its hooks phase begun, or ``None`` after printing why. A
+    refusal fails the transfer: the source keeps its work, and the recorded accept refusal
+    lets the daemon sweep close this orphan successor's tab."""
+    import sqlite3
+
+    tid = transfer.transfer_id
+    try:
+        transcript = _adapter().transcript_path(
+            transfer.cwd, transfer.source_session, transfer.source_config_dir or None
+        )
+        why = planned_break.accept_refusal(transfer, transcript)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        why = f"the checks failed ({type(exc).__name__})"
+    if why:
+        _give_up_break(store, transfer.source_session, f"accept refused: {why}")
+        try:
+            store.record_accept_refusal(tid, caller, _now_ms())
+        except sqlite3.Error as exc:
+            print(f"warning: the refusal was not recorded ({exc})", file=sys.stderr)
+        print(
+            f"error: transfer {tid} is not accepted: {why}. The source session "
+            f"{transfer.source_session} keeps its work; do nothing here",
+            file=sys.stderr,
+        )
+        return None
+    if not store.begin_accept_hooks(tid, _now_ms()):
+        print(f"error: transfer {tid} changed state during the last check", file=sys.stderr)
+        return None
+    return store.get_transfer(tid)
 
 
 def _after_accept(store: Store, transfer: Any) -> dict[str, Any]:
@@ -3821,8 +4095,14 @@ class _Abort:  # pylint: disable=too-many-instance-attributes  # one report row
         }
 
 
-def _abort(  # pylint: disable=too-many-return-statements  # one per refusal
-    store: Store, transfer_id: str, reason: str, now: int, *, never_started: bool = False
+def _abort(  # pylint: disable=too-many-return-statements,too-many-branches  # one per refusal
+    store: Store,
+    transfer_id: str,
+    reason: str,
+    now: int,
+    *,
+    never_started: bool = False,
+    unhooked: bool = False,
 ) -> _Abort:
     """The ``abort`` core: CAS ``prepared|opened → failed`` with ``aborted: <reason>``.
 
@@ -3837,6 +4117,9 @@ def _abort(  # pylint: disable=too-many-return-statements  # one per refusal
     has a started successor. *never_started* (a ``dead:never-started`` verdict) also
     treats a row that is no longer a draft as claimed since the verdict; without it a
     started successor is aborted as before (its accept then refuses).
+
+    *unhooked* (tp#3656): only while no accept began its ownership hooks. The CAS proves
+    that, so it comes before the shared op's cancel: a running accept keeps its op.
     """
     from .transfer_store import ACCEPTED, DEFERRED_STATES, FAILED, OPENED, PREPARED
 
@@ -3872,7 +4155,7 @@ def _abort(  # pylint: disable=too-many-return-statements  # one per refusal
         archived = row is not None and (bool(row.draft) or never_started)
         if archived and not store.withdraw_draft(target):  # D2: before the CAS, never after
             return _started_refusal(transfer)
-        if _shared_on() and _shared_cancel(store, tid) == ACCEPTED:
+        if not unhooked and _shared_on() and _shared_cancel(store, tid) == ACCEPTED:
             # tp#2372 F3b2: the op token is cancelled first; a published succession is
             # never undone (the reconciler finishes its accept).
             return _Abort(
@@ -3885,8 +4168,10 @@ def _abort(  # pylint: disable=too-many-return-statements  # one per refusal
                 next_step=f"in the successor {target} run `ccc continue-session accept {tid}`",
             )
         reserved = [group.id for group in store.reserved_awaits(tid)]
-        if not store.transition_transfer(tid, FAILED, now, failure=failure):
+        if not store.transition_transfer(tid, FAILED, now, failure=failure, unhooked=unhooked):
             continue  # the state moved between the read and the CAS: judge it again
+        if unhooked and _shared_on():
+            _shared_cancel(store, tid)
         what = [f"transfer {tid} {transfer.state} → failed ({failure})"]
         if reserved:
             what.append(f"released {len(reserved)} await group(s) to the source")
@@ -4636,6 +4921,15 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
         action="store_true",
         help="operator override of the relay burst guard; only with -X/--outside -s SID "
         "(never from inside the relaying session)",
+    )
+    p_start.add_argument(
+        "-b",
+        "--planned-break",
+        action="store_true",
+        help="a handoff a Stop hook asked for at a planned break: refuses unless the break "
+        "handoff mode is enforce, the input box is proven empty, nothing runs and nothing "
+        "came in since that Stop block; checked again at the accept and before the old tab "
+        "closes. Not with -L, -C, -T or -X",
     )
     p_start.add_argument("-s", "--session", help="the source session id (default: this session)")
     p_start.add_argument("-O", "--overseer", help="model of the new session (default: observed)")

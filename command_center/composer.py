@@ -16,6 +16,9 @@ One exception: Ink draws its cursor INVERSE, possibly on the first letter of a d
 or suggestion, so the cell at the cursor is ignored when it is inverse and every later cell on
 that line is dim or blank.
 
+*strict* (``ccc draft-check`` and the planned-break guards, tp#3656) closes two gaps of that
+exception, see :func:`_cursor_draft`; ``ccc send`` keeps the plain reading.
+
 :func:`read_composer` is the pure parser; :func:`parse_screen` wraps it for callers that must
 never fail (an unreachable screen or a parser exception becomes ``unreadable``). The draft text
 never leaves this module: a :class:`Composer` carries a count, a mode and, on a failure, only
@@ -103,14 +106,42 @@ def _count_line(cells: Sequence[ScreenCell], start: int, cursor_x: int | None) -
     )
 
 
-def read_composer(read: ScreenRead) -> Composer:
+def _cursor_draft(read: ScreenRead, top: int, bottom: int, glyph_x: int) -> bool:
+    """Does a cursor inside the box prove typed content the cell count cannot see?
+
+    Every inverse cell of the box counts as a cursor (a Ghostty dump has no cursor
+    position), and so does ``read.cursor``. True when one is not on the box's first input
+    cell (typed spaces or line breaks moved it), or sits on a non-blank cell without dim
+    text after it (a one-character draft; a placeholder has its dim rest there).
+    """
+    home = (glyph_x + 2, top + 1)
+    cursor_x, cursor_y = read.cursor
+    if top < cursor_y < bottom and (cursor_x, cursor_y) != home:
+        return True
+    for y in range(top + 1, bottom):
+        cells = read.lines[y]
+        for x, cell in enumerate(cells):
+            if not cell.inverse:
+                continue
+            if (x, y) != home:
+                return True
+            if not is_blank(cell) and not any(
+                is_dim(c) and not is_blank(c) for c in cells[x + 1 :]
+            ):
+                return True
+    return False
+
+
+def read_composer(read: ScreenRead, *, strict: bool = False) -> Composer:
     """Classify the input box on *read* (see the module docstring for the rules).
 
     * no full-width rule → ``unrecognized``;
     * one rule only (a draft taller than the screen pushed the top rule off) → ``text``, with
       the content cells above the rule as a lower-bound count;
     * an empty box or a first line without a known glyph → ``unrecognized``;
-    * else ``text`` when a cell counts or the mode is not ``prompt``, otherwise ``empty``.
+    * else ``text`` when a cell counts or the mode is not ``prompt``, otherwise ``empty``;
+    * *strict*: an ``empty`` box whose cursor proves a draft (:func:`_cursor_draft`) is
+      ``text`` with at least one character.
     """
     rows = rule_rows(read)
     if not rows:
@@ -135,11 +166,13 @@ def read_composer(read: ScreenRead) -> Composer:
     for y in range(top + 1, bottom):
         start = glyph_x + 1 if y == top + 1 else 0
         chars += _count_line(read.lines[y], start, cursor_x if y == cursor_y else None)
+    if strict and chars == 0 and _cursor_draft(read, top, bottom, glyph_x):
+        chars = 1
     state: ComposerState = "text" if chars > 0 or mode != "prompt" else "empty"
     return Composer(state, chars, mode)
 
 
-def parse_screen(read: ScreenRead | None) -> Composer:
+def parse_screen(read: ScreenRead | None, *, strict: bool = False) -> Composer:
     """:func:`read_composer` that never raises: ``None`` or any exception → ``unreadable``.
 
     On an exception only its type name is kept (``error``): its message could quote screen
@@ -148,6 +181,6 @@ def parse_screen(read: ScreenRead | None) -> Composer:
     if read is None:
         return Composer("unreadable")
     try:
-        return read_composer(read)
+        return read_composer(read, strict=True) if strict else read_composer(read)
     except Exception as exc:  # pylint: disable=broad-exception-caught  # fail typed, never leak
         return Composer("unreadable", error=type(exc).__name__)

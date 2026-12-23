@@ -580,3 +580,99 @@ def test_a_closer_killed_after_the_signal_leaves_a_debt_the_retry_closes_unsigna
     assert world.closed == [ITERM]
     row = _row()
     assert (row.close_token, row.close_bound) == ("", "")
+
+
+# --- a planned-break source (``start -b``, tp#3656) -----------------------------------------
+
+
+def _planned_break(tmp_path: Path) -> Path:
+    """Turn the seeded transfer into a planned-break one; its ``enforce`` policy file."""
+    policy = tmp_path / "modes.json"
+    policy.write_text('{"break_handoff": {"mode": "enforce"}}', encoding="utf-8")
+    with Store() as store:
+        store.conn.execute(
+            "UPDATE transfers SET origin = 'break', break_policy = ?", (str(policy),)
+        )
+        store.conn.commit()
+    return policy
+
+
+@pytest.mark.parametrize("box", ["text", "typing", "unknown", "raises", "sent", "mode"])
+def test_a_planned_break_source_closes_only_on_an_empty_box(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, box: str
+) -> None:
+    """A draft, a message sent while the box was read, or the kill switch keeps the old tab
+    open with an unsignalled debt; the sweep's retry closes it once all is clear."""
+    from command_center import planned_break
+    from command_center.bridge_target import DraftCheck
+
+    world = _install(tmp_path, monkeypatch)
+    token = _seed()
+    policy = _planned_break(tmp_path)
+    asked: list[str] = []
+
+    def _check(session_id: str) -> DraftCheck:
+        asked.append(session_id)
+        if len(asked) > 1 or box == "mode":
+            return DraftCheck("empty", "scripted")
+        if box == "raises":
+            raise RuntimeError("SECRET")
+        if box == "sent":
+            world.append(_prompt("u2", "wait"))
+            return DraftCheck("empty", "scripted")
+        return DraftCheck(box, "scripted")
+
+    monkeypatch.setattr(planned_break, "_draft_check", _check)
+    if box == "mode":
+        policy.write_text('{"break_handoff": {"mode": "off"}}', encoding="utf-8")
+    assert handoff_close.run(_args()) == 1
+    code = {"mode": "[mode]", "raises": "[unobservable]", "sent": "[stale_evidence]"}
+    _assert_refused_and_restored(world, token, tmp_path, code.get(box, "[draft]"))
+    assert handoff_close.Debt.decode(_row().close_bound) == _UNSIGNALLED_DEBT
+    assert "SECRET" not in _events(tmp_path) and asked == ([] if box == "mode" else [SRC])
+
+    if box == "sent":
+        world.append(_reply("a2", "answered"))
+    _enforce = '{"break_handoff": {"mode": "enforce"}}'
+    policy.write_text(_enforce, encoding="utf-8")
+    assert handoff_close.run(_args()) == 0
+    assert world.killed == [(PID, signal.SIGTERM)] and world.closed == [ITERM]
+
+
+def test_an_exited_planned_break_source_asks_only_the_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No process, no input box: the leftover tab closes without a screen read, but the
+    kill switch still holds it."""
+    from command_center import planned_break
+
+    world = _install(tmp_path, monkeypatch)
+    token = _seed()
+    policy = _planned_break(tmp_path)
+    monkeypatch.setattr(planned_break, "_draft_check", lambda _sid: pytest.fail("no box"))
+    with Store() as store:
+        store.conn.execute(
+            "UPDATE sessions SET close_bound = ? WHERE session_id = ?",
+            (_UNSIGNALLED_DEBT.encode(), SRC),
+        )
+        store.conn.commit()
+    world.table.pop(PID)
+    policy.unlink()
+    assert handoff_close.run(_args()) == 1
+    _assert_refused_and_restored(world, token, tmp_path, "[mode]")
+    policy.write_text('{"break_handoff": {"mode": "enforce"}}', encoding="utf-8")
+    assert handoff_close.run(_args()) == 0
+    assert world.closed == [ITERM] and not world.killed
+
+
+def test_every_other_handoff_closes_without_a_draft_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seat, staff and worker transfers carry no origin and close as before."""
+    from command_center import planned_break
+
+    world = _install(tmp_path, monkeypatch)
+    _seed()
+    monkeypatch.setattr(planned_break, "_draft_check", lambda _sid: pytest.fail("asked"))
+    assert handoff_close.run(_args()) == 0
+    assert world.killed == [(PID, signal.SIGTERM)]

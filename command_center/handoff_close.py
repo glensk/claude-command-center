@@ -88,6 +88,7 @@ from .store import Store
 if TYPE_CHECKING:  # pragma: no cover
     from .adapters.claude import ClaudeAdapter
     from .models import LiveSession, Session
+    from .transfer_store import Transfer
 
 #: How long the source must stay idle with an unchanged transcript, and the poll interval.
 #: Module-level so tests can shrink the window instead of sleeping.
@@ -122,7 +123,8 @@ class Refused(Exception):
 
     *code* is the machine-readable reason ``ccc close -j`` reports (tp#1481):
     ``not_running``, ``conflict``, ``busy``, ``identity_changed``, ``stale_evidence``,
-    ``stop_chain``, ``close_in_flight`` or ``unobservable``; ``""`` for a handoff-only one.
+    ``stop_chain``, ``close_in_flight`` or ``unobservable``; ``""`` for a handoff-only one,
+    ``draft`` / ``mode`` for a planned-break one (tp#3656).
     """
 
     def __init__(self, message: str, code: str = "") -> None:
@@ -1189,6 +1191,45 @@ def _surface_changed(target: ReapTarget) -> str:
     return why
 
 
+def _planned_break_of(claim: Claim) -> Transfer | None:
+    """The planned-break transfer (``start -b``, tp#3656) whose SOURCE *claim* closes, else
+    ``None``: every other transfer, and an orphan successor's close, has no such guard."""
+    from .transfer_store import ORIGIN_BREAK
+
+    if not claim.transfer_id:
+        return None
+    with Store() as store:
+        transfer = store.get_transfer(claim.transfer_id)
+    if transfer is None or transfer.origin != ORIGIN_BREAK:
+        return None
+    return transfer if transfer.source_session == claim.session_id else None
+
+
+def _guard_planned_break(claim: Claim, bound: Bound, stamp: Evidence) -> None:
+    """The last step before a planned-break source's signal: :class:`Refused` unless the
+    mode is ``enforce``, the input box is proven empty and the transcript still is the
+    proven one (a message sent while the box was read leaves it empty)."""
+    from . import planned_break
+
+    transfer = _planned_break_of(claim)
+    if transfer is None:
+        return
+    code, why = planned_break.close_refusal(transfer)
+    if code:
+        raise Refused(why, code)
+    if _stamp(bound.transcript) != stamp:
+        raise Refused("source transcript changed during the draft check", "stale_evidence")
+
+
+def _break_mode_refusal(claim: Claim) -> str:
+    """Why a planned-break source that already exited keeps its terminal: no input box is
+    left, so only the mode counts ("" = close; every other transfer)."""
+    from . import planned_break
+
+    transfer = _planned_break_of(claim)
+    return planned_break.mode_refusal(transfer.break_policy) if transfer is not None else ""
+
+
 def _orphan_lineage(claim: Claim) -> bool:
     """Is *claim* the orphan close of a FAILED transfer's successor? (``--orphan`` only
     counts there: a source close keeps the transcript rule.)"""
@@ -1267,6 +1308,14 @@ def close_source(
     except Refused as exc:
         return _refuse(claim, sid, claim.transfer_id, str(exc), keep=claim.bound)
     try:
+        _guard_planned_break(claim, bound, stamp)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        # Nothing was signalled: the kept debt says so, and the sweep comes back here.
+        code = (exc.code if isinstance(exc, Refused) else "") or "unobservable"
+        why = str(exc) if isinstance(exc, Refused) else f"the check failed ({type(exc).__name__})"
+        reason = f"planned break, tab stays open: {why} [{code}]"
+        return _refuse(claim, sid, claim.transfer_id, reason, keep=debt.encode())
+    try:
         signalled = cli._sigterm(bound.pid)  # pylint: disable=protected-access
         closed, why, attempted = False, unbound, False
         if signalled:
@@ -1285,7 +1334,7 @@ def close_source(
     return _finish(claim, debt, signalled, closed, why, attempted=attempted)
 
 
-def retry_terminal(
+def retry_terminal(  # pylint: disable=too-many-return-statements  # one per verdict
     claim: Claim,
     debt: Debt,
     *,
@@ -1314,6 +1363,9 @@ def retry_terminal(
         else:
             reason = f"source pid {debt.pid} still running after SIGTERM — not re-signalled"
         return _refuse(claim, sid, tid, reason, keep=debt.encode())
+    held = _break_mode_refusal(claim)
+    if held:
+        return _refuse(claim, sid, tid, f"{held} [mode]", keep=debt.encode())
     if debt.tty and any(
         terminal.pid_tty(pid, table) == debt.tty and terminal.pid_is_claude(pid, table)
         for pid in table
@@ -1436,6 +1488,9 @@ def close_leftover(claim: Claim, seen: Seen) -> int:
     if not _gone(seen.pid, seen.start, table):
         reason = f"source pid {seen.pid} still running — no leftover close"
         return _refuse(claim, sid, tid, reason, keep=claim.bound)
+    held = _break_mode_refusal(claim)
+    if held:
+        return _refuse(claim, sid, tid, f"{held} [mode]", keep=claim.bound)
     if seen.backend != terminal.BACKEND_GHOSTTY or not seen.ghostty_id or not seen.ghostty_app:
         what = seen.backend or "no GUI"
         why = f"{what} terminal, no single Ghostty terminal recorded on {seen.tty or 'its tty'}"

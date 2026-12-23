@@ -1,0 +1,551 @@
+"""``continue-session start -b``: the guards of a planned-break handoff (tp#3656)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import pytest
+from continuestub import (
+    SID,
+    _as_successor,
+    _Harness,
+    _hooks,
+    _ok_hook,
+    _only_transfer,
+    _transfers,
+    _World,
+)
+
+from command_center import cli, continue_session, planned_break, terminal
+from command_center.adapters import claude as claude_adapter
+from command_center.bridge_target import DraftCheck
+from command_center.snapshot import PsFailed, PsRow
+from command_center.store import Store
+
+ANCHOR = "anchor-1"
+STOP = "Stop hook feedback:\nrun: ccc continue-session start -A x -b -D 30 -f /tmp/h.md"
+
+
+def _user(text: str, uuid: str = "u", **extra: Any) -> dict[str, Any]:
+    return {"type": "user", "uuid": uuid, "message": {"content": text}, **extra}
+
+
+def _block(uuid: str = ANCHOR, text: str = STOP) -> dict[str, Any]:
+    return _user(text, uuid, isMeta=True)
+
+
+def _tool(name: str, use_id: str = "t1", **params: Any) -> dict[str, Any]:
+    use = {"type": "tool_use", "id": use_id, "name": name, "input": params}
+    return {"type": "assistant", "message": {"content": [use]}}
+
+
+def _launched(use_id: str, task: str = "b1") -> dict[str, Any]:
+    result = {"type": "tool_result", "tool_use_id": use_id, "content": "ok"}
+    return {
+        "type": "user",
+        "message": {"content": [result]},
+        "toolUseResult": {"backgroundTaskId": task},
+    }
+
+
+def _queue(operation: str, content: str | None = None) -> dict[str, Any]:
+    row: dict[str, Any] = {"type": "queue-operation", "operation": operation}
+    return row if content is None else {**row, "content": content}
+
+
+def _delivered(mode: str, kind: str | None) -> dict[str, Any]:
+    origin = {"kind": kind} if kind else None
+    held = {"type": "queued_command", "commandMode": mode, "origin": origin, "prompt": "x"}
+    return {"type": "attachment", "attachment": held}
+
+
+NOTICE = "<task-notification>\n<task-id>b1</task-id>"
+MACHINE: dict[str, Any] = {
+    "turnOrigin": "task_notification",
+    "origin": {"kind": "task-notification"},
+}
+
+
+# ------------------------------------------------------------------------------- mode
+
+
+@pytest.mark.parametrize(
+    ("content", "env", "starting", "stored"),
+    [
+        ('{"break_handoff": {"mode": "enforce"}}', {}, "enforce", "enforce"),
+        ('{"break_handoff": {"mode": "off"}}', {"CC_RELAY_BREAK": "enforce"}, "off", "off"),
+        (
+            '{"break_handoff": {"mode": "shadow"}}',
+            {"CC_RELAY_BREAK": "enforce"},
+            "enforce",
+            "shadow",
+        ),
+        (
+            '{"break_handoff": {"mode": "enforce"}}',
+            {"CC_RELAY_BREAK": "shadow"},
+            "shadow",
+            "shadow",
+        ),
+        ('{"break_handoff": {"mode": "enforce"}}', {"CC_RELAY_BREAK": "0"}, "off", "off"),
+        ('{"break_handoff": {"mode": "enforce"}}', {"CC_RELAY_BREAK": "yes"}, "off", "off"),
+        ('{"break_handoff": {"mode": "enforce"}}', {"CC_NO_CONTEXT_RELAY": "1"}, "off", "off"),
+        ('{"break_handoff": {"mode": "on"}}', {}, "off", "off"),
+        ('{"break_handoff": {"mode": ["enforce"]}}', {}, "off", "off"),
+        ("{}", {}, "off", "off"),
+        ("[1", {}, "off", "off"),
+        (None, {"CC_RELAY_BREAK": "enforce"}, "off", "off"),
+    ],
+)
+def test_mode(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str | None,
+    env: dict[str, str],
+    starting: str,
+    stored: str,
+) -> None:
+    """The file's ``off`` beats the env, an unreadable file is ``off``, and only the start
+    lets the env lift ``shadow``."""
+    for name in (planned_break.MODE_ENV, planned_break.KILL_ENV):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    path = tmp_path / "modes.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    assert planned_break.mode(str(path), starting=True) == starting
+    assert planned_break.mode(str(path)) == stored
+
+
+# ------------------------------------------------------------------------- transcript
+
+
+@pytest.mark.parametrize(
+    ("after", "why"),
+    [
+        ([], ""),
+        ([_user("typed")], "prompt"),  # no origin = a person
+        ([_user("typed", turnOrigin="human")], "prompt"),
+        ([_user(NOTICE, turnOrigin="human", origin={"kind": "task-notification"})], "prompt"),
+        ([_user(NOTICE, **MACHINE)], ""),
+        ([_user("cron", turnOrigin="scheduled")], ""),
+        ([_user("x", isSidechain=True), _block("later")], ""),
+        ([_delivered("prompt", "human")], "prompt"),
+        ([_delivered("prompt", None)], "prompt"),
+        ([_delivered("prompt", "peer")], "prompt"),
+        ([_delivered("task-notification", None)], ""),
+        ([_queue("enqueue", "hi")], "queued"),
+        ([_queue("enqueue", "hi"), _queue("popAll")], "queued"),
+        ([_queue("enqueue", NOTICE)], ""),
+        ([_tool("Agent")], "agent"),
+        ([_tool("SendMessage")], "agent"),
+        ([_tool("Bash", command="make"), _launched("t1")], "agent"),
+        ([_tool("Bash", command="make")], ""),
+        ([_tool("Bash", command=f"tp wake-wait -S {SID}"), _launched("t1")], ""),
+        ([_tool("Bash", command="tp wake-wait -S other"), _launched("t1")], "agent"),
+    ],
+)
+def test_what_counts_as_new_after_the_block(after: list[dict[str, Any]], why: str) -> None:
+    """Only rows whose own metadata proves a machine wrote them pass."""
+    rows = [_user("earlier"), _tool("Agent"), _block(), *after]
+    found = planned_break.rows_refusal(rows, SID, ANCHOR)
+    assert (why in found) if why else not found
+
+
+@pytest.mark.parametrize(
+    ("queue", "waits"),
+    [
+        ([_queue("enqueue", "a"), _queue("dequeue")], False),
+        ([_queue("enqueue", "a"), _queue("enqueue", NOTICE), _queue("remove", "a")], False),
+        ([_queue("enqueue", "a"), _queue("enqueue", "b"), _queue("dequeue")], True),
+        ([_queue("enqueue", "a"), _queue("popAll", "a")], False),
+        ([_queue("enqueue", "a"), _queue("remove")], False),
+    ],
+)
+def test_a_message_queued_before_the_block_still_counts(
+    queue: list[dict[str, Any]], waits: bool
+) -> None:
+    found = planned_break.rows_refusal([*queue, _block()], SID, ANCHOR)
+    assert bool(found) is waits
+
+
+def test_unreadable_transcripts_refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A malformed line, a half-written last line, a missing file or a missing block row is
+    unknown; a last line completed meanwhile is read."""
+    path = tmp_path / "t.jsonl"
+    good = json.dumps(_block()) + "\n"
+    naps: list[float] = []
+    monkeypatch.setattr(planned_break.time, "sleep", naps.append)
+    ask = partial(planned_break.transcript_refusal, path, SID, ANCHOR)
+
+    assert "unreadable" in ask()
+    path.write_text(good, encoding="utf-8")
+    assert ask() == ""
+    path.write_text("{bad\n" + good, encoding="utf-8")
+    assert "unreadable line" in ask()
+    path.write_text(good + '{"type"', encoding="utf-8")
+    assert "incomplete" in ask() and len(naps) == planned_break.PARTIAL_READS
+    monkeypatch.setattr(
+        planned_break.time, "sleep", lambda _s: path.write_text(good, encoding="utf-8")
+    )
+    assert ask() == ""
+    assert "not in the transcript" in planned_break.transcript_refusal(path, SID, "gone")
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        (STOP, True),
+        (STOP.replace(" -b ", " --planned-break "), True),
+        (STOP.replace(" -b ", " "), False),
+        (STOP.replace(" -b ", " -bx "), False),
+        ("he said: " + STOP, False),
+    ],
+)
+def test_the_anchor_is_the_stop_block_that_asked(text: str, found: bool) -> None:
+    rows = [_block("old"), _user("x"), _block("new", text)]
+    assert planned_break.find_anchor(rows) == ("new" if found else "old")
+
+
+@pytest.mark.parametrize(
+    ("source", "message", "refused"),
+    [
+        ("collector", "slow", True),
+        ("provider:tp", "held items unreadable", True),
+        ("provider:tp", "plan rows missing", True),
+        ("todo-list", "no answer", True),
+        ("provider:weather", "explained late", False),
+    ],
+)
+def test_warnings_about_held_work_refuse(source: str, message: str, refused: bool) -> None:
+    doc = {"facts": [{"kind": "warning", "fields": {"source": source, "message": message}}]}
+    assert bool(planned_break.facts_refusal([], doc)) is refused
+    assert planned_break.facts_refusal([("tp", "down")], {"facts": []})
+    assert planned_break.facts_refusal([], None)
+
+
+# ------------------------------------------------------------------- the faked session
+
+
+class _Break:
+    """An enforce policy file, a transcript that ends in the Stop block, a scripted box."""
+
+    def __init__(self, harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.harness, self.monkeypatch = harness, monkeypatch
+        self.policy = harness.tmp / "modes.json"
+        self.mode("enforce")
+        monkeypatch.setenv(planned_break.POLICY_ENV, str(self.policy))
+        for name in (planned_break.MODE_ENV, planned_break.KILL_ENV):
+            monkeypatch.delenv(name, raising=False)
+        self.transcript = harness.tmp / "clean.jsonl"
+        self.add(_user("go", turnOrigin="human"), _block())
+        self.box: list[str] = []  # the next answers; then ``empty``
+        self.asked: list[str] = []
+        monkeypatch.setattr(planned_break, "_draft_check", self._check)
+        monkeypatch.setattr(planned_break, "ACCEPT_RETRY_SEC", 0.0)
+        self.facts = {"facts": []}  # type: dict[str, Any]
+        monkeypatch.setattr(continue_session, "_stored_snapshot", lambda *_a: self.facts)
+
+    def _check(self, session_id: str) -> DraftCheck:
+        self.asked.append(session_id)
+        return DraftCheck(self.box.pop(0) if self.box else "empty", "scripted")
+
+    def mode(self, name: str) -> None:
+        self.policy.write_text(json.dumps({"break_handoff": {"mode": name}}), encoding="utf-8")
+
+    def add(self, *rows: dict[str, Any]) -> None:
+        with self.transcript.open("a", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+
+    def opened(self) -> Any:
+        """One ``start -b`` whose successor started and did not accept yet."""
+        self.harness.accept_on_sleep = False
+        assert self.harness.start("-b", "-w", "0") == continue_session.EXIT_WAITING
+        transfer = _only_transfer()
+        with Store() as store:
+            store.claim_draft(transfer.target_session)
+        return _only_transfer()
+
+
+@pytest.fixture(name="brk")
+def _brk(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> _Break:
+    return _Break(harness, monkeypatch)
+
+
+def _active() -> Any:
+    with Store() as store:
+        return store.active_transfer(SID)
+
+
+def _ps_unreadable(brk: _Break) -> None:
+    brk.monkeypatch.setattr(claude_adapter, "_children_map", PsFailed)
+
+
+_WARNED = {"facts": [{"kind": "warning", "fields": {"source": "collector", "message": "x"}}]}
+
+#: Everything that makes ``start -b`` refuse, each alone.
+REASONS: dict[str, Callable[[_Break], Any]] = {
+    "mode": lambda b: b.mode("shadow"),
+    "prompt": lambda b: b.add(_user("wait", turnOrigin="human")),
+    "queued": lambda b: b.add(_queue("enqueue", "wait")),
+    "agent": lambda b: b.add(_tool("Agent")),
+    "in flight": _ps_unreadable,
+    "facts": lambda b: b.facts.update(_WARNED),
+    "text": lambda b: b.box.append("text"),
+    "typing": lambda b: b.box.append("typing"),
+    "unknown": lambda b: b.box.append("unknown"),
+}
+
+
+@pytest.mark.parametrize("reason", REASONS)
+def test_each_reason_refuses_and_only_a_planned_break(
+    brk: _Break, capsys: pytest.CaptureFixture[str], reason: str
+) -> None:
+    """Nothing opens and no active transfer stays behind; a plain ``start`` in the same
+    world asks none of it."""
+    REASONS[reason](brk)
+    assert brk.harness.start("-b", "-D", "0") == 1
+    refused = [ln for ln in capsys.readouterr().err.splitlines() if ln.startswith("error: ")]
+    assert len(refused) == 1 and reason in refused[0]
+    assert not brk.harness.launches and _active() is None
+
+    brk.asked.clear()
+    assert brk.harness.start("-D", "0") == 0
+    assert len(brk.harness.launches) == 1 and not brk.asked
+    assert _transfers()[-1].origin == ""
+
+
+def test_no_block_no_handoff(brk: _Break) -> None:
+    """``start -b`` typed without a Stop block that asked for it has no anchor."""
+    brk.transcript.write_text(json.dumps(_user("go")) + "\n", encoding="utf-8")
+    assert brk.harness.start("-b") == 1
+    assert not brk.harness.launches and not brk.asked
+
+
+def test_a_planned_break_hands_off_and_stores_what_later_checks_read(brk: _Break) -> None:
+    assert brk.harness.start("-b") == 0
+    done = _only_transfer()
+    assert (done.origin, done.break_policy, done.break_anchor) == (
+        "break",
+        str(brk.policy),
+        ANCHOR,
+    )
+    assert len(brk.asked) == 2  # when it begins and at the launcher call
+
+
+def test_a_draft_at_the_launcher_call_opens_nothing(brk: _Break) -> None:
+    """The second check catches what was typed while the facts and sidecars were written."""
+    brk.box += ["empty", "text"]
+    assert brk.harness.start("-b") == 1
+    failed = _only_transfer()
+    assert not brk.harness.launches and failed.state == "failed" and _active() is None
+    with Store() as store:
+        row = store.get(failed.target_session)
+        assert row is not None and row.archived  # its draft can no longer be launched
+    assert brk.harness.start("-b") == 0  # nothing had started: the same block may ask again
+
+
+@pytest.mark.parametrize("flag", ["-L", "-C", "-T", "-X"])
+def test_flags_that_do_not_combine(brk: _Break, flag: str) -> None:
+    assert brk.harness.start("-b", flag) == 2
+    assert not _transfers()
+
+
+def test_origins_never_mix(brk: _Break, capsys: pytest.CaptureFixture[str]) -> None:
+    """Each kind of start leaves the other's active transfer exactly as it is, also with
+    the mode ``off``."""
+    first = brk.opened()
+    for mode in ("enforce", "off"):
+        brk.mode(mode)
+        assert brk.harness.start("-w", "0") == 1
+        assert "planned break" in capsys.readouterr().err
+        assert _only_transfer() == first
+    brk.mode("enforce")
+    assert cli.main(["continue-session", "abort", first.transfer_id]) == 0
+    assert brk.harness.start("-w", "0") == continue_session.EXIT_WAITING
+    plain = _active()
+    launches = list(brk.harness.launches)
+    for mode in ("enforce", "off"):
+        brk.mode(mode)
+        assert brk.harness.start("-b", "-w", "0") == 1
+        assert "leaves it alone" in capsys.readouterr().err
+        assert _active() == plain and brk.harness.launches == launches
+
+
+def test_a_repeated_start_keeps_its_transfer_and_anchor(brk: _Break) -> None:
+    """A second Stop block must not hide a reply that came between the two blocks."""
+    first = brk.opened()
+    brk.add(_block("anchor-2"))
+    assert brk.harness.start("-b", "-w", "0") == continue_session.EXIT_WAITING
+    again = _only_transfer()
+    assert (again.transfer_id, again.origin, again.break_anchor) == (
+        first.transfer_id,
+        "break",
+        ANCHOR,
+    )
+    brk.add(_user("wait", turnOrigin="human"), _block("anchor-3"))
+    assert brk.harness.start("-b", "-w", "0") == 1
+    assert _only_transfer().state == "failed" and len(brk.harness.launches) == 1
+
+
+def test_one_stop_block_starts_one_successor(brk: _Break) -> None:
+    """After a started successor was given up only a later break may ask again."""
+    first = brk.opened()
+    assert cli.main(["continue-session", "abort", first.transfer_id]) == 0
+    assert brk.harness.start("-b", "-w", "0") == 1
+    assert len(brk.harness.launches) == 1
+    brk.add(_block("anchor-2"))
+    assert brk.harness.start("-b", "-w", "0") == continue_session.EXIT_WAITING
+
+
+# ------------------------------------------------------------------------------ accept
+
+
+def _accept(brk: _Break, transfer: Any) -> tuple[int, bool]:
+    """``accept`` in the successor: ``(exit code, did the ownership hook run?)``."""
+    log = brk.harness.tmp / "hook.log"
+    _hooks(brk.monkeypatch, [_ok_hook(brk.harness.tmp, log)])
+    _as_successor(brk.monkeypatch, brk.harness, transfer.transfer_id)
+    code = cli.main(["continue-session", "accept", transfer.transfer_id])
+    return code, log.exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda b: b.box.append("text"),
+        lambda b: b.box.append("typing"),
+        lambda b: b.box.extend(["unknown"] * 4),
+        lambda b: b.mode("off"),
+        lambda b: b.add(_queue("enqueue", "wait")),
+        lambda b: b.add(_user("wait", turnOrigin="human")),
+        lambda b: b.add(_tool("Agent")),
+        lambda b: b.transcript.unlink(),
+    ],
+    ids=["text", "typing", "unknown", "mode", "queued", "prompt", "agent", "unreadable"],
+)
+def test_a_change_before_the_accept_keeps_the_source(
+    brk: _Break, change: Callable[[_Break], Any]
+) -> None:
+    """The person came back between open and accept: no hook runs, the source stays current,
+    and the stamped refusal lets the sweep close the orphan successor."""
+    transfer = brk.opened()
+    change(brk)
+    assert _accept(brk, transfer) == (1, False)
+    failed = _only_transfer()
+    assert failed.state == "failed" and failed.accept_refused_at > 0 and not failed.hooks_at
+    with Store() as store:
+        source = store.get(SID)
+        assert source is not None and not source.handed_off_to
+
+
+def test_an_unchanged_accept_takes_over(brk: _Break) -> None:
+    """``unknown`` is asked again; once the hooks may run, a repeated start aborts nothing."""
+    transfer = brk.opened()
+    brk.box += ["unknown", "unknown", "unknown"]
+    assert _accept(brk, transfer) == (0, True)
+    done = _only_transfer()
+    assert done.state in ("accepted", "finalized") and done.hooks_at > 0
+
+
+def test_a_refused_start_never_aborts_a_transfer_whose_hooks_began(brk: _Break) -> None:
+    transfer = brk.opened()
+    with Store() as store:
+        assert store.begin_accept_hooks(transfer.transfer_id, 5)
+    brk.box.append("text")
+    assert brk.harness.start("-b", "-w", "0") == continue_session.EXIT_WAITING
+    assert _only_transfer().state == "opened" and brk.box == ["text"]
+
+
+def test_a_slow_check_refuses(brk: _Break) -> None:
+    """The prompt hook has 60 s in all: a check over its share must not start the hooks."""
+    transfer = brk.opened()
+    clock = iter([0.0, 13.0, 13.0, 13.0])
+    brk.monkeypatch.setattr(planned_break.time, "monotonic", lambda: next(clock))
+    assert "too long" in planned_break.accept_refusal(transfer, brk.transcript)
+
+
+# ------------------------------------------------------------------------- replacement
+
+
+def _never(world: _World) -> None:
+    del world
+
+
+def _exits(world: _World) -> None:
+    """The successor registers, is seen alive once, then leaves the registry."""
+    if world.target in world.registered:
+        world.registered.clear()
+    elif world.target not in world.transcripts:
+        world.start_up(prompted=True)
+
+
+def _hangs(prompted: bool) -> Callable[[_World], None]:
+    def script(world: _World) -> None:
+        if world.target not in world.registered:
+            world.start_up(prompted=prompted)
+
+    return script
+
+
+def _claims_only(world: _World) -> None:
+    active = world.active()
+    if active is not None and not active.target_launched_at:
+        world.claim()
+
+
+def _hooks_then_exits(world: _World) -> None:
+    _exits(world)
+    active = world.active()
+    if active is not None and not active.hooks_at:
+        with Store() as store:
+            store.begin_accept_hooks(active.transfer_id, world.now())
+
+
+@pytest.mark.parametrize(
+    ("script", "process_there", "launches"),
+    [
+        (_never, False, 2),  # its draft was withdrawn; the replacement dies too: no third
+        (_exits, False, 2),
+        (_exits, True, 1),  # missed registry polls are no proof
+        (_hooks_then_exits, False, 1),
+        (_claims_only, False, 1),  # never-registered
+        (_hangs(True), True, 1),  # no-accept
+        (_hangs(False), True, 1),  # no-first-turn
+    ],
+    ids=["never-started", "exited", "still-there", "hooked", "unregistered", "stuck", "no-turn"],
+)
+def test_one_replacement_and_only_on_proof(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    brk: _Break,
+    world: _World,
+    capsys: pytest.CaptureFixture[str],
+    script: Callable[[_World], None],
+    process_there: bool,
+    launches: int,
+) -> None:
+    """Two live successors of one session would both work: only a withdrawn draft or a
+    recorded process gone from ``ps`` allows a second one."""
+    table = {pid: PsRow(1, "", "S", "claude") for pid in (5000, 5001) if process_there}
+    brk.monkeypatch.setattr(terminal, "pid_start", lambda _pid: "Mon Nov  2 20:00:00 2026")
+    brk.monkeypatch.setattr(terminal, "ps_table", lambda: {1: PsRow(0, "", "S", "init"), **table})
+    world.script = script
+    assert brk.harness.start("-b", "-w", "2000") == 1
+    assert "nothing moved" in capsys.readouterr().err
+    assert len(brk.harness.launches) == launches and _active() is None
+    rows = _transfers()
+    assert len(rows) == launches and all(row.origin == "break" for row in rows)
+    if launches == 2:
+        assert [row.break_replaces for row in rows] == ["", rows[0].transfer_id]
+
+
+def test_a_replacement_needs_a_fresh_admission(brk: _Break, world: _World) -> None:
+    """The person started typing while the first successor failed to start."""
+    world.script = _never
+    brk.box += ["empty", "empty", "text"]
+    assert brk.harness.start("-b", "-w", "2000") == 1
+    assert len(brk.harness.launches) == 1 and _active() is None

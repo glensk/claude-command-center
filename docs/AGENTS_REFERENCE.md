@@ -402,6 +402,14 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   keep-warm fact, and a `$VAR`, short or other-session id still vetoes.
 - **The successor is NEW**: a draft with a fresh UUID launched through `start-job`
   (`--session-id`), never `--resume`; `-n` writes nothing (not even the trust flag).
+- **A planned-break transfer proves the person is away, three times** (tp#3656,
+  `planned_break.py`). `Transfer.origin = "break"` (`start -b`) is asked for mode, transcript
+  and an empty input box at the start, in `accept_as` before `_publish_steps`, and in
+  `handoff_close.close_source` between `_bind_debt` and the signal; unknown always refuses.
+  `begin_accept_hooks` (`hooks_at`) and the `unhooked` abort exclude each other by CAS: never
+  abort such a transfer once its hooks may run. One replacement at most, on
+  `SuccessorWatch.exit_proven` or a won withdraw, never on missed registry polls. Origins never
+  mix (`_origin_conflict`). Reasons never quote the transcript or the box.
 - **A deferred transfer launches nothing until authorized** (tp#3247 B5a): `start -L -K`
   stores `deferred` with no draft row; only `authorize_transfer` (park generation + the
   source's clean-exit receipt) moves it to `authorized`, only `continue-session launch` moves

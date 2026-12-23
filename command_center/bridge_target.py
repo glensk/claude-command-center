@@ -61,7 +61,9 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
+# pylint: disable=too-many-lines  # one module owns every check of a live target
 
+import dataclasses
 import fcntl
 import os
 import time
@@ -819,6 +821,70 @@ def _guard_input_tty(
     if box.state == "empty":
         return None
     raise _draft_refusal(strict, f"the draft check found the input box {box.state}", box.state)
+
+
+#: The four answers of :func:`draft_check`. Only :data:`DRAFT_EMPTY` is a proof.
+DRAFT_EMPTY = "empty"
+DRAFT_TEXT = "text"
+DRAFT_TYPING = "typing"
+DRAFT_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class DraftCheck:
+    """What :func:`draft_check` found: a state and a short reason, never the draft."""
+
+    state: str
+    reason: str
+
+    def to_dict(self) -> dict[str, str]:
+        """The JSON shape of ``ccc draft-check -j``."""
+        return {"state": self.state, "reason": self.reason}
+
+
+def draft_check(deps: BridgeDeps, session_id: str) -> DraftCheck:
+    """Is *session_id*'s input box provably empty? Read-only, never raises (tp#3656).
+
+    Unlike :func:`guard_input_empty` it does NOT need an idle session: a Stop hook asks
+    while the turn still counts as busy. The tab is revalidated, the typing guard runs with
+    at least :data:`DRAFT_TYPING_GUARD_SEC` before the read and again after it (its window
+    then also covers the read), and the box is parsed ``strict``. A terminal without a draft
+    read, an ambiguous tab and every error are ``unknown``.
+    """
+    try:
+        return _draft_check(deps, session_id)
+    except BridgeError as exc:
+        state = DRAFT_TYPING if exc.code == "user_active" else DRAFT_UNKNOWN
+        return DraftCheck(state, exc.message.split(" — ", maxsplit=1)[0])
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return DraftCheck(DRAFT_UNKNOWN, f"the draft check failed ({type(exc).__name__})")
+
+
+def _draft_check(deps: BridgeDeps, session_id: str) -> DraftCheck:
+    """:func:`draft_check`'s body; a refusal of the target or typing guards raises."""
+    from . import composer
+    from .reboot_park import no_draft_read
+
+    live = require_live(deps, session_id)
+    tab = tab_for(deps, live)
+    why = no_draft_read(deps, tab)
+    if why:
+        return DraftCheck(DRAFT_UNKNOWN, why)
+    revalidate(deps, session_id, tab)
+    window = max(deps.typing_guard_sec(), DRAFT_TYPING_GUARD_SEC)
+    guard_user_active(dataclasses.replace(deps, typing_guard_sec=lambda: window), tab)
+    started = deps.monotonic()
+    ref = parse_tty_tab(tab)
+    box = composer.parse_screen(
+        deps.draft_screen(ref[1]) if ref is not None else deps.screen(tab), strict=True
+    )
+    if box.state == "text":
+        return DraftCheck(DRAFT_TEXT, "typed text is waiting in the input box")
+    if box.state != "empty":
+        return DraftCheck(DRAFT_UNKNOWN, f"the input box is {box.state}")
+    after = window + max(0.0, deps.monotonic() - started)
+    guard_user_active(dataclasses.replace(deps, typing_guard_sec=lambda: after), tab)
+    return DraftCheck(DRAFT_EMPTY, "the input box is empty")
 
 
 @contextmanager

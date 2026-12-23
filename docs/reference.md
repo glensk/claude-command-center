@@ -151,6 +151,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards (other launchers: the live Claude session list, reopened through the launcher without window geometry).
 - `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc prepare-restart` (`-d/--deadline MIN`, `-w/--wait MIN`, `-o/--only SID`, `-s/--status`, `-u/--undo`, `-n/--dry-run`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) · `ccc update-window-drill` (`-P`, `-F`, `-a`, `-t HH:MM`, `-s`, `-u`, `-r`, `-i UUID`, `-W N`, `-D N`, `-S KIND=LABEL`, `-j`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
 - `ccc sessions` · `ccc inspect` · `ccc send` · `ccc answer` · `ccc close` · `ccc lineage` · `ccc user-aims` · `ccc delivery` · `ccc events` · `ccc sent` · `ccc name` (all `-j`) — the voice-bridge JSON CLI: list, read, message, answer and close live sessions, list a session's predecessors, every session's hand-set AIM and done flag, what ccc itself typed into a session; see "The voice-bridge JSON CLI" below.
+- `ccc draft-check -s SID [-j]` — is a live session's input box provably empty? Prints one state (`empty`, `text`, `typing` or `unknown`) with a short reason, never the text; read-only, also for a busy session. `unknown` = not provable: no draft read on this terminal, `bridge_draft_read` off on Ghostty, an ambiguous tab or any error. Exit 0 for every state, 2 for wrong usage.
 - `ccc input-ledger [-S | -A [-F] | -D] [-j]` — show, arm or disarm the input ledger's coverage watermark (the read side of `ccc sent`); see "The input ledger" below.
 
 **Obsidian**
@@ -2752,6 +2753,35 @@ default: no wait) folds the drain into `start`: before any facts are collected i
 same detector as `drain` (keep-warm timers and the session's OWN `tp wake-wait -S <its full
 id>` doorbell never count; nothing is signalled) for at most N seconds; work still in flight then prints the inventory and exits 1 with no transfer row,
 no handoff file and no launch — the source stays authoritative.
+
+**A handoff a hook asked for: `-b/--planned-break`** (tp#3656, `planned_break.py`). A Stop
+hook may tell a main session to hand off at a planned break. Nobody asked for that handoff, so
+`start -b` refuses (exit 1, one line, nothing opened, no active transfer left) unless all of
+this is proven:
+
+- the mode `break_handoff.mode` in the relay policy file is `enforce`
+  (`~/.claude/hooks/cc_relay_modes.json`, or `CC_RELAY_MODES_FILE`). A missing file or key and
+  an unknown value are `off`, and the file's `off` beats the environment. `CC_RELAY_BREAK=0`
+  and `CC_NO_CONTEXT_RELAY=1` switch it off; `CC_RELAY_BREAK=enforce` lifts a `shadow` file
+  for the start only;
+- the transcript holds the Stop block that asked (its text names `continue-session start` with
+  `-b` or `--planned-break`), and after it no typed prompt, no queued message, no started agent
+  or background task;
+- no required facts provider failed and none warned about held items, plans or the to-do list;
+- nothing is in flight, and the process table is readable;
+- the input box is `empty` (as `ccc draft-check` reads it).
+
+It asks when it begins and again directly before the launcher. The successor's `accept` asks
+the mode, the transcript and the box a third time, before the first ownership hook; a refusal
+fails the transfer, the source keeps its work and the daemon sweep closes the successor's tab.
+The closer asks the mode and the box a last time directly before its signal; while they refuse,
+the old tab stays open and the sweep tries again. Accept and closer read the policy file whose
+path the transfer stores, so that file itself must say `enforce`.
+
+One Stop block starts one successor. It is replaced once at most, and only when its draft was
+withdrawn unlaunched or its recorded process is gone from `ps`. A planned-break transfer and
+any other one never adopt or replace each other: the second `start` refuses. `-b` does not
+combine with `-L`, `-C`, `-T` or `-X`.
 
 **The own `tp wake-wait` doorbell is disposable** (tp#2557). Every `continue-session` inventory
 (`state`, `drain`, the `start` preflight and `-D` drain, `collect`/handoff facts, `lean-check`)
