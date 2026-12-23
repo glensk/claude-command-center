@@ -509,7 +509,7 @@ def test_a_stale_wallet_reading_cannot_block(monkeypatch: pytest.MonkeyPatch) ->
     [
         ('level=ERROR error.error="AI_APICallError: Rate limit exceeded. Try later."', False),
         ("Free usage exceeded, subscribe to Go", False),
-        ("\x1b[0m\n> build · muse-spark-1.3-contributor-free\n", None),
+        ("\x1b[0m\n> build · deepseek-v4.1-flash-free\n", None),
         ("timestamp=2026-09-19T14:20:20.764Z level=INFO message=started", None),
         ("hallo", True),
     ],

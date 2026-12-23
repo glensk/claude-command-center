@@ -175,7 +175,8 @@ DEFAULTS: dict[str, object] = {
     # served or is refused. `ccc quota -P` does that; these two govern it. The timeout is
     # load-bearing — a spent free tier makes `opencode run` enter its own retry schedule
     # and sit there for minutes rather than failing fast.
-    "opencode_free_model": "muse-spark-1.3-contributor-free",  # what -P asks (Zen rotates these)
+    # Only the fallback for -P (Zen rotates these). A free tier: no private text goes there.
+    "opencode_free_model": "deepseek-v4.1-flash-free",
     # 150 s, not 30: when the tier is spent the CLI hangs on its first attempt for
     # ~90 s before it logs anything, so a shorter cap reports "inconclusive" every
     # single time it matters. A SERVED request still answers in seconds — the probe
@@ -1450,7 +1451,7 @@ class Config:
     # it is a measurement you record with `ccc quota -C`. See DEFAULTS.
     opencode_credit_usd: float = 0.0
     opencode_usage_refresh_sec: int = 900
-    opencode_free_model: str = "muse-spark-1.3-contributor-free"
+    opencode_free_model: str = "deepseek-v4.1-flash-free"
     opencode_probe_timeout_sec: int = 150
     opencode_probe_ttl_sec: int = 3600
     # What Muse Code spend is measured against, in USD — the `budget` bar's denominator
