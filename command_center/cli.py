@@ -9927,7 +9927,8 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "-f",
         "--force",
         action="store_true",
-        help="treat every manifest as post-restart (ignore the boot-id check)",
+        help="treat every manifest as post-restart (ignore the boot-id check); refused for a "
+        "manifest that reopens idle sessions unless the boot really changed",
     )
     p_rresume.add_argument(
         "-m", "--manifest", metavar="PATH", help="resume only this manifest file"

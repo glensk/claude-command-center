@@ -23,7 +23,7 @@ from command_center import update_window as uw
 ZRH = ZoneInfo("Europe/Zurich")
 
 
-BOOT = "1765000000.1"
+BOOT = "AAAAAAAA-0000-4000-8000-000000000001"
 
 
 def _at(hour: int, minute: int = 0, day: int = 10) -> datetime:

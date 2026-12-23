@@ -8,7 +8,9 @@ recovery lock (``<root>/.resume.lock``; a concurrent run is refused), RELOADS ev
 under it before any side effect, and walks every manifest that is not ``done`` (``-m PATH``:
 just that one). Two modes per manifest:
 
-* **post-reboot** — the boot id differs from the manifest's (or ``-f``). The terminal
+* **post-reboot** — the boot id differs from the manifest's (:func:`reboot_park.
+  compare_boots`; or ``-f``, refused for a ``reopen_idle`` manifest without a proven
+  restart). Not comparable ids are an error of that manifest, nothing touched. The terminal
   backend (config ``launcher``: ``ghostty``; ``term-open``: the terminal its ``probe -j``
   names, tp#3467 B8d; else ``iterm``) is resolved ONCE per tick
   (tp#3396 B3) and pins the app start, the probe and every child launch. When an entry
@@ -434,9 +436,30 @@ def open_manifests(root: Path) -> list[tuple[Path, dict[str, Any]]]:
     return found
 
 
+def mode_error(data: dict[str, Any], boot: str, force: bool) -> str:
+    """Why this manifest must not be touched (``""``: no objection).
+
+    Post-reboot mode counts as proof that the old sessions are gone, so ``-f`` cannot claim
+    it for a manifest that reopens its idle sessions (``reopen_idle``)."""
+    relation = rp.compare_boots(data.get("boot_id"), boot)
+    if force:
+        if data.get("reopen_idle") and relation != rp.BOOT_OTHER:
+            return (
+                "-f refused: this manifest reopens idle sessions and no restart is proven "
+                f"(boot: {relation}) — manifest left unchanged"
+            )
+        return ""
+    if relation == rp.BOOT_UNKNOWN:
+        return rp.boot_unknown_reason(data.get("boot_id"), boot)
+    return ""
+
+
 def mode_for(data: dict[str, Any], boot: str, force: bool) -> str | None:
-    """``post_reboot`` / ``same_boot``, or ``None`` when this manifest is not ours yet."""
-    if force or (data.get("boot_id") and data.get("boot_id") != boot):
+    """``post_reboot`` / ``same_boot``, or ``None`` when this manifest is not ours (yet):
+    refused by :func:`mode_error`, or its park is not finished."""
+    if mode_error(data, boot, force):
+        return None
+    if force or rp.compare_boots(data.get("boot_id"), boot) == rp.BOOT_OTHER:
         return MODE_POST_REBOOT
     if data.get("phase") == "parked":
         return MODE_SAME_BOOT
@@ -1311,11 +1334,12 @@ def _wait_for_app(deps: ResumeDeps, root: Path, deadline: float, backend: str) -
         deps.sleep(min(PROBE_RETRY_SEC, left))
 
 
-def _summary(path: Path, data: dict[str, Any], mode: str | None) -> dict[str, Any]:
+def _summary(path: Path, data: dict[str, Any], mode: str | None, error: str) -> dict[str, Any]:
     return {
         "generation": data.get("generation"),
         "manifest": str(path),
         "mode": mode,
+        "error": error,
         "phase": data.get("phase"),
         "counts": outcome_counts(data),
         "hold_release": (data.get("resume") or {}).get("hold_release"),
@@ -1351,11 +1375,12 @@ def resume(
     root = deps.root()
     boot = deps.boot_id()
     if not boot and not force:
-        raise RuntimeError("cannot read the boot id (kern.boottime) — nothing resumed")
+        raise RuntimeError("cannot read the boot id — nothing resumed")
     result: dict[str, Any] = {"boot_id": boot, "dry_run": dry_run, "manifests": []}
     if dry_run:
         result["manifests"] = [
-            _summary(p, d, mode_for(d, boot, force)) for p, d in _picked(root, manifest)
+            _summary(p, d, mode_for(d, boot, force), mode_error(d, boot, force))
+            for p, d in _picked(root, manifest)
         ]
         return result
     lock_root = manifest.parent if manifest is not None else root
@@ -1375,7 +1400,8 @@ def resume(
         for path, data, mode in work:
             if mode is not None and bridge is not None:
                 Resumer(deps, bridge, path, data, mode, backend=backend).run(until)
-            result["manifests"].append(_summary(path, data, mode))
+            error = mode_error(data, boot, force)
+            result["manifests"].append(_summary(path, data, mode, error))
     result["reservation_cleanup"] = drain_reservations(deps.reservations)
     return result
 
@@ -1396,10 +1422,12 @@ def _print(result: dict[str, Any], as_json: bool, out: Any) -> None:
     if not result["manifests"]:
         print(f"{head}reboot-resume: no open manifest", file=out)
     for m in result["manifests"]:
-        mode = m["mode"] or "skipped (park of this boot not finished)"
+        mode = m["mode"] or ("error" if m["error"] else "skipped (park of this boot not finished)")
         print(
             f"{head}reboot-resume {m['generation']} [{mode}] {m['phase']}: {m['counts']}", file=out
         )
+        if m["error"]:
+            print(f"  error: {m['error']}", file=out)
         if m.get("hold_release"):
             print(f"  tp hold: {m['hold_release']}", file=out)
         for e in m["entries"]:
@@ -1427,4 +1455,4 @@ def run(args: argparse.Namespace, deps: ResumeDeps | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     _print(result, args.json, sys.stdout)
-    return 0
+    return 1 if any(m["error"] for m in result["manifests"]) else 0

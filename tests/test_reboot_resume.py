@@ -16,6 +16,7 @@ import pytest
 from resumestub import (
     ACCOUNT,
     GEN,
+    NEW_BOOT,
     OLD_BOOT,
     SID_A,
     SID_B,
@@ -391,6 +392,34 @@ def test_force_treats_same_boot_as_post_reboot(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)], phase="parking")
     rr.resume(machine.deps(), force=True)
     assert machine.probes and _states(path)[SID_A] == rr.RS_ACCEPTED
+
+
+@pytest.mark.parametrize(
+    ("recorded", "force", "why"),
+    [
+        (OLD_BOOT, True, "-f refused"),
+        ("1765000000.1", True, "-f refused"),
+        ("1765000000.1", False, "cannot tell"),
+    ],
+    ids=["force-same-boot", "force-old-id", "old-id"],
+)
+def test_a_reopening_manifest_needs_a_proven_restart(
+    machine: Machine, capsys: pytest.CaptureFixture[str], recorded: str, force: bool, why: str
+) -> None:
+    """Regression: ``-f`` claimed post-reboot mode, the proof that the old sessions are gone,
+    on the boot they still run in."""
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    rp.write_manifest(path, {**_load(path), "boot_id": recorded, "reopen_idle": True})
+    before = path.read_bytes()
+    machine.boot = OLD_BOOT
+    args = argparse.Namespace(manifest=str(path), force=force, dry_run=False, json=False)
+    assert rr.run(args, machine.deps()) == 1
+    assert why in capsys.readouterr().out
+    assert path.read_bytes() == before and machine.calls == [] and machine.probes == []
+    machine.boot = NEW_BOOT
+    if recorded == OLD_BOOT:  # a real restart: -f is accepted again
+        assert rr.run(args, machine.deps()) == 0
+        assert _states(path)[SID_A] == rr.RS_ACCEPTED
 
 
 # --------------------------------------------------------------------------- #

@@ -22,7 +22,7 @@ from command_center.transfer_store import DEFERRED, FAILED, Transfer
 GEN = "gen-test-1"
 
 
-BOOT = "1765000000.1"
+BOOT = "AAAAAAAA-0000-4000-8000-000000000001"
 
 
 START = "Thu Dec 10 00:30:00 2026"

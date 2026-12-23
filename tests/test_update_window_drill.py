@@ -25,7 +25,7 @@ from command_center import update_window_drill as d
 # pylint: disable=too-many-lines  # one runner's tests: arming, firing, preflight, the stager
 
 ZRH = ZoneInfo("Europe/Zurich")
-BOOT = "1765000000.1"
+BOOT = "AAAAAAAA-0000-4000-8000-000000000001"
 IDLE_SID = "11111111-1111-4111-8111-111111111111"
 TYPED_SID = "22222222-2222-4222-8222-222222222222"
 TURN_SID = "33333333-3333-4333-8333-333333333333"
@@ -405,7 +405,7 @@ def test_fire_out_of_window_does_nothing_and_keeps_the_claim(fake: Fake) -> None
 
 def test_fire_on_another_boot_or_night_does_nothing(fake: Fake) -> None:
     deps = _record_and_arm(fake)
-    fake.boot = "1765999999.9"
+    fake.boot = "BBBBBBBB-0000-4000-8000-000000000002"
     assert _fire_at(fake, deps, _at(1, 30)) == 0
     fake.boot = BOOT
     assert _fire_at(fake, deps, _at(1, 30, day=16)) == 0
@@ -1039,7 +1039,7 @@ def test_update_window_relaunches_only_after_a_changed_boot_release(tmp_path: Pa
 
     deps = dataclasses.replace(wf.deps(), resume=resume, drill_relaunch=relaunch)
     created = datetime(2026, 12, 15, 1, 0, tzinfo=ZRH).astimezone(UTC)
-    wf.manifest("gpost", boot="1764000000.9", created=created)
+    wf.manifest("gpost", boot="BBBBBBBB-0000-4000-8000-000000000002", created=created)
     rc, rec = uw.tick(deps)
     assert rc == 0 and not calls and "drill_relaunch" not in rec["manifests"][0]
     release["value"] = "released"

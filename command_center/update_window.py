@@ -7,6 +7,8 @@ open ``ccc reboot-park`` manifests:
 
 * **An open manifest exists** (any time) — never parks again:
 
+  - boot ids not comparable (:func:`reboot_park.compare_boots`: one unreadable, or an old
+    ``kern.boottime`` value) → an error for it (exit 1), the manifest unchanged;
   - boot id changed → ``ccc reboot-resume`` for it (post-reboot mode); once its hold is
     released, a night drill generation's requeued fixture launches are submitted
     (``update_window_drill.relaunch_fixtures``, tp#3247 B11x);
@@ -330,7 +332,9 @@ def _default_live_sessions() -> list[str]:
 def _default_resume(manifest: Path) -> tuple[int, dict[str, Any] | str]:
     """One ``ccc reboot-resume -m`` run → ``(exit status, result or error)``."""
     try:
-        return 0, rr.resume(rr.ResumeDeps(), manifest=manifest)
+        result = rr.resume(rr.ResumeDeps(), manifest=manifest)
+        errors = [m["error"] for m in result["manifests"] if m["error"]]
+        return (1, f"error: {'; '.join(errors)}") if errors else (0, result)
     except rr.NotReady as exc:
         return rr.EXIT_NOT_READY, f"not ready: {exc}"
     except (RuntimeError, ValueError, OSError) as exc:
@@ -684,7 +688,12 @@ def _handle_open(ctx: _Ctx, path: Path, data: dict[str, Any]) -> tuple[dict[str,
     deps, now_local, dry_run = ctx.deps, ctx.now_local, ctx.dry_run
     gen = str(data.get("generation") or path.stem)
     step: dict[str, Any] = {"generation": gen, "phase": data.get("phase")}
-    if ctx.boot and data.get("boot_id") and data.get("boot_id") != ctx.boot:
+    relation = rp.compare_boots(data.get("boot_id"), ctx.boot)
+    if relation == rp.BOOT_UNKNOWN:
+        reason = rp.boot_unknown_reason(data.get("boot_id"), ctx.boot)
+        step.update(action="error", result=reason, rc=1)
+        return step, 1
+    if relation == rp.BOOT_OTHER:
         step["action"] = "resume_post_reboot"
         rc = _resume(deps, path, step, dry_run)
         if not dry_run:

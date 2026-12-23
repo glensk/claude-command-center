@@ -12,6 +12,8 @@ from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
 from command_center import update_window as uw
 
+OTHER_BOOT = "BBBBBBBB-0000-4000-8000-000000000002"
+
 
 # --------------------------------------------------------------------------- #
 # Window and signal parsing
@@ -184,7 +186,7 @@ def test_same_boot_inside_the_window_waits(fake: Fake) -> None:
 
 
 def test_post_reboot_resumes_even_inside_the_window(fake: Fake) -> None:
-    path = fake.manifest("g1", boot="1764000000.9", created=_at(1, 0))
+    path = fake.manifest("g1", boot=OTHER_BOOT, created=_at(1, 0))
     fake.now = _at(3, 30)
     rc, rec = uw.tick(fake.deps())
     assert rc == 0 and rec["manifests"][0]["action"] == "resume_post_reboot"
@@ -192,8 +194,29 @@ def test_post_reboot_resumes_even_inside_the_window(fake: Fake) -> None:
     assert not fake.parks and not fake.holds
 
 
+@pytest.mark.parametrize(
+    ("recorded", "current"),
+    [("1765000000.1", OTHER_BOOT), (OTHER_BOOT, ""), ("", OTHER_BOOT)],
+    ids=["old-boottime", "unreadable-now", "never-recorded"],
+)
+def test_incomparable_boot_ids_are_an_error_and_change_nothing(
+    fake: Fake, recorded: str, current: str
+) -> None:
+    """Regression: an old ``kern.boottime`` id counted as a restart, an unreadable id as the
+    same boot; either way the tick acted on the manifest without knowing."""
+    path = fake.manifest("g1", boot=recorded, created=_at(1, 0))
+    before = path.read_bytes()
+    fake.boot, fake.now = current, _at(7, 0)
+    rc, rec = uw.tick(fake.deps())
+    (step,) = rec["manifests"]
+    assert rc == 1 and step["action"] == "error" and "cannot tell" in step["result"]
+    assert path.read_bytes() == before
+    assert not fake.resumes and not fake.parks
+    assert uw.outcome(rc, rec) == ("error", "reconcile: g1 error")
+
+
 def test_post_reboot_not_ready_exits_75(fake: Fake) -> None:
-    fake.manifest("g1", boot="1764000000.9", created=_at(1, 0))
+    fake.manifest("g1", boot=OTHER_BOOT, created=_at(1, 0))
     fake.resume_rc = rr.EXIT_NOT_READY
     rc, rec = uw.tick(fake.deps())
     assert rc == rr.EXIT_NOT_READY

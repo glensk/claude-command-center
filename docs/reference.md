@@ -663,6 +663,7 @@ at the opening). `ccc install-update-window [-n] [-u]` writes its plist to
 | no open manifest, inside the night window (`update_window`, default `"01:00-06:00"` local), gate true | take the tp dispatcher hold, then `ccc reboot-park` with its token |
 | no open manifest, gate false or outside the window | nothing (a late wake never parks) |
 | open manifest, boot id changed | `ccc reboot-resume` (post-reboot mode) |
+| open manifest, boot ids not comparable (one unreadable, or an old `kern.boottime` value) | an error for that manifest (exit 1), nothing changed in it |
 | open manifest, same boot, still inside its window | rescan for sessions started since the inventory, park them in the same generation, wait |
 | open manifest, same boot, park interrupted | continue it (`ccc reboot-park -g <generation>`) |
 | open manifest, same boot, its window over | `ccc reboot-resume` (same-boot mode: the restart did not happen) |
@@ -723,7 +724,7 @@ otherwise). The night drill gates the restart on it.
 **The manifest.** `ccc reboot-park [-n] [-a] [-d MIN] [-o SID] [-g ID] [-t TOKEN] [-j]` first takes
 a `ccc snapshot`, then writes `$CLAUDE_HOME/command-center/reboot-park/<generation>.json`
 (dir `0700`, file `0600`, atomic + fsync) BEFORE anything is typed anywhere: boot id
-(`kern.boottime`), generation, hold token, snapshot name, window and deadline, and a park
+(`kern.bootsessionuuid`; Linux: `/proc`'s `boot_id`), generation, hold token, snapshot name, window and deadline, and a park
 request for EVERY live interactive Claude session (UUID, account directory and its unique
 configured label, `no_codex`, cwd, iTerm tab/pane, pid, tty). A session whose account is
 unknown, ambiguous or conflicted is recorded `refused` with the reason, never dropped;
@@ -874,7 +875,8 @@ per-source lock, inherited by the tp child, serializes the writes.
 
 **Rollback.** `ccc install-update-window -u` boots the agent out and removes its plist; no
 tick runs after that. An open manifest can still be finished by hand with `ccc
-reboot-resume` (`-f` treats every manifest as post-restart; without it a same-boot
+reboot-resume` (`-f` treats every manifest as post-restart, but is refused for one with
+`reopen_idle` unless the boot id really changed; without it a same-boot
 manifest is resumed in same-boot mode once its window is over).
 
 **Diagnosing an unreachable iTerm.** `ccc update-window -D [-p UUID] [-j]` is read-only (no

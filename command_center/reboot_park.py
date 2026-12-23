@@ -8,7 +8,7 @@ One run (a *generation*) does, in this order:
 1. **Manifest first.** ``ccc snapshot`` is taken, then
    ``$CCC_HOME/command-center/reboot-park/<generation>.json`` (dir ``0700``, file ``0600``,
    ``mkstemp`` + ``fsync`` + ``os.replace``) is written with the boot id
-   (``kern.boottime``), the generation, the tp hold token (when given), the snapshot name and
+   (``kern.bootsessionuuid``), the generation, the tp hold token (when given), the snapshot name and
    a park request (state ``pending``) for EVERY live interactive Claude session (UUID,
    account ``config_dir`` and its unique configured label, ``no_codex``, cwd, iTerm
    tab/pane, pid, tty) — BEFORE anything is typed anywhere. A session whose account is
@@ -508,32 +508,57 @@ def _default_activity(entry: dict[str, Any]) -> str:
     return ("in flight: " + "; ".join([*inv.reasons, *inv.unknown_processes()]))[:300]
 
 
-def parse_boottime(text: str) -> str:
-    """``kern.boottime`` (``{ sec = 1765000000, usec = 12345 } …``) → ``"1765000000.12345"``."""
-    match = re.search(r"sec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)", text)
-    return f"{match.group(1)}.{match.group(2)}" if match else ""
+#: The answers of :func:`compare_boots`.
+BOOT_SAME = "same"
+BOOT_OTHER = "other"
+BOOT_UNKNOWN = "unknown"
+_BOOT_UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def _is_boot_uuid(value: str) -> bool:
+    return bool(_BOOT_UUID_RE.fullmatch(value))
 
 
 def boot_id() -> str:
-    """This boot's identity: ``kern.boottime`` on macOS, ``/proc``'s boot id on Linux."""
+    """This boot's identity: ``kern.bootsessionuuid`` on macOS, ``/proc``'s boot id on Linux
+    (``""``: unreadable). Never ``kern.boottime``: its value shifts with clock corrections
+    while the machine stays up, which would look like a restart."""
+    if sys.platform != "darwin":
+        try:
+            return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
     exe = "/usr/sbin/sysctl" if os.path.exists("/usr/sbin/sysctl") else "sysctl"
     try:
         out = subprocess.run(
-            [exe, "-n", "kern.boottime"],
+            [exe, "-n", "kern.bootsessionuuid"],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        out = ""
-    found = parse_boottime(out or "")
-    if found:
-        return found
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
-    except OSError:
         return ""
+    found = (out or "").strip()
+    return found if _is_boot_uuid(found) else ""
+
+
+def compare_boots(recorded: Any, current: str) -> str:
+    """The ONE decision whether a manifest's *recorded* boot id names the *current* boot:
+    :data:`BOOT_OTHER` (a proven restart: both are UUIDs and differ), :data:`BOOT_SAME`, or
+    :data:`BOOT_UNKNOWN` (an id is empty or no UUID, e.g. an old ``kern.boottime`` value)."""
+    old = str(recorded or "")
+    if not (_is_boot_uuid(old) and _is_boot_uuid(current)):
+        return BOOT_UNKNOWN
+    return BOOT_SAME if old.lower() == current.lower() else BOOT_OTHER
+
+
+def boot_unknown_reason(recorded: Any, current: str) -> str:
+    """The error text of a :data:`BOOT_UNKNOWN` comparison."""
+    return (
+        f"cannot tell whether the machine restarted (manifest boot id {recorded or 'missing'}, "
+        f"current {current or 'unreadable'}) — manifest left unchanged"
+    )
 
 
 @dataclass
@@ -2453,7 +2478,7 @@ def park(  # pylint: disable=too-many-arguments,too-many-locals
     with park_lock(root):
         boot = deps.boot_id()
         if not boot:
-            raise RuntimeError("cannot read the boot id (kern.boottime) — nothing parked")
+            raise RuntimeError("cannot read the boot id — nothing parked")
         if path.exists():
             data = load_manifest(path)
             if data.get("boot_id") != boot:

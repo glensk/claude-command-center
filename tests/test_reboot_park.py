@@ -12,6 +12,7 @@ import dataclasses
 import json
 import signal
 import stat
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -643,9 +644,27 @@ def test_handoff_validity(tmp_path: Path) -> None:
     assert rp.handoff_ok(path, GEN)
 
 
-def test_boottime_parse_and_generation_check(machine: Machine) -> None:
-    assert rp.parse_boottime("{ sec = 1765000000, usec = 12 } Wed Dec 10") == "1765000000.12"
-    assert rp.parse_boottime("garbage") == ""
+def test_boot_id_is_stable_within_one_boot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: ``kern.boottime`` moves with clock corrections, so one boot had two ids;
+    an unreadable UUID must not fall back to it."""
+    values = {"kern.bootsessionuuid": f"{BOOT}\n", "kern.boottime": ""}
+
+    def sysctl(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, values[argv[-1]], "")
+
+    monkeypatch.setattr(rp.sys, "platform", "darwin")
+    monkeypatch.setattr(rp.subprocess, "run", sysctl)
+    seen = set()
+    for usec in (139254, 371558):
+        values["kern.boottime"] = f"{{ sec = 1765000000, usec = {usec} }} Wed Dec 10"
+        seen.add(rp.boot_id())
+    assert seen == {BOOT}
+    for bad in ("", "garbage", values["kern.boottime"]):
+        values["kern.bootsessionuuid"] = bad
+        assert rp.boot_id() == ""
+
+
+def test_generation_check(machine: Machine) -> None:
     with pytest.raises(RuntimeError, match="invalid generation"):
         machine.park(generation="../x")
 
