@@ -119,12 +119,13 @@ from . import codex_ledger, config, seat_rota, usage  # pylint: disable=wrong-im
 # none of the noise. Restoring it is one entry in ``providers`` if the tier returns.
 # v2 stayed v2 on 2026-09-19 for the OpenCode Zen rungs, same reason as the Antigravity
 # pair — they are NEW ROWS: ``providers`` gains ``opencode:free`` and ``opencode:priv``,
-# both kind ``opencode``, whose ``command`` fields are the shell aliases ``ofree`` and
-# ``opriv``. Both are normally ``unknown``: Zen publishes no meter of any kind, and the
-# one measurable quantity — what THIS machine spent, read from opencode's own sqlite
-# store — is a spend figure, not an allowance. The priv row therefore carries a
-# ``wallet`` window ONLY when the user has named the top-up (``opencode_credit_usd``), and
-# an empty wallet blocks it as LOCAL POLICY (``blocked_by="wallet"``), not as provider
+# both kind ``opencode``, whose ``command`` fields are plain ``opencode`` calls (until
+# 2026-12-23 two shell shortcuts, since deleted). Both are normally ``unknown``: Zen
+# publishes no meter of any kind, and the one measurable quantity — what THIS machine
+# spent, read from opencode's own sqlite store — is a spend figure, not an allowance.
+# The priv row therefore carries a ``wallet`` window ONLY when the user has named the
+# top-up (``opencode_credit_usd``), and an empty wallet blocks it as LOCAL POLICY
+# (``blocked_by="wallet"``), not as provider
 # exhaustion. A consumer that iterates rows reads them with the usual field set; one
 # that looks providers up by name never sees them.
 # v2 stayed v2 on 2026-09-20 for the Muse Code rung, same reason — ONE NEW ROW: ``providers``
@@ -193,8 +194,8 @@ _AGY_WINDOW_NAMES = {bucket: window for _pid, bucket, window in _AGY_ROWS}
 # OpenCode Zen is two rungs for the same reason Antigravity is: one command spends
 # money and the other does not, and nothing about them is shared but the binary.
 #
-#   opencode-free  ofree   a free Zen model      — costs nothing, has no published meter
-#   opencode-priv  opriv   opencode's own default — costs money, has no published balance
+#   opencode-free  a free Zen model      — costs nothing, has no published meter
+#   opencode-priv  the paid Zen wallet   — costs money, has no published balance
 #
 # Zen answers 404 on every usage/billing endpoint and documents no rate limits, so
 # NEITHER row can prove headroom and both stay ``unknown`` unless something authoritative
@@ -400,9 +401,9 @@ _CANONICAL_SEAT: dict[str, dict[str, str]] = {
 }
 
 # The shell command that opens a rung, where the name does not already say it. Claude's
-# seats follow a rule (`claude:work` -> `cwork`); OpenCode's are two fixed aliases, and
-# a rule invented to cover two cases would just be a lookup table with extra steps.
-_SEAT_COMMANDS = {"opencode:free": "ofree", "opencode:priv": "opriv"}
+# seats follow a rule (`claude:work` -> `cwork`). The paid OpenCode rung passes no `-m`:
+# opencode's own config picks the model. The free one is built in :func:`seat_command`.
+_SEAT_COMMANDS = {"opencode:priv": "opencode"}
 
 
 def display_id(pid: str) -> str:
@@ -473,6 +474,8 @@ def seat_command(pid: str) -> str:
     """
     if fixed := _SEAT_COMMANDS.get(pid):
         return fixed
+    if pid == "opencode:free":  # Zen rotates the free models, so the id is config
+        return f"opencode -m opencode/{config.load_config().opencode_free_model}"
     kind, _sep, seat = pid.partition(":")
     if kind != "claude" or not seat:
         return ""
@@ -2646,8 +2649,8 @@ def _opencode_priv_row(pid: str, snap: usage.OpencodeUsage | None, now: int) -> 
 def _opencode_quotas(now: int, cooldowns: dict[str, dict]) -> list[ProviderQuota]:
     """The two OpenCode Zen rungs — see :data:`_OPENCODE_ROWS`.
 
-    One binary, two rungs, nothing shared: `ofree` spends no money and is metered only by
-    asking it, `opriv` spends a prepaid wallet no API will report. A recorded cooldown
+    One binary, two rungs, nothing shared: the free one spends no money and is metered only
+    by asking it, the paid one spends a prepaid wallet no API will report. A recorded cooldown
     outranks both readings — it is the only place a real deadline can come from.
     """
     snap = usage.read_opencode_usage(now)

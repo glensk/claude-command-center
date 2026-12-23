@@ -223,7 +223,7 @@ def test_a_guessed_denominator_is_shown_but_never_blocks() -> None:
     assert row.windows["credits"].used_pct == 100.0
 
 
-# ── OpenCode Zen (`ofree` / `opriv`) ─────────────────────────────────────────
+# ── OpenCode Zen (free / priv) ───────────────────────────────────────────────
 #
 # The behaviour worth guarding: Zen publishes NO meter (researched, not assumed — every
 # usage/billing endpoint 404s and the Go one is 403 without a subscription), so neither
@@ -290,9 +290,15 @@ def _wallet(monkeypatch: pytest.MonkeyPatch, usd: float, **over: object) -> None
 
 def test_opencode_ids_round_trip_and_name_their_shell_commands() -> None:
     """A user must be able to paste either spelling back, and see how to open the rung."""
+    from command_center import config
+
     for pid, shown, command in (
-        ("opencode:free", "opencode-free", "ofree"),
-        ("opencode:priv", "opencode-priv", "opriv"),
+        (
+            "opencode:free",
+            "opencode-free",
+            f"opencode -m opencode/{config.load_config().opencode_free_model}",
+        ),
+        ("opencode:priv", "opencode-priv", "opencode"),
     ):
         assert quota.display_id(pid) == shown
         assert quota.canonical_id(shown) == pid

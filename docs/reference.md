@@ -4410,11 +4410,13 @@ team-first otherwise); `codex-in-claude`'s `_codex_home()` and `codex-review.py`
 selector. The `data age` column shows how old each row's governing evidence is
 (`marked <age>` for cooldown/hold rows — the age of the mark, not of quota data).
 
-### The OpenCode Zen rows — `opencode-free (ofree)` and `opencode-priv (opriv)`
+### The OpenCode Zen rows — `opencode-free` and `opencode-priv`
 
-Two rungs for one binary, sharing nothing but the executable: `ofree` runs a free Zen
-model and costs nothing, `opriv` runs whatever `opencode` itself is configured to use and
-spends a prepaid wallet.
+Two rungs for one binary, sharing nothing but the executable: the free one is
+opened with `opencode -m opencode/<opencode_free_model>` and
+costs nothing; the paid one meters a prepaid Zen wallet. Its command is plain `opencode`,
+which runs whatever model `opencode` itself is configured to use and spends that wallet only
+while the configured model is a Zen one. Each row ends with its command (`open: …`).
 
 **Zen publishes no meter, and that is researched rather than assumed** (2026-09-19):
 `/zen/v1/{usage,billing,account,me,credits,limits}` all 404, `/zen/go/v1/usage` exists but
@@ -4436,9 +4438,9 @@ today and file it under whatever model spoke last. The all-time sum matches `ope
 stats` to the cent.
 
 ```
-❔ opencode-priv (opriv) unknown  0m  ███████░balance░░░░░░░░░25% —   ≈$15.00 of $20.00 left
-                                                                     — $15.00 read 14m ago
-                                                                     − $0.00 spent here since
+❔ opencode-priv unknown  0m  ███████░balance░░░░░░░░░25% —   ≈$15.00 of $20.00 left
+                                                             — $15.00 read 14m ago
+                                                             − $0.00 spent here since
 ```
 
 Both halves are stated because the second is a **lower bound**: spend from another machine

@@ -6036,7 +6036,7 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
     # reads, so a naming change cannot land in one and not the other.
     names = {
         prov["id"]: str(prov.get("display") or prov["id"])
-        + (f" ({prov['command']})" if prov.get("command") else "")
+        + (f" ({prov['command']})" if _is_shortcut(prov) else "")
         for prov in snap["providers"]
     }
     credit_names = (
@@ -6128,7 +6128,10 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
         if prov.get("email"):
             detail = f"{detail}  [{prov['email']}]" if detail else f"[{prov['email']}]"
         # The name carries the seat's own shell command when that is not the name
-        # itself, so the row answers "and how do I open a session there?" in place.
+        # itself, so the row answers "and how do I open a session there?" in place. A
+        # full command line goes here instead: it would widen the column of every row.
+        if (command := prov.get("command")) and not _is_shortcut(prov):
+            detail = f"{detail} · open: {command}" if detail else f"open: {command}"
         shown_state = f"{state:<10}"
         if colorable and state in _QUOTA_STATE_COLOR:
             shown_state = f"{_QUOTA_STATE_COLOR[state]}{shown_state}\033[0m"
@@ -6156,6 +6159,12 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
         print(_fit_cells(f"best Claude account (spends what resets soonest): {best}", fit))
     _print_codex_seat_footer(snap, now, fit=fit)
     return 0
+
+
+def _is_shortcut(prov: dict[str, Any]) -> bool:
+    """True when the row's command is a Claude seat shortcut (``cwork``), short enough for
+    the provider column; OpenCode's is a full command line."""
+    return bool(prov.get("command")) and prov.get("kind") == "claude"
 
 
 def _quota_seat_full_note(prov: dict[str, Any]) -> str:
