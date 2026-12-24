@@ -141,7 +141,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -224,6 +224,10 @@ DEFAULT_STARTUP_TIMEOUT = 240  # $CODEX_IN_CLAUDE_STARTUP_TIMEOUT (0 disables)
 # the idle/startup allowances, and each tick is credited at most TICK_CAP_S of it.
 SLEEP_GAP_S = 30.0
 TICK_CAP_S = 5.0
+# The root certificates codex is told to use. Without ``SSL_CERT_FILE`` it reads them from
+# the macOS keychain on every WebSocket connect; on a busy Mac that read gives up after
+# 5 s with NO roots, and every valid certificate then fails as ``UnknownIssuer``.
+SYSTEM_CA_BUNDLE = Path("/etc/ssl/cert.pem")
 
 
 # Heartbeat files for in-flight delegate runs (see ``runs``): one small JSON per
@@ -440,6 +444,7 @@ class CodexStalledError(RuntimeError):
     ``"network"`` (codex itself kept reporting connection trouble), ``"slept"`` (the
     machine was suspended since the last progress) or ``"startup"`` (no model response
     since launch). ``idle_seconds`` are AWAKE seconds — time spent suspended is excluded.
+    ``cmd`` is the killed argv, as on :class:`subprocess.TimeoutExpired`.
     """
 
     def __init__(  # pylint: disable=too-many-positional-arguments
@@ -451,8 +456,10 @@ class CodexStalledError(RuntimeError):
         stdout_text: str = "",
         slept_seconds: int = 0,
         last_trouble: str = "",
+        cmd: Sequence[str] = (),
     ) -> None:
         super().__init__(f"no codex progress for {idle_seconds}s ({reason})")
+        self.cmd = cmd
         self.idle_seconds = idle_seconds
         self.stderr_text = stderr_text
         self.reason = reason
@@ -483,6 +490,7 @@ _NET_TROUBLE_RE = re.compile(
 )
 # Event types that prove the MODEL answered. A locally emitted thread/turn start does not.
 _WORK_EVENT_PREFIXES = ("item.", "turn.completed", "turn.failed")
+_HTTPS_FALLBACK = "Falling back from WebSockets to HTTPS transport"
 
 
 @dataclass(frozen=True)
@@ -497,13 +505,14 @@ class LineVerdict:
 def classify_output_line(line: str, *, stderr: bool) -> LineVerdict:
     """Progress, or trouble? — the watchdog's only input (see the module constants).
 
-    stdout is ``codex exec --json``: an ``error`` event, or an item of type ``error``
-    (e.g. "Falling back from WebSockets to HTTPS transport"), is TROUBLE; every other
-    event is progress, and ``item.*`` / ``turn.completed`` / ``turn.failed`` also count
-    as *work*. A non-JSON stdout line is unknown output and counts as progress (the
-    conservative choice: never kill on something we do not understand). stderr: an
-    ``ERROR``/``WARN`` log line is trouble, anything else ("Reading additional input
-    from stdin...") is progress. A blank line is neither.
+    stdout is ``codex exec --json``: an ``error`` event, or an item of type ``error``,
+    is TROUBLE; every other event is progress, and ``item.*`` / ``turn.completed`` /
+    ``turn.failed`` also count as *work*. One ``error`` item is progress but not work:
+    "Falling back from WebSockets to HTTPS transport", where codex gives up the broken
+    connection and starts on a new one. A non-JSON stdout line is unknown output and
+    counts as progress (the conservative choice: never kill on something we do not
+    understand). stderr: an ``ERROR``/``WARN`` log line is trouble, anything else
+    ("Reading additional input from stdin...") is progress. A blank line is neither.
     """
     text = line.strip()
     if not text:
@@ -515,8 +524,11 @@ def classify_output_line(line: str, *, stderr: bool) -> LineVerdict:
     if event is None:
         return LineVerdict(True, False, False)  # unknown output: never a reason to kill
     kind = str(event.get("type") or "")
-    item = event.get("item")
-    item_type = str(item.get("type") or "") if isinstance(item, dict) else ""
+    raw_item = event.get("item")
+    item: dict[str, Any] = raw_item if isinstance(raw_item, dict) else {}
+    item_type = str(item.get("type") or "")
+    if item_type == "error" and str(item.get("message") or "").startswith(_HTTPS_FALLBACK):
+        return LineVerdict(True, False, False)
     if kind == "error" or item_type == "error":
         return LineVerdict(False, False, bool(_NET_TROUBLE_RE.search(text)))
     return LineVerdict(True, kind.startswith(_WORK_EVENT_PREFIXES), False)
@@ -758,6 +770,7 @@ def _exec_codex(  # pylint: disable=too-many-locals,too-many-branches,too-many-s
             stdout_text="".join(out_buf),
             slept_seconds=int(slept),
             last_trouble=snap.last_trouble,
+            cmd=cmd,
         )
 
     previous: dict[int, Any] = {}
@@ -3076,13 +3089,27 @@ def codex_exec_env(
     explicit ``$CODEX_HOME`` already in *base* is left alone and otherwise
     :func:`_codex_home` is made explicit, so the child ``codex`` can never inherit a
     different seat than the one this process reasoned about.
+
+    ``SSL_CERT_FILE`` is set to :data:`SYSTEM_CA_BUNDLE` when that file is usable and the
+    caller names no roots of its own. An empty ``SSL_CERT_FILE``/``SSL_CERT_DIR`` counts as
+    unset, as in codex's own CA lookup.
     """
     env = dict(os.environ if base is None else base)
     if home is not None:
         env["CODEX_HOME"] = str(home)
     else:
         env.setdefault("CODEX_HOME", str(_codex_home()))
+    if not (env.get("SSL_CERT_FILE") or env.get("SSL_CERT_DIR")) and _usable_file(SYSTEM_CA_BUNDLE):
+        env["SSL_CERT_FILE"] = str(SYSTEM_CA_BUNDLE)
     return env
+
+
+def _usable_file(path: Path) -> bool:
+    """Whether *path* is a readable, non-empty regular file."""
+    try:
+        return path.is_file() and path.stat().st_size > 0 and os.access(path, os.R_OK)
+    except OSError:
+        return False
 
 
 def _effective_codex_home() -> Path:
@@ -8642,7 +8669,8 @@ def _killed_result(
 
     A kill says nothing about the seat, so there is no hop and no cooldown; what the
     caller needs is the session id, so the very same context can be resumed instead of
-    paying for the discovery again — and, for a watchdog kill, WHY: ``network``, ``slept``
+    paying for the discovery again (an ``--ephemeral`` run left no session, so its message
+    says to start over) — and, for a watchdog kill, WHY: ``network``, ``slept``
     and ``startup_timeout`` each name their cause and the fix, so a debate transcript says
     "the laptop slept" instead of "Codex failed".
     """
@@ -8663,11 +8691,11 @@ def _killed_result(
     result.session_id = session
     result.seat = cand
     result.error_kind = kind
-    result.error_message = (
-        headline
-        + (f" Resume its context with --resume {session}." if session else "")
-        + (f" Last output: {tail}" if tail else "")
-    )
+    if "--ephemeral" in exc.cmd:
+        advice = " It ran --ephemeral, so there is no session to resume: start the round again."
+    else:
+        advice = f" Resume its context with --resume {session}." if session else ""
+    result.error_message = headline + advice + (f" Last output: {tail}" if tail else "")
     result.error_cause = codex_runlog.one_line(headline)
     if runlog is not None:
         runlog.finish(

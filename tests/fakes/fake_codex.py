@@ -48,6 +48,8 @@ Scenarios (see ``tests/test_codex_runner.py``):
                                   loud output that is TROUBLE, never progress
 ``silent_after_start``            the two local start events, then total silence: codex
                                   never got a model response (the startup guard's case)
+``fallback_then_silent``          a reconnect error event, codex's switch from WebSockets
+                                  to HTTPS (an ``error`` ITEM), then total silence
 ``trouble_then_ok``               three reconnect error events and THEN a real reply — a
                                   flap the progress watchdog must NOT kill
 ``model_capacity``                the 2026-10-12 debate failure: a ``turn.failed`` "Selected
@@ -419,6 +421,22 @@ def main() -> int:  # pylint: disable=too-many-branches,too-many-return-statemen
             )
         )
         print(json.dumps({"type": "turn.started"}), flush=True)
+        time.sleep(40)
+        return 0
+
+    if scenario == "fallback_then_silent":
+        cause = "stream disconnected before completion: invalid peer certificate: UnknownIssuer"
+        fallback = f"Falling back from WebSockets to HTTPS transport. {cause}"
+        for event in (
+            {"type": "thread.started", "thread_id": "01a06cfb-0000-7000-8000-000000000009"},
+            {"type": "turn.started"},
+            {"type": "error", "message": f"Reconnecting... 5/5 ({cause})"},
+            {
+                "type": "item.completed",
+                "item": {"id": "item_0", "type": "error", "message": fallback},
+            },
+        ):
+            print(json.dumps(event), flush=True)
         time.sleep(40)
         return 0
 

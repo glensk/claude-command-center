@@ -876,9 +876,11 @@ count as *work*: proof the model answered), a stderr line that is not an `ERROR`
 log line (`Reading additional input from stdin...`), or a stdout line that is not JSON at
 all (unknown output is never a reason to kill). **Trouble** is codex's own `error` events
 (`{"type":"error","message":"Reconnecting... waiting for network (Connection failed:
-error sending request)"}` — the seven-hour stream), an `item` of type `error` (`Falling
-back from WebSockets to HTTPS transport…`), and `ERROR`/`WARN` `tracing` logs on stderr
-(`… ERROR codex_models_manager::manager: failed to refresh available models: …`).
+error sending request)"}` — the seven-hour stream), an `item` of type `error`, and
+`ERROR`/`WARN` `tracing` logs on stderr (`… ERROR codex_models_manager::manager: failed to
+refresh available models: …`). One `error` item is progress, though not *work*: `Falling
+back from WebSockets to HTTPS transport…`. Codex starts on a new connection there, so the
+120 s allowance ends and the normal limits apply again.
 
 Allowances are AWAKE seconds: 900 s of no progress normally (`-i/--idle-timeout`, clamped
 to the wall), 120 s once codex names the network, 180 s after the machine was suspended,
@@ -889,7 +891,17 @@ suspended time eats no allowance, it only shrinks the one that applies after the
 Knobs: `CODEX_IN_CLAUDE_NET_IDLE`, `CODEX_IN_CLAUDE_POST_SLEEP_IDLE`,
 `CODEX_IN_CLAUDE_STARTUP_TIMEOUT` (`0` disables each); `-i 0` disables every idle-based
 kill. A kill is reported as `network`, `slept` or `startup_timeout` with its own cause and
-fix, so a transcript says "the laptop slept" instead of "Codex failed".
+fix, so a transcript says "the laptop slept" instead of "Codex failed". The message offers
+`--resume <id>` only when the run was not `--ephemeral`; an ephemeral run left no session,
+so its message says to start the round again.
+
+**Root certificates.** The runner sets `SSL_CERT_FILE=/etc/ssl/cert.pem` for every
+`codex exec`, provided that file is readable and not empty and neither `SSL_CERT_FILE` nor
+`SSL_CERT_DIR` has a value already. Without it Codex reads the roots from the macOS keychain
+on every WebSocket connect; on a busy Mac that read can give up after 5 s with no roots, and
+every valid certificate then fails with `invalid peer certificate: UnknownIssuer`. With it,
+roots that exist only in the keychain (a company proxy, say) are not used: set
+`SSL_CERT_FILE` to a bundle that contains them, or add them with `CODEX_CA_CERTIFICATE`.
 
 On macOS the runner holds `caffeinate -i -w <codex pid>` for exactly the run and releases
 it on every exit path; other `caffeinate` holders are neither reused nor touched. `-i`

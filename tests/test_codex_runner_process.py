@@ -307,6 +307,77 @@ def test_trouble_followed_by_progress_is_not_killed(
 
 
 @pytest.mark.slow
+def test_silence_after_https_fallback_is_killed_at_the_plain_limit(
+    three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The HTTPS fallback was killed as a dead network; it ends that, but not the watchdog."""
+    monkeypatch.setenv("CODEX_IN_CLAUDE_NET_IDLE", "1")
+    three_seats.scenarios(private="fallback_then_silent")
+    ns = _run_ns(three_seats, timeout=0, idle_timeout=3, ephemeral=True)
+    code = cic.cmd_run(ns)
+    error = _envelope(capsys)["error"]
+    assert (code, error["kind"]) == (cic.EX_TIMEOUT, "stalled")
+    assert "--resume" not in error["message"]
+    assert "start the round again" in error["message"]
+
+
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_kill_message_offers_resume_only_with_a_session_file(
+    three_seats: SeatFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    ephemeral: bool,
+) -> None:
+    """A killed --ephemeral round told the caller to resume a session that never existed."""
+
+    def time_out(cmd: list[str], **_: object) -> None:
+        raise subprocess.TimeoutExpired(
+            cmd, 60, output='{"type":"thread.started","thread_id":"some-session"}\n'
+        )
+
+    monkeypatch.setattr(cic, "_exec_codex", time_out)
+    assert cic.cmd_run(_run_ns(three_seats, ephemeral=ephemeral)) == cic.EX_TIMEOUT
+    message = _envelope(capsys)["error"]["message"]
+    assert ("--resume some-session" in message) is not ephemeral
+    assert ("start the round again" in message) is ephemeral
+
+
+@pytest.mark.parametrize(
+    ("bundle", "given", "expected"),
+    [
+        pytest.param("PEM", {}, {"SSL_CERT_FILE": "<bundle>"}, id="nothing-set"),
+        pytest.param(
+            "PEM", {"SSL_CERT_FILE": "/own.pem"}, {"SSL_CERT_FILE": "/own.pem"}, id="file-set"
+        ),
+        pytest.param("PEM", {"SSL_CERT_DIR": "/own"}, {"SSL_CERT_DIR": "/own"}, id="dir-set"),
+        pytest.param(
+            "PEM",
+            {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""},
+            {"SSL_CERT_FILE": "<bundle>", "SSL_CERT_DIR": ""},
+            id="empty-values-count-as-unset",
+        ),
+        pytest.param(None, {}, {}, id="bundle-missing"),
+        pytest.param("", {}, {}, id="bundle-empty"),
+    ],
+)
+def test_codex_env_names_a_root_certificate_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bundle: str | None,
+    given: dict[str, str],
+    expected: dict[str, str],
+) -> None:
+    """Without the file codex reads the keychain, which on a busy Mac can return no roots."""
+    pem = tmp_path / "cert.pem"
+    if bundle is not None:
+        pem.write_text(bundle, encoding="utf-8")
+    monkeypatch.setattr(cic, "SYSTEM_CA_BUNDLE", pem)
+    env = cic.codex_exec_env(given, home=tmp_path)
+    assert env.pop("CODEX_HOME") == str(tmp_path)
+    assert env == {key: value.replace("<bundle>", str(pem)) for key, value in expected.items()}
+
+
+@pytest.mark.slow
 def test_suspended_machine_is_detected_and_reported(
     three_seats: SeatFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -389,11 +460,18 @@ def test_no_caffeinate_when_opted_out(
             id="stdout-thread-start-is-progress-but-not-work",
         ),
         pytest.param(
-            '{"type":"item.completed","item":{"id":"i","type":"error","message":"Falling back '
-            'from WebSockets to HTTPS transport. stream disconnected before completion"}}',
+            '{"type":"item.completed","item":{"id":"i","type":"error","message":"stream '
+            'disconnected before completion"}}',
             False,
             (False, False, True),
             id="stdout-error-ITEM-is-network-trouble",
+        ),
+        pytest.param(
+            '{"type":"item.completed","item":{"id":"i","type":"error","message":"Falling back '
+            'from WebSockets to HTTPS transport. stream disconnected before completion"}}',
+            False,
+            (True, False, False),
+            id="stdout-https-fallback-is-progress-but-not-work",
         ),
         pytest.param(
             "2026-09-08T06:50:08.463644Z ERROR codex_models_manager::manager: failed to "
