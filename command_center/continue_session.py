@@ -1517,6 +1517,22 @@ def _admit_break(guard: planned_break.StartGuard | None) -> None:
         raise BreakRefused(f"planned-break handoff refused: {why}")
 
 
+def _pause_break(
+    store: Store, transfer: Any, guard: planned_break.StartGuard | None, point: str
+) -> None:
+    """The test pause of ``start -b`` at *point* (``CCC_BREAK_PAUSE``), once per call;
+    nothing for every other start and without the variable."""
+    seconds = guard.pauses.pop(point, 0.0) if guard is not None else 0.0
+    if seconds:
+        planned_break.hold(
+            transfer.source_session,
+            transfer.transfer_id,
+            point,
+            seconds,
+            lambda: store.heartbeat_transfer(transfer.transfer_id, os.getpid(), _now_ms()),
+        )
+
+
 def _give_up_break(store: Store, source_session: str, reason: str) -> None:
     """Fail the source's active planned-break transfer, unless its accept may already have
     moved ownership. The second call aborts a successor that claimed its draft first; its
@@ -1760,7 +1776,12 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         if refused is not None:
             return refused
     tab_policy = policy if policy is not None and opener is None and not visible_tab else None
+    _pause_break(store, transfer, guard, planned_break.PAUSE_LAUNCH)
     _admit_break(guard)
+    if guard is not None and planned_break.PAUSE_CLOSE in guard.pauses:
+        planned_break.leave_close_pause(transfer, guard.pauses[planned_break.PAUSE_CLOSE])
+    # Here, not in the accept: that one runs inside the successor's 60 s prompt hook.
+    _pause_break(store, transfer, guard, planned_break.PAUSE_ACCEPT)
     launched = _pick_opener(opener, visible_tab, tab_policy)(  # never started: (re)launch it
         transfer.target_session, timeout=_launch_timeout(deadline)
     )

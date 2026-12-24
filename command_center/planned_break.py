@@ -21,7 +21,7 @@ import os
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +34,14 @@ _RANK = {OFF: 0, SHADOW: 1, ENFORCE: 2}
 POLICY_ENV = "CC_RELAY_MODES_FILE"  # the policy file (default: the relay hooks' own)
 MODE_ENV = "CC_RELAY_BREAK"  # 0 | off | shadow | enforce
 KILL_ENV = "CC_NO_CONTEXT_RELAY"  # 1 = no context relay at all
+PAUSE_ENV = "CCC_BREAK_PAUSE"  # tests only: ``<point>[:<seconds>]``, comma-separated
+
+PAUSE_LAUNCH, PAUSE_ACCEPT, PAUSE_CLOSE = "launch", "accept", "close"
+PAUSE_POINTS = (PAUSE_LAUNCH, PAUSE_ACCEPT, PAUSE_CLOSE)
+PAUSE_DEFAULT_SEC = 30.0
+PAUSE_MAX_SEC = 60.0
+PAUSE_STEP_SEC = 2.0
+PAUSE_SUFFIX = ".break-pause"  # the closer's pause, beside the handoff file
 
 SCAN_BYTES = 32 * 1024 * 1024  # how much of the transcript's end is read
 PARTIAL_READS = 3  # a half-written last line is read again this often
@@ -318,6 +326,80 @@ def box_refusal(check: DraftCheck) -> str:
     return f"the input box is not proven empty ({check.state}: {check.reason})"
 
 
+# --------------------------------------------------------------------- the test pause
+#
+# A test needs time to type into the box, or to flip the mode, between two checks. Without
+# PAUSE_ENV in the environment of ``start -b`` nothing here waits or writes anything.
+
+
+def _pause_seconds(raw: str) -> float:
+    """*raw* as seconds within 0..:data:`PAUSE_MAX_SEC`; junk is 0 (no pause)."""
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return min(value, PAUSE_MAX_SEC) if value > 0 else 0.0  # NaN is no pause either
+
+
+def read_pauses() -> dict[str, float]:
+    """The pauses :data:`PAUSE_ENV` asks for: point → seconds (unset or unknown: none)."""
+    found: dict[str, float] = {}
+    for part in os.environ.get(PAUSE_ENV, "").split(","):
+        point, sep, raw = part.strip().partition(":")
+        seconds = _pause_seconds(raw) if sep else PAUSE_DEFAULT_SEC
+        if point in PAUSE_POINTS and seconds:
+            found[point] = seconds
+    return found
+
+
+def hold(session_id: str, transfer_id: str, point: str, seconds: float, beat: Any = None) -> None:
+    """Wait *seconds* at *point*, with an events.log line before and after; *beat* is called
+    every :data:`PAUSE_STEP_SEC` (the ``start`` heartbeat)."""
+    from . import hooks
+
+    say = f"transfer {transfer_id}: test pause ({PAUSE_ENV}) at {point}"
+    hooks._log_event(  # pylint: disable=protected-access
+        session_id, "break-pause", f"{say}: {seconds:g} s from now"
+    )
+    left = min(seconds, PAUSE_MAX_SEC)
+    while left > 0:
+        if beat is not None:
+            beat()
+        time.sleep(min(PAUSE_STEP_SEC, left))
+        left -= PAUSE_STEP_SEC
+    hooks._log_event(session_id, "break-pause", f"{say}: over")  # pylint: disable=protected-access
+
+
+def _close_pause_path(transfer: Any) -> Path | None:
+    stored = str(transfer.handoff_path or "")
+    return Path(stored).with_name(f"{transfer.transfer_id}{PAUSE_SUFFIX}") if stored else None
+
+
+def leave_close_pause(transfer: Any, seconds: float) -> None:
+    """Ask *transfer*'s closer for one pause: the closer may run from the successor's tab,
+    which has no :data:`PAUSE_ENV`. Best effort (a test then sees no pause line)."""
+    path = _close_pause_path(transfer)
+    if path is None:
+        return
+    try:
+        path.write_text(f"{seconds:g}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def take_close_pause(transfer: Any) -> float:
+    """The seconds :func:`leave_close_pause` left for *transfer*, once (0 = no pause)."""
+    path = _close_pause_path(transfer)
+    if path is None:
+        return 0.0
+    try:
+        raw = path.read_text(encoding="utf-8")
+        path.unlink()  # the sweep's later closer never waits again
+    except (OSError, ValueError):
+        return 0.0
+    return _pause_seconds(raw)
+
+
 # ---------------------------------------------------------------------- the three points
 
 
@@ -331,6 +413,7 @@ class StartGuard:
     anchor: str = ""
     facts: str = "the facts were not checked"  # facts_refusal's answer
     in_flight: Callable[[], str] = lambda: "the running work was not checked"
+    pauses: dict[str, float] = field(default_factory=read_pauses)  # tests only
 
     def bind(self, session_id: str, transcript: Path | None, anchor: str) -> str:
         """Bind to the source; the first cheap check. *anchor*: the active transfer's stored

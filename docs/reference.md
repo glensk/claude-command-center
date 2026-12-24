@@ -2787,6 +2787,16 @@ withdrawn unlaunched or its recorded process is gone from `ps`. A planned-break 
 any other one never adopt or replace each other: the second `start` refuses. `-b` does not
 combine with `-L`, `-C`, `-T` or `-X`.
 
+`CCC_BREAK_PAUSE` is for tests only: it makes a planned-break handoff wait between two checks,
+so that a test can type into the input box or flip the mode. Value: `<point>[:<seconds>]`,
+several separated by commas; default 30 s, at most 60 s. It is read from the environment of
+`start -b`; unset, unknown points and junk mean no pause, and no other handoff ever reads it.
+Each pause happens once and writes two `break-pause` lines to `events.log`. The points:
+`launch` (before the last check of `start -b`), `accept` (after that check, before the
+successor's tab opens; the successor's accept is the next check) and `close` (before the
+closer's check; `start -b` leaves the seconds in `<transfer>.break-pause` beside the handoff
+file, because the closer may run without that environment).
+
 **The own `tp wake-wait` doorbell is disposable** (tp#2557). Every `continue-session` inventory
 (`state`, `drain`, the `start` preflight and `-D` drain, `collect`/handoff facts, `lean-check`)
 lists the session's own backgrounded `tp wake-wait -S <its own session id>` as `keepwarm` and

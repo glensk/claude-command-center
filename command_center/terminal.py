@@ -2730,6 +2730,19 @@ def ps_deadline(seconds: float) -> Iterator[float]:
         _PS_DEADLINE.reset(token)
 
 
+@contextmanager
+def ps_deadline_paused() -> Iterator[None]:
+    """The block's own time does not count against the running :func:`ps_deadline` (which
+    still resets it at its end)."""
+    began = ps_clock()
+    try:
+        yield
+    finally:
+        at = _PS_DEADLINE.get()
+        if at is not None:
+            _PS_DEADLINE.set(at + ps_clock() - began)
+
+
 def ps_deadline_spent() -> bool:
     """True inside a :func:`ps_deadline` block whose time is used up."""
     at = _PS_DEADLINE.get()

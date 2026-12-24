@@ -639,6 +639,42 @@ def test_a_planned_break_source_closes_only_on_an_empty_box(
     assert world.killed == [(PID, signal.SIGTERM)] and world.closed == [ITERM]
 
 
+def test_the_close_pause_ends_before_the_box_is_read_and_happens_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text typed during the test pause keeps the tab open; the sweep's retry closes it
+    without a second pause, and the pause costs no ``ps`` budget."""
+    from command_center import planned_break
+    from command_center.bridge_target import DraftCheck
+
+    world = _install(tmp_path, monkeypatch)
+    _seed()
+    _planned_break(tmp_path)
+    with Store() as store:
+        store.conn.execute("UPDATE transfers SET handoff_path = ?", (str(tmp_path / "h.md"),))
+        store.conn.commit()
+        row = store.conn.execute("SELECT transfer_id FROM transfers").fetchone()
+        transfer = store.get_transfer(row[0])
+    planned_break.leave_close_pause(transfer, 40)
+    box = ["empty"]
+    held: list[float] = []
+    clock = [0.0]
+    monkeypatch.setattr(terminal, "ps_clock", lambda: clock[0])
+
+    def _hold(_sid: str, _tid: str, _point: str, seconds: float) -> None:
+        held.append(seconds)
+        clock[0] += 1000
+        box[0] = "text"
+
+    monkeypatch.setattr(planned_break, "hold", _hold)
+    monkeypatch.setattr(planned_break, "_draft_check", lambda _s: DraftCheck(box[0], "scripted"))
+    assert handoff_close.run(_args()) == 1
+    assert held == [40.0] and not world.killed and "[draft]" in _events(tmp_path)
+    box[0] = "empty"
+    assert handoff_close.run(_args()) == 0
+    assert held == [40.0] and world.killed == [(PID, signal.SIGTERM)]
+
+
 def test_an_exited_planned_break_source_asks_only_the_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -20,7 +20,7 @@ from continuestub import (
     _World,
 )
 
-from command_center import cli, continue_session, planned_break, terminal
+from command_center import cli, config, continue_session, planned_break, terminal
 from command_center.adapters import claude as claude_adapter
 from command_center.bridge_target import DraftCheck
 from command_center.snapshot import PsFailed, PsRow
@@ -348,6 +348,80 @@ def test_a_draft_at_the_launcher_call_opens_nothing(brk: _Break) -> None:
         row = store.get(failed.target_session)
         assert row is not None and row.archived  # its draft can no longer be launched
     assert brk.harness.start("-b") == 0  # nothing had started: the same block may ask again
+
+
+@pytest.mark.parametrize(
+    ("value", "found"),
+    [
+        (None, {}),
+        ("", {}),
+        ("accept", {"accept": 30.0}),
+        ("launch:5, close:600", {"launch": 5.0, "close": 60.0}),
+        ("start:5,accept:0,launch:-3,close:nan", {}),
+        ("accept:soon", {}),
+    ],
+)
+def test_the_test_pause_is_off_by_default_and_bounded(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, found: dict[str, float]
+) -> None:
+    monkeypatch.delenv(planned_break.PAUSE_ENV, raising=False)
+    if value is not None:
+        monkeypatch.setenv(planned_break.PAUSE_ENV, value)
+    assert planned_break.read_pauses() == found
+
+
+def _record_pauses(brk: _Break, during: Callable[[str], None] = lambda _p: None) -> list[str]:
+    """Replace the wait itself: the points in order, *during* runs while one holds."""
+    seen: list[str] = []
+
+    def _hold(_sid: str, _tid: str, point: str, _seconds: float, beat: Any = None) -> None:
+        beat()
+        seen.append(point)
+        during(point)
+
+    brk.monkeypatch.setattr(planned_break, "hold", _hold)
+    return seen
+
+
+@pytest.mark.parametrize(("flags", "value"), [(("-b",), ""), (("-D", "0"), "launch,accept,close")])
+def test_only_a_planned_break_pauses_and_only_with_the_variable(
+    brk: _Break, flags: tuple[str, ...], value: str
+) -> None:
+    """A pause outside a test would delay every handoff; a plain ``start`` ignores it."""
+    brk.monkeypatch.setenv(planned_break.PAUSE_ENV, value)
+    seen = _record_pauses(brk)
+    assert brk.harness.start(*flags) == 0
+    assert not seen and not planned_break.take_close_pause(_only_transfer())
+
+
+def test_the_pauses_sit_between_the_checks(brk: _Break) -> None:
+    """``launch`` comes before the last check of the start, ``accept`` after it; the closer
+    gets its seconds once."""
+    asked: list[int] = []
+    brk.monkeypatch.setenv(planned_break.PAUSE_ENV, "launch,accept,close:7")
+    seen = _record_pauses(brk, lambda _p: asked.append(len(brk.asked)))
+    assert brk.harness.start("-b") == 0
+    assert seen == ["launch", "accept"] and asked == [1, 2]
+    done = _only_transfer()
+    assert [planned_break.take_close_pause(done) for _ in range(2)] == [7.0, 0.0]
+
+
+def test_the_mode_switched_off_in_the_launch_pause_opens_nothing(brk: _Break) -> None:
+    brk.monkeypatch.setenv(planned_break.PAUSE_ENV, "launch")
+    _record_pauses(brk, lambda _p: brk.mode("off"))
+    assert brk.harness.start("-b") == 1
+    assert not brk.harness.launches and _only_transfer().state == "failed"
+
+
+def test_a_pause_is_logged_and_ends(brk: _Break) -> None:
+    """The log line is how a test sees the pause, and how a forgotten variable is found."""
+    naps: list[float] = []
+    beats: list[int] = []
+    brk.monkeypatch.setattr(planned_break.time, "sleep", naps.append)
+    planned_break.hold(SID, "t1", "accept", 1000, lambda: beats.append(1))
+    assert sum(naps) == planned_break.PAUSE_MAX_SEC and len(beats) == len(naps)
+    log = (config.app_home() / "events.log").read_text(encoding="utf-8")
+    assert log.count("\tbreak-pause\ttransfer t1") == 2
 
 
 @pytest.mark.parametrize("flag", ["-L", "-C", "-T", "-X"])

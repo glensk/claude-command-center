@@ -1209,11 +1209,17 @@ def _guard_planned_break(claim: Claim, bound: Bound, stamp: Evidence) -> None:
     """The last step before a planned-break source's signal: :class:`Refused` unless the
     mode is ``enforce``, the input box is proven empty and the transcript still is the
     proven one (a message sent while the box was read leaves it empty)."""
-    from . import planned_break
+    from . import planned_break, terminal
 
     transfer = _planned_break_of(claim)
     if transfer is None:
         return
+    pause = planned_break.take_close_pause(transfer)  # tests only, else 0
+    if pause:
+        with terminal.ps_deadline_paused():
+            planned_break.hold(
+                claim.session_id, claim.transfer_id, planned_break.PAUSE_CLOSE, pause
+            )
     code, why = planned_break.close_refusal(transfer)
     if code:
         raise Refused(why, code)
