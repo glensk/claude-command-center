@@ -522,3 +522,35 @@ def test_c6_drain_first_vetoer_is_the_sessions_own_timed_out_bash(
     stopped = _c6_transcript(tmp_path, *launches, stop)
     monkeypatch.setattr(claude_adapter, "_children_map", lambda: {**tree, 4242: tree[4242][:1]})
     assert inflight.inventory(adapter, 4242, stopped).clear
+
+
+_WAIT_SID = "5e59cd16-0000-4000-8000-00000000e001"
+_WAIT_LOG = f"/home/user/.claude-work/projects/-home-user/{_WAIT_SID}.jsonl"
+
+
+@pytest.mark.parametrize(
+    ("command", "pure"),
+    [
+        (f"/home/user/.local/bin/tp wake-wait -S {_WAIT_SID}", True),
+        (f"~/.claude/hooks/cc-keepwarm.sh 3000 {_WAIT_LOG}", True),
+        (f"/home/user/.claude-work/hooks/cc-keepwarm.sh 210 {_WAIT_LOG} -u 17:30 2>&1", True),
+        ("~/.claude/hooks/cc-keepwarm.sh", True),  # its own transcript, looked up by itself
+        (f"python3 ~/.claude/hooks/keep-warm-guard.py -T 3000 {_WAIT_LOG}", True),
+        ("tp wake-wait -S another-session", False),
+        ("~/.claude/hooks/cc-keepwarm.sh 3000 /x/another-session.jsonl", False),
+        (f"~/.claude/hooks/cc-keepwarm.sh 3000 {_WAIT_LOG}; make deploy", False),
+        (f"make deploy && ~/.claude/hooks/cc-keepwarm.sh 3000 {_WAIT_LOG}", False),
+        ("make deploy # cc-keepwarm.sh", False),
+        ("/tmp/cc-keepwarm.sh 3000", False),  # not the hook
+        ("~/.claude/hooks/cc-keepwarm.sh 3000 $LOG", False),
+        ("~/.claude/hooks/cc-keepwarm.sh -x", False),
+        (f"~/.claude/hooks/keep-warm-guard.py -S {_WAIT_LOG}", False),
+        (f"~/.claude/hooks/keep-warm-guard.py -T 'x {_WAIT_LOG}", False),  # unparsable
+        ("uv run pytest -q", False),
+        ("", False),
+    ],
+)
+def test_pure_wait_is_a_closed_grammar(command: str, pure: bool) -> None:
+    """A park closes a session over its waits: a command chained to one is work."""
+    assert inflight.pure_wait(_WAIT_SID)(command) is pure
+    assert not inflight.pure_wait("")(command)

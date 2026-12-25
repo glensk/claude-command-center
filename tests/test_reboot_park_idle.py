@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from bridgestub import PID, SID, TAB, TTY, World, fixture_screen, turn_end
+from bridgestub import PID, SID, TAB, TTY, World, fixture_screen, turn_end, user
 from parkstub import (
     GEN,
     LATE_SID,
@@ -27,6 +27,7 @@ from parkstub import (
 
 from command_center import config, inflight
 from command_center import reboot_park as rp
+from command_center.adapters import claude as claude_adapter
 from command_center.store import Store
 from command_center.transfer_store import DEFERRED
 
@@ -610,3 +611,119 @@ def test_a_missing_transcript_alone_is_not_work(
     assert rp._default_activity(entry)  # pylint: disable=protected-access
     entry[rp.NEVER_PROMPTED] = True
     assert bool(rp._default_activity(entry)) is bool(extra)  # pylint: disable=protected-access
+
+
+# --------------------------------------------------------------------------- #
+# A session that only waits (tp wake-wait, keep-warm timer) is idle
+# --------------------------------------------------------------------------- #
+WAKE_WAIT = f"/home/user/.local/bin/tp wake-wait -S {SID}"
+KEEP_WARM = f"~/.claude/hooks/cc-keepwarm.sh 3000 /p/{SID}.jsonl"
+
+
+def _waiting_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str], *tail: dict[str, Any]
+) -> dict[str, Any]:
+    """The entry of a ``shell`` session whose background shells run *commands*: its registry
+    record, transcript (launches, then *tail*) and process tree."""
+    rows: list[dict[str, Any]] = []
+    shells = []
+    for n, command in enumerate(commands):
+        use = {"type": "tool_use", "id": f"T{n}", "name": "Bash", "input": {"command": command}}
+        done = {"type": "tool_result", "tool_use_id": f"T{n}", "content": "started"}
+        rows.append({"type": "assistant", "message": {"content": [use]}})
+        rows.append(
+            {
+                "type": "user",
+                "message": {"content": [done]},
+                "toolUseResult": {"backgroundTaskId": f"b{n}"},
+            }
+        )
+        source = "/bin/zsh -c source /x/shell-snapshots/snapshot-zsh-1.sh"
+        shells.append((7000 + n, f"{source} && eval '{command}' < /dev/null && pwd -P"))
+    folder = tmp_path / "projects" / "-repo"
+    folder.mkdir(parents=True)
+    lines = [json.dumps(row) for row in [*rows, *(tail or turn_end())]]
+    (folder / f"{SID}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(config, "claude_config_dirs", lambda *_a: {"main": tmp_path})
+    monkeypatch.setattr(claude_adapter, "_children_map", lambda: {PID: shells})
+    entry = _registry(tmp_path, {"sessionId": SID, "pid": PID, "status": "shell"})
+    return {**entry, "cwd": "/repo", "raw_status": "shell"}
+
+
+@pytest.mark.parametrize(
+    ("commands", "work"),
+    [
+        ([WAKE_WAIT, KEEP_WARM], ""),
+        ([WAKE_WAIT, KEEP_WARM, "uv run pytest -q"], "uv run pytest -q"),
+        ([WAKE_WAIT, f"{KEEP_WARM}; make deploy"], "make deploy"),
+        (["tp wake-wait -S another-session"], "another-session"),
+    ],
+)
+def test_only_waits_in_the_background_are_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str], work: str
+) -> None:
+    """A session that held tp items was never idle: its demanded waits read as work."""
+    why = rp._default_activity(_waiting_session(tmp_path, monkeypatch, commands))
+    assert work in why if work else why == ""
+    assert WAKE_WAIT not in why
+
+
+def test_the_night_park_still_relaunches_a_session_with_a_doorbell(
+    tmp_path: Path, machine: Machine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without ``reopen_idle`` a skipped session is not brought back: its tp items would
+    wait for a session that is gone. The keep-warm timer alone stays cold, as before."""
+    entry = {**_waiting_session(tmp_path, monkeypatch, [WAKE_WAIT, KEEP_WARM])}
+    entry["state"] = rp.ST_PENDING
+    deps = dataclasses.replace(machine.deps(), conversation=lambda _e: "")
+    night, attended = {**entry}, {**entry}
+    rp.skip_idle(deps, [night], "now")
+    rp.skip_idle(deps, [attended], "now", reopen=True)
+    assert night["state"] == rp.ST_PENDING and "tp wake-wait" in night["activity"]
+    assert attended["state"] == rp.ST_IDLE_SKIPPED
+    assert rp.DOORBELL_RUNS not in night
+
+
+def test_waits_do_not_hide_an_open_turn_or_an_unreadable_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = _waiting_session(tmp_path, monkeypatch, [WAKE_WAIT], user("go on"))
+    assert rp._default_activity(entry) == "mid-turn (shell)"
+    (tmp_path / "projects" / "-repo" / f"{SID}.jsonl").write_text(
+        json.dumps(turn_end()[0]) + "\n", encoding="utf-8"
+    )
+    broken = "/bin/zsh -c source /x/shell-snapshots/snapshot-zsh-1.sh && cc-keepwarm.sh"
+    monkeypatch.setattr(claude_adapter, "_children_map", lambda: {PID: [(7000, broken)]})
+    assert "untracked shell" in rp._default_activity(entry)
+
+
+def test_a_skipped_session_that_only_waits_stays_skipped(machine: Machine) -> None:
+    """Attempt 1: every pass read its ``shell`` status as a turn and woke it."""
+    deps = _two_sessions(machine)
+    machine.world.status = "shell"
+    rp.park(deps, generation=GEN, idle=False, deadline_min=1)
+    assert _states(machine) == [rp.ST_IDLE_SKIPPED]
+    assert rp.claim_owner(machine.root, GEN, SID) == ""
+
+
+def test_a_session_that_only_waits_is_asked_prepared_and_closed(machine: Machine) -> None:
+    """``shell`` for the whole park: the request is typed, no Stop is waited for."""
+    machine.world.status = "shell"
+    deps = machine.deps()
+    deps.activity = _Activity({})
+    rp.park(deps, generation=GEN)
+    entry = machine.entry()
+    assert entry["via"] == rp.OWNER_PARK and len(machine.world.texts) == 1
+    assert entry["state"] == rp.ST_PANE_CLOSED and entry["exit_receipt"]
+
+
+def test_real_work_after_the_handoff_is_never_closed(machine: Machine) -> None:
+    """A wait and a real task: the reason names the task, nothing is prepared or signalled."""
+    machine.world.status = "shell"
+    deps = machine.deps()
+    work = "in flight: a background Bash task shell is running [b1: run the tests]"
+    deps.activity = lambda _entry: work if machine.world.texts else ""
+    rp.park(deps, generation=GEN, deadline_min=1)
+    entry = machine.entry()
+    assert entry["hard_reason"] == f"deadline (handoff_valid: not_idle:shell ({work}))"
+    assert not machine.starts() and machine.killed == []

@@ -355,6 +355,21 @@ _WAKE_WAIT_FORBIDDEN = frozenset(";&|\n\r$`<>()")
 _DIGITS_RE = re.compile(r"\d+")
 
 
+def _plain_words(command: str) -> list[str]:
+    """The words of ONE plain command, a trailing ``2>&1`` dropped; ``[]`` for anything
+    chained, substituted, redirected, multi-line or unparsable."""
+    text = command.strip()
+    trailer = _WAKE_WAIT_TRAILER_RE.search(text)
+    if trailer is not None:
+        text = text[: trailer.start()].rstrip()
+    if any(char in _WAKE_WAIT_FORBIDDEN for char in text):
+        return []
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return []
+
+
 def wake_wait_session(command: str) -> str | None:
     """The session a ``tp wake-wait`` doorbell command waits for, else ``None``.
 
@@ -366,16 +381,7 @@ def wake_wait_session(command: str) -> str | None:
     ``; & | $ ` < > ( )`` or a newline outside that trailer, a ``shlex`` error or no
     session is ``None``.
     """
-    text = command.strip()
-    trailer = _WAKE_WAIT_TRAILER_RE.search(text)
-    if trailer is not None:
-        text = text[: trailer.start()].rstrip()
-    if any(char in _WAKE_WAIT_FORBIDDEN for char in text):
-        return None
-    try:
-        words = shlex.split(text)
-    except ValueError:
-        return None
+    words = _plain_words(command)
     if len(words) < 2 or not _WAKE_WAIT_PROG_RE.fullmatch(words[0]):
         return None
     if words[1] != "wake-wait":
@@ -442,6 +448,71 @@ def own_wake_wait(session_id: str) -> Callable[[str], bool]:
         return bool(want) and wake_wait_session(command) == want
 
     return disposable
+
+
+# The keep-warm timer as its Stop hook demands it, and the program it execs.
+_KEEPWARM_PROG_RE = re.compile(r"\S*/\.claude[\w.-]*/hooks/cc-keepwarm\.sh")
+_KEEPWARM_GUARD_RE = re.compile(r"\S*/\.claude[\w.-]*/hooks/keep-warm-guard\.py")
+_PYTHON_RE = re.compile(r"(?:\S*/)?python3?(?:\.\d+)?")
+
+
+def _own_keepwarm(command: str, session_id: str) -> bool:
+    """*command* is exactly *session_id*'s keep-warm timer (closed grammar, fail closed):
+    ``<.claude*/hooks>/cc-keepwarm.sh [SECONDS [TRANSCRIPT]] [-u UNTIL]``, or ``[python3]
+    <.claude*/hooks>/keep-warm-guard.py -T SECONDS [TRANSCRIPT] [-u UNTIL]``. A transcript
+    must be the session's own (``<session id>.jsonl``)."""
+    words = _plain_words(command)
+    if words and _PYTHON_RE.fullmatch(words[0]):
+        words = words[1:]
+        if not words or not _KEEPWARM_GUARD_RE.fullmatch(words[0]):
+            return False
+    if not words:
+        return False
+    args = words[1:]
+    if _KEEPWARM_GUARD_RE.fullmatch(words[0]):
+        if len(args) < 2 or args[0] != "-T":
+            return False
+        args = args[1:]
+    elif not _KEEPWARM_PROG_RE.fullmatch(words[0]):
+        return False
+    if len(args) >= 2 and args[-2] in ("-u", "--until") and not args[-1].startswith("-"):
+        args = args[:-2]
+    if len(args) > 2 or (args and not _DIGITS_RE.fullmatch(args[0])):
+        return False
+    return len(args) < 2 or Path(args[1]).name == f"{session_id}.jsonl"
+
+
+def pure_wait(session_id: str, *, doorbell: bool = True) -> Callable[[str], bool]:
+    """A *disposable_shell* predicate: the Bash command only WAITS for *session_id* — its
+    own ``tp wake-wait`` doorbell (:func:`own_wake_wait`) or its own keep-warm timer
+    (:func:`_own_keepwarm`). The restart park closes or reopens a session over these.
+    Unlike ``is_keepwarm_command`` (the marker anywhere), a chained command is no wait.
+    *doorbell* ``False``: only the timer."""
+    want = (session_id or "").strip()
+    rings = own_wake_wait(want if doorbell else "")
+
+    def disposable(command: str) -> bool:
+        return bool(want) and (rings(command) or _own_keepwarm(command, want))
+
+    return disposable
+
+
+def beyond_waits(inv: Inventory, waits: Callable[[str], bool]) -> list[str]:
+    """Every item of *inv* that is no pure wait (*waits*: :func:`pure_wait`), as
+    ``<id>: <what it is>``: also a shell the keep-warm marker alone made disposable, and a
+    shell whose command is unknown."""
+    found = []
+    for item in inv.items:
+        shell = item.kind in (KIND_SHELL, KIND_KEEPWARM) or (
+            item.kind == KIND_UNKNOWN and item.pid > 0
+        )
+        if shell and waits(item.command):
+            continue
+        detail = item_detail(item.to_dict())
+        if item.kind in (KIND_SHELL, KIND_KEEPWARM) and item.command:
+            detail = brief_command(item.command)
+        found.append(f"{item.id}: {detail or 'command unknown'}")
+    return found
 
 
 def shell_command_from_argv(argv: str) -> str | None:

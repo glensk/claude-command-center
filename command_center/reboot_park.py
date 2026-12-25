@@ -87,8 +87,14 @@ no transfer, not relaunched: a cold session stays cold. Fail safe: only a sessio
 idle is skipped. RUNNING = not proven idle (registry ``busy``, ``shell`` with an open turn,
 ``waiting`` on a permission prompt or question, ``blocked``, a missing or unknown status, an
 unreadable registry entry: :func:`mid_turn`, :func:`registry_recheck`) or anything in
-flight (``inflight.inventory``: a background task or ``tp wake-wait`` doorbell, a subagent,
-anything unknown; keep-warm timers do not count). A skipped session that starts working
+flight (``inflight.inventory``: a background task, a subagent, anything unknown). The
+session's own pure waits do not count (:func:`inflight.pure_wait`: exactly its ``tp
+wake-wait`` doorbell or its keep-warm timer): they die with the session, tp types a wake into
+an idle tab without a doorbell, and the session's next Stop arms both again. The same rule
+holds for the typed request, the preparation, the close and the promotion
+(:meth:`Parker._unsettled`). A manifest that does not reopen idle sessions still counts the
+doorbell as running at the inventory (:data:`DOORBELL_RUNS`): that session waits for work, so
+it is parked and relaunched, not left behind. A skipped session that starts working
 while the generation is open (its Stop hook fires, or a pass no longer sees it idle, a
 permission prompt included) is promoted back to ``pending``;
 sessions found after the inventory are parked as before.
@@ -278,6 +284,9 @@ CLOSE_BY_HAND = "close by hand"
 CLOSE_BY_HAND_KEY = "close_by_hand"
 #: Manifest key: idle sessions reopen after a proven restart (default false).
 REOPEN_IDLE = "reopen_idle"
+#: Set on the entry an ``activity`` probe gets, never recorded: the session's own ``tp
+#: wake-wait`` doorbell counts as work, because this manifest would not reopen the session.
+DOORBELL_RUNS = "doorbell_runs"
 #: Entry marks of an idle session without a transcript (``reopen_idle`` manifests only).
 NEVER_PROMPTED = "never_prompted"
 CONVERSATION_MISSING = "conversation_missing"
@@ -438,7 +447,9 @@ def _default_reservations() -> Reservations:
 
 def _default_inflight(entry: dict[str, Any]) -> list[str]:
     """What the session still has in flight (``[]`` = nothing): the in-flight inventory
-    ``continue-session`` uses (``inflight.inventory``), read-only."""
+    ``continue-session`` uses (``inflight.inventory``), read-only, and whatever it lets
+    pass that is no pure wait (:func:`inflight.beyond_waits`)."""
+    from . import inflight
     from .adapters.claude import ClaudeAdapter
     from .continue_session import Source, peek_inventory
     from .store import Store
@@ -455,7 +466,9 @@ def _default_inflight(entry: dict[str, Any]) -> list[str]:
     )
     with Store() as store:
         inv = peek_inventory(adapter, store, src)
-    return [] if inv.clear else [*inv.reasons, *inv.unknown_processes()]
+    if inv.clear:
+        return inflight.beyond_waits(inv, inflight.pure_wait(sid))
+    return [*inv.reasons, *inv.unknown_processes()]
 
 
 def mid_turn(raw_status: str, turn_open: Callable[[], bool | None]) -> str:
@@ -494,6 +507,11 @@ def mid_turn(raw_status: str, turn_open: Callable[[], bool | None]) -> str:
     return f"status unknown ({raw}): not proven idle"[:300]
 
 
+def _is_shell(raw_status: str) -> bool:
+    """The registry's ``shell``: a shell tool runs, or background shells outlive the turn."""
+    return raw_status.strip().lower() == "shell"
+
+
 def registry_recheck(entry: dict[str, Any], turn_open: Callable[[], bool | None]) -> str:
     """Why the session's registry entry, re-read now, does not prove it idle (``""`` = it
     does). The inventory's parse reads a missing ``status`` as ``idle``, so the idle verdict
@@ -524,9 +542,10 @@ def _default_activity(entry: dict[str, Any]) -> str:
       :func:`registry_recheck` on the registry file): ``busy``, ``shell`` with an open turn,
       ``waiting`` (a permission prompt or a question holds the turn), ``blocked``, a missing
       or unknown status, or an unreadable registry entry;
-    * in flight: ``inflight.inventory`` has a veto reason — a background Bash task (its own
-      ``tp wake-wait`` doorbell included: the session waits for work to come back), a
-      subagent, a child ``claude``, or something unknown. Keep-warm timers never count.
+    * in flight: ``inflight.inventory`` has a veto reason — a background Bash task, a
+      subagent, a child ``claude``, or something unknown. Only the session's own pure waits
+      never count (:func:`inflight.pure_wait`; with :data:`DOORBELL_RUNS` the doorbell
+      does); the work is named in ``[…]``.
     """
     try:
         from . import inflight
@@ -548,6 +567,7 @@ def _default_activity(entry: dict[str, Any]) -> str:
         )
         if why:
             return why
+        waits = inflight.pure_wait(sid, doorbell=not entry.get(DOORBELL_RUNS))
         with Store() as store:
             inv = inflight.inventory(
                 adapter,
@@ -555,14 +575,16 @@ def _default_activity(entry: dict[str, Any]) -> str:
                 transcript,
                 active_subagents=store.active_subagents(sid),
                 subagent_started_at=store.subagent_started_at(sid),
+                disposable_shell=waits,
             )
+        work = inflight.beyond_waits(inv, waits)
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return f"activity unknown ({type(exc).__name__}: {exc})"[:300]
     reasons = [r for r in inv.reasons if not (absent and r == inflight.REASON_NO_TRANSCRIPT)]
-    unknown = inv.unknown_processes()
-    if inv.clear or (absent and not reasons and not unknown):
+    if not reasons and not work:
         return ""
-    return ("in flight: " + "; ".join([*reasons, *unknown]))[:300]
+    named = f" [{'; '.join(work)}]" if work else ""
+    return ("in flight: " + ("; ".join(reasons) or "a background task") + named)[:300]
 
 
 #: The answers of :func:`compare_boots`.
@@ -1160,9 +1182,10 @@ def skip_idle(
 
     RUNNING (:func:`_default_activity`) = not proven idle (:func:`mid_turn`: a permission
     prompt, ``blocked``, a missing or unknown status or an unreadable registry entry
-    included), or anything in flight (background task, ``tp wake-wait`` doorbell, subagent,
-    unknown). Only ``pending`` entries with a live pid are judged; ``refused`` ones keep their
-    refusal. The reason is kept as ``activity``.
+    included), or anything in flight but the session's own pure waits (background task,
+    subagent, unknown); without *reopen* its ``tp wake-wait`` doorbell counts too. Only
+    ``pending`` entries with a live pid are judged; ``refused`` ones keep their refusal. The
+    reason is kept as ``activity``.
 
     *reopen* (a ``reopen_idle`` manifest): the entry also records what its reopening needs,
     and a missing transcript alone no longer counts as running (:func:`_mark_conversation`).
@@ -1172,7 +1195,7 @@ def skip_idle(
             continue
         if reopen:
             _mark_conversation(deps, entry)
-        why = deps.activity(entry)
+        why = deps.activity(entry if reopen else {**entry, DOORBELL_RUNS: True})
         if why:
             entry["activity"] = why
             _drop_marks(entry)
@@ -1743,18 +1766,29 @@ class Parker:
         (its Stop hook claimed the request at a turn boundary, or the registry shows it
         no longer proven idle by :func:`mid_turn`: ``busy``, ``shell``, ``waiting`` on a
         permission prompt or question, ``blocked``, or a missing or unknown status) back to
-        ``pending``: it is parked like any running session. A session the registry no longer
-        lists is left alone. Returns how many were promoted."""
+        ``pending``: it is parked like any running session. ``shell`` is judged like at the
+        inventory (:meth:`_unsettled`: an ended turn and pure waits stay idle). A session the
+        registry no longer lists is left alone. Returns how many were promoted."""
         woken = 0
         for sid, entry in known.items():
             if entry["state"] != ST_IDLE_SKIPPED:
                 continue
             live = lives.get(sid)
             raw = str(live.raw_status or "") if live is not None else "idle"
-            busy = mid_turn(raw, lambda: None)  # a pass reads ``shell`` as busy, unchecked
             if claim_owner(self.root, self.gen, sid) == OWNER_STOP_HOOK:
                 why = "woke: its turn ended during the park"
-            elif busy:
+            elif busy := (
+                self.deps.activity(
+                    {
+                        **entry,
+                        "pid": live.pid,
+                        "raw_status": raw,
+                        DOORBELL_RUNS: not self.data.get(REOPEN_IDLE),
+                    }
+                )
+                if live is not None and _is_shell(raw)
+                else mid_turn(raw, lambda: None)
+            ):
                 why = f"woke: {busy}"
             else:
                 continue
@@ -1834,6 +1868,17 @@ class Parker:
         if entry["state"] == ST_EXITED and not entry.get("pane_kept"):
             self._close_pane(entry)
 
+    def _unsettled(self, entry: dict[str, Any], status: str, raw: str) -> str:
+        """Why the session is not idle now (``""`` = it is): its §6 *status*, but a ``shell``
+        registry status is judged by :func:`_default_activity` — idle when the turn ended and
+        only the session's own pure waits run in the background."""
+        if status == "idle":
+            return ""
+        if not _is_shell(raw):
+            return raw
+        why = self.deps.activity({**entry, "raw_status": raw})
+        return f"{raw} ({why})" if why else ""
+
     def _by_hand(self, entry: dict[str, Any]) -> bool:
         """Refuse a pending session without a draft read (tp#3467 B9a, Q7 a): ``refused``,
         reason ``close by hand: …`` — never asked, never signalled, its tab never closed.
@@ -1874,9 +1919,10 @@ class Parker:
                 self._pause_typing(entry, exc.code)
                 self.note(entry, exc.code)
             return
-        if target.status != "idle":
+        busy = self._unsettled(entry, target.status, target.raw_status)
+        if busy:
             # A busy session is asked by its Stop hook at the next turn boundary.
-            self.note(entry, f"busy:{target.raw_status}")
+            self.note(entry, f"busy:{busy}")
             return
         if owner != OWNER_PARK and not take_claim(
             self.root, self.gen, sid, OWNER_PARK, self._stamp()
@@ -1957,8 +2003,9 @@ class Parker:
                     self.note(entry, f"{exc.code}; {again.code}")
                 return
             via = "registry"
-        if status != "idle":
-            self.note(entry, f"not_idle:{raw}")
+        busy = self._unsettled(entry, status, raw)
+        if busy:
+            self.note(entry, f"not_idle:{busy}")
             return
         argv = ["start", "-X", "-s", sid, "-A", str(entry["account"]), "-L"]
         argv += ["-K", str(entry["prep_key"]), "-f", str(self.handoff(entry)), "-j"]
@@ -1994,8 +2041,9 @@ class Parker:
             return
         try:
             target = self._target(entry, "close_intent")
-            if target.status != "idle":
-                self.note(entry, f"not_idle:{target.raw_status}")
+            busy = self._unsettled(entry, target.status, target.raw_status)
+            if busy:
+                self.note(entry, f"not_idle:{busy}")
                 return
             self._quiet_box(entry, target)
         except BridgeError as exc:
@@ -2063,8 +2111,9 @@ class Parker:
             else:
                 self.note(entry, f"{code}; {exc.code}")
             return
-        if status != "idle":
-            self.note(entry, f"not_idle:{raw}")
+        busy = self._unsettled(entry, status, raw)
+        if busy:
+            self.note(entry, f"not_idle:{busy}")
             return
         ack = self._ack_doc(entry, tid, expires)
         if ack is None:
@@ -2121,8 +2170,9 @@ class Parker:
         ack = entry["ack"]
         try:
             target = self._target(entry, "sigterm")
-            if target.status != "idle":
-                return f"not idle ({target.raw_status})"
+            busy = self._unsettled(entry, target.status, target.raw_status)
+            if busy:
+                return f"not idle ({busy})"
             self._quiet_box(entry, target)
         except BridgeError as exc:
             if exc.code == "incarnation_changed":
@@ -2132,9 +2182,9 @@ class Parker:
             return "process incarnation changed (pid reused)"
         if self._transcript_stamp(entry) != ack["transcript_stamp"]:
             return "transcript changed after the acknowledgment"
-        busy = self.deps.inflight(entry)
-        if busy:
-            return "work in flight: " + "; ".join(busy)[:200]
+        work = self.deps.inflight(entry)
+        if work:
+            return "work in flight: " + "; ".join(work)[:200]
         return ""
 
     def _gone(self, pid: int, start: str) -> bool:

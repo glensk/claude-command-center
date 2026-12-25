@@ -540,6 +540,28 @@ def _unknown_only(deps: PrepareDeps, only: list[str]) -> list[str]:
     return [sid for sid in only if sid not in live]
 
 
+def _waiting_text(state: str, reason: str) -> str:
+    """What a session the park could not move on is really waiting for (``""`` = nothing to
+    say beyond its state), from the parker's *reason*."""
+    before = {
+        rp.ST_PENDING: "",
+        rp.ST_HANDOFF_VALID: "handoff written, ",
+        rp.ST_TRANSFER_DEFERRED: "handoff stored, ",
+    }.get(state)
+    if before is None:
+        return ""
+    _, found, work = reason.partition("(in flight: ")
+    if found:
+        return f"{before}waiting for its background work: {work.removesuffix(')')}"
+    if state != rp.ST_PENDING or not reason or reason.startswith("busy:"):
+        return ""
+    known = {
+        "user_active": "waiting until nobody types in its tab",
+        "input_not_empty": "waiting: typed text is in its input box",
+    }
+    return known.get(reason, f"waiting ({reason})")
+
+
 class _Progress:
     """The lines printed while the park runs: a session's state changes and who waits."""
 
@@ -564,7 +586,7 @@ class _Progress:
             raw = {}  # the park itself judges an unreadable registry
         for entry in data["entries"]:
             sid, state = str(entry["session_id"]), str(entry["state"])
-            text = self.TEXT.get(state, "")
+            text = _waiting_text(state, str(entry.get("reason") or "")) or self.TEXT.get(state, "")
             if state in rp.RUNNING_STATES and _waits(raw.get(sid) or ""):
                 text = "WAITS FOR YOUR ANSWER in its tab"
             if not text or self.seen.get(sid) == text:

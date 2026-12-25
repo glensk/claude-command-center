@@ -743,9 +743,13 @@ flight) is skipped. RUNNING = not proven idle (registry `busy`, `shell` with an 
 `waiting`: a permission prompt or a question the model asked holds a turn that has not ended,
 `blocked`: it needs a person before it continues, a missing or unknown status, or a registry
 entry that does not read back) or with anything in flight by the in-flight
-inventory `continue-session` uses (a background Bash or Monitor task — its own `tp
-wake-wait` doorbell included —, a subagent, a child `claude`, or anything unreadable: fail
-closed). Keep-warm timers do not count. Every other session — its turn ended and it waits at
+inventory `continue-session` uses (a background Bash or Monitor task, a subagent, a child
+`claude`, or anything unreadable: fail closed). Only the session's own pure waits do not count:
+a background command that is exactly its `tp wake-wait -S <its id>` doorbell or its keep-warm
+timer (`cc-keepwarm.sh`, `keep-warm-guard.py -T`); one chained with anything else is work. The
+same rule decides when a session is asked, prepared and closed. At this inventory the doorbell
+still counts as running (that session waits for work and would not come back by itself); `ccc
+prepare-restart`, which reopens idle sessions, treats it as idle. Every other session — its turn ended and it waits at
 its prompt for your next message, nothing in flight, however warm its cache — is recorded
 `idle_skipped`: it is never asked (a park request would re-write a cold cache with the whole
 context), never closed, gets no transfer and is NOT relaunched after the restart; you bring it
@@ -884,7 +888,8 @@ the night's hold-and-park step with `reopen_idle`: a working session writes its 
 closed and comes back as a new session; an idle one stays open and is reopened after the
 restart; headless work checkpoints. `-d` (default 20) is the time for the handoffs, `-w`
 (default 240, at most 659) the time for the restart, recorded as the manifest's `window_end`;
-the hold lasts one hour longer. While it waits it names the sessions that wait for your answer.
+the hold lasts one hour longer. While it waits it names the sessions that wait for your answer
+and says what each other one waits for (the end of its turn, or the background work by name).
 On a Mac without any tp database (tp says so, the file it names does not exist and nothing beside
 it shows a lost one) there is no dispatcher to hold: preparing, `-u` and the reopening go on
 without a hold and without tp's reboot reservations, and the output and the manifest

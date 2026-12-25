@@ -322,6 +322,29 @@ def test_dry_run_sorts_the_sessions_and_changes_nothing(
     assert not desk.machine.world.texts and not desk.machine.world.screen_reads
 
 
+@pytest.mark.parametrize(
+    ("raw", "activity", "text"),
+    [
+        ("busy", "mid-turn (busy)", "waiting for the end of its turn"),
+        (
+            "shell",
+            "in flight: a background Bash task shell is running [b1: run the tests]",
+            "waiting for its background work: a background Bash task shell is running "
+            "[b1: run the tests]",
+        ),
+    ],
+)
+def test_a_pending_session_says_what_it_waits_for(
+    desk: Desk, capsys: pytest.CaptureFixture[str], raw: str, activity: str, text: str
+) -> None:
+    """Attempt 1 said "end of its turn" for minutes to a session whose turn was over."""
+    desk.machine.world.status = raw
+    desk.busy = {SID: activity}
+    desk.run("-d", "1", "-w", "20")
+    lines = [line for line in capsys.readouterr().out.splitlines() if ": waiting for" in line]
+    assert lines and all(line.endswith(f": {text}") for line in lines if SID[:8] in line)
+
+
 # --------------------------------------------------------------------------- #
 # The way back
 # --------------------------------------------------------------------------- #
