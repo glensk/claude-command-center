@@ -40,6 +40,8 @@ def _send(world: World, mp: pytest.MonkeyPatch, cap: pytest.CaptureFixture[str])
         # the hosting terminal's focused tty unknown while typing: "maybe" holds too
         ({"front": "ghostty", "key_idle": 1.0, "focused_tty": None}, ("user_active", None)),
         ({"status": "busy"}, ("input_not_ready", "not_idle")),
+        # a shell after the turn: only the read-only last look may read past it
+        ({"status": "shell"}, ("input_not_ready", "not_idle")),
         ({"draft": fixture_screen("draft_one_line")}, ("input_not_empty", None)),
         ({"draft_on": False}, ("input_not_ready", "unavailable")),
         ({"draft": None}, ("input_not_ready", "unreadable")),

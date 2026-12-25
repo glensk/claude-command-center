@@ -228,15 +228,48 @@ BOX_ACTIVE = "active"
 BOX_UNREADABLE = "box"
 
 
-def read_box(bridge: BridgeDeps, live: LiveSession) -> tuple[str, str]:
-    """``("", "")`` when *live*'s input box is provably empty, else ``(kind, what to do)``."""
+def _transcript_stamp(entry: dict[str, Any]) -> tuple[int, int] | None:
+    path = rp.own_transcript(entry)
+    if path is None:
+        return None
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns
+
+
+def only_waits(
+    activity: Callable[[dict[str, Any]], str], entry: dict[str, Any]
+) -> Callable[[], str]:
+    """The proof for ONE box read that the session of *entry* only waits (``""``), else why
+    not: the park's own rule (*activity*), read anew on every call. A later call also refuses
+    when the transcript changed since the first one: a whole turn may have run in between."""
+    first: list[tuple[int, int] | None] = []
+
+    def proof() -> str:
+        if not first:
+            first.append(_transcript_stamp(entry))
+        why = activity(entry)
+        if not why and _transcript_stamp(entry) != first[0]:
+            why = "a turn ran while its box was read"
+        return why
+
+    return proof
+
+
+def read_box(
+    bridge: BridgeDeps, live: LiveSession, waits_only: Callable[[], str], *, reopens: bool
+) -> tuple[str, str]:
+    """``("", "")`` when *live*'s input box is provably empty, else ``(kind, what to do)``.
+    *waits_only*: :func:`only_waits`; *reopens*: the tab comes back after the restart, so it
+    must not be closed by hand (a closed one is not reopened)."""
     from . import bridge_target
 
     try:
         tab = bridge_target.tab_for(bridge, live)
         why = rp.no_draft_read(bridge, tab)
         if not why:
-            bridge_target.guard_input_empty(bridge, tab, live, False, strict=True)
+            bridge_target.guard_input_empty(
+                bridge, tab, live, False, strict=True, waits_only=waits_only
+            )
             return "", ""
     except BridgeError as exc:
         if exc.code == "input_not_empty":
@@ -253,9 +286,13 @@ def read_box(bridge: BridgeDeps, live: LiveSession) -> tuple[str, str]:
         why = exc.message.split(" — ")[0]
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         why = type(exc).__name__  # never the text: it could quote the box
-    return BOX_UNREADABLE, (
-        f"ccc cannot read its input box ({why}): look at the tab, save typed text, then close it"
-    )
+    advice = "look at the tab, save typed text, then close it"
+    if reopens:
+        advice = (
+            "look at the tab: if text is typed there, send it, or copy it and clear the box. Then "
+            "leave the tab open, it reopens after the restart; an empty box loses nothing"
+        )
+    return BOX_UNREADABLE, f"ccc cannot read its input box ({why}): {advice}"
 
 
 class _Look:  # pylint: disable=too-many-instance-attributes  # one pass over one manifest
@@ -337,26 +374,41 @@ class _Look:  # pylint: disable=too-many-instance-attributes  # one pass over on
         else:
             self._not_closed(entry, live, label)
         if live is not None and state != rp.ST_IDLE_SKIPPED:
-            self._box(live, label, quiet=len(self.problems) > before)
+            self._box(entry, live, label, quiet=len(self.problems) > before)
 
-    def _box(self, live: LiveSession, label: str, *, quiet: bool) -> None:
-        """The input box; *quiet* = the session is listed already, so only a draft is news."""
-        kind, text = read_box(self.bridge, live)
-        if kind and not (quiet and kind != BOX_DRAFT):
-            self.problem(kind, text, live.session_id, label)
-
-    def _idle(self, entry: dict[str, Any], live: LiveSession, label: str) -> None:
-        sid = live.session_id
-        now = {
+    @staticmethod
+    def _now(entry: dict[str, Any], live: LiveSession) -> dict[str, Any]:
+        """*entry* with what the registry says of its session now."""
+        return {
             **entry,
             "pid": live.pid,
             "raw_status": live.raw_status,
             "config_dir": live.config_dir or entry.get("config_dir"),
         }
+
+    def _box(
+        self,
+        entry: dict[str, Any],
+        live: LiveSession,
+        label: str,
+        *,
+        quiet: bool,
+        reopens: bool = False,
+    ) -> None:
+        """The input box; *quiet* = the session is listed already, so only a draft is news."""
+        proof = only_waits(self.deps.park.activity, self._now(entry, live))
+        kind, text = read_box(self.bridge, live, proof, reopens=reopens)
+        if kind and not (quiet and kind != BOX_DRAFT):
+            self.problem(kind, text, live.session_id, label)
+
+    def _idle(self, entry: dict[str, Any], live: LiveSession, label: str) -> None:
+        sid = live.session_id
+        now = self._now(entry, live)
         missing = str(entry.get(rp.CONVERSATION_MISSING) or "")
         if not missing:
             found = self.deps.park.conversation(now)
             missing = "" if found == rp.NEVER_PROMPTED else found
+        refusal = "" if missing else self.deps.resume.reopen_check(now).refusal
         if missing:
             self.problem(
                 "conversation",
@@ -365,12 +417,10 @@ class _Look:  # pylint: disable=too-many-instance-attributes  # one pass over on
                 sid,
                 label,
             )
-        else:
-            refusal = self.deps.resume.reopen_check(now).refusal
-            if refusal:
-                self.problem(
-                    "reopen", f"it would not reopen ({refusal}): fix that or close it", sid, label
-                )
+        elif refusal:
+            self.problem(
+                "reopen", f"it would not reopen ({refusal}): fix that or close it", sid, label
+            )
         busy = self.deps.park.activity(now)
         if _waits(live.raw_status):
             self.problem("waiting", "it waits for your answer: answer it, then `-s`", sid, label)
@@ -378,7 +428,7 @@ class _Look:  # pylint: disable=too-many-instance-attributes  # one pass over on
             self.problem(
                 "working", f"it is working now ({busy}): let it finish, then `-s`", sid, label
             )
-        self._box(live, label, quiet=bool(busy))
+        self._box(entry, live, label, quiet=bool(busy), reopens=not (missing or refusal))
 
     def _closed(self, entry: dict[str, Any], live: LiveSession | None, label: str) -> None:
         sid = str(entry["session_id"])
@@ -430,7 +480,7 @@ class _Look:  # pylint: disable=too-many-instance-attributes  # one pass over on
             label = _label(self.bridge, sid, live.cwd, "")
             text = f"it was opened after the preparation: close the tab, or {AGAIN}"
             self.problem("unknown", text, sid, label)
-            self._box(live, label, quiet=True)
+            self._box({"session_id": sid, "cwd": live.cwd}, live, label, quiet=True)
         try:
             found = self.deps.strays()
         except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught

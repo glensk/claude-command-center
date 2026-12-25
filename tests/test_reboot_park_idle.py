@@ -23,6 +23,7 @@ from parkstub import (
     _stop_hook_handoff,
     _transfer_state,
     _turn_end_handoff,
+    waiting_session,
 )
 
 from command_center import config, inflight
@@ -623,31 +624,11 @@ KEEP_WARM = f"~/.claude/hooks/cc-keepwarm.sh 3000 /p/{SID}.jsonl"
 def _waiting_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str], *tail: dict[str, Any]
 ) -> dict[str, Any]:
-    """The entry of a ``shell`` session whose background shells run *commands*: its registry
-    record, transcript (launches, then *tail*) and process tree."""
-    rows: list[dict[str, Any]] = []
-    shells = []
-    for n, command in enumerate(commands):
-        use = {"type": "tool_use", "id": f"T{n}", "name": "Bash", "input": {"command": command}}
-        done = {"type": "tool_result", "tool_use_id": f"T{n}", "content": "started"}
-        rows.append({"type": "assistant", "message": {"content": [use]}})
-        rows.append(
-            {
-                "type": "user",
-                "message": {"content": [done]},
-                "toolUseResult": {"backgroundTaskId": f"b{n}"},
-            }
-        )
-        source = "/bin/zsh -c source /x/shell-snapshots/snapshot-zsh-1.sh"
-        shells.append((7000 + n, f"{source} && eval '{command}' < /dev/null && pwd -P"))
-    folder = tmp_path / "projects" / "-repo"
-    folder.mkdir(parents=True)
-    lines = [json.dumps(row) for row in [*rows, *(tail or turn_end())]]
-    (folder / f"{SID}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    """:func:`parkstub.waiting_session` as the only session of the only account."""
+    entry, shells = waiting_session(tmp_path, commands, *tail)
     monkeypatch.setattr(config, "claude_config_dirs", lambda *_a: {"main": tmp_path})
     monkeypatch.setattr(claude_adapter, "_children_map", lambda: {PID: shells})
-    entry = _registry(tmp_path, {"sessionId": SID, "pid": PID, "status": "shell"})
-    return {**entry, "cwd": "/repo", "raw_status": "shell"}
+    return entry
 
 
 @pytest.mark.parametrize(

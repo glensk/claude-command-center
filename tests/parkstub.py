@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from bridgestub import SID, World, turn_end, user
+from bridgestub import PID, SID, World, turn_end, user
 from tpfake import FakeTp
 
 from command_center import reboot_park as rp
@@ -186,6 +186,38 @@ def _transfer_state(tid: str) -> str:
     with Store() as store:
         got = store.get_transfer(tid)
     return got.state if got is not None else "missing"
+
+
+def waiting_session(
+    home: Path, commands: list[str], *tail: dict[str, Any], sid: str = SID, pid: int = PID
+) -> tuple[dict[str, Any], list[tuple[int, str]]]:
+    """The entry of a ``shell`` session of account *home* whose background shells run
+    *commands*, and those shells ``(pid, argv)``: its registry record and transcript
+    (launches, then *tail*) are written."""
+    rows: list[dict[str, Any]] = []
+    shells = []
+    for n, command in enumerate(commands):
+        use = {"type": "tool_use", "id": f"T{n}", "name": "Bash", "input": {"command": command}}
+        done = {"type": "tool_result", "tool_use_id": f"T{n}", "content": "started"}
+        rows.append({"type": "assistant", "message": {"content": [use]}})
+        rows.append(
+            {
+                "type": "user",
+                "message": {"content": [done]},
+                "toolUseResult": {"backgroundTaskId": f"b{n}"},
+            }
+        )
+        source = "/bin/zsh -c source /x/shell-snapshots/snapshot-zsh-1.sh"
+        shells.append((pid + 2000 + n, f"{source} && eval '{command}' < /dev/null && pwd -P"))
+    folder = home / "projects" / "-repo"
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(row) for row in [*rows, *(tail or turn_end())]]
+    (folder / f"{sid}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (home / "sessions").mkdir(exist_ok=True)
+    record = {"sessionId": sid, "pid": pid, "status": "shell"}
+    (home / "sessions" / f"{pid}.json").write_text(json.dumps(record), encoding="utf-8")
+    entry = {"session_id": sid, "config_dir": str(home), "pid": pid, "cwd": "/repo"}
+    return {**entry, "raw_status": "shell"}, shells
 
 
 class _Crash(Exception):

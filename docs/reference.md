@@ -900,9 +900,14 @@ the manifest, registry records that do not parse, `claude` processes with a term
 record, the input box of every open session, and the headless ledger. `SAFE TO RESTART`
 (exit 0) needs every working session closed with its handoff stored, `headless_ready`, no
 missing conversation, no idle session that is working, would not reopen or has a non-empty or
-unreadable input box, and no session the manifest does not know. Otherwise `NOT YET` (exit 1)
-with one line per session and what to do. Typed text is never printed, only its length. Codex
-sessions and plain shells do not come back.
+unreadable input box, and no session the manifest does not know. The box of a session that only
+waits (registry `shell`, its turn ended, nothing but its own pure waits in the background) is
+read like an idle one's; that proof is taken right before the read and again after it, so a turn
+that begins in between counts as unreadable. Only this read-only look does so: `ccc send` still
+needs an `idle` session on a terminal other than iTerm2. Otherwise `NOT YET` (exit 1) with one
+line per session and what to do. Do not close an idle tab by hand: it reopens after the restart
+only if it is open now, so an unreadable box asks you to check the tab and leave it open. Typed
+text is never printed, only its length. Codex sessions and plain shells do not come back.
 
 | Option | What it does |
 | :-- | :-- |

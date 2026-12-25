@@ -719,6 +719,7 @@ def guard_input_empty(
     fresh: bool,
     *,
     strict: bool = False,
+    waits_only: Callable[[], str] | None = None,
 ) -> str | None:
     """Refuse when the target's input box is not empty; the ``input_check`` note otherwise.
 
@@ -740,6 +741,11 @@ def guard_input_empty(
     *strict* (``ccc reboot-park``, tp#3247): only a PROVABLY empty box lets the send go —
     the read happens regardless of ``bridge_input_guard``, and an unrecognised or
     unreadable box refuses with ``input_unknown`` (nothing typed; the caller retries).
+
+    *waits_only* is ONLY for a caller that types nothing (the last look of ``ccc
+    prepare-restart``): on a tty terminal a registry ``shell`` session, else refused as not
+    idle, is read too while this proof holds (:func:`_guard_input_tty`). Never pass it on the
+    way to a keystroke.
     """
     from . import composer
     from .bridge_json import log
@@ -748,7 +754,7 @@ def guard_input_empty(
         return None
     ref = parse_tty_tab(iterm_session_id)
     if ref is not None:
-        return _guard_input_tty(deps, ref[0], ref[1], live, strict=strict)
+        return _guard_input_tty(deps, ref[0], ref[1], live, strict=strict, waits_only=waits_only)
     try:
         box = composer.parse_screen(deps.screen(iterm_session_id))
     except Exception as exc:  # pylint: disable=broad-exception-caught  # fail typed, never leak
@@ -785,7 +791,13 @@ def _draft_refusal(strict: bool, why: str, check: str) -> BridgeError:
 
 
 def _guard_input_tty(
-    deps: BridgeDeps, backend: str, tty: str, live: LiveSession, *, strict: bool
+    deps: BridgeDeps,
+    backend: str,
+    tty: str,
+    live: LiveSession,
+    *,
+    strict: bool,
+    waits_only: Callable[[], str] | None = None,
 ) -> str | None:
     """:func:`guard_input_empty` on a tty terminal (``## Design``, tp#3467 B9).
 
@@ -794,15 +806,30 @@ def _guard_input_tty(
     unsent for minutes); (c) the draft read — Ghostty only, and only with config
     ``bridge_draft_read`` on. Only a box read EMPTY lets the send go (``None``); text is
     ``input_not_empty`` as on iTerm; no read, an unreadable or unrecognised box refuses.
+
+    *waits_only* (read-only callers, :func:`guard_input_empty`) relaxes (b) for the registry
+    status ``shell`` alone: it returns why the session does more than wait (``""`` = its turn
+    ended and only its own waits run). It is asked right before the read and again after a box
+    read empty, so a turn that begins in between refuses.
     """
     from . import composer
     from .adapters.claude_agents import contract_status
     from .bridge_json import log
 
     _typing_guard_tty(deps, backend, tty, max(deps.typing_guard_sec(), DRAFT_TYPING_GUARD_SEC))
-    status = contract_status(str(live.raw_status or ""))
-    if status != "idle":
+    raw = str(live.raw_status or "")
+    status = contract_status(raw)
+    if status == "idle" or raw.strip().lower() != "shell":
+        waits_only = None
+    if status != "idle" and waits_only is None:
         raise _draft_refusal(strict, f"the session is {status}, not waiting for input", "not_idle")
+
+    def check_waits() -> None:
+        why = waits_only() if waits_only is not None else ""
+        if why:
+            raise _draft_refusal(strict, f"the session does not only wait: {why}", "not_idle")
+
+    check_waits()
     if backend != DRAFT_READ_BACKEND or not deps.draft_read():
         raise _draft_refusal(strict, f"no draft check on this terminal ({backend})", "unavailable")
     try:
@@ -819,6 +846,7 @@ def _guard_input_tty(
             data={"input_chars": box.chars, "input_mode": box.mode},
         )
     if box.state == "empty":
+        check_waits()
         return None
     raise _draft_refusal(strict, f"the draft check found the input box {box.state}", box.state)
 

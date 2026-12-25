@@ -16,17 +16,18 @@ from typing import Any
 
 import pytest
 import resumestub
-from bridgestub import SID, TAB, fixture_screen
-from parkstub import BOOT, NOW, Machine
+from bridgestub import SID, TAB, fixture_screen, turn_end, user
+from parkstub import BOOT, NOW, Machine, waiting_session
 from tpfake import NO_DATABASE
 from windowstub import ZRH, Fake
 
-from command_center import cli, tp_database
+from command_center import cli, config, tp_database
 from command_center import prepare_restart as pr
 from command_center import reboot_headless as rh
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
 from command_center import update_window as uw
+from command_center.adapters import claude as claude_adapter
 from command_center.snapshot import PsRow
 from command_center.tab_titles import ItermPane, uuid_of
 
@@ -227,6 +228,168 @@ def test_a_session_without_a_handoff_is_degraded_never_safe(
     assert desk.run("-d", "1") == 1
     out = capsys.readouterr().out
     assert pr.NOT_YET in out and "the bare facts only" in out and not desk.machine.killed
+
+
+class Waiters:
+    """Three Ghostty sessions, registry ``shell``, whose background shells only wait: judged
+    by the park's real activity rule on real records, transcripts and process lists."""
+
+    SIDS = [f"00000000-0000-4000-8000-00000000e00{n}" for n in range(3)]
+
+    def __init__(self, desk: Desk, home: Path, monkeypatch: pytest.MonkeyPatch):
+        self.desk, self.home = desk, home
+        self.shells: dict[int, list[tuple[int, str]]] = {}
+        self.drafts: dict[str, Any] = {}
+        self.on_read: Callable[[], None] = lambda: None
+        desk.lives = []
+        with desk.machine.world.store() as store:
+            for n, sid in enumerate(self.SIDS):
+                self.runs(n)
+                desk.lives.append(
+                    dataclasses.replace(
+                        desk.idle,
+                        session_id=sid,
+                        pid=6000 + n,
+                        cwd="/repo",
+                        raw_status="shell",
+                        config_dir=str(home),
+                    )
+                )
+                store.ensure(sid, cwd="/repo")
+                store.update_fields(sid, term_backend="ghostty", term_tty=self.tty(n))
+        monkeypatch.setattr(config, "claude_config_dirs", lambda *_a: {"main": home})
+        monkeypatch.setattr(claude_adapter, "_children_map", lambda: self.shells)
+        plain_deps, plain_bridge = desk.deps, desk.bridge
+
+        def bridge() -> Any:
+            got = plain_bridge()
+            table = got.ps_table()
+            for n in range(3):
+                table[6000 + n] = PsRow(1, self.tty(n).removeprefix("/dev/"), "S+", "claude")
+            got.ps_table = lambda: table
+            got.draft_screen = self._read
+            return got
+
+        def deps() -> pr.PrepareDeps:
+            got = plain_deps()
+            got.park.activity = lambda entry: (
+                rp._default_activity(entry)  # pylint: disable=protected-access
+                if entry["session_id"] in self.SIDS
+                else desk.busy.get(str(entry["session_id"]), "")
+            )
+            return got
+
+        monkeypatch.setattr(desk, "bridge", bridge)
+        monkeypatch.setattr(desk, "deps", deps)
+
+    @staticmethod
+    def tty(n: int) -> str:
+        return f"/dev/ttys06{n}"
+
+    def _read(self, tty: str) -> Any:
+        if tty == self.tty(1):
+            self.on_read()
+        return self.drafts.get(tty, fixture_screen("empty_idle"))
+
+    def runs(self, n: int, *more: str, tail: tuple[dict[str, Any], ...] = ()) -> None:
+        """Session *n* runs its two waits and *more* in the background."""
+        sid = self.SIDS[n]
+        waits = [f"tp wake-wait -S {sid}", f"~/.claude/hooks/cc-keepwarm.sh 3000 /p/{sid}.jsonl"]
+        _entry, self.shells[6000 + n] = waiting_session(
+            self.home, [*waits, *more], *tail, sid=sid, pid=6000 + n
+        )
+
+    def record(self, n: int, text: str) -> None:
+        (self.home / "sessions" / f"{6000 + n}.json").write_text(text, encoding="utf-8")
+
+    def problems(self, capsys: pytest.CaptureFixture[str]) -> list[tuple[str, str, str]]:
+        """``(kind, session, text)`` of every problem of ``-s``."""
+        capsys.readouterr()
+        rc = self.desk.run("-s", "-j")
+        result = json.loads(capsys.readouterr().out)
+        assert (rc == 0) is (result["verdict"] == pr.SAFE) is (not result["problems"])
+        return [(p["kind"], p["session_id"], p["text"]) for p in result["problems"]]
+
+
+@pytest.fixture(name="waiters")
+def _waiters(desk: Desk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Waiters:
+    return Waiters(desk, tmp_path / "waits", monkeypatch)
+
+
+def test_sessions_that_only_wait_are_safe(
+    waiters: Waiters, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Three idle tabs with only their waits running: "cannot read its input box (the session
+    is busy)" kept the verdict at NOT YET for good."""
+    assert waiters.desk.run() == 0, capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert pr.SAFE in out and "3 idle tab(s)" in out
+    assert waiters.problems(capsys) == []
+
+
+def _record(text: str) -> Callable[[Waiters], None]:
+    return lambda w: w.record(1, text)
+
+
+@pytest.mark.parametrize(
+    ("spoil", "kind", "says"),
+    [
+        (
+            lambda w: w.drafts.update({w.tty(1): fixture_screen("draft_one_line")}),
+            "draft",
+            "typed text is waiting",
+        ),
+        (lambda w: w.runs(1, "make deploy"), "working", "make deploy"),
+        (lambda w: w.runs(1, tail=(user("go on"),)), "working", "mid-turn"),
+        (_record("{"), "working", "unreadable"),
+        (_record(json.dumps({"sessionId": Waiters.SIDS[1]})), "working", "status missing"),
+        (lambda w: w.drafts.update({w.tty(1): None}), "box", "leave the tab open"),
+        # a turn begins (and even ends again) while the box is read
+        (
+            lambda w: setattr(w, "on_read", lambda: w.runs(1, tail=(user("go on"),))),
+            "box",
+            "mid-turn",
+        ),
+        (
+            lambda w: setattr(w, "on_read", lambda: w.runs(1, "true")),
+            "box",
+            "in flight",
+        ),
+        (
+            lambda w: setattr(w, "on_read", lambda: w.runs(1, tail=(user("x"), *turn_end()))),
+            "box",
+            "a turn ran",
+        ),
+    ],
+)
+def test_a_waiting_session_with_anything_else_is_not_safe(
+    waiters: Waiters,
+    capsys: pytest.CaptureFixture[str],
+    spoil: Callable[[Waiters], None],
+    kind: str,
+    says: str,
+) -> None:
+    """Exactly the spoiled one of the three is listed, and never told to close its tab."""
+    assert waiters.desk.run() == 0
+    spoil(waiters)
+    ((got, sid, text),) = waiters.problems(capsys)
+    assert (got, sid) == (kind, Waiters.SIDS[1]) and says in text
+    assert "close" not in text
+
+
+def test_the_close_advice_is_only_for_a_tab_that_would_not_reopen(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A tab closed by hand does not come back: a reopening one is to stay open."""
+    assert desk.run() == 0
+    _unreadable(desk)
+    for refusal, advice in (("", "leave the tab open"), ("its folder is gone", "then close it")):
+        desk.refusal = refusal
+        capsys.readouterr()
+        assert desk.run("-s", "-j") == 1
+        problems = json.loads(capsys.readouterr().out)["problems"]
+        (text,) = [p["text"] for p in problems if p["kind"] == "box"]
+        assert advice in text
 
 
 def test_records_and_processes_the_session_list_cannot_show(tmp_path: Path) -> None:
