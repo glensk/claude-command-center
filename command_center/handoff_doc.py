@@ -72,6 +72,7 @@ TITLE_MAX_BYTES = 80  # tier 9: a held item's title
 BLOCKED_MAX_BYTES = 100  # tier 9: a held item's blocked reason
 TAIL_MAX_BYTES = 120  # tier 9: a held item's remaining fields
 FLOOR_LINE_BYTES = 240  # tier 11: one question, You line or warning
+BRIEF_FLOOR_BYTES = 1200  # tier 11: one decision brief
 SHELL_LINE_BYTES = 300  # tier 11: one shell restart line
 FLOOR_WRAP_BYTES = 100  # tier 11: the comma-joined held ids wrap at about this width
 
@@ -820,11 +821,21 @@ def _render_plain(  # pylint: disable=too-many-return-statements
         return [f"- ? tp#{f.get('tp_id')} {_one(f.get('source'))}: {_one(f.get('detail'))}"]
     if kind == "agent":
         return _agent(fact, level, ref)
+    if kind == "decision_brief":
+        from . import decision_briefs  # local: it needs the transcript adapter
+
+        return decision_briefs.render(f)
     if kind == "warning":
         return [f"⚠ {_one(f.get('message'))}"]
     if kind == "worktree" and level >= 5:
         return [f"- worktree {_one(f.get('path'))} ({_one(f.get('branch'))})"]
     return _generic(fact)
+
+
+def _brief_cut(lines: list[str], key: str) -> list[str]:
+    """Tier 11: a decision brief of at most :data:`BRIEF_FLOOR_BYTES` bytes, lines kept."""
+    text = "\n".join(lines)
+    return _clip(text, BRIEF_FLOOR_BYTES, f" … (cut) -k {key}").splitlines()
 
 
 def _floor_cut(lines: list[str], key: str) -> list[str]:
@@ -874,7 +885,7 @@ def _section_of(fact: dict[str, Any]) -> str:
 
 def _protected(kind: str, line: str) -> bool:
     """Is *line* (rendered from a fact of *kind*) on the never-cut list?"""
-    if kind in ("tp_item", "overseen", "shell", *_FLOOR_KINDS):
+    if kind in ("tp_item", "overseen", "shell", "decision_brief", *_FLOOR_KINDS):
         return True
     if kind == "session":
         return line.startswith(("AIM ", "Deadline:"))
@@ -991,6 +1002,8 @@ def _render_facts(  # pylint: disable=too-many-locals,too-many-branches,too-many
         lines = _render_plain(fact, level, ref)
         if level >= MAX_LEVEL and kind in _FLOOR_KINDS:
             lines = _floor_cut(lines, str(fact["key"]))
+        if level >= MAX_LEVEL and kind == "decision_brief":
+            lines = _brief_cut(lines, str(fact["key"]))
         if kind == "tp_filed" and not any(
             ln.startswith("Filed, not held") for ln, _keep in out[section]
         ):
@@ -1048,12 +1061,12 @@ def compose(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     box texts, result capsules, worktree details, waits, owned files; legacy model notes at
     :data:`NOTES_DROP_LEVEL`); tier 9 renders each held item as one line; tier 10 collapses
     the remaining fact lists into one pointer each; tier 11 is the floor (held items as
-    ``tp#N [state]``, questions / ``You`` lines / warnings ≤ 240 B, restarts ≤ 300 B, agents
-    as id + status + spec path) and, with *facts_cap*, the hard guard that cuts the other
-    lines until the facts fit. Never cut: the AIM, held tp ids with state, open questions,
-    ``You`` lines, background restarts, agent spec paths and warning lines. Every inserted
-    free text goes through :func:`escape_headings`; the three model sections are copied
-    verbatim.
+    ``tp#N [state]``, questions / ``You`` lines / warnings ≤ 240 B, decision briefs ≤ 1200 B,
+    restarts ≤ 300 B, agents as id + status + spec path) and, with *facts_cap*, the hard guard
+    that cuts the other lines until the facts fit. Never cut: the AIM, held tp ids with state,
+    open questions, ``You`` lines, background restarts, agent spec paths and warning lines.
+    Every inserted free text goes through :func:`escape_headings`; the three model
+    sections are copied verbatim.
     """
     bodies, notes, cut = _fit_model(model, model_path)
     lines = _facts_lines(doc, level, ref, facts_cap)
@@ -1218,12 +1231,15 @@ def _cap_error(doc: HandoffDoc) -> bool:
 
 def _spill_order(facts: list[dict[str, Any]]) -> list[int]:
     """The order fact records leave the document for size (D2): every other kind before
-    the never-cut kinds, then the lowest priority (highest number) and the latest first."""
+    the decision briefs, those before the never-cut kinds, then the lowest priority (highest
+    number) and the latest first."""
 
     def key(index: int) -> tuple[int, int, int]:
         fact = facts[index]
-        never_cut = fact.get("kind") in ("session", "tp_item", "shell", *_FLOOR_KINDS)
-        return (int(never_cut), -int(fact.get("priority", 4)), -index)
+        kind = fact.get("kind")
+        never_cut = kind in ("session", "tp_item", "shell", *_FLOOR_KINDS)
+        rank = 2 if never_cut else int(kind == "decision_brief")
+        return (rank, -int(fact.get("priority", 4)), -index)
 
     return sorted(range(len(facts)), key=key)
 

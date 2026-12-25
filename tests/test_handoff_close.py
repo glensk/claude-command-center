@@ -675,15 +675,16 @@ def test_the_close_pause_ends_before_the_box_is_read_and_happens_once(
     assert held == [40.0] and world.killed == [(PID, signal.SIGTERM)]
 
 
+@pytest.mark.parametrize("enforce", [True, False])
 def test_an_exited_planned_break_source_asks_only_the_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforce: bool
 ) -> None:
-    """No process, no input box: the leftover tab closes without a screen read, but the
-    kill switch still holds it."""
+    """No process, no input box: the leftover tab closes without a screen read. The kill
+    switch keeps it open and ends the close: a gone session was retried every 10 minutes."""
     from command_center import planned_break
 
     world = _install(tmp_path, monkeypatch)
-    token = _seed()
+    _seed()
     policy = _planned_break(tmp_path)
     monkeypatch.setattr(planned_break, "_draft_check", lambda _sid: pytest.fail("no box"))
     with Store() as store:
@@ -693,10 +694,13 @@ def test_an_exited_planned_break_source_asks_only_the_mode(
         )
         store.conn.commit()
     world.table.pop(PID)
-    policy.unlink()
-    assert handoff_close.run(_args()) == 1
-    _assert_refused_and_restored(world, token, tmp_path, "[mode]")
-    policy.write_text('{"break_handoff": {"mode": "enforce"}}', encoding="utf-8")
+    if not enforce:
+        policy.unlink()
+        assert handoff_close.run(_args()) == 1
+        assert not world.closed and not world.killed and _row().close_token == ""
+        events = _events(tmp_path)
+        assert "[mode]" in events and "close by hand" in events and "(re-armed)" not in events
+        return
     assert handoff_close.run(_args()) == 0
     assert world.closed == [ITERM] and not world.killed
 

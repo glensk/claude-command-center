@@ -3274,6 +3274,14 @@ alias (such as a `tp` alias) is not found and `accept` fails with "could not run
 must be idempotent: a non-zero exit or a timeout re-runs the whole list from the first hook (see
 `accept_hook_retry_sec` above), as does a manual re-run of `accept`.
 
+**Decision briefs** (`decision_briefs.py`): every `You [decision]` line of the session's last
+to-do list gives one `decision_brief` record under `"Open items and questions"`, with the text
+of its brief. ccc looks for it in the session's own messages (newest first, the whole
+transcript), then in the handoff the session itself came from, then in what a provider returned
+(a `you_line` record's `brief`, or a `question` record's background). A brief that only probably
+belongs to the line (same tp item, other words) says so, and one that is not found is named:
+`decision brief NOT FOUND for …`. That is no warning, so it does not refuse a planned break.
+
 **`handoff_facts`** (config, default `[]`, inert; tp#1479): fact PROVIDERS for `ccc
 continue-session collect` and the `start` composition. Each entry is a table
 `{argv, timeout_s, optional, name, failure_section, failure_hint}` run like a hook (argv

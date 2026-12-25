@@ -641,6 +641,10 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   provider becomes one `warning` fact. Every free text ccc inserts (to-do copy, assistant
   texts, router supplement, legacy notes, result capsules, provider strings) passes
   `escape_headings`, because `sections()` keeps the FIRST `##` and ignores fences.
+- **A decision brief is carried by code** (`decision_briefs.py`, kind `decision_brief`): never
+  rely on the model part for it. One record per open `You [decision]` line; a missing brief is
+  a record with an empty `brief`, never a `warning` fact (`planned_break.facts_refusal` would
+  refuse the break). At tier 11 a brief keeps `BRIEF_FLOOR_BYTES` and names its `-k` key.
 - **Fail closed on scrub, never on size**: every persisted facts file (snapshot, capture,
   agent spec/result) goes through `mirror_scrub_cmd`; a scrub failure refuses `start`. Size
   is solved by priority cuts with a `continue-session facts` pointer (never the AIM, held

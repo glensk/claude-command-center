@@ -100,6 +100,7 @@ CORE_KINDS = frozenset(
         "keepwarm_timer",
         "cron",
         "await",
+        "decision_brief",
     }
 )
 PHASES = ("capture", "finalize")
@@ -1063,6 +1064,37 @@ def transcript_facts(
 # ------------------------------------------------------------------------ collection
 
 
+def _inherited_briefs(store: Store, session_id: str) -> list[Record]:
+    """The ``decision_brief`` records of the snapshot *session_id* itself was started from."""
+    for transfer in store.transfers_of(session_id):
+        if transfer.target_session != session_id or not transfer.facts_snapshot:
+            continue
+        path = facts_dir(transfer.source_session) / f"{transfer.facts_snapshot[:12]}.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return [f for f in doc["facts"] if f["kind"] == "decision_brief"]
+    return []
+
+
+def brief_facts(store: Store, src: Source, facts: list[Record]) -> list[Record]:
+    """One ``decision_brief`` record per open decision (:mod:`.decision_briefs`); *facts* are
+    the records collected so far. Never raises: a failure is one record that says so."""
+    from . import decision_briefs
+
+    try:
+        inherited = _inherited_briefs(store, src.session_id)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        inherited = []  # an old snapshot may be gone; the other sources still count
+    try:
+        found = decision_briefs.collect(src.transcript, facts, inherited)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        why = f"every open decision (the search failed: {type(exc).__name__})"
+        found = [{"question": why, "brief": ""}]
+    return [
+        rec("decision_brief", f"decision_brief:{n}", DEFAULT_FAILURE_SECTION, 0, **fields)
+        for n, fields in enumerate(found, 1)
+    ]
+
+
 def provider_values(src: Source, phase: str) -> dict[str, str]:
     """The placeholder values for providers."""
     return {
@@ -1109,6 +1141,7 @@ def collect(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     facts += await_facts(store, src.session_id)
     runs, provider_facts = run_providers(specs, provider_values(src, phase))
     facts += bad + provider_facts
+    facts += brief_facts(store, src, facts)
     warnings = warns + [w for run in runs for w in run.warnings]
     repos = sorted({r for run in runs for r in run.repos})
     for text in warns:

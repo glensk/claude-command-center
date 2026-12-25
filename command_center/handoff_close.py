@@ -1229,7 +1229,8 @@ def _guard_planned_break(claim: Claim, bound: Bound, stamp: Evidence) -> None:
 
 def _break_mode_refusal(claim: Claim) -> str:
     """Why a planned-break source that already exited keeps its terminal: no input box is
-    left, so only the mode counts ("" = close; every other transfer)."""
+    left, so only the mode counts ("" = close; every other transfer). The caller then ends
+    the close for good: the session is gone, a retry would only log the same line again."""
     from . import planned_break
 
     transfer = _planned_break_of(claim)
@@ -1371,7 +1372,7 @@ def retry_terminal(  # pylint: disable=too-many-return-statements  # one per ver
         return _refuse(claim, sid, tid, reason, keep=debt.encode())
     held = _break_mode_refusal(claim)
     if held:
-        return _refuse(claim, sid, tid, f"{held} [mode]", keep=debt.encode())
+        return _drop(claim, f"{MANUAL_CLOSE} ({held} [mode])")  # nothing left to wait for
     if debt.tty and any(
         terminal.pid_tty(pid, table) == debt.tty and terminal.pid_is_claude(pid, table)
         for pid in table
@@ -1496,7 +1497,7 @@ def close_leftover(claim: Claim, seen: Seen) -> int:
         return _refuse(claim, sid, tid, reason, keep=claim.bound)
     held = _break_mode_refusal(claim)
     if held:
-        return _refuse(claim, sid, tid, f"{held} [mode]", keep=claim.bound)
+        return _drop(claim, f"{MANUAL_CLOSE} ({held} [mode])")  # nothing left to wait for
     if seen.backend != terminal.BACKEND_GHOSTTY or not seen.ghostty_id or not seen.ghostty_app:
         what = seen.backend or "no GUI"
         why = f"{what} terminal, no single Ghostty terminal recorded on {seen.tty or 'its tty'}"
