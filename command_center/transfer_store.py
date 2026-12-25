@@ -192,7 +192,8 @@ CREATE TABLE IF NOT EXISTS transfers (
     break_policy      TEXT    NOT NULL DEFAULT '',
     break_anchor      TEXT    NOT NULL DEFAULT '',
     break_replaces    TEXT    NOT NULL DEFAULT '',
-    hooks_at          INTEGER NOT NULL DEFAULT 0
+    hooks_at          INTEGER NOT NULL DEFAULT 0,
+    late_messages     TEXT    NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_active_source ON transfers(source_session)
     WHERE state IN ('prepared', 'opened', 'accepted');
@@ -305,12 +306,15 @@ class Transfer:  # pylint: disable=too-many-instance-attributes
     # ``break_policy`` = the policy file ``start -b`` read (accept and closer read the same
     # one); ``break_anchor`` = the uuid of the Stop block's transcript row; ``break_replaces``
     # = the transfer this one replaced (one replacement at most); ``hooks_at`` = when the
-    # accept passed its last check and may run ownership hooks.
+    # accept passed its last check and may run ownership hooks (every accept stamps it);
+    # ``late_messages`` = the prompts the source got since then, a JSON list without their
+    # text (:mod:`late_messages`).
     origin: str = ""
     break_policy: str = ""
     break_anchor: str = ""
     break_replaces: str = ""
     hooks_at: int = 0
+    late_messages: str = ""
 
     @property
     def clock_start(self) -> int:
@@ -973,6 +977,7 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
             return None
         return moved
 
+    @_locked_retried(writes=True)
     def begin_accept_hooks(self, transfer_id: str, now: int) -> bool:
         """Stamp ``hooks_at`` on a still ``prepared``/``opened`` transfer (tp#3656): from here
         on ownership may move, so a planned-break refusal no longer aborts it. A CAS on the
@@ -984,6 +989,32 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
         )
         self.conn.commit()
         return cur.rowcount == 1
+
+    @_locked_retried(writes=True)
+    def record_late_message(self, transfer_id: str, entry: dict[str, Any]) -> bool:
+        """Append *entry* to ``late_messages`` while the accept runs and has not retired the
+        source yet (tp#3656).
+
+        One write transaction, so SQLite orders it against :meth:`set_handoff_lineage`:
+        ``True`` = the accept, which reads the list after that commit, sees the entry;
+        ``False`` = nothing written, and ``handed_off_to`` now blocks the source's prompts (or
+        the transfer is not being accepted)."""
+        with immediate(self.conn):
+            row = self.conn.execute(
+                "SELECT late_messages FROM transfers AS t WHERE transfer_id = ? AND hooks_at > 0 "
+                "AND state IN ('prepared', 'opened', 'accepted') AND NOT EXISTS (SELECT 1 "
+                "FROM sessions WHERE session_id = t.source_session "
+                "AND handed_off_to = t.target_session)",
+                (transfer_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            entries = [*json.loads(row[0] or "[]"), entry]
+            self.conn.execute(
+                "UPDATE transfers SET late_messages = ? WHERE transfer_id = ?",
+                (json.dumps(entries), transfer_id),
+            )
+        return True
 
     def _cas_transfer(
         self,

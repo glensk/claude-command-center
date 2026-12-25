@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Is there a tp database on this Mac at all? (tp#3247 B18)
 
 tp keeps ONE database, on one Mac. On any other Mac every tp command stops before its verb
@@ -14,6 +15,17 @@ folder). A Mac that LOST its database gives the same tp answer; the last fact re
 """
 
 from __future__ import annotations
+
+if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
+    import os as _os
+    import sys as _sys
+
+    _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+    from command_center._direct import run as _direct_run
+
+    _direct_run(__file__)
+
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 
 import os
 import re

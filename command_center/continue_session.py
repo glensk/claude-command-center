@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import planned_break
+from . import late_messages, planned_break
 from .foreground import ForegroundChild, terminal_ok
 
 if TYPE_CHECKING:
@@ -1551,14 +1551,17 @@ def _give_up_break(store: Store, source_session: str, reason: str) -> None:
     print(f"note: {done.message}", file=sys.stderr)
 
 
-def prompt_refuses_break(store: Store, source_session: str, prompt: str) -> None:
-    """The source's prompt hook: a prompt to the source fails its planned-break transfer.
+def source_got_prompt(store: Store, source_session: str, prompt: str) -> bool:
+    """The source's prompt hook: a prompt to the source fails its planned-break transfer, or
+    goes on to the successor that is accepting (``True`` = recorded for it).
 
-    The accept's transcript check cannot see a message whose prompt hooks still run. This CAS
-    and ``begin_accept_hooks`` exclude each other: either the prompt wins and the accept
-    refuses, or the ownership hooks have begun and nothing is undone here."""
-    if not planned_break.is_notice(prompt):
-        _give_up_break(store, source_session, f"accept refused: {planned_break.PROMPT_CAME}")
+    The accept's transcript check cannot see a message whose prompt hooks still run. The abort
+    and ``begin_accept_hooks`` exclude each other by CAS: either the prompt wins and the accept
+    refuses, or the ownership hooks have begun, nothing is undone and the prompt is passed on."""
+    if planned_break.is_notice(prompt):
+        return False
+    _give_up_break(store, source_session, f"accept refused: {planned_break.PROMPT_CAME}")
+    return late_messages.forward(store, source_session, prompt)
 
 
 def _replaceable(store: Store, dead: Any, why: str, exit_proven: Callable[[], bool]) -> bool:
@@ -3723,6 +3726,7 @@ def _accept_again(store: Store, transfer: Any, as_json: bool) -> int:
     store.record_thread(transfer.target_session, transfer.source_session)
     _inherit_badge(store, transfer)  # a pending request a crash or a missing tab left
     source = _finalize_after_accept(store, transfer)
+    late = late_messages.collect(store, transfer.transfer_id)  # after the source was retired
     if as_json:
         print(
             json.dumps(
@@ -3732,12 +3736,15 @@ def _accept_again(store: Store, transfer: Any, as_json: bool) -> int:
                     "already": before,
                     "next_steps": [],
                     "source": source,
+                    "late_messages": late,
                 }
             )
         )
     else:
         print(f"already accepted: transfer {transfer.transfer_id} ({before})")
     _say_source(source, transfer.transfer_id, as_json)
+    if late and not as_json:
+        print(late_messages.render(late))
     return 0
 
 
@@ -3797,8 +3804,8 @@ def accept_as(  # pylint: disable=too-many-return-statements
             file=sys.stderr,
         )
         return 1
-    if _is_break(transfer) and not transfer.hooks_at:
-        admitted = _admit_break_accept(store, transfer, caller)
+    if not transfer.hooks_at:
+        admitted = _begin_hooks(store, transfer, caller)
         if admitted is None:
             return 1
         transfer = admitted
@@ -3818,8 +3825,21 @@ def accept_as(  # pylint: disable=too-many-return-statements
         return 1
     steps += moved
     source = _after_accept(store, transfer)
-    _print_accepted(transfer, steps, source, as_json)
+    _print_accepted(transfer, steps, source, late_messages.collect(store, transfer_id), as_json)
     return 0
+
+
+def _begin_hooks(store: Store, transfer: Any, caller: str) -> Any | None:
+    """Stamp ``hooks_at``: from here the source's prompts are passed on. A planned break is
+    checked first (``None`` = refused); for any other handoff the stamp is best effort."""
+    import contextlib
+    import sqlite3
+
+    if _is_break(transfer):
+        return _admit_break_accept(store, transfer, caller)
+    with contextlib.suppress(sqlite3.Error):
+        store.begin_accept_hooks(transfer.transfer_id, _now_ms())
+    return transfer
 
 
 def _admit_break_accept(store: Store, transfer: Any, caller: str) -> Any | None:
@@ -3945,7 +3965,7 @@ def auto_accept(store: Store, session_id: str, inbound: list[Any], corrupt: int,
     """The first-prompt auto-accept (tp#1681 L18, tp#2326 D1: run by the successor's
     ``UserPromptSubmit`` hook on its first submitted handoff prompt): ONE attempt of
     :func:`accept_as` on the single inbound transfer, its output captured; the ≤ 200-byte
-    note for the context.
+    note for the context, then the messages the source got meanwhile (:mod:`late_messages`).
 
     Several inbound transfers or an unreadable row accept none and name the status
     command. A refusal or a failing hook leaves the transfer as it was and names the
@@ -3977,7 +3997,9 @@ def auto_accept(store: Store, session_id: str, inbound: list[Any], corrupt: int,
         except (ValueError, AttributeError):
             steps = []  # a racing accept already won: its text line, no steps
         middle = "; next: " + "; ".join(steps) if steps else ""
-        return _fit(AUTO_ACCEPT_NOTE.format(transfer=tid), middle, "")
+        note = _fit(AUTO_ACCEPT_NOTE.format(transfer=tid), middle, "")
+        late = late_messages.render_for_context(late_messages.collect(store, tid), tid)
+        return f"{note}\n\n{late}" if late else note
     errors = [ln for ln in err.getvalue().splitlines() if ln.startswith("error:")]
     reason = errors[-1].removeprefix("error:").strip() if errors else "accept failed"
     return _fit(
@@ -3987,7 +4009,13 @@ def auto_accept(store: Store, session_id: str, inbound: list[Any], corrupt: int,
     )
 
 
-def _print_accepted(transfer: Any, steps: list[str], source: dict[str, Any], as_json: bool) -> None:
+def _print_accepted(
+    transfer: Any,
+    steps: list[str],
+    source: dict[str, Any],
+    late: list[dict[str, Any]],
+    as_json: bool,
+) -> None:
     if as_json:
         print(
             json.dumps(
@@ -3996,6 +4024,7 @@ def _print_accepted(transfer: Any, steps: list[str], source: dict[str, Any], as_
                     "transfer": transfer.transfer_id,
                     "next_steps": steps,
                     "source": source,
+                    "late_messages": late,
                 }
             )
         )
@@ -4009,6 +4038,8 @@ def _print_accepted(transfer: Any, steps: list[str], source: dict[str, Any], as_
     if not as_json:
         for step in steps:
             print(f"next: {step}")
+        if late:
+            print(late_messages.render(late))
 
 
 def recovery_step(transfer: Any, target_is_draft: bool, first_turn: bool | None = None) -> str:

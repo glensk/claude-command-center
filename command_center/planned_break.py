@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """The guards of a planned-break handoff (``continue-session start -b``, tp#3656).
 
 A Stop hook may ask a main session to hand its work to a successor at a planned break. The
@@ -13,12 +14,24 @@ person can come back at any moment, so the same questions are asked at three poi
 
 A message is in the transcript only after the prompt hooks ran, so between two reads the
 source's own prompt hook answers: its prompt fails the transfer
-(:func:`continue_session.prompt_refuses_break`) unless the ownership hooks have begun.
+(:func:`continue_session.source_got_prompt`) unless the ownership hooks have begun. From
+then on the prompt is passed on to the successor (:mod:`late_messages`).
 
 Everything that is not proven refuses. A reason never quotes the transcript or the input box.
 """
 
 from __future__ import annotations
+
+if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
+    import os as _os
+    import sys as _sys
+
+    _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+    from command_center._direct import run as _direct_run
+
+    _direct_run(__file__)
+
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 
 import json
 import os

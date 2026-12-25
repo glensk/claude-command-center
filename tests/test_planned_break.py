@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import stat
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -19,6 +22,7 @@ from continuestub import (
     _transfers,
     _World,
 )
+from scrubstub import DUMMY_VALUE, PLACEHOLDER, stub_scrubber
 
 from command_center import (
     cli,
@@ -27,6 +31,8 @@ from command_center import (
     handoff_doc,
     handoff_facts,
     hooks,
+    input_ledger,
+    late_messages,
     planned_break,
     terminal,
 )
@@ -304,6 +310,16 @@ class _Break:
         self.facts = {"facts": []}  # type: dict[str, Any]
         self.stored_snapshot = continue_session._stored_snapshot
         monkeypatch.setattr(continue_session, "_stored_snapshot", lambda *_a: self.facts)
+        self.real_scrub = handoff_doc._scrub
+        self.scrub_with("redact")
+
+    def scrub_with(self, mode: str) -> None:
+        stub = stub_scrubber(self.harness.tmp, mode)
+        self.monkeypatch.setattr(
+            handoff_doc,
+            "_scrub",
+            lambda text, _policy, *rest: self.real_scrub(text, stub.scrub_cmd, *rest),
+        )
 
     def _check(self, session_id: str) -> DraftCheck:
         self.asked.append(session_id)
@@ -612,9 +628,13 @@ def test_a_change_before_the_accept_keeps_the_source(
         assert source is not None and not source.handed_off_to
 
 
-def _reply(prompt: str = "wait") -> None:
-    """The source's prompt hook, which runs before the message is in the transcript."""
-    assert hooks.handle_user_prompt({"session_id": SID, "cwd": "/repo", "prompt": prompt}) == 0
+def _reply(prompt: str = "wait") -> bool:
+    """The source's prompt hook, which runs before the message is in the transcript: was the
+    prompt blocked with the pointer to the successor?"""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert hooks.handle_user_prompt({"session_id": SID, "cwd": "/repo", "prompt": prompt}) == 0
+    return "handed off to session" in out.getvalue()
 
 
 @pytest.mark.parametrize("during", [False, True], ids=["before", "during"])
@@ -662,6 +682,123 @@ def test_an_unchanged_accept_takes_over(brk: _Break) -> None:
     assert _accept(brk, transfer) == (0, True)
     done = _only_transfer()
     assert done.state in ("accepted", "finalized") and done.hooks_at > 0
+
+
+def _while_hooks_run(brk: _Break, action: Callable[[], Any]) -> None:
+    """Run *action* after the accept's last check, before anything is accepted."""
+    publish = continue_session._publish_steps
+
+    def _publish(*args: Any) -> Any:
+        action()
+        return publish(*args)
+
+    brk.monkeypatch.setattr(continue_session, "_publish_steps", _publish)
+
+
+@pytest.mark.parametrize("planned", [True, False], ids=["break", "ordinary"])
+def test_replies_while_ownership_moves_reach_the_successor(
+    brk: _Break, capsys: pytest.CaptureFixture[str], planned: bool
+) -> None:
+    """Nothing told the successor about a message typed after the accept's last check, and
+    the old tab was closed. A repeated accept tells it again."""
+    if planned:
+        transfer = brk.opened()
+    else:
+        brk.harness.accept_on_sleep = False
+        assert brk.harness.start("-w", "0") == continue_session.EXIT_WAITING
+        transfer = _only_transfer()
+    blocked: list[bool] = []
+    texts = [f"first {DUMMY_VALUE}\n## not a header", NOTICE, "<agent-message from='x'>hi", "last"]
+    _while_hooks_run(brk, lambda: blocked.extend(_reply(text) for text in texts))
+    capsys.readouterr()
+    assert _accept(brk, transfer) == (0, True)
+    out = capsys.readouterr().out
+    assert blocked == [False] * 4  # the old session gets them too: the accept may still fail
+    assert DUMMY_VALUE not in out and NOTICE not in out
+    marks = [f"> first {PLACEHOLDER}", "> ## not a header", "another session", "> last"]
+    assert [out.index(mark) for mark in marks] == sorted(out.index(mark) for mark in marks)
+    stored = json.loads(_only_transfer().late_messages)
+    assert len(stored) == 3 and "last" not in _only_transfer().late_messages
+    assert all(stat.S_IMODE(Path(item["file"]).stat().st_mode) == 0o600 for item in stored)
+
+    assert cli.main(["continue-session", "accept", "-j", transfer.transfer_id]) == 0
+    again = json.loads(capsys.readouterr().out)["late_messages"]
+    assert [item["from"] for item in again] == ["tab", "session", "tab"]
+    assert again[-1]["text"].strip() == "last"
+    assert _reply("too late")  # finalized: blocked with the pointer, and not recorded
+    assert len(json.loads(_only_transfer().late_messages)) == 3
+
+
+@pytest.mark.parametrize("size", [10, late_messages.CONTEXT_MAX_CHARS])
+def test_the_automatic_accept_passes_replies_on(brk: _Break, size: int) -> None:
+    """Its note is cut to 200 bytes; a text too long for a hook's context is named instead."""
+    transfer = brk.opened()
+    _hooks(brk.monkeypatch, [_ok_hook(brk.harness.tmp, brk.harness.tmp / "hook.log")])
+    _as_successor(brk.monkeypatch, brk.harness, transfer.transfer_id)
+    _while_hooks_run(brk, lambda: _reply("w" * size))
+    with Store() as store:
+        note = continue_session.auto_accept(
+            store, transfer.target_session, [transfer], 0, config.load_config()
+        )
+    assert note.startswith(continue_session.AUTO_ACCEPT_NOTE.format(transfer=transfer.transfer_id))
+    assert ("> " + "w" * size in note) is (size == 10)
+    assert (f"accept {transfer.transfer_id}" in note) is (size != 10)
+    assert len(note) < late_messages.CONTEXT_MAX_CHARS + 1000
+
+
+def test_a_reply_that_loses_to_the_finalize_is_blocked(brk: _Break) -> None:
+    """The scrub takes seconds: ownership can move meanwhile, and the accept has read the
+    messages by then. The prompt must not pass unrecorded."""
+    transfer = brk.opened()
+    with Store() as store:
+        assert store.begin_accept_hooks(transfer.transfer_id, 5)
+    original = handoff_doc.scrub_text
+
+    def _slow(*args: Any, **kwargs: Any) -> tuple[str, str]:
+        with Store() as store:
+            store.set_handoff_lineage(SID, transfer.target_session, 6)
+        return original(*args, **kwargs)
+
+    brk.monkeypatch.setattr(handoff_doc, "scrub_text", _slow)
+    assert _reply()
+    assert not _only_transfer().late_messages
+    assert not list(Path(transfer.handoff_path).parent.glob("*.late-*"))
+
+
+def test_a_reply_the_scrubber_withholds_is_still_announced(
+    brk: _Break, capsys: pytest.CaptureFixture[str]
+) -> None:
+    transfer = brk.opened()
+    brk.scrub_with("exit3")
+    _while_hooks_run(brk, lambda: _reply("secret words"))
+    assert _accept(brk, transfer) == (0, True)
+    out = capsys.readouterr().out
+    assert late_messages.WITHHELD in out and "secret words" not in out
+
+
+def test_text_ccc_typed_is_not_the_users(brk: _Break) -> None:
+    """The prompt hook cannot tell a typed prompt from one ccc pasted; the ledger can."""
+    transfer = brk.opened()
+    with Store() as store:
+        assert store.begin_accept_hooks(transfer.transfer_id, 5)
+    input_ledger.record(
+        Store,
+        session_id=SID,
+        kind="await_paste",
+        origin="automation",
+        text="a wake",
+        config_dir="",
+        cwd="/repo",
+        transcript=brk.transcript,
+        paste=True,
+    )
+    _reply("a wake")
+    _reply("mine")
+    with Store() as store:
+        found = late_messages.collect(store, transfer.transfer_id)
+    assert [item["from"] for item in found] == ["ccc", "tab"]
+    shown = late_messages.render(found)
+    assert shown.count(late_messages.SENDERS["tab"]) == 1 and late_messages.SENDERS["ccc"] in shown
 
 
 def test_a_refused_start_never_aborts_a_transfer_whose_hooks_began(brk: _Break) -> None:

@@ -772,21 +772,20 @@ def _handed_off_target(sid: str) -> str:
     return target
 
 
-def _refuse_planned_break(sid: str, prompt: str) -> None:
-    """A prompt to *sid* ends its planned-break handoff while nothing has moved yet. Never
-    blocks the prompt: after an error the accept still reads the transcript."""
-    from .transfer_store import ORIGIN_BREAK
-
+def _settle_handoff(sid: str, prompt: str) -> bool:
+    """A prompt to a session that is being handed over: it ends a planned-break handoff while
+    nothing has moved yet, else the accepting successor gets it too (``True`` = recorded).
+    After an error the prompt goes on as if there were no handoff."""
     try:
         with Store() as store:
-            active = store.active_transfer(sid)
-            if active is None or active.origin != ORIGIN_BREAK:
-                return
+            if store.active_transfer(sid) is None:
+                return False
             from . import continue_session  # lazy: only such a source pays for it
 
-            continue_session.prompt_refuses_break(store, sid, prompt)
+            return continue_session.source_got_prompt(store, sid, prompt)
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        _log_event(sid, "break-prompt", f"the handoff was not refused ({type(exc).__name__})")
+        _log_event(sid, "handoff-prompt", f"not refused, not forwarded ({type(exc).__name__})")
+        return False
 
 
 def handle_user_prompt(payload: dict[str, Any]) -> int:
@@ -794,10 +793,12 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
         return 0
     # A handed-off source is terminal: refuse EVERY prompt client-side (no model turn, no
     # `/switch`, no `/aim`), so no new turn can start while its close is being proven idle.
-    if target := _handed_off_target(sid):
+    # Asked last: a prompt that came too late to be forwarded finds the target set.
+    if not _settle_handoff(sid, str(payload.get("prompt") or "")) and (
+        target := _handed_off_target(sid)
+    ):
         _block_prompt(_HANDED_OFF_REASON.format(target8=target[:8]))
         return 0
-    _refuse_planned_break(sid, str(payload.get("prompt") or ""))
     _shared_beat(sid)
     cfg = config.load_config()
     if cfg.switch_intercept and switch_intercept.intercept(sid, str(payload.get("prompt") or "")):

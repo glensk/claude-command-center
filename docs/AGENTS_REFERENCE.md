@@ -408,9 +408,14 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   `handoff_close.close_source` between `_bind_debt` and the signal; unknown always refuses.
   `begin_accept_hooks` (`hooks_at`) and the `unhooked` abort exclude each other by CAS: never
   abort such a transfer once its hooks may run. The source's prompt hook uses that abort
-  (`prompt_refuses_break`): the transcript shows a message too late. One replacement at most, on
+  (`source_got_prompt`): the transcript shows a message too late. One replacement at most, on
   `SuccessorWatch.exit_proven` or a won withdraw, never on missed registry polls. Origins never
   mix (`_origin_conflict`). Reasons never quote the transcript or the box.
+- **A prompt to the source during the accept is never lost** (tp#3656, `late_messages.py`).
+  `record_late_message` appends only while `hooks_at > 0` and `handed_off_to` is not the target,
+  in one write transaction; the accept collects AFTER `_finalize_after_accept`; the prompt hook
+  forwards first and asks `_handed_off_target` last. Keep that order on both sides: a recorded
+  prompt is then always shown and an unrecorded one always blocked. The database holds no text.
 - **A deferred transfer launches nothing until authorized** (tp#3247 B5a): `start -L -K`
   stores `deferred` with no draft row; only `authorize_transfer` (park generation + the
   source's clean-exit receipt) moves it to `authorized`, only `continue-session launch` moves

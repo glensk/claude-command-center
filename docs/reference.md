@@ -2781,7 +2781,20 @@ fails the transfer, the source keeps its work and the daemon sweep closes the su
 A message reaches the transcript only after its prompt hooks ran, so the source's own
 `UserPromptSubmit` hook refuses too: a prompt that is no task notification fails the transfer
 until the first ownership hook begins. From then on ownership may have moved: a later prompt
-no longer stops that accept.
+no longer stops that accept, it is passed on.
+
+**Messages typed into the old tab while the successor accepts** (every handoff, not only `-b`).
+From the start of the ownership hooks until the source is retired, the source's prompt hook
+records each prompt for the successor, and `accept` prints them at its end: when it was sent,
+who sent it (typed into the tab, sent by ccc, sent by another session) and the quoted text. The
+automatic accept puts them after its note; above 8000 characters it names
+`ccc continue-session accept <transfer>` instead, and every repeated `accept` prints them again
+(`-j`: `late_messages`, a list of `at`, `from`, `text`). The old session gets the prompt too,
+because the accept can still fail. A prompt that comes later is blocked with a pointer to the
+successor. The text goes through the handoff's credential scrub (8 s at most) into
+`handoffs/<transfer>.late-<id>.md` (0600); when it is withheld the successor is told that a
+message came in. Task notifications are not passed on. A prompt counts as sent by ccc when it
+matches an input-ledger row written in the two minutes before it.
 The closer asks the mode and the box a last time directly before its signal; while they refuse,
 the old tab stays open and the sweep tries again. Accept and closer read the policy file whose
 path the transfer stores, so that file itself must say `enforce`.
@@ -3066,7 +3079,8 @@ same `accept` (same session and account checks, same accept-prepare, same
 `handoff_hooks`) once, with no retry window and the hooks bounded by
 `min(accept_hook_timeout_sec, 45)` seconds in all (Claude Code's default hook timeout is
 60 s), before the AIM context is built so the reconciled AIM shows. Its output is captured;
-the context gets one note of at most 200 bytes, first: `handoff T accepted (auto)` (plus the
+the context gets one note of at most 200 bytes (then the messages typed into the old tab
+meanwhile, if any), first: `handoff T accepted (auto)` (plus the
 hooks' next steps when they fit), or `handoff T NOT accepted (auto): <reason>; run: ccc
 continue-session accept T` with the transfer left as it was. A prompt naming no inbound
 transfer, several inbound transfers or an unreadable row accept none and name `ccc

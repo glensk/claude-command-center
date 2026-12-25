@@ -179,7 +179,9 @@ def _validated(text: str, scrub_policy: str | None) -> tuple[HandoffDoc, int]:
     return HandoffDoc(text=scrubbed, sha256=digest, labels=labels), size
 
 
-def _scrub(text: str, scrub_policy: str | None) -> tuple[str, tuple[str, ...], str]:
+def _scrub(
+    text: str, scrub_policy: str | None, timeout: float | None = None
+) -> tuple[str, tuple[str, ...], str]:
     """``(scrubbed text, labels, refusal)`` through the fail-closed handoff scrub."""
     from . import config, scrub  # local: scrub resolution spawns a probe
 
@@ -187,16 +189,19 @@ def _scrub(text: str, scrub_policy: str | None) -> tuple[str, tuple[str, ...], s
     resolution = scrub.resolve_scrubber(policy)
     if resolution.scrubber is None:
         return "", (), f"credential scrub withheld: {resolution.reason}"
-    result = scrub.scrub(resolution.scrubber, text)
+    limit = scrub.SCRUB_TIMEOUT_S if timeout is None else timeout
+    result = scrub.scrub(resolution.scrubber, text, timeout=limit)
     if not result.ok:
         return "", (), f"credential scrub withheld: {result.reason}"
     return result.text, result.labels, ""
 
 
-def scrub_text(text: str, scrub_policy: str | None = None) -> tuple[str, str]:
+def scrub_text(
+    text: str, scrub_policy: str | None = None, *, timeout: float | None = None
+) -> tuple[str, str]:
     """``(scrubbed text, refusal)``: a handoff sidecar through the SAME fail-closed scrub as
     the handoff itself (tp#2172 D1/D2); a refusal leaves the text empty."""
-    scrubbed, _labels, refusal = _scrub(text, scrub_policy)
+    scrubbed, _labels, refusal = _scrub(text, scrub_policy, timeout)
     return scrubbed, refusal
 
 

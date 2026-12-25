@@ -963,6 +963,7 @@ class Store(  # pylint: disable=too-many-public-methods
         "break_anchor": "TEXT NOT NULL DEFAULT ''",
         "break_replaces": "TEXT NOT NULL DEFAULT ''",
         "hooks_at": "INTEGER NOT NULL DEFAULT 0",
+        "late_messages": "TEXT NOT NULL DEFAULT ''",
     }
 
     def _add_column(self, table: str, column: str, decl: str) -> None:
