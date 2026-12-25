@@ -1044,7 +1044,7 @@ start date** (ISO `YYYY-MM-DD` — see **SCHEDULED** below), an optional
 [`/codex-implement-task-and-claude-review`](#delegate-a-task-to-codex-codex-implement-task-and-claude-review)
 instead (Codex implements, Claude only verifies — see below). On a category header (or anywhere off the repo tree) you first pick the repo
 from a menu of everything under `$GIT_BASE/<category>/`, including a **"➕ create new repo"**
-entry that runs `new-repo.py` for you.
+entry that runs your `create_repo_command` for you.
 
 Saved jobs collect under a blue **`── FUTURE ──`** section (shown by default; toggle with
 **`tf`**). The `── FUTURE ──` line is shown even when no future jobs are registered (the hint
