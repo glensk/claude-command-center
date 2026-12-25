@@ -374,11 +374,12 @@ def test_report_draws_an_estimate_bar(
         f'claude_api_credit_spend = ["private=runs_jsonl:{ledger}"]\n',
         encoding="utf-8",
     )
-    lines = _quota_lines(monkeypatch, capsys)
-    priv = next(line for line in lines if "claude-priv (cpriv)   api est." in line)
+    # The provider column is as wide as its longest name: compare words, never the padding.
+    lines = [" ".join(line.split()) for line in _quota_lines(monkeypatch, capsys)]
+    priv = next(line for line in lines if line.startswith("claude-priv (cpriv) api est. "))
     assert "API PROMO ≈" in priv and "25%" in priv
     assert "≈$150 of $200 left (est.)" in priv
-    work = next(line for line in lines if "claude-work (cwork)   api " in line)
+    work = next(line for line in lines if line.startswith("claude-work (cwork) api "))
     # No spend source for work: the bar says n/a and claims no percentage.
     assert "API n/a" in work and "0%" not in work
 
