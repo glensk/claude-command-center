@@ -618,7 +618,8 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
 - **Facts are code, collected once per transfer** (`handoff_facts.py`, `handoff_doc.compose`,
   tp#1479): six sections are filled from recorded facts, the model writes only `Current
   state`, `Decisions and constraints`, `First steps` (`validate_model_part`: ≤ 10 KB, no
-  other `##`); a model-WRITTEN part (`start -f`) over `MODEL_MAX_CHARS` (2,500 characters
+  other `##`; a refusal only the file caused exits 1 and ends with the line `FIX_THE_FILE`,
+  which a relay hook's text may name; no other refusal carries it); a model-WRITTEN part (`start -f`) over `MODEL_MAX_CHARS` (2,500 characters
   of section bodies) is CUT by `handoff_doc.fit_model_part` (tp#2172 D1), never refused:
   `EXIT_MODEL_TOO_LONG` is no longer returned. Its digest stays the UNCUT part's (so the
   identical re-run reuses its transfer), and the scrubbed full text is a sidecar

@@ -20,7 +20,15 @@ from continuestub import (
     _World,
 )
 
-from command_center import cli, config, continue_session, handoff_facts, planned_break, terminal
+from command_center import (
+    cli,
+    config,
+    continue_session,
+    handoff_doc,
+    handoff_facts,
+    planned_break,
+    terminal,
+)
 from command_center.adapters import claude as claude_adapter
 from command_center.bridge_target import DraftCheck
 from command_center.snapshot import PsFailed, PsRow
@@ -311,7 +319,9 @@ def test_each_reason_refuses_and_only_a_planned_break(
     world asks none of it."""
     REASONS[reason](brk)
     assert brk.harness.start("-b", "-D", "0") == 1
-    refused = [ln for ln in capsys.readouterr().err.splitlines() if ln.startswith("error: ")]
+    err = capsys.readouterr().err
+    assert continue_session.FIX_THE_FILE not in err  # a new file would not help
+    refused = [ln for ln in err.splitlines() if ln.startswith("error: ")]
     assert len(refused) == 1 and reason in refused[0]
     assert not brk.harness.launches and _active() is None
 
@@ -319,6 +329,38 @@ def test_each_reason_refuses_and_only_a_planned_break(
     assert brk.harness.start("-D", "0") == 0
     assert len(brk.harness.launches) == 1 and not brk.asked
     assert _transfers()[-1].origin == ""
+
+
+_PART = "\n".join(f"## {title}\n\ntext\n" for title in handoff_doc.MODEL_SECTIONS)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _PART + "\n## To-do list\n\n- x\n",
+        _PART.replace("## First steps", "First steps"),
+        _PART.replace("text\n", "\n"),
+        _PART + "\x07",
+        "x" * (handoff_doc.MODEL_MAX_BYTES + 1) + "\n" + _PART,
+        b"\xff" + _PART.encode(),
+        None,
+    ],
+    ids=["fourth heading", "missing", "empty", "control", "too long", "not utf-8", "no file"],
+)
+def test_a_bad_file_says_so_and_the_same_command_then_works(
+    brk: _Break, capsys: pytest.CaptureFixture[str], bad: str | bytes | None
+) -> None:
+    """A file the session can repair looked like a refusal, so the session gave up."""
+    file = brk.harness.file
+    if bad is None:
+        file.unlink()
+    else:
+        file.write_bytes(bad.encode() if isinstance(bad, str) else bad)
+    assert brk.harness.start("-b") == 1
+    assert capsys.readouterr().err.splitlines()[-1] == continue_session.FIX_THE_FILE
+    assert not brk.harness.launches and _active() is None
+    file.write_text(_PART, encoding="utf-8")
+    assert brk.harness.start("-b") == 0
 
 
 def test_no_block_no_handoff(brk: _Break) -> None:

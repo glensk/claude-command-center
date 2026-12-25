@@ -413,6 +413,10 @@ PS_UNKNOWN_NOTE = (
 #: older texts that still name it.
 EXIT_MODEL_TOO_LONG = 2
 
+#: The last line of a refusal that only the handoff FILE caused: the caller can repair it.
+#: Every other refusal of ``start`` lacks it (the relay hook's text refers to "fix the file").
+FIX_THE_FILE = "fix the file, then run the same command again (at most twice)"
+
 
 def effective_wait(wait: int, drain: int, provider_timeouts: list[float]) -> int:
     """The accept wait clamped so one ``start`` call stays under the Bash tool cap.
@@ -2476,7 +2480,7 @@ def _compose(  # pylint: disable=too-many-arguments,too-many-positional-argument
         if stored and digest == active.prompt_sha256:
             return _reused(stored, digest, sid, active.facts_snapshot, sidecars)
     if not model.ok:
-        raise StartRefused("handoff rejected — " + "; ".join(model.errors))
+        raise StartRefused(f"handoff rejected — {'; '.join(model.errors)}\n{FIX_THE_FILE}")
     if retry:
         snap_doc = _stored_snapshot(sid, active.facts_snapshot)
         if snap_doc is None:
@@ -2645,7 +2649,7 @@ def _start_input(args: argparse.Namespace) -> tuple[bytes, str]:
     try:
         return Path(args.file).read_bytes(), ""
     except OSError as exc:
-        return b"", f"cannot read the handoff file: {exc}"
+        return b"", f"cannot read the handoff file: {exc}\n{FIX_THE_FILE}"
 
 
 #: The keys of a pick document ``start -P`` stores in the transfer (tp#2877 B8).
