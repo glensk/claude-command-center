@@ -407,7 +407,8 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   and an empty input box at the start, in `accept_as` before `_publish_steps`, and in
   `handoff_close.close_source` between `_bind_debt` and the signal; unknown always refuses.
   `begin_accept_hooks` (`hooks_at`) and the `unhooked` abort exclude each other by CAS: never
-  abort such a transfer once its hooks may run. One replacement at most, on
+  abort such a transfer once its hooks may run. The source's prompt hook uses that abort
+  (`prompt_refuses_break`): the transcript shows a message too late. One replacement at most, on
   `SuccessorWatch.exit_proven` or a won withdraw, never on missed registry polls. Origins never
   mix (`_origin_conflict`). Reasons never quote the transcript or the box.
 - **A deferred transfer launches nothing until authorized** (tp#3247 B5a): `start -L -K`

@@ -2778,6 +2778,10 @@ this is proven:
 It asks when it begins and again directly before the launcher. The successor's `accept` asks
 the mode, the transcript and the box a third time, before the first ownership hook; a refusal
 fails the transfer, the source keeps its work and the daemon sweep closes the successor's tab.
+A message reaches the transcript only after its prompt hooks ran, so the source's own
+`UserPromptSubmit` hook refuses too: a prompt that is no task notification fails the transfer
+until the first ownership hook begins. From then on ownership may have moved: a later prompt
+no longer stops that accept.
 The closer asks the mode and the box a last time directly before its signal; while they refuse,
 the old tab stays open and the sweep tries again. Accept and closer read the policy file whose
 path the transfer stores, so that file itself must say `enforce`.

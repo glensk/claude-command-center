@@ -11,6 +11,10 @@ person can come back at any moment, so the same questions are asked at three poi
   no prompt, no queued message, no agent or background task;
 * **input box** — provably empty (:func:`bridge_target.draft_check`).
 
+A message is in the transcript only after the prompt hooks ran, so between two reads the
+source's own prompt hook answers: its prompt fails the transfer
+(:func:`continue_session.prompt_refuses_break`) unless the ownership hooks have begun.
+
 Everything that is not proven refuses. A reason never quotes the transcript or the input box.
 """
 
@@ -57,6 +61,11 @@ _START_RE = re.compile(r"continue-session start\b[^\n]*?\s(?:-b|--planned-break)
 _NOTICE_HEAD = "<task-notification>"
 #: Origins Claude Code writes on a turn nobody typed (``turnOrigin`` / ``origin.kind``).
 _MACHINE_ORIGINS = frozenset({"task_notification", "task-notification", "scheduled"})
+#: Origins on ``isMeta`` rows that Claude Code itself adds; any other named one is a sender.
+_OWN_ORIGINS = _MACHINE_ORIGINS | {"system", "auto_continuation", "auto-continuation"}
+#: Row types that repeat a prompt's text or carry a ``prompt`` key and are never the prompt.
+_ECHO_ROWS = frozenset({"api-request-blob", "system"})
+PROMPT_CAME = "a prompt came in after the Stop block"
 _WORK_TOOLS = frozenset({"Agent", "Task", "Workflow", "Monitor", "SendMessage"})
 #: Facts whose warning makes a handoff incomplete: held items, plans, the to-do list.
 _FACT_RE = re.compile(r"\b(?:held|holdings?|plans?|to-?dos?|todo[-_ ]?list)\b", re.IGNORECASE)
@@ -195,21 +204,45 @@ def _machine(row: dict[str, Any], origin: object, command_mode: object = None) -
     )
 
 
-def _is_notice(content: object) -> bool:
+def is_notice(content: object) -> bool:
+    """Is *content* a task notification, which Claude Code submits like a prompt?"""
     return isinstance(content, str) and content.lstrip().startswith(_NOTICE_HEAD)
 
 
+def _has_sender(holder: dict[str, Any]) -> bool:
+    """Does *holder* (a row or its attachment) carry a mark that somebody sent it?"""
+    origin = holder.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else origin
+    named = [value for value in (holder.get("turnOrigin"), kind) if value is not None]
+    return (
+        bool(holder.get("humanTurn"))
+        or "commandMode" in holder
+        or any(not isinstance(value, str) or value not in _OWN_ORIGINS for value in named)
+    )
+
+
+def _maybe_prompt(row: dict[str, Any], attachment: dict[str, Any]) -> bool:
+    """Could a row that is no known prompt shape still be a message to the session?"""
+    if _has_sender(row) or _has_sender(attachment):
+        return True
+    if row.get("type") in _ECHO_ROWS or row.get("type") == "user":
+        return False
+    message = row.get("message")
+    role = message.get("role") if isinstance(message, dict) else None
+    return role == "user" or "prompt" in row or "prompt" in attachment
+
+
 def _typed(row: dict[str, Any]) -> bool:
-    """A prompt row or a delivered queued message that is not proven machine-made."""
+    """A prompt row or a delivered queued message that is not proven machine-made; a row of
+    another shape counts when it could be one (:func:`_maybe_prompt`)."""
     if row.get("isSidechain"):
         return False
-    if row.get("type") == "attachment":
-        attachment = row.get("attachment")
-        if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
-            return False
+    attachment = row.get("attachment")
+    attachment = attachment if isinstance(attachment, dict) else {}
+    if row.get("type") == "attachment" and attachment.get("type") == "queued_command":
         return not _machine(row, attachment.get("origin"), attachment.get("commandMode"))
     if row.get("type") != "user" or row.get("isMeta"):
-        return False
+        return _maybe_prompt(row, attachment)
     message = row.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if (
@@ -241,7 +274,7 @@ def _queue_waits(rows: list[dict[str, Any]]) -> bool:
                 queue.clear()  # an older row without its text: only one can be meant
         else:
             raise Unproven("the transcript has an unknown queue operation")
-    return any(not _is_notice(content) for content in queue)
+    return any(not is_notice(content) for content in queue)
 
 
 def _started_work(row: dict[str, Any], disposable: Callable[[str], bool], timers: set[str]) -> bool:
@@ -270,9 +303,9 @@ def rows_refusal(rows: list[dict[str, Any]], session_id: str, anchor: str) -> st
     timers: set[str] = set()
     for row in rows[at + 1 :]:
         if _typed(row):
-            return "a prompt came in after the Stop block"
+            return PROMPT_CAME
         if row.get("type") == "queue-operation" and row.get("operation") == "enqueue":
-            if not _is_notice(row.get("content")):
+            if not is_notice(row.get("content")):
                 return "a message was queued after the Stop block"
         if _started_work(row, disposable, timers):
             return "an agent or a background task was started after the Stop block"

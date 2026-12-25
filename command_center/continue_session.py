@@ -1551,6 +1551,16 @@ def _give_up_break(store: Store, source_session: str, reason: str) -> None:
     print(f"note: {done.message}", file=sys.stderr)
 
 
+def prompt_refuses_break(store: Store, source_session: str, prompt: str) -> None:
+    """The source's prompt hook: a prompt to the source fails its planned-break transfer.
+
+    The accept's transcript check cannot see a message whose prompt hooks still run. This CAS
+    and ``begin_accept_hooks`` exclude each other: either the prompt wins and the accept
+    refuses, or the ownership hooks have begun and nothing is undone here."""
+    if not planned_break.is_notice(prompt):
+        _give_up_break(store, source_session, f"accept refused: {planned_break.PROMPT_CAME}")
+
+
 def _replaceable(store: Store, dead: Any, why: str, exit_proven: Callable[[], bool]) -> bool:
     """May the aborted planned-break transfer *dead* get its one replacement (Design 8)?
 
@@ -3841,6 +3851,8 @@ def _admit_break_accept(store: Store, transfer: Any, caller: str) -> Any | None:
         )
         return None
     if not store.begin_accept_hooks(tid, _now_ms()):
+        # A prompt to the source may have failed it: then the sweep closes this successor.
+        store.record_accept_refusal(tid, caller, _now_ms())
         print(f"error: transfer {tid} changed state during the last check", file=sys.stderr)
         return None
     return store.get_transfer(tid)

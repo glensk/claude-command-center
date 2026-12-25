@@ -772,6 +772,23 @@ def _handed_off_target(sid: str) -> str:
     return target
 
 
+def _refuse_planned_break(sid: str, prompt: str) -> None:
+    """A prompt to *sid* ends its planned-break handoff while nothing has moved yet. Never
+    blocks the prompt: after an error the accept still reads the transcript."""
+    from .transfer_store import ORIGIN_BREAK
+
+    try:
+        with Store() as store:
+            active = store.active_transfer(sid)
+            if active is None or active.origin != ORIGIN_BREAK:
+                return
+            from . import continue_session  # lazy: only such a source pays for it
+
+            continue_session.prompt_refuses_break(store, sid, prompt)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        _log_event(sid, "break-prompt", f"the handoff was not refused ({type(exc).__name__})")
+
+
 def handle_user_prompt(payload: dict[str, Any]) -> int:
     if not (sid := _session_id(payload)):
         return 0
@@ -780,6 +797,7 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
     if target := _handed_off_target(sid):
         _block_prompt(_HANDED_OFF_REASON.format(target8=target[:8]))
         return 0
+    _refuse_planned_break(sid, str(payload.get("prompt") or ""))
     _shared_beat(sid)
     cfg = config.load_config()
     if cfg.switch_intercept and switch_intercept.intercept(sid, str(payload.get("prompt") or "")):

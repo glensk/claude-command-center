@@ -26,6 +26,7 @@ from command_center import (
     continue_session,
     handoff_doc,
     handoff_facts,
+    hooks,
     planned_break,
     terminal,
 )
@@ -76,6 +77,43 @@ MACHINE: dict[str, Any] = {
     "turnOrigin": "task_notification",
     "origin": {"kind": "task-notification"},
 }
+
+#: What a session writes itself between the Stop block and the accept (shortened real rows).
+OWN_ROWS: list[dict[str, Any]] = [
+    {
+        "type": "attachment",
+        "attachment": {"type": "hook_blocking_error", "hookEvent": "Stop", "blockingError": {}},
+    },
+    {
+        "type": "attachment",
+        "attachment": {"type": "hook_success", "hookEvent": "Stop", "content": "ok"},
+    },
+    {"type": "system", "subtype": "stop_hook_summary", "hookCount": 13},
+    {"type": "api-request-blob", "hash": "h", "message": {"role": "user", "content": []}},
+    {"type": "call-started", "name": "Bash", "input": {}, "promptUuid": "p"},
+    _tool("Bash", "t9", command="ccc continue-session start -b -A x -D 30 -f /tmp/h.md"),
+    {"type": "last-prompt", "lastPrompt": "go", "leafUuid": "l"},
+    _user("Stop hook feedback:\nkeep going", isMeta=True),
+    _queue("enqueue", NOTICE),
+    _queue("dequeue"),
+]
+#: One message typed while a tool runs, in the order Claude Code writes it (2.1.358).
+REPLY_ROWS: list[dict[str, Any]] = [
+    _queue("enqueue", "wait"),
+    {**_queue("remove", "wait"), "reason": "absorbed_mid_turn"},
+    {
+        "type": "attachment",
+        "isSidechain": False,
+        "attachment": {
+            "type": "queued_command",
+            "prompt": "wait",
+            "commandMode": "prompt",
+            "origin": {"kind": "human"},
+            "humanTurn": True,
+        },
+        "renderedRole": "system",
+    },
+]
 
 
 # ------------------------------------------------------------------------------- mode
@@ -146,6 +184,14 @@ def test_mode(  # pylint: disable=too-many-arguments,too-many-positional-argumen
         ([_delivered("prompt", None)], "prompt"),
         ([_delivered("prompt", "peer")], "prompt"),
         ([_delivered("task-notification", None)], ""),
+        ([_user("wait", isMeta=True, turnOrigin="peer", origin={"kind": "peer"})], "prompt"),
+        ([_user("go on", isMeta=True, turnOrigin="scheduled")], ""),
+        ([{"type": "attachment", "attachment": {"type": "new", "humanTurn": True}}], "prompt"),
+        ([{"type": "attachment", "attachment": {"type": "new", "prompt": "x"}}], "prompt"),
+        ([{"type": "new", "message": {"role": "user", "content": "x"}}], "prompt"),
+        (OWN_ROWS, ""),
+        ([*OWN_ROWS, *REPLY_ROWS[:1]], "queued"),
+        ([*OWN_ROWS, *REPLY_ROWS[2:]], "prompt"),
         ([_queue("enqueue", "hi")], "queued"),
         ([_queue("enqueue", "hi"), _queue("popAll")], "queued"),
         ([_queue("enqueue", NOTICE)], ""),
@@ -564,6 +610,49 @@ def test_a_change_before_the_accept_keeps_the_source(
     with Store() as store:
         source = store.get(SID)
         assert source is not None and not source.handed_off_to
+
+
+def _reply(prompt: str = "wait") -> None:
+    """The source's prompt hook, which runs before the message is in the transcript."""
+    assert hooks.handle_user_prompt({"session_id": SID, "cwd": "/repo", "prompt": prompt}) == 0
+
+
+@pytest.mark.parametrize("during", [False, True], ids=["before", "during"])
+def test_a_reply_the_transcript_does_not_show_yet_refuses_the_accept(
+    brk: _Break, during: bool
+) -> None:
+    """The accept took over 37 ms before a message sent earlier was written: the source's
+    prompt hook must refuse it, before the accept's checks and after the last of them."""
+    transfer = brk.opened()
+    if during:
+        checks = planned_break.accept_refusal
+
+        def _checked(*args: Any) -> str:
+            why = checks(*args)
+            _reply()
+            return why
+
+        brk.monkeypatch.setattr(planned_break, "accept_refusal", _checked)
+    else:
+        _reply()
+    assert _accept(brk, transfer) == (1, False)
+    failed = _only_transfer()
+    assert failed.state == "failed" and failed.accept_refused_at > 0 and not failed.hooks_at
+    assert "accept refused: a prompt came in" in failed.failure
+    with Store() as store:
+        source = store.get(SID)
+        assert source is not None and not source.handed_off_to
+
+
+def test_a_prompt_that_ends_no_handoff(brk: _Break) -> None:
+    """A task notification is nobody's reply, and a begun ownership move is never undone."""
+    transfer = brk.opened()
+    _reply(NOTICE)
+    assert _only_transfer().state == "opened"
+    with Store() as store:
+        assert store.begin_accept_hooks(transfer.transfer_id, 5)
+    _reply()
+    assert _only_transfer().state == "opened"
 
 
 def test_an_unchanged_accept_takes_over(brk: _Break) -> None:
