@@ -20,7 +20,7 @@ from continuestub import (
     _World,
 )
 
-from command_center import cli, config, continue_session, planned_break, terminal
+from command_center import cli, config, continue_session, handoff_facts, planned_break, terminal
 from command_center.adapters import claude as claude_adapter
 from command_center.bridge_target import DraftCheck
 from command_center.snapshot import PsFailed, PsRow
@@ -248,6 +248,7 @@ class _Break:
         monkeypatch.setattr(planned_break, "_draft_check", self._check)
         monkeypatch.setattr(planned_break, "ACCEPT_RETRY_SEC", 0.0)
         self.facts = {"facts": []}  # type: dict[str, Any]
+        self.stored_snapshot = continue_session._stored_snapshot
         monkeypatch.setattr(continue_session, "_stored_snapshot", lambda *_a: self.facts)
 
     def _check(self, session_id: str) -> DraftCheck:
@@ -328,8 +329,13 @@ def test_no_block_no_handoff(brk: _Break) -> None:
 
 
 def test_a_planned_break_hands_off_and_stores_what_later_checks_read(brk: _Break) -> None:
+    """With the facts ``start`` really froze: without a ``collect`` before it they carry the
+    missing-capture warning, which once refused every planned break."""
+    brk.monkeypatch.setattr(continue_session, "_stored_snapshot", brk.stored_snapshot)
     assert brk.harness.start("-b") == 0
     done = _only_transfer()
+    frozen = brk.stored_snapshot(SID, done.facts_snapshot)
+    assert frozen is not None and handoff_facts.NO_CAPTURE in frozen["warnings"]
     assert (done.origin, done.break_policy, done.break_anchor) == (
         "break",
         str(brk.policy),

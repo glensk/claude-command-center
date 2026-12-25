@@ -291,7 +291,13 @@ def transcript_refusal(path: Path | None, session_id: str, anchor: str) -> str:
 
 
 def facts_refusal(failed_required: list[tuple[str, str]], doc: dict[str, Any] | None) -> str:
-    """Why the frozen facts are no safe base for a handoff nobody asked for ("" = fine)."""
+    """Why the frozen facts are no safe base for a handoff nobody asked for ("" = fine).
+
+    A missing capture is fine: it saves the agents that a drain would end, and a planned
+    break has nothing to drain (its Stop block tells the session not to run ``collect``).
+    """
+    from .handoff_facts import NO_CAPTURE
+
     if failed_required:
         return f"the required facts provider {failed_required[0][0] or '?'} failed"
     facts = doc.get("facts") if isinstance(doc, dict) else None
@@ -303,6 +309,8 @@ def facts_refusal(failed_required: list[tuple[str, str]], doc: dict[str, Any] | 
         fields = fact.get("fields")
         fields = fields if isinstance(fields, dict) else {}
         source = str(fields.get("source") or "")
+        if source == "collector" and fields.get("message") == NO_CAPTURE:
+            continue
         if source in ("collector", "handoff_facts") or _FACT_RE.search(
             f"{source} {fields.get('message') or ''}"
         ):

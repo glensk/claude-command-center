@@ -968,6 +968,13 @@ def await_facts(store: Store, session_id: str) -> list[Record]:
     ]
 
 
+#: The collector's warning when ``finalize`` runs without a phase-``capture`` document.
+NO_CAPTURE = (
+    "⚠ no capture.json — agents are those with a launch record in the transcript; "
+    "run `ccc continue-session collect -S` BEFORE draining next time"
+)
+
+
 def capture_path(source_sid: str) -> Path:
     """Where the phase-``capture`` document of *source_sid* lives."""
     return facts_dir(source_sid) / "capture.json"
@@ -1013,10 +1020,7 @@ def transcript_facts(
         shell_facts = [f for f in capture.get("shells", []) if isinstance(f, dict)]
     else:
         if phase == "finalize":
-            warnings.append(
-                "⚠ no capture.json — agents are those with a launch record in the transcript; "
-                "run `ccc continue-session collect -S` BEFORE draining next time"
-            )
+            warnings.append(NO_CAPTURE)
             agent_rows = [(tid, "") for tid, launch in launches.items() if launch.is_agent]
         else:
             agent_rows = [
