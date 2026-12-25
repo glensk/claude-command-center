@@ -1,5 +1,7 @@
 """``continue-session start -b``: the guards of a planned-break handoff (tp#3656)."""
 
+# pylint: disable=too-many-lines  # one guard, one module
+
 from __future__ import annotations
 
 import contextlib
@@ -32,6 +34,7 @@ from command_center import (
     handoff_facts,
     hooks,
     input_ledger,
+    last_reply,
     late_messages,
     planned_break,
     terminal,
@@ -169,8 +172,40 @@ def test_mode(  # pylint: disable=too-many-arguments,too-many-positional-argumen
     path = tmp_path / "modes.json"
     if content is not None:
         path.write_text(content, encoding="utf-8")
-    assert planned_break.mode(str(path), starting=True) == starting
-    assert planned_break.mode(str(path)) == stored
+    assert planned_break.mode(str(path), SID, starting=True) == starting
+    assert planned_break.mode(str(path), SID) == stored
+
+
+@pytest.mark.parametrize(
+    ("sessions", "on"),
+    [
+        ([SID], True),
+        (["other", SID], True),
+        (["other"], False),
+        ([SID[:8]], False),
+        ([], False),
+        (SID, False),
+        ([SID, 7], False),
+        (None, False),
+    ],
+)
+def test_the_session_list_limits_enforce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sessions: Any, on: bool
+) -> None:
+    """A trial is on for the listed sessions only, and no env value lifts the list; a list
+    never makes a mode stronger."""
+    monkeypatch.delenv(planned_break.KILL_ENV, raising=False)
+    path = tmp_path / "modes.json"
+    for env in ("", "enforce"):
+        monkeypatch.setenv(planned_break.MODE_ENV, env)
+        for stored in ("enforce", "shadow", "off"):
+            section = {"mode": stored, "sessions": sessions}
+            path.write_text(json.dumps({"break_handoff": section}), encoding="utf-8")
+            lifted = stored == "enforce" or (env and stored == "shadow")
+            now = planned_break.mode(str(path), SID, starting=True)
+            assert now == (("enforce" if on else "shadow") if lifted else stored)
+            why = planned_break.mode_refusal(str(path), SID, starting=True)
+            assert ("not on for this session" in why) is bool(lifted and not on)
 
 
 # ------------------------------------------------------------------------- transcript
@@ -325,8 +360,9 @@ class _Break:
         self.asked.append(session_id)
         return DraftCheck(self.box.pop(0) if self.box else "empty", "scripted")
 
-    def mode(self, name: str) -> None:
-        self.policy.write_text(json.dumps({"break_handoff": {"mode": name}}), encoding="utf-8")
+    def mode(self, name: str, **more: Any) -> None:
+        section = {"mode": name, **more}
+        self.policy.write_text(json.dumps({"break_handoff": section}), encoding="utf-8")
 
     def add(self, *rows: dict[str, Any]) -> None:
         with self.transcript.open("a", encoding="utf-8") as handle:
@@ -362,6 +398,7 @@ _WARNED = {"facts": [{"kind": "warning", "fields": {"source": "collector", "mess
 #: Everything that makes ``start -b`` refuse, each alone.
 REASONS: dict[str, Callable[[_Break], Any]] = {
     "mode": lambda b: b.mode("shadow"),
+    "not on for this session": lambda b: b.mode("enforce", sessions=["other"]),
     "prompt": lambda b: b.add(_user("wait", turnOrigin="human")),
     "queued": lambda b: b.add(_queue("enqueue", "wait")),
     "agent": lambda b: b.add(_tool("Agent")),
@@ -516,9 +553,12 @@ def test_the_pauses_sit_between_the_checks(brk: _Break) -> None:
     assert [planned_break.take_close_pause(done) for _ in range(2)] == [7.0, 0.0]
 
 
-def test_the_mode_switched_off_in_the_launch_pause_opens_nothing(brk: _Break) -> None:
+@pytest.mark.parametrize("change", [{"name": "off"}, {"name": "enforce", "sessions": []}])
+def test_the_mode_switched_off_in_the_launch_pause_opens_nothing(
+    brk: _Break, change: dict[str, Any]
+) -> None:
     brk.monkeypatch.setenv(planned_break.PAUSE_ENV, "launch")
-    _record_pauses(brk, lambda _p: brk.mode("off"))
+    _record_pauses(brk, lambda _p: brk.mode(**change))
     assert brk.harness.start("-b") == 1
     assert not brk.harness.launches and _only_transfer().state == "failed"
 
@@ -587,6 +627,91 @@ def test_one_stop_block_starts_one_successor(brk: _Break) -> None:
     assert brk.harness.start("-b", "-w", "0") == continue_session.EXIT_WAITING
 
 
+# -------------------------------------------------------------------------- last reply
+
+
+def _says(text: str) -> dict[str, Any]:
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def _first_prompt() -> str:
+    with Store() as store:
+        row = store.get(_transfers()[-1].target_session)
+        assert row is not None
+        return str(row.prompt)
+
+
+@pytest.mark.parametrize("facts_only", [False, True])
+def test_the_successor_shows_the_unread_reply_first(brk: _Break, facts_only: bool) -> None:
+    """The person never saw the reply that ended the turn: the handoff held only what the
+    model chose to copy. The whole text stays in the record; a long one is cut and says so."""
+    report = "REPORT\n## To-do list\n" + "x" * 10_000
+    brk.transcript.write_text("", encoding="utf-8")
+    brk.add(_user("go", turnOrigin="human"), _says(report), _block("first"), _says("TRY FAILED"))
+    brk.add(_block(), _says("HANDING OFF"))
+    if facts_only:
+        code = cli.main(["continue-session", "start", "-A", "private", "-b", "-F"])
+    else:
+        code = brk.harness.start("-b")
+    assert code == 0
+    prompt = _first_prompt()
+    first, last = prompt.index("`Last reply of the old session:`"), prompt.index("relaunch every")
+    assert prompt.index("continue-session accept") < first < last
+    assert "\n    REPORT\n    ## To-do list\n    xxx" in prompt
+    assert f"ccc continue-session facts {SID} -k last_reply)" in prompt
+    entry = prompt[prompt.index(last_reply.HEAD) : prompt.index("## First steps")]
+    assert 3900 < entry.count("x") < 4100 and "HANDING OFF" not in entry
+    frozen = brk.stored_snapshot(SID, _only_transfer().facts_snapshot)
+    assert frozen is not None
+    (fact,) = [f for f in frozen["facts"] if f["kind"] == "last_reply"]
+    assert fact["fields"]["text"] == f"{report}\n\nTRY FAILED"
+
+
+def test_a_turn_without_text_says_so_and_stops_nothing(brk: _Break) -> None:
+    assert brk.harness.start("-b") == 0
+    assert "- last reply of the old session: none (" in _first_prompt()
+
+
+def test_a_plain_start_has_no_last_reply(brk: _Break) -> None:
+    brk.add(_says("REPORT"), _block())
+    assert brk.harness.start() == 0
+    assert "last reply" not in _first_prompt().lower()
+
+
+# ------------------------------------------------------------------------ open sources
+
+
+def test_the_list_of_open_sources_names_a_close_that_was_given_up(
+    brk: _Break, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dropped close leaves no token: without the list nobody would find the open tab."""
+
+    def _listed() -> list[dict[str, str]]:
+        capsys.readouterr()
+        assert cli.main(["continue-session", "status", "-o", "-j"]) == 0
+        found = json.loads(capsys.readouterr().out)
+        assert isinstance(found, list)
+        return found
+
+    brk.monkeypatch.setattr(
+        terminal, "ps_table", lambda: {4242: PsRow(1, "ttys007", "S", "claude")}
+    )
+    assert not _listed()
+    assert brk.harness.start("-b") == 0
+    done = _only_transfer()
+    (row,) = _listed()
+    assert (row["session"], row["successor"]) == (SID, done.target_session)
+    assert (row["tty"], row["close"]) == ("/dev/ttys007", "close pending")
+    with Store() as store:
+        source = store.get(SID)
+        assert source is not None and store.retire_close(SID, source.close_token)
+    assert [row["close"] for row in _listed()] == ["close by hand"]
+    assert cli.main(["continue-session", "status", "-o"]) == 0
+    assert "close by hand" in capsys.readouterr().out
+    brk.monkeypatch.setattr(type(brk.harness.adapter), "discover", lambda _self: [])
+    assert not _listed()
+
+
 # ------------------------------------------------------------------------------ accept
 
 
@@ -606,12 +731,13 @@ def _accept(brk: _Break, transfer: Any) -> tuple[int, bool]:
         lambda b: b.box.append("typing"),
         lambda b: b.box.extend(["unknown"] * 4),
         lambda b: b.mode("off"),
+        lambda b: b.mode("enforce", sessions=["the-successor"]),
         lambda b: b.add(_queue("enqueue", "wait")),
         lambda b: b.add(_user("wait", turnOrigin="human")),
         lambda b: b.add(_tool("Agent")),
         lambda b: b.transcript.unlink(),
     ],
-    ids=["text", "typing", "unknown", "mode", "queued", "prompt", "agent", "unreadable"],
+    ids=["text", "typing", "unknown", "mode", "list", "queued", "prompt", "agent", "unreadable"],
 )
 def test_a_change_before_the_accept_keeps_the_source(
     brk: _Break, change: Callable[[_Break], Any]
@@ -676,7 +802,9 @@ def test_a_prompt_that_ends_no_handoff(brk: _Break) -> None:
 
 
 def test_an_unchanged_accept_takes_over(brk: _Break) -> None:
-    """``unknown`` is asked again; once the hooks may run, a repeated start aborts nothing."""
+    """``unknown`` is asked again; once the hooks may run, a repeated start aborts nothing.
+    The session list names only the source, never its successor."""
+    brk.mode("enforce", sessions=[SID])
     transfer = brk.opened()
     brk.box += ["unknown", "unknown", "unknown"]
     assert _accept(brk, transfer) == (0, True)

@@ -1014,12 +1014,16 @@ def test_a_leftover_debt_retry_closes_once_the_surface_goes(
 def test_the_kill_switch_ends_the_close_of_an_exited_planned_break_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The mode is off and the session is gone: its terminal stays open and the token retires
-    (it went back pending, and the sweep retried it every 10 minutes for good)."""
+    """The mode is off for this session and it is gone: its terminal stays open and the token
+    retires (it went back pending, and the sweep retried it every 10 minutes for good)."""
+    policy = tmp_path / "modes.json"
+    policy.write_text('{"break_handoff": {"mode": "enforce", "sessions": []}}', encoding="utf-8")
     world = _install(tmp_path, monkeypatch)
     _exited_leftover(world, monkeypatch)
     with Store() as store:
-        store.conn.execute("UPDATE transfers SET origin = 'break', break_policy = '/none'")
+        store.conn.execute(
+            "UPDATE transfers SET origin = 'break', break_policy = ?", (str(policy),)
+        )
         store.conn.commit()
     assert handoff_close.run(_args()) == 1
     assert not world.closed and _row().close_token == ""

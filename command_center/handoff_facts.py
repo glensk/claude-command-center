@@ -101,6 +101,7 @@ CORE_KINDS = frozenset(
         "cron",
         "await",
         "decision_brief",
+        "last_reply",
     }
 )
 PHASES = ("capture", "finalize")
@@ -1095,6 +1096,17 @@ def brief_facts(store: Store, src: Source, facts: list[Record]) -> list[Record]:
     ]
 
 
+def reply_facts(src: Source, break_anchor: str) -> list[Record]:
+    """The ``last_reply`` record of a planned break (:mod:`.last_reply`); no other handoff has
+    one. *break_anchor*: the Stop block that asked ("" = no planned break)."""
+    if not break_anchor:
+        return []
+    from . import last_reply
+
+    fields = last_reply.collect(src.transcript, break_anchor)
+    return [rec(last_reply.KEY, last_reply.KEY, DEFAULT_FAILURE_SECTION, 0, **fields)]
+
+
 def provider_values(src: Source, phase: str) -> dict[str, str]:
     """The placeholder values for providers."""
     return {
@@ -1115,12 +1127,13 @@ def collect(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     specs_config: object | None = None,
     scrubber: Scrubber | None = None,
     persist: bool = True,
+    break_anchor: str = "",
 ) -> dict[str, Any]:
     """The facts document of *src* for *phase*.
 
     *persist* writes the agent spec/result files (scrubbed, 0600); the capture and the
     snapshot are written by :func:`save_capture` / :func:`freeze`. Raises
-    :class:`FactsError` when a scrub is withheld.
+    :class:`FactsError` when a scrub is withheld. *break_anchor*: :func:`reply_facts`.
     """
     from . import config, continue_session
 
@@ -1134,6 +1147,7 @@ def collect(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     items = [item.to_dict() for item in inv.items]
     capture = read_capture(src.session_id) if phase == "finalize" else None
     facts: list[Record] = session_facts(store, src)
+    facts += reply_facts(src, break_anchor)
     t_facts, warns = transcript_facts(
         src, items, phase, scrub_with, persist=persist, capture=capture
     )

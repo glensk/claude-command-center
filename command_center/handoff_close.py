@@ -111,6 +111,9 @@ GHOSTTY_MAX_ATTEMPTS = 3
 #: The events lines of an exited source whose terminal is not (or no longer) closed by ccc.
 ALREADY_CLOSED = "source gone, terminal already closed"
 MANUAL_CLOSE = "source gone, terminal unknown: close by hand if open"
+#: How often in a row the mode may refuse to close a LIVE planned-break source; the last
+#: refusal ends the close with one notice (the sweep would retry it for good).
+MODE_MAX_REFUSALS = 3
 
 
 def _sleep(seconds: float) -> None:
@@ -189,11 +192,15 @@ class Debt:  # pylint: disable=too-many-instance-attributes  # one field per rec
     #: tp#3467 B9a: the registry backend (``ghostty`` / ``terminal``) whose tab on *tty*
     #: ``ccc close`` closes through the launcher's ``close`` verb ("" = none).
     backend: str = ""
+    #: Closes of a live planned-break source the mode refused in a row
+    #: (:data:`MODE_MAX_REFUSALS` retires).
+    mode_refusals: int = 0
 
     def encode(self) -> str:
-        """The ``close_bound`` value carrying this debt (the B3 and B9a fields only when set)."""
+        """The ``close_bound`` value carrying this debt (the fields after ``signalled`` only
+        when set)."""
         data = dataclasses.asdict(self)
-        for key in ("app", "skeleton", "attempts", "backend"):
+        for key in ("app", "skeleton", "attempts", "backend", "mode_refusals"):
             if not data[key]:
                 del data[key]
         return DEBT_PREFIX + json.dumps(data, sort_keys=True)
@@ -217,6 +224,7 @@ class Debt:  # pylint: disable=too-many-instance-attributes  # one field per rec
                 skeleton=parse_skeleton(data.get("skeleton")),
                 attempts=int(data.get("attempts") or 0),
                 backend=str(data.get("backend") or ""),
+                mode_refusals=int(data.get("mode_refusals") or 0),
             )
         except (ValueError, KeyError, TypeError):
             return None
@@ -1234,7 +1242,27 @@ def _break_mode_refusal(claim: Claim) -> str:
     from . import planned_break
 
     transfer = _planned_break_of(claim)
-    return planned_break.mode_refusal(transfer.break_policy) if transfer is not None else ""
+    if transfer is None:
+        return ""
+    return planned_break.mode_refusal(transfer.break_policy, transfer.source_session)
+
+
+def _break_refused(claim: Claim, debt: Debt, exc: Exception) -> int:
+    """:func:`_guard_planned_break` refused the close of a live source: the tab stays open and
+    the kept debt brings the sweep back.
+
+    The :data:`MODE_MAX_REFUSALS`-th refusal in a row by the mode (or the session list) ends
+    the close instead: nothing would change it but the person. Whatever the mode let through,
+    a draft above all, starts the count again; a check that failed says nothing about it."""
+    code = (exc.code if isinstance(exc, Refused) else "") or "unobservable"
+    why = str(exc) if isinstance(exc, Refused) else f"the check failed ({type(exc).__name__})"
+    reason = f"planned break, tab stays open: {why} [{code}]"
+    if code != "unobservable":
+        count = debt.mode_refusals + 1 if code == "mode" else 0
+        debt = dataclasses.replace(debt, mode_refusals=count)
+        if count >= MODE_MAX_REFUSALS:
+            return _drop(claim, f"{reason}, {count} times in a row", notify=True)
+    return _refuse(claim, claim.session_id, claim.transfer_id, reason, keep=debt.encode())
 
 
 def _orphan_lineage(claim: Claim) -> bool:
@@ -1301,6 +1329,7 @@ def close_source(
         # tp#3396 B9: no pane and no iTerm id — bind the tty to ONE Ghostty terminal now,
         # before the signal (an ambiguous tty or denied Automation binds nothing).
         ghostty, unbound = ("", "") if pane or iterm else _bind_ghostty(bound.pid, table, tty)
+        earlier = Debt.decode(claim.bound)  # a retry: only its count is still true
         debt = Debt(
             pid=bound.pid,
             start=start,
@@ -1309,6 +1338,7 @@ def close_source(
             tty=tty,
             ghostty=ghostty,
             signalled=False,
+            mode_refusals=earlier.mode_refusals if earlier else 0,
         )
         _revalidate(adapter, claim, bound, stamp)
         _bind_debt(claim, debt)
@@ -1317,11 +1347,7 @@ def close_source(
     try:
         _guard_planned_break(claim, bound, stamp)
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        # Nothing was signalled: the kept debt says so, and the sweep comes back here.
-        code = (exc.code if isinstance(exc, Refused) else "") or "unobservable"
-        why = str(exc) if isinstance(exc, Refused) else f"the check failed ({type(exc).__name__})"
-        reason = f"planned break, tab stays open: {why} [{code}]"
-        return _refuse(claim, sid, claim.transfer_id, reason, keep=debt.encode())
+        return _break_refused(claim, debt, exc)  # nothing was signalled
     try:
         signalled = cli._sigterm(bound.pid)  # pylint: disable=protected-access
         closed, why, attempted = False, unbound, False

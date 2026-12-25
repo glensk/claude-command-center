@@ -7,6 +7,8 @@ No live tab or process is touched.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import signal
 from pathlib import Path
 from typing import Any
@@ -628,7 +630,8 @@ def test_a_planned_break_source_closes_only_on_an_empty_box(
     assert handoff_close.run(_args()) == 1
     code = {"mode": "[mode]", "raises": "[unobservable]", "sent": "[stale_evidence]"}
     _assert_refused_and_restored(world, token, tmp_path, code.get(box, "[draft]"))
-    assert handoff_close.Debt.decode(_row().close_bound) == _UNSIGNALLED_DEBT
+    kept = dataclasses.replace(_UNSIGNALLED_DEBT, mode_refusals=int(box == "mode"))
+    assert handoff_close.Debt.decode(_row().close_bound) == kept
     assert "SECRET" not in _events(tmp_path) and asked == ([] if box == "mode" else [SRC])
 
     if box == "sent":
@@ -637,6 +640,34 @@ def test_a_planned_break_source_closes_only_on_an_empty_box(
     policy.write_text(_enforce, encoding="utf-8")
     assert handoff_close.run(_args()) == 0
     assert world.killed == [(PID, signal.SIGTERM)] and world.closed == [ITERM]
+
+
+def _policy(mode: str, **more: Any) -> str:
+    return json.dumps({"break_handoff": {"mode": mode, **more}})
+
+
+@pytest.mark.parametrize("refusing", [_policy("off"), _policy("enforce", sessions=[TGT])])
+def test_the_third_mode_refusal_in_a_row_ends_the_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusing: str
+) -> None:
+    """The sweep tried a tab the mode keeps open every 10 minutes for good. A draft between
+    two refusals starts the count again and never ends the close."""
+    from command_center import planned_break
+    from command_center.bridge_target import DraftCheck
+
+    world = _install(tmp_path, monkeypatch)
+    token = _seed()
+    policy = _planned_break(tmp_path)
+    monkeypatch.setattr(planned_break, "_draft_check", lambda _s: DraftCheck("text", "scripted"))
+    for step in [refusing] * 2 + [_policy("enforce", sessions=[SRC])] * 4 + [refusing] * 2:
+        policy.write_text(step, encoding="utf-8")
+        assert handoff_close.run(_args()) == 1
+        assert _row().close_token == token and not world.notes
+    before = _events(tmp_path).count("\n")
+    assert handoff_close.run(_args()) == 1
+    assert _row().close_token == "" and not world.killed and not world.closed
+    assert len(world.notes) == 1 and "by hand" in world.notes[0]
+    assert _events(tmp_path).count("\n") == before + 1
 
 
 def test_the_close_pause_ends_before_the_box_is_read_and_happens_once(

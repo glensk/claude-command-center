@@ -536,6 +536,7 @@ def test_preamble_keys_point_to_keyed_facts_only() -> None:
     assert "facts src-1 -j" not in flat and " -j" not in flat
     assert "claim" not in flat.lower()
     assert "ccc continue-session accept t9" in flat
+    assert "Last reply" not in flat  # only a planned break's successor shows it
 
 
 def test_preamble_carries_the_auto_accept_gate() -> None:

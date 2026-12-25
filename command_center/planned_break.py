@@ -7,7 +7,8 @@ person can come back at any moment, so the same questions are asked at three poi
 ``accept`` (before the first ownership hook) and by the closer (before the signal):
 
 * **mode** — ``break_handoff.mode`` of the relay policy file (:func:`policy_path`). Only
-  ``enforce`` goes on; an unreadable file, a missing key or an unknown value is ``off``;
+  ``enforce`` goes on; an unreadable file, a missing key or an unknown value is ``off``.
+  ``break_handoff.sessions`` limits it to the SOURCE sessions it lists (:func:`mode`);
 * **transcript** — nothing new since the Stop block that asked (:func:`transcript_refusal`):
   no prompt, no queued message, no agent or background task;
 * **input box** — provably empty (:func:`bridge_target.draft_check`).
@@ -69,7 +70,7 @@ ACCEPT_READ_UNTIL_SEC = 8.0  # no new read after this
 ACCEPT_LIMIT_SEC = 12.0  # the accept hook has 60 s and the ownership hooks need 45 s
 ACCEPT_RETRY_SEC = 0.5
 
-_STOP_HEAD = "Stop hook feedback"
+STOP_HEAD = "Stop hook feedback"
 _START_RE = re.compile(r"continue-session start\b[^\n]*?\s(?:-b|--planned-break)(?![\w-])")
 _NOTICE_HEAD = "<task-notification>"
 #: Origins Claude Code writes on a turn nobody typed (``turnOrigin`` / ``origin.kind``).
@@ -98,39 +99,60 @@ def policy_path() -> str:
     return str(path.absolute())
 
 
-def _file_mode(path: str) -> str:
+def _read_policy(path: str, session_id: str) -> tuple[str, bool]:
+    """``(mode, is it on for this session?)`` of the policy file."""
     try:
-        doc = json.loads(Path(path).read_text(encoding="utf-8"))
-        value = doc["break_handoff"]["mode"]
+        section = json.loads(Path(path).read_text(encoding="utf-8"))["break_handoff"]
+        value = section["mode"]
     except (OSError, ValueError, KeyError, TypeError):
-        return OFF
-    return value if isinstance(value, str) and value in _RANK else OFF
+        return OFF, False
+    listed = True
+    if "sessions" in section:
+        ids = section["sessions"]
+        listed = (
+            isinstance(ids, list) and all(isinstance(i, str) for i in ids) and session_id in ids
+        )
+    return (value if isinstance(value, str) and value in _RANK else OFF), listed
 
 
-def mode(path: str, *, starting: bool = False) -> str:
-    """``off`` | ``shadow`` | ``enforce`` now. The file's ``off`` beats every env value.
+def _decide(path: str, session_id: str, starting: bool) -> tuple[str, bool]:
+    """``(the mode without the session list, is it on for this session?)``."""
+    found, listed = _read_policy(path, session_id) if path else (OFF, False)
+    if found == OFF or os.environ.get(KILL_ENV, "").strip() == "1":
+        return OFF, listed
+    env = os.environ.get(MODE_ENV, "").strip().lower()
+    if not env:
+        return found, listed
+    if env not in _RANK:  # "0" and every unknown value
+        return OFF, listed
+    if starting and env == ENFORCE:
+        return ENFORCE, listed
+    return min(found, env, key=lambda name: _RANK[name]), listed
+
+
+def mode(path: str, session_id: str, *, starting: bool = False) -> str:
+    """``off`` | ``shadow`` | ``enforce`` now for the SOURCE session *session_id*. The file's
+    ``off`` beats every env value.
 
     The env only lowers the file's mode; at the start (*starting*) ``CC_RELAY_BREAK=enforce``
     also lifts a ``shadow`` file. The accept and the closer never lift: neither the
     successor's tab nor the daemon has the source's env, so the stored file must agree.
+
+    The file's optional ``sessions`` list names the full ids ``enforce`` is on for; any other
+    session gets ``shadow`` at most, whatever the env says. Without the key every session is
+    on; an empty list, or a value that is no list of strings, is on for nobody.
     """
-    found = _file_mode(path) if path else OFF
-    if found == OFF or os.environ.get(KILL_ENV, "").strip() == "1":
-        return OFF
-    env = os.environ.get(MODE_ENV, "").strip().lower()
-    if not env:
-        return found
-    if env not in _RANK:  # "0" and every unknown value
-        return OFF
-    if starting and env == ENFORCE:
-        return ENFORCE
-    return min(found, env, key=lambda name: _RANK[name])
+    found, listed = _decide(path, session_id, starting)
+    return SHADOW if found == ENFORCE and not listed else found
 
 
-def mode_refusal(path: str, *, starting: bool = False) -> str:
-    """Why the mode forbids a planned-break handoff now ("" = ``enforce``)."""
-    now = mode(path, starting=starting)
-    return "" if now == ENFORCE else f"the break handoff mode is {now}"
+def mode_refusal(path: str, session_id: str, *, starting: bool = False) -> str:
+    """Why the policy forbids the planned-break handoff of the source *session_id* now
+    ("" = ``enforce``)."""
+    found, listed = _decide(path, session_id, starting)
+    if found != ENFORCE:
+        return f"the break handoff mode is {found}"
+    return "" if listed else "the break handoff is not on for this session"
 
 
 # ------------------------------------------------------------------------- transcript
@@ -183,7 +205,8 @@ def _blocks(row: dict[str, Any]) -> list[dict[str, Any]]:
     return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
 
 
-def _text(row: dict[str, Any]) -> str:
+def row_text(row: dict[str, Any]) -> str:
+    """The text of a transcript row's message (tool calls and thinking left out)."""
     message = row.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, str):
@@ -196,8 +219,8 @@ def find_anchor(rows: list[dict[str, Any]]) -> str:
     for row in reversed(rows):
         if row.get("type") != "user" or not row.get("isMeta") or row.get("isSidechain"):
             continue
-        text = _text(row).lstrip()
-        if text.startswith(_STOP_HEAD) and _START_RE.search(text):
+        text = row_text(row).lstrip()
+        if text.startswith(STOP_HEAD) and _START_RE.search(text):
             uid = row.get("uuid")
             if isinstance(uid, str) and uid:
                 return uid
@@ -342,7 +365,7 @@ def facts_refusal(failed_required: list[tuple[str, str]], doc: dict[str, Any] | 
     A missing capture is fine: it saves the agents that a drain would end, and a planned
     break has nothing to drain (its Stop block tells the session not to run ``collect``).
     """
-    from .handoff_facts import NO_CAPTURE
+    from .handoff_facts import NO_CAPTURE  # pylint: disable=cyclic-import
 
     if failed_required:
         return f"the required facts provider {failed_required[0][0] or '?'} failed"
@@ -473,7 +496,7 @@ class StartGuard:
         """Bind to the source; the first cheap check. *anchor*: the active transfer's stored
         one, else the last Stop block's (a later block must not hide an earlier reply)."""
         self.session_id, self.transcript = session_id, transcript
-        why = mode_refusal(self.policy, starting=True)
+        why = mode_refusal(self.policy, self.session_id, starting=True)
         if why:
             return why
         try:
@@ -486,13 +509,13 @@ class StartGuard:
         """The full admission, cheap to dear ("" = go on). The transcript and the mode come
         again after the box: a message sent while the box was read leaves it empty."""
         return (
-            mode_refusal(self.policy, starting=True)
+            mode_refusal(self.policy, self.session_id, starting=True)
             or self.facts
             or transcript_refusal(self.transcript, self.session_id, self.anchor)
             or self.in_flight()
             or box_refusal(_draft_check(self.session_id))
             or transcript_refusal(self.transcript, self.session_id, self.anchor)
-            or mode_refusal(self.policy, starting=True)
+            or mode_refusal(self.policy, self.session_id, starting=True)
         )
 
 
@@ -503,7 +526,9 @@ def accept_refusal(transfer: Any, transcript: Path | None) -> str:
 
     started = time.monotonic()
     source, anchor = transfer.source_session, transfer.break_anchor
-    why = mode_refusal(transfer.break_policy) or transcript_refusal(transcript, source, anchor)
+    why = mode_refusal(transfer.break_policy, source) or transcript_refusal(
+        transcript, source, anchor
+    )
     if why:
         return why
     check = _draft_check(source)
@@ -517,7 +542,7 @@ def accept_refusal(transfer: Any, transcript: Path | None) -> str:
     why = (
         box_refusal(check)
         or transcript_refusal(transcript, source, anchor)
-        or mode_refusal(transfer.break_policy)
+        or mode_refusal(transfer.break_policy, source)
     )
     if not why and time.monotonic() - started > ACCEPT_LIMIT_SEC:
         return "the checks took too long"
@@ -527,7 +552,7 @@ def accept_refusal(transfer: Any, transcript: Path | None) -> str:
 def close_refusal(transfer: Any) -> tuple[str, str]:
     """The closer's check directly before its signal: ``(code, reason)``, ``("", "")`` =
     close. The caller compares the transcript's identity after it."""
-    why = mode_refusal(transfer.break_policy)
+    why = mode_refusal(transfer.break_policy, transfer.source_session)
     if why:
         return "mode", why
     why = box_refusal(_draft_check(transfer.source_session))

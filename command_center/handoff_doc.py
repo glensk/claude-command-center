@@ -799,7 +799,7 @@ def _session_lines(fact: dict[str, Any]) -> list[str]:
     return out
 
 
-def _render_plain(  # pylint: disable=too-many-return-statements
+def _render_plain(  # pylint: disable=too-many-return-statements,too-many-branches
     fact: dict[str, Any], level: int, ref: str
 ) -> list[str]:
     kind, f = fact["kind"], fact["fields"]
@@ -825,6 +825,12 @@ def _render_plain(  # pylint: disable=too-many-return-statements
         from . import decision_briefs  # local: it needs the transcript adapter
 
         return decision_briefs.render(f)
+    if kind == "last_reply":
+        from . import last_reply  # local: the same
+
+        return last_reply.render(f, ref)
+    if kind == BRIEF_MOVED:
+        return [_moved_line(fact, level, ref)]
     if kind == "warning":
         return [f"⚠ {_one(f.get('message'))}"]
     if kind == "worktree" and level >= 5:
@@ -832,10 +838,22 @@ def _render_plain(  # pylint: disable=too-many-return-statements
     return _generic(fact)
 
 
-def _brief_cut(lines: list[str], key: str) -> list[str]:
-    """Tier 11: a decision brief of at most :data:`BRIEF_FLOOR_BYTES` bytes, lines kept."""
-    text = "\n".join(lines)
-    return _clip(text, BRIEF_FLOOR_BYTES, f" … (cut) -k {key}").splitlines()
+def _brief_cut(lines: list[str], suffix: str) -> list[str]:
+    """Tier 11: a decision brief or the last reply in at most :data:`BRIEF_FLOOR_BYTES` bytes,
+    lines kept; a cut one ends in *suffix*."""
+    return _clip("\n".join(lines), BRIEF_FLOOR_BYTES, suffix).splitlines()
+
+
+def _moved_line(fact: dict[str, Any], level: int, ref: str) -> str:
+    """The one line that stays for a question whose brief :func:`_spill` moved out. At tier 11
+    the question is cut to :data:`FLOOR_LINE_BYTES`, the command never."""
+    fields = fact["fields"]
+    what = "brief moved for size" if fields.get("found") else "brief NOT FOUND, write a new one"
+    tail = f"` — {what}: ccc continue-session facts {ref} -k {fact['key']}"
+    head = f"- `You [decision]: {_one(fields.get('question'))}"
+    if level >= MAX_LEVEL:
+        head = _clip(head, FLOOR_LINE_BYTES - _bytes(tail))
+    return head + tail
 
 
 def _floor_cut(lines: list[str], key: str) -> list[str]:
@@ -875,6 +893,17 @@ _PROTECTED_SECTIONS = (
     "Subagent continuations",
 )
 _FLOOR_KINDS = ("question", "you_line", "warning")
+BRIEF_MOVED = "brief_moved"  # composition only: what stays for a brief moved for size
+#: Every line rendered from these kinds is protected.
+_PROTECTED_KINDS = (
+    "tp_item",
+    "overseen",
+    "shell",
+    "decision_brief",
+    "last_reply",
+    BRIEF_MOVED,
+    *_FLOOR_KINDS,
+)
 Rendered = dict[str, list[tuple[str, bool]]]  # section -> [(line, protected)]
 
 
@@ -885,7 +914,7 @@ def _section_of(fact: dict[str, Any]) -> str:
 
 def _protected(kind: str, line: str) -> bool:
     """Is *line* (rendered from a fact of *kind*) on the never-cut list?"""
-    if kind in ("tp_item", "overseen", "shell", "decision_brief", *_FLOOR_KINDS):
+    if kind in _PROTECTED_KINDS:
         return True
     if kind == "session":
         return line.startswith(("AIM ", "Deadline:"))
@@ -1003,7 +1032,11 @@ def _render_facts(  # pylint: disable=too-many-locals,too-many-branches,too-many
         if level >= MAX_LEVEL and kind in _FLOOR_KINDS:
             lines = _floor_cut(lines, str(fact["key"]))
         if level >= MAX_LEVEL and kind == "decision_brief":
-            lines = _brief_cut(lines, str(fact["key"]))
+            lines = _brief_cut(lines, f" … (cut) -k {fact['key']}")
+        if level >= MAX_LEVEL and kind == "last_reply":
+            from . import last_reply  # local: it needs the transcript reader
+
+            lines = _brief_cut(lines, "\n" + last_reply.cut_line(ref))
         if kind == "tp_filed" and not any(
             ln.startswith("Filed, not held") for ln, _keep in out[section]
         ):
@@ -1061,10 +1094,11 @@ def compose(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     box texts, result capsules, worktree details, waits, owned files; legacy model notes at
     :data:`NOTES_DROP_LEVEL`); tier 9 renders each held item as one line; tier 10 collapses
     the remaining fact lists into one pointer each; tier 11 is the floor (held items as
-    ``tp#N [state]``, questions / ``You`` lines / warnings ≤ 240 B, decision briefs ≤ 1200 B,
-    restarts ≤ 300 B, agents as id + status + spec path) and, with *facts_cap*, the hard guard
-    that cuts the other lines until the facts fit. Never cut: the AIM, held tp ids with state,
-    open questions, ``You`` lines, background restarts, agent spec paths and warning lines.
+    ``tp#N [state]``, questions / ``You`` lines / warnings ≤ 240 B, decision briefs and the
+    last reply ≤ 1200 B, restarts ≤ 300 B, agents as id + status + spec path) and, with
+    *facts_cap*, the hard guard that cuts the other lines until the facts fit. Never cut: the
+    AIM, held tp ids with state, open questions, ``You`` lines, background restarts, agent
+    spec paths and warning lines.
     Every inserted free text goes through :func:`escape_headings`; the three model
     sections are copied verbatim.
     """
@@ -1237,11 +1271,18 @@ def _spill_order(facts: list[dict[str, Any]]) -> list[int]:
     def key(index: int) -> tuple[int, int, int]:
         fact = facts[index]
         kind = fact.get("kind")
-        never_cut = kind in ("session", "tp_item", "shell", *_FLOOR_KINDS)
+        never_cut = kind in ("session", "last_reply", "tp_item", "shell", *_FLOOR_KINDS)
         rank = 2 if never_cut else int(kind == "decision_brief")
         return (rank, -int(fact.get("priority", 4)), -index)
 
     return sorted(range(len(facts)), key=key)
+
+
+def _moved_brief(fact: dict[str, Any]) -> dict[str, Any]:
+    """What stays in the document for the ``decision_brief`` record *fact* moved out."""
+    fields = fact["fields"]
+    left = {"question": fields.get("question"), "found": bool(fields.get("brief"))}
+    return {**fact, "kind": BRIEF_MOVED, "fields": left}
 
 
 def _rest_text(moved: list[dict[str, Any]], ref: str) -> str:
@@ -1265,7 +1306,8 @@ def _spill(  # pylint: disable=too-many-arguments
 ) -> _Fit:
     """:func:`_fit`, and when every cut tier still overflows *budget*, the fewest lowest
     priority fact records (:func:`_spill_order`) move to ``Composed.rest`` (tp#2172 D2)
-    instead of a refusal; the document names them in one warning line."""
+    instead of a refusal; the document names them in one warning line and keeps one line
+    per moved decision brief (:func:`_moved_line`)."""
     kw = {"ref": ref, "model_path": model_path, "generated": generated}
     fit = _fit(model, doc, budget, **kw)  # type: ignore[arg-type]
     facts = list(doc.get("facts", []))
@@ -1281,7 +1323,11 @@ def _spill(  # pylint: disable=too-many-arguments
         )
         kept = {
             **doc,
-            "facts": [f for i, f in enumerate(facts) if i not in gone],
+            "facts": [
+                _moved_brief(f) if i in gone else f
+                for i, f in enumerate(facts)
+                if i not in gone or f.get("kind") == "decision_brief"
+            ],
             "warnings": [*doc.get("warnings", []), note],
         }
         out = _fit(model, kept, budget, **kw)  # type: ignore[arg-type]

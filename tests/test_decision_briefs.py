@@ -175,3 +175,45 @@ def test_the_deepest_cut_keeps_the_start_of_a_brief_and_its_key() -> None:
     text = handoff_doc.compose(model, doc, level=handoff_doc.MAX_LEVEL, facts_cap=100).text
     assert "Background: start" in text and "(cut) -k decision_brief:1" in text
     assert text.count("x") < 1300
+
+
+def test_a_brief_moved_out_for_size_leaves_its_question_and_command(tmp_path: Path) -> None:
+    """Many open lines pushed the briefs into the sidecar and nothing in the handoff named the
+    questions. The last reply stays longer than any brief."""
+    where = "Open items and questions"
+    ref = "0f8c2f0e-1111-4222-8333-444455556666"
+    briefs = [
+        {"question": f"Q{n} " + "é" * 300, "brief": f"Background: B{n} " + "y" * 3900}
+        for n in (1, 2, 3)
+    ]
+    facts = [
+        *(handoff_facts.rec("you_line", f"y{n}", where, 0, text="w" * 400) for n in range(80)),
+        handoff_facts.rec("last_reply", "last_reply", where, 0, text="REPORT " + "z" * 9000),
+        *(
+            handoff_facts.rec("decision_brief", f"decision_brief:{n}", where, 0, **fields)
+            for n, fields in enumerate(briefs, 1)
+        ),
+    ]
+    model = handoff_doc.parse_model_file(
+        "\n".join(f"## {title}\n\nnothing\n" for title in handoff_doc.MODEL_SECTIONS)
+    )
+    result, composed = handoff_doc.compose_checked(
+        model,
+        {"facts": facts},
+        ref=ref,
+        model_path="m.md",
+        scrub_policy=stub_scrubber(tmp_path).scrub_cmd,
+    )
+    assert result.ok, result.errors
+    moved = [n for n in (1, 2, 3) if f"Background: B{n}" in composed.rest]
+    assert moved
+    for n in moved:
+        (line,) = [
+            ln for ln in composed.text.splitlines() if ln.startswith(f"- `You [decision]: Q{n}")
+        ]
+        assert line.endswith(
+            f"brief moved for size: ccc continue-session facts {ref} -k decision_brief:{n}"
+        )
+        assert len(line.encode()) <= handoff_doc.FLOOR_LINE_BYTES
+    assert "REPORT" in composed.text and f"facts {ref} -k last_reply)" in composed.text
+    assert 1000 < composed.text.count("z") < handoff_doc.BRIEF_FLOOR_BYTES

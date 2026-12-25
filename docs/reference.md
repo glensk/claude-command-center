@@ -2772,7 +2772,11 @@ this is proven:
   (`~/.claude/hooks/cc_relay_modes.json`, or `CC_RELAY_MODES_FILE`). A missing file or key and
   an unknown value are `off`, and the file's `off` beats the environment. `CC_RELAY_BREAK=0`
   and `CC_NO_CONTEXT_RELAY=1` switch it off; `CC_RELAY_BREAK=enforce` lifts a `shadow` file
-  for the start only;
+  for the start only. The optional key `break_handoff.sessions`, a list of full session ids,
+  limits `enforce` to those sessions: any other one is treated as `shadow` and the refusal says
+  `the break handoff is not on for this session`. Without the key every session is on; an empty
+  list, or a value that is no list of strings, is on for nobody, and no environment value lifts
+  it. Start, accept and close all ask for the OLD session, so a successor needs no entry;
 - the transcript holds the Stop block that asked (its text names `continue-session start` with
   `-b` or `--planned-break`), and after it no typed prompt, no queued message, no started agent
   or background task;
@@ -2803,6 +2807,22 @@ matches an input-ledger row written in the two minutes before it.
 The closer asks the mode and the box a last time directly before its signal; while they refuse,
 the old tab stays open and the sweep tries again. Accept and closer read the policy file whose
 path the transfer stores, so that file itself must say `enforce`.
+
+When the mode (or the session list) refuses to close a source that still runs three times in a
+row, about 20 to 30 minutes, the close ends: one desktop notice, one `events.log` line, nothing
+is signalled and the sweep does not come back. A draft in the input box starts the count again
+and never ends the close. `ccc continue-session status -o/--open-sources [-j]` lists every
+finalized planned-break handoff whose old session still runs, with its tty, its successor and
+`close pending` or `close by hand`. It reads the transfers and the live registry, so it also
+shows a close that was given up. It changes nothing and exits 0 on an empty list.
+
+**The last reply** (`last_reply.py`, only `start -b`): the person was away and has not read the
+reply that ended the turn before the Stop block. ccc takes it from the transcript (the last text
+before each Stop block of that turn; nothing written after the stored one) into the fact record
+`last_reply`. The handoff shows up to 4000 characters of it under `"Open items and questions"`;
+a longer one ends with a line that names `ccc continue-session facts <source> -k last_reply`,
+which prints all of it. The successor's first message begins with `Last reply of the old
+session:` and that text. A turn without text gives one line that says so and stops nothing.
 
 One Stop block starts one successor. It is replaced once at most, and only when its draft was
 withdrawn unlaunched or its recorded process is gone from `ps`. A planned-break transfer and
@@ -3281,6 +3301,8 @@ transcript), then in the handoff the session itself came from, then in what a pr
 (a `you_line` record's `brief`, or a `question` record's background). A brief that only probably
 belongs to the line (same tp item, other words) says so, and one that is not found is named:
 `decision brief NOT FOUND for …`. That is no warning, so it does not refuse a planned break.
+When a brief has to leave the handoff for size, its question stays on one line with
+`brief moved for size` and `ccc continue-session facts <source> -k decision_brief:N`.
 
 **`handoff_facts`** (config, default `[]`, inert; tp#1479): fact PROVIDERS for `ccc
 continue-session collect` and the `start` composition. Each entry is a table

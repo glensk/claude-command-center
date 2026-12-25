@@ -646,6 +646,16 @@ def _sidecar_lines(model_full: str, facts_rest: str) -> str:
 HANDOFF_PROMPT_HEAD = "[handoff] You take over the work of session "
 
 
+#: The person was away when a planned break handed off and has not read the last reply.
+LAST_REPLY_FIRST = (
+    "Once it is accepted, and before any other text or work, your first message to the user "
+    "begins with the line `Last reply of the old session:` and under it, word for word, the "
+    "text of the entry 'last reply of the old session' in 'Open items and questions', without "
+    "its indent and with its `(cut: …)` line when it ends in one. Skip this only when the "
+    "entry says there is none.\n"
+)
+
+
 def preamble(
     transfer: Any, source_label: str, transcript: str, *, model_full: str = "", facts_rest: str = ""
 ) -> str:
@@ -658,7 +668,8 @@ def preamble(
     :data:`HANDOFF_PROMPT_HEAD` and name ``transfer <id>``); its note starts with
     ``AUTO_ACCEPT_HEAD``. tp#2326 D2: the source's launch profile is named when set.
     tp#2172 D1/D2: *model_full* / *facts_rest* name the sidecars of a cut model part and of
-    fact records moved out for size.
+    fact records moved out for size. Only a planned break's successor is told to show the
+    old session's last reply first (:mod:`last_reply`).
     """
     accepted_note = AUTO_ACCEPT_HEAD.format(transfer=transfer.transfer_id)
     profile = str(getattr(transfer, "launch_profile", "") or "")
@@ -674,7 +685,8 @@ def preamble(
         "already accepted it), run (pass the Bash tool timeout 600000: under load accept "
         "retries a slow handoff hook itself for up to ~8 min): ccc continue-session accept "
         f"{transfer.transfer_id}\n"
-        "Only after it succeeds: relaunch every agent under 'Subagent continuations' as a NEW "
+        + (LAST_REPLY_FIRST if _is_break(transfer) else "")
+        + "Only after it succeeds: relaunch every agent under 'Subagent continuations' as a NEW "
         "Agent from its capsule (old agent ids cannot be resumed across sessions), restart "
         "ONLY the shells under 'Background restarts' marked `restart:` (declared restartable; "
         "the ones under 'Decide before restarting' are evidence, judge each before re-running "
@@ -2356,15 +2368,22 @@ def _stored_snapshot(source_sid: str, snapshot: str) -> dict[str, Any] | None:
 
 
 def _snapshot(
-    adapter: ClaudeAdapter, store: Store, src: Source, args: Any
+    adapter: ClaudeAdapter, store: Store, src: Source, args: Any, break_anchor: str = ""
 ) -> tuple[dict[str, Any], str, Any]:
-    """Collect and freeze the facts: ``(snapshot document, snapshot id, scrubber)``."""
+    """Collect and freeze the facts: ``(snapshot document, snapshot id, scrubber)``.
+    *break_anchor* (``start -b``): the Stop block whose turn's last reply is a fact."""
     from . import handoff_facts
 
     scrubber = handoff_facts.Scrubber()
     try:
         doc = handoff_facts.collect(
-            adapter, store, src, "finalize", scrubber=scrubber, persist=not args.dry_run
+            adapter,
+            store,
+            src,
+            "finalize",
+            scrubber=scrubber,
+            persist=not args.dry_run,
+            break_anchor=break_anchor,
         )
         snapshot, _path = handoff_facts.freeze(doc, scrubber, write=not args.dry_run)
     except handoff_facts.FactsError as exc:
@@ -2425,8 +2444,13 @@ def _scrubbed(what: str, text: str) -> str:
     return scrubbed
 
 
-def _compose_generated(
-    adapter: ClaudeAdapter, store: Store, src: Source, active: Any, args: Any
+def _compose_generated(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    adapter: ClaudeAdapter,
+    store: Store,
+    src: Source,
+    active: Any,
+    args: Any,
+    break_anchor: str = "",
 ) -> _Composed:
     """D10 / D11: the model part written by code (``--facts-only``) or the router (``--capped``).
 
@@ -2443,7 +2467,7 @@ def _compose_generated(
             stored = ""
         if stored:
             return _reused(stored, active.prompt_sha256, src.session_id, active.facts_snapshot)
-    snap_doc, snapshot, scrubber = _snapshot(adapter, store, src, args)
+    snap_doc, snapshot, scrubber = _snapshot(adapter, store, src, args, break_anchor)
     try:
         text = handoff_capped.model_part(
             src.session_id, snap_doc, src.transcript, scrubber, use_router=bool(args.capped)
@@ -2457,7 +2481,13 @@ def _compose_generated(
 
 
 def _compose(  # pylint: disable=too-many-arguments,too-many-positional-arguments
-    adapter: ClaudeAdapter, store: Store, src: Source, raw: bytes, active: Any, args: Any
+    adapter: ClaudeAdapter,
+    store: Store,
+    src: Source,
+    raw: bytes,
+    active: Any,
+    args: Any,
+    break_anchor: str = "",
 ) -> _Composed:
     """D2: facts frozen into a snapshot + the model file, composed once per transfer.
 
@@ -2468,12 +2498,13 @@ def _compose(  # pylint: disable=too-many-arguments,too-many-positional-argument
     a transfer from before snapshots keeps the whole-document path. A model part over
     ``MODEL_MAX_CHARS`` is cut, never refused (tp#2172 D1): the digest is taken from the
     UNCUT part and the scrubbed full text rides along for :func:`_drive` to write.
+    *break_anchor*: :func:`_snapshot`.
     """
     from . import handoff_doc
     from .transfer_store import OPENED, PREPARED
 
     if args.facts_only or args.capped:
-        return _compose_generated(adapter, store, src, active, args)
+        return _compose_generated(adapter, store, src, active, args, break_anchor)
     if active is not None and active.state in (PREPARED, OPENED) and not active.facts_snapshot:
         doc = handoff_doc.validate(raw)
         if not doc.ok:
@@ -2500,7 +2531,7 @@ def _compose(  # pylint: disable=too-many-arguments,too-many-positional-argument
             raise StartRefused(f"the stored facts snapshot {active.facts_snapshot[:12]} is gone")
         snapshot = active.facts_snapshot
     else:
-        snap_doc, snapshot, _scrubber = _snapshot(adapter, store, src, args)
+        snap_doc, snapshot, _scrubber = _snapshot(adapter, store, src, args, break_anchor)
     return _finish(model, snap_doc, snapshot, sid, args, uncut=(digest_model, sidecars))
 
 
@@ -2974,7 +3005,8 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
         if problem:
             return _fail(args, src.session_id, problem)
         try:
-            composed = _compose(adapter, store, src, raw, active, args)
+            anchor = guard.anchor if guard is not None else ""
+            composed = _compose(adapter, store, src, raw, active, args, anchor)
         except StartRefused as exc:
             return _fail(args, src.session_id, str(exc))
         _say_failed_required(args, src.session_id, composed)
@@ -4087,10 +4119,64 @@ def recovery_step(transfer: Any, target_is_draft: bool, first_turn: bool | None 
     }.get(transfer.state, "?")
 
 
+def open_sources(store: Store, adapter: ClaudeAdapter) -> list[dict[str, str]]:
+    """Every finalized planned-break transfer whose old session still runs, oldest first.
+
+    From the live registry and the transfers, never from the close token alone: a close that
+    was given up has none, and that is the tab the person has to close (``close by hand``)."""
+    from . import terminal
+    from .transfer_store import FINALIZED
+
+    table = terminal.ps_table()
+    found = []
+    for live in adapter.discover():
+        if not live.alive:
+            continue
+        row = store.get(live.session_id)
+        for transfer in store.transfers_of(live.session_id):
+            if (
+                transfer.source_session != live.session_id
+                or transfer.state != FINALIZED
+                or not _is_break(transfer)
+            ):
+                continue
+            pending = row is not None and bool(row.close_token)
+            entry = {
+                "session": live.session_id,
+                "tty": terminal.pid_tty(live.pid, table),
+                "successor": transfer.target_session,
+                "transfer": transfer.transfer_id,
+                "close": "close pending" if pending else "close by hand",
+            }
+            found.append((transfer.created_at, entry))
+    return [entry for _at, entry in sorted(found, key=lambda item: item[0])]
+
+
+def _status_open_sources(args: argparse.Namespace) -> int:
+    """``status -o``: :func:`open_sources`; an empty list is a good answer (exit 0)."""
+    from .store import Store
+
+    if args.transfer or args.session:
+        print("error: -o/--open-sources takes no transfer and no -s/--session", file=sys.stderr)
+        return 2
+    with Store() as store:
+        rows = open_sources(store, _adapter())
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for row in rows:
+        print(f"{row['session']}  {row['tty'] or '-'}  → {row['successor']}  {row['close']}")
+    if not rows:
+        print("no old session of a planned-break handoff is still open")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """``continue-session status``: state, snapshot and the recovery step."""
     from .store import Store
 
+    if getattr(args, "open_sources", False):
+        return _status_open_sources(args)
     with Store() as store:
         if args.transfer:
             found = store.get_transfer(args.transfer)
@@ -5074,6 +5160,13 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
     p_status = verbs.add_parser("status", help="a transfer's state and its recovery step")
     p_status.add_argument("transfer", nargs="?", help="transfer id (default: this session's)")
     p_status.add_argument("-s", "--session", help="list the transfers of this session id")
+    p_status.add_argument(
+        "-o",
+        "--open-sources",
+        action="store_true",
+        help="list the planned-break handoffs (start -b) whose old session still runs, and "
+        "whether ccc still closes it; read-only",
+    )
     p_status.add_argument("-j", "--json", action="store_true", help="JSON output")
 
     p_abort = verbs.add_parser(
