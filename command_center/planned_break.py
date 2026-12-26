@@ -73,6 +73,11 @@ ACCEPT_RETRY_SEC = 0.5
 STOP_HEAD = "Stop hook feedback"
 _START_RE = re.compile(r"continue-session start\b[^\n]*?\s(?:-b|--planned-break)(?![\w-])")
 _NOTICE_HEAD = "<task-notification>"
+_ABSORBED = "queued_command"  # the attachment type of a queued message absorbed mid-turn
+#: What Claude Code writes before a message from another session when it delivers it.
+_PEER_HEAD = "Another Claude session sent a message:\n"
+_PEER_OPEN, _PEER_CLOSE = "<cross-session-message", "</cross-session-message>"
+_HOP_CHAIN_RE = re.compile(r'\A(<cross-session-message\b[^>]*?) hop-chain="[^"]*"')
 #: Origins Claude Code writes on a turn nobody typed (``turnOrigin`` / ``origin.kind``).
 _MACHINE_ORIGINS = frozenset({"task_notification", "task-notification", "scheduled"})
 #: Origins on ``isMeta`` rows that Claude Code itself adds; any other named one is a sender.
@@ -275,7 +280,7 @@ def _typed(row: dict[str, Any]) -> bool:
         return False
     attachment = row.get("attachment")
     attachment = attachment if isinstance(attachment, dict) else {}
-    if row.get("type") == "attachment" and attachment.get("type") == "queued_command":
+    if row.get("type") == "attachment" and attachment.get("type") == _ABSORBED:
         return not _machine(row, attachment.get("origin"), attachment.get("commandMode"))
     if row.get("type") != "user" or row.get("isMeta"):
         return _maybe_prompt(row, attachment)
@@ -290,27 +295,110 @@ def _typed(row: dict[str, Any]) -> bool:
     return not _machine(row, row.get("origin"))
 
 
-def _queue_waits(rows: list[dict[str, Any]]) -> bool:
-    """Replay the prompt queue: is a message left that is no task notification?"""
-    queue: list[object] = []
-    for row in rows:
-        if row.get("type") != "queue-operation":
-            continue
-        operation, content = row.get("operation"), row.get("content")
+def _queue_key(content: object) -> str | None:
+    """A queued or delivered text in the form both sides share (None = no text). Claude Code
+    drops the ``hop-chain`` attribute of a cross-session message when it leaves the queue."""
+    if isinstance(content, list):
+        content = "\n".join(
+            str(b.get("text") or "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    if not isinstance(content, str) or not content.strip():
+        return None
+    return _HOP_CHAIN_RE.sub(r"\1", content.strip(), count=1)
+
+
+def _delivered_key(row: dict[str, Any]) -> str | None:
+    """The text *row* delivers to the session: a prompt or an absorbed queued message."""
+    if row.get("isSidechain"):
+        return None
+    if row.get("type") == "user":
+        text, origin = row_text(row), row.get("origin")
+        if isinstance(origin, dict) and origin.get("kind") == "peer":
+            text = text.removeprefix(_PEER_HEAD)
+            if text.startswith(_PEER_OPEN) and _PEER_CLOSE in text:  # advice follows the message
+                text = text[: text.rindex(_PEER_CLOSE)] + _PEER_CLOSE
+        return _queue_key(text)
+    attachment = row.get("attachment")
+    if row.get("type") != "attachment" or not isinstance(attachment, dict):
+        return None
+    return _queue_key(attachment.get("prompt")) if attachment.get("type") == _ABSORBED else None
+
+
+@dataclass
+class _Queue:
+    """The prompt queue, replayed. A ``dequeue`` row does not say which message it took, and
+    it is not always the first one (a message overtakes task notifications). So it stays an
+    open take until the delivered text names the message."""
+
+    held: list[tuple[int, str | None]] = field(default_factory=list)  # (row number, text)
+    takes: list[int] = field(default_factory=list)  # row numbers of the open takes
+    removed: list[str] = field(default_factory=list)  # left by ``remove``, delivery to come
+    early: list[str] = field(default_factory=list)  # delivered, the ``remove`` row to come
+
+    def _drop(self, key: str | None) -> int | None:
+        """Forget the oldest held message *key*; its row number, None when there is none."""
+        found = next((entry for entry in self.held if key is not None and entry[1] == key), None)
+        if found is None:
+            return None
+        self.held.remove(found)
+        return found[0]
+
+    def operate(self, number: int, operation: object, content: object) -> None:
+        """Apply the ``queue-operation`` row *number*."""
+        key = _queue_key(content)
         if operation == "enqueue":
-            queue.append(content)
+            self.held.append((number, key))
         elif operation == "popAll":
-            queue.clear()
-        elif operation == "dequeue":
-            del queue[:1]
-        elif operation == "remove":
-            if content in queue:
-                queue.remove(content)
-            elif content is None and len(queue) == 1:
-                queue.clear()  # an older row without its text: only one can be meant
+            self.held.clear()
+            self.takes.clear()
+        elif operation == "dequeue" or (operation == "remove" and key is None):
+            self.takes.append(number)
+        elif operation == "remove" and key is not None:
+            if key in self.early:
+                self.early.remove(key)
+            elif self._drop(key) is not None:
+                self.removed.append(key)
         else:
             raise Unproven("the transcript has an unknown queue operation")
-    return any(not is_notice(content) for content in queue)
+
+    def deliver(self, key: str) -> None:
+        """A row delivered the text *key*: that is one message, however it left the queue."""
+        if key in self.removed:
+            self.removed.remove(key)
+            return
+        number = self._drop(key)
+        if number is None:
+            return
+        take = next((at for at in self.takes if at > number), None)
+        if take is None:
+            self.early.append(key)
+        else:
+            self.takes.remove(take)
+
+    def waits(self) -> bool:
+        """Is a message left that is no task notification? An open take took one of the
+        messages held before it; which one is unknown, so a notification is assumed first."""
+        left = list(self.held)
+        for take in self.takes:
+            before = [entry for entry in left if entry[0] < take]
+            if before:
+                left.remove(next((entry for entry in before if is_notice(entry[1])), before[0]))
+        return any(not is_notice(key) for _number, key in left)
+
+
+def _queue_waits(rows: list[dict[str, Any]]) -> bool:
+    """Replay the prompt queue: is a message left that was not delivered?"""
+    queue = _Queue()
+    for number, row in enumerate(rows):
+        if row.get("type") == "queue-operation":
+            queue.operate(number, row.get("operation"), row.get("content"))
+            continue
+        key = _delivered_key(row)
+        if key is not None:
+            queue.deliver(key)
+    return queue.waits()
 
 
 def _started_work(row: dict[str, Any], disposable: Callable[[str], bool], timers: set[str]) -> bool:

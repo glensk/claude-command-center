@@ -81,6 +81,40 @@ def _delivered(mode: str, kind: str | None) -> dict[str, Any]:
     return {"type": "attachment", "attachment": held}
 
 
+def _absorbed(text: str) -> dict[str, Any]:
+    """The delivery of a queued message while a turn runs."""
+    return {"type": "attachment", "attachment": {"type": "queued_command", "prompt": text}}
+
+
+def _gone(text: str) -> list[dict[str, Any]]:
+    return [_queue("remove", text), _absorbed(text)]
+
+
+def _turn(text: str) -> list[dict[str, Any]]:
+    """A message that starts a turn of its own: queued, taken, delivered."""
+    return [_queue("enqueue", text), _queue("dequeue"), _user(text)]
+
+
+def _said(text: str) -> dict[str, Any]:
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+HOP = ' hop-chain="0a1b"'
+
+
+def _peer(text: str, extra: str = "") -> str:
+    """A message from another session as the queue holds it."""
+    tag = f'<cross-session-message from="uds:/tmp/s.sock"{extra} from-name="other">'
+    return f"{tag}\n{text}\n</cross-session-message>"
+
+
+def _from_peer(text: str) -> dict[str, Any]:
+    """The delivery of a message from another session: a line before it, advice after it."""
+    tail = "\n\nThis came from another session." if text.startswith("<") else ""
+    head = "Another Claude session sent a message:\n"
+    return _user(f"{head}{text}{tail}", isMeta=True, origin={"kind": "peer"})
+
+
 NOTICE = "<task-notification>\n<task-id>b1</task-id>"
 MACHINE: dict[str, Any] = {
     "turnOrigin": "task_notification",
@@ -259,13 +293,44 @@ def test_what_counts_as_new_after_the_block(after: list[dict[str, Any]], why: st
         ([_queue("enqueue", "a"), _queue("enqueue", "b"), _queue("dequeue")], True),
         ([_queue("enqueue", "a"), _queue("popAll", "a")], False),
         ([_queue("enqueue", "a"), _queue("remove")], False),
+        # the enqueue row written after its remove row: only the delivery clears it
+        ([_queue("remove", "a"), _queue("enqueue", "a"), _absorbed("a"), *_turn("b")], False),
+        ([_queue("remove", "a"), _queue("enqueue", "a"), *_turn("b"), *_turn("c")], True),
+        # a cross-session message loses an attribute on its way out of the queue
+        ([_queue("enqueue", _peer("a", HOP)), *_gone(_peer("a")), *_turn("b"), *_turn("c")], False),
+        ([_queue("enqueue", _peer("a", HOP)), _queue("dequeue"), _from_peer(_peer("a"))], False),
+        ([_queue("enqueue", "a"), _from_peer("a")], False),
+        # a message overtakes a notification, or another message
+        ([_queue("enqueue", NOTICE), *_turn("a"), *_turn("b"), _queue("enqueue", "c")], True),
+        ([_queue("enqueue", NOTICE), *_turn("a"), *_turn("b")], False),
+        ([_queue("enqueue", "a"), *_turn("b")], True),
+        ([_queue("enqueue", "a"), *_turn("b"), _queue("dequeue"), _user("a")], False),
+        # one delivery is one message, whichever row comes first
+        ([_queue("enqueue", "a"), *_turn("a")], True),
+        ([_queue("enqueue", "a"), *_turn("a"), _queue("dequeue"), _user("a")], False),
+        ([_queue("enqueue", "a"), _queue("enqueue", "a"), *_gone("a")], True),
+        ([_queue("enqueue", "a"), _queue("enqueue", "a"), *reversed(_gone("a"))], True),
+        # what is no delivery: a quote, a subagent's prompt, a row before the enqueue row
+        ([_queue("enqueue", "a"), _said("a")], True),
+        ([_queue("enqueue", "a"), _user("a", isSidechain=True)], True),
+        ([_queue("enqueue", "a"), _user("you said: a")], True),
+        ([_user("a"), _queue("enqueue", "a")], True),
+        ([_queue("enqueue", "a"), _absorbed("a")], False),
     ],
 )
 def test_a_message_queued_before_the_block_still_counts(
     queue: list[dict[str, Any]], waits: bool
 ) -> None:
+    """One row the replay could not place made every later message look pending for the rest
+    of the session; and a pending message must not pass for a delivered one."""
     found = planned_break.rows_refusal([*queue, _block()], SID, ANCHOR)
     assert bool(found) is waits
+
+
+def test_an_unknown_queue_operation_is_unproven() -> None:
+    """A new kind of queue row must refuse, not be skipped."""
+    with pytest.raises(planned_break.Unproven):
+        planned_break.rows_refusal([_queue("shuffle", "a"), _block()], SID, ANCHOR)
 
 
 def test_unreadable_transcripts_refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
