@@ -9,6 +9,8 @@ import argparse
 import dataclasses
 import json
 import signal
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -708,3 +710,177 @@ def test_real_work_after_the_handoff_is_never_closed(machine: Machine) -> None:
     entry = machine.entry()
     assert entry["hard_reason"] == f"deadline (handoff_valid: not_idle:shell ({work}))"
     assert not machine.starts() and machine.killed == []
+
+
+class _Waiter:  # pylint: disable=too-many-instance-attributes  # one waiting session
+    """A Ghostty session with its two waits in the background, judged by the park's REAL
+    activity and in-flight rules; its registry record follows ``world.status``. Typing into
+    it or signalling it while a turn runs fails the test."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        self.machine = _tty_machine(tmp_path, status="shell")
+        self.world = self.machine.world
+        self.home = self.world.config_dir
+        _entry, self.shells = waiting_session(self.home, [WAKE_WAIT, KEEP_WARM])
+        monkeypatch.setattr(config, "claude_config_dirs", lambda *_a: {"main": self.home})
+        monkeypatch.setattr(claude_adapter, "_children_map", lambda: {PID: self.shells})
+        self.checks = 0
+        self.on_check: Callable[[int], None] = lambda _n: None
+        self.deps = self.machine.deps()
+        self.deps.activity = self._activity
+        self.deps.inflight = rp._default_inflight  # pylint: disable=protected-access
+        plays, kill = self.world.on_text, self.deps.kill
+        assert plays is not None
+
+        def on_text(world: World, text: str) -> None:
+            assert world.status == "shell", "typed into a running turn"
+            plays(world, text)
+
+        def checked_kill(pid: int, sig: int) -> None:
+            assert self.world.status == "shell", "signalled during a turn"
+            kill(pid, sig)
+
+        self.world.on_text, self.deps.kill = on_text, checked_kill
+
+    def _activity(self, entry: dict[str, Any]) -> str:
+        self.checks += 1
+        self.on_check(self.checks)
+        doc = {"sessionId": SID, "pid": PID, "status": self.world.status}
+        (self.home / "sessions" / f"{PID}.json").write_text(json.dumps(doc), encoding="utf-8")
+        return rp._default_activity(entry)  # pylint: disable=protected-access
+
+    def wakes(self) -> None:
+        """A wait ended (a wake or a keep-warm ping): its notice starts a turn."""
+        self.world.write(user("<task-notification>b0</task-notification>"))
+        self.world.status = "busy"
+
+    def wakes_and_ends(self) -> None:
+        """The same turn, over again before anyone looks."""
+        self.wakes()
+        self.world.write(*turn_end())
+        self.world.status = "shell"
+
+    def user_types(self) -> None:
+        self.world.front, self.world.key_idle, self.world.focused_tty = "ghostty", 1.0, TTY
+
+    def works_first(self, then: Callable[[], None] = lambda: None) -> None:
+        """Busy at the inventory: the Stop hook asks, the handoff is written, only the waits
+        go on; *then* happens right after that turn."""
+        self.world.status = "busy"
+        _turn_end_handoff(self.machine, self.deps, idle=False)
+        first = self.deps.sleep
+
+        def sleep(seconds: float) -> None:
+            first(seconds)
+            if self.world.status == "busy":
+                self.world.status = "shell"
+                then()
+
+        self.deps.sleep = sleep
+
+    def park(self) -> dict[str, Any]:
+        rp.park(self.deps, generation=GEN, deadline_min=1)
+        return self.machine.entry()
+
+
+@pytest.fixture(name="waiter")
+def _waiter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Waiter:
+    return _Waiter(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("asked_by", [rp.OWNER_STOP_HOOK, rp.OWNER_PARK])
+def test_a_ghostty_session_that_only_waits_is_closed_with_its_handoff(
+    waiter: _Waiter, asked_by: str
+) -> None:
+    """The draft guard of a tty tab wanted ``idle``: a session whose turn had ended but whose
+    waits still ran got no typed request and was never closed after its handoff."""
+    if asked_by == rp.OWNER_STOP_HOOK:
+        waiter.works_first()
+    entry = waiter.park()
+    assert entry["state"] == rp.ST_PANE_CLOSED, entry["history"]
+    assert entry["via"] == asked_by and entry["exit_receipt"]
+    assert len(waiter.world.texts) == (asked_by == rp.OWNER_PARK)
+    assert waiter.machine.killed == [(PID, signal.SIGTERM)]
+
+
+@pytest.mark.parametrize(
+    ("spoil", "says"),
+    [
+        (lambda w: setattr(w.world, "draft", fixture_screen("draft_one_line")), "input_not_empty"),
+        (lambda w: w.user_types(), "user_active"),
+        (
+            lambda w: w.shells.append((7100, w.shells[0][1].replace(WAKE_WAIT, "make deploy"))),
+            "make deploy",
+        ),
+        (lambda w: setattr(w.world, "status", "waiting"), "not_idle:waiting"),
+        (lambda w: setattr(w.world, "status", "brand-new"), "not_idle:brand-new"),
+        (lambda w: setattr(w.world, "status", ""), "not_idle:unknown"),
+        (lambda w: setattr(w.world, "draft", None), "input_unknown"),
+    ],
+)
+def test_a_waiting_session_with_anything_else_is_not_closed(
+    waiter: _Waiter, spoil: Callable[[_Waiter], None], says: str
+) -> None:
+    """The waits proof opens the box read for pure waits alone, every other doubt refuses."""
+    waiter.works_first(lambda: spoil(waiter))
+    entry = waiter.park()
+    assert says in entry["hard_reason"] and waiter.machine.killed == []
+
+
+#: The checks of one park of a waiting session: 1 before the request, 2-3 around its box read,
+#: 4 right before the keystroke; 5 before the transfer; 6 and 7-8 for the acknowledgment;
+#: 9, 10-11 and 12 (right before the SIGTERM) for the close.
+_LAST_BEFORE_KEY, _LAST_BEFORE_CLOSE = 4, 12
+
+
+@pytest.mark.parametrize(
+    ("event", "check"),
+    [
+        ("wakes", 3),
+        ("wakes", _LAST_BEFORE_KEY),
+        ("wakes", 11),
+        ("wakes", _LAST_BEFORE_CLOSE),
+        ("wakes_and_ends", _LAST_BEFORE_KEY),
+        ("wakes_and_ends", _LAST_BEFORE_CLOSE),
+        ("user_types", _LAST_BEFORE_KEY),
+        ("user_types", _LAST_BEFORE_CLOSE),
+    ],
+)
+def test_nothing_is_typed_or_closed_when_a_wait_ends_or_the_user_types(
+    waiter: _Waiter, event: str, check: int
+) -> None:
+    """The event comes just before one check, the last ones before the keystroke and the
+    SIGTERM included: no text and no signal reaches a running turn or a typing user."""
+    seen: list[int] = []
+
+    def on_check(n: int) -> None:
+        if n == check:
+            seen.append(len(waiter.world.texts))
+            getattr(waiter, event)()
+
+    waiter.on_check = on_check
+    entry = waiter.park()
+    assert seen == [int(check > _LAST_BEFORE_KEY)]
+    if event != "wakes_and_ends":
+        assert len(waiter.world.texts) == seen[0] and waiter.machine.killed == []
+    elif check > 8:  # after the acknowledgment every transcript change refuses
+        assert waiter.machine.killed == [] and "hard_reason" in entry
+    else:  # the turn is over: asked and closed by a later check
+        assert len(waiter.world.texts) == 1 and entry["state"] == rp.ST_PANE_CLOSED
+
+
+def test_a_turn_that_starts_while_the_close_waits_for_its_lock_is_not_signalled(
+    waiter: _Waiter,
+) -> None:
+    """The last proof is taken before the transfer store's lock, which can block."""
+    real = waiter.deps.reservations.signal_guard
+
+    @contextmanager
+    def slow_guard(transfer_id: str) -> Iterator[str]:
+        waiter.wakes()
+        with real(transfer_id) as problem:
+            yield problem
+
+    waiter.deps.reservations.signal_guard = slow_guard  # type: ignore[method-assign]
+    entry = waiter.park()
+    assert waiter.machine.killed == [] and "transcript changed" in entry["hard_reason"]

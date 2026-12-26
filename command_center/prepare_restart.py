@@ -228,39 +228,12 @@ BOX_ACTIVE = "active"
 BOX_UNREADABLE = "box"
 
 
-def _transcript_stamp(entry: dict[str, Any]) -> tuple[int, int] | None:
-    path = rp.own_transcript(entry)
-    if path is None:
-        return None
-    stat = path.stat()
-    return stat.st_size, stat.st_mtime_ns
-
-
-def only_waits(
-    activity: Callable[[dict[str, Any]], str], entry: dict[str, Any]
-) -> Callable[[], str]:
-    """The proof for ONE box read that the session of *entry* only waits (``""``), else why
-    not: the park's own rule (*activity*), read anew on every call. A later call also refuses
-    when the transcript changed since the first one: a whole turn may have run in between."""
-    first: list[tuple[int, int] | None] = []
-
-    def proof() -> str:
-        if not first:
-            first.append(_transcript_stamp(entry))
-        why = activity(entry)
-        if not why and _transcript_stamp(entry) != first[0]:
-            why = "a turn ran while its box was read"
-        return why
-
-    return proof
-
-
 def read_box(
     bridge: BridgeDeps, live: LiveSession, waits_only: Callable[[], str], *, reopens: bool
 ) -> tuple[str, str]:
     """``("", "")`` when *live*'s input box is provably empty, else ``(kind, what to do)``.
-    *waits_only*: :func:`only_waits`; *reopens*: the tab comes back after the restart, so it
-    must not be closed by hand (a closed one is not reopened)."""
+    *waits_only*: :func:`reboot_park.only_waits`; *reopens*: the tab comes back after the
+    restart, so it must not be closed by hand (a closed one is not reopened)."""
     from . import bridge_target
 
     try:
@@ -396,7 +369,7 @@ class _Look:  # pylint: disable=too-many-instance-attributes  # one pass over on
         reopens: bool = False,
     ) -> None:
         """The input box; *quiet* = the session is listed already, so only a draft is news."""
-        proof = only_waits(self.deps.park.activity, self._now(entry, live))
+        proof = rp.only_waits(self.deps.park.activity, self._now(entry, live))
         kind, text = read_box(self.bridge, live, proof, reopens=reopens)
         if kind and not (quiet and kind != BOX_DRAFT):
             self.problem(kind, text, live.session_id, label)

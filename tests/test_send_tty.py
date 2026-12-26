@@ -7,6 +7,7 @@ terminal, the external launcher and the draft read are fakes.
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +17,7 @@ from bridgestub import PID, SID, TTY, World, fixture_screen, run_cli, turn_end, 
 
 from command_center import bridge_target, composer, screenread, terminal, termopen
 from command_center.bridge_target import held_notice, parse_tty_tab, tty_tab
+from command_center.input_ledger import LedgerSpec
 from command_center.snapshot import PsRow
 
 TAB = f"tty:ghostty:{TTY}"
@@ -40,7 +42,7 @@ def _send(world: World, mp: pytest.MonkeyPatch, cap: pytest.CaptureFixture[str])
         # the hosting terminal's focused tty unknown while typing: "maybe" holds too
         ({"front": "ghostty", "key_idle": 1.0, "focused_tty": None}, ("user_active", None)),
         ({"status": "busy"}, ("input_not_ready", "not_idle")),
-        # a shell after the turn: only the read-only last look may read past it
+        # a shell after the turn: only the restart park and its last look may go past it
         ({"status": "shell"}, ("input_not_ready", "not_idle")),
         ({"draft": fixture_screen("draft_one_line")}, ("input_not_empty", None)),
         ({"draft_on": False}, ("input_not_ready", "unavailable")),
@@ -94,6 +96,27 @@ def test_tty_send_partial_is_unknown_and_never_retyped(
     rc, env, _err = _send(world, monkeypatch, capsys)
     assert rc == 1 and env is not None and env["error"]["code"] == "delivery_unknown"
     assert world.texts == ["hello"]
+
+
+def test_only_the_restart_park_types_into_a_session_that_is_not_idle(tmp_path: Path) -> None:
+    """The pasting daemon paths refuse a ``shell`` session as before, and no caller but the
+    restart park and its last look hands the waits proof to a guard."""
+    world = _world(tmp_path, status="shell")
+    ledger = LedgerSpec("await_paste", "automation")
+    result = bridge_target.guarded_paste(world.deps(), world.live(), "hello", ledger=ledger)
+    assert result.refusal == "input_not_ready" and not world.texts
+    passing = set()
+    for path in Path(bridge_target.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and any(k.arg == "waits_only" for k in node.keywords):
+                passing.add((path.stem, ast.unparse(node.func).rpartition(".")[2]))
+    assert passing == {
+        ("bridge_target", "_guard_input_tty"),
+        ("bridge_send", "guard_input_empty"),  # run_send hands on what the park gave it
+        ("reboot_park", "run_send"),
+        ("reboot_park", "guard_input_empty"),
+        ("prepare_restart", "guard_input_empty"),
+    }
 
 
 def test_tab_keys_and_held_wording() -> None:

@@ -903,9 +903,13 @@ missing conversation, no idle session that is working, would not reopen or has a
 unreadable input box, and no session the manifest does not know. The box of a session that only
 waits (registry `shell`, its turn ended, nothing but its own pure waits in the background) is
 read like an idle one's; that proof is taken right before the read and again after it, so a turn
-that begins in between counts as unreadable. Only this read-only look does so: `ccc send` still
-needs an `idle` session on a terminal other than iTerm2. Otherwise `NOT YET` (exit 1) with one
-line per session and what to do. Do not close an idle tab by hand: it reopens after the restart
+that begins in between counts as unreadable. The park asks and closes such a session by the same
+proof: it is taken around the box read and once more right before the request is typed or the
+session is signalled, together with the check that you are not typing. If a wait ends and starts
+a turn meanwhile, nothing is typed (the next pass tries again) and nothing is closed; a turn that
+starts after the acknowledgment leaves the session running, `NOT YET`. The waits end with the
+session. `ccc send` and every other delivery still need an `idle` session on a terminal other
+than iTerm2. Otherwise `NOT YET` (exit 1) with one line per session and what to do. Do not close an idle tab by hand: it reopens after the restart
 only if it is open now, so an unreadable box asks you to check the tab and leave it open. Typed
 text is never printed, only its length. Codex sessions and plain shells do not come back.
 

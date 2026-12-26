@@ -742,10 +742,13 @@ def guard_input_empty(
     the read happens regardless of ``bridge_input_guard``, and an unrecognised or
     unreadable box refuses with ``input_unknown`` (nothing typed; the caller retries).
 
-    *waits_only* is ONLY for a caller that types nothing (the last look of ``ccc
-    prepare-restart``): on a tty terminal a registry ``shell`` session, else refused as not
-    idle, is read too while this proof holds (:func:`_guard_input_tty`). Never pass it on the
-    way to a keystroke.
+    *waits_only* (:func:`reboot_park.only_waits`): on a tty terminal a registry ``shell``
+    session, else refused as not idle, is read too while this proof holds
+    (:func:`_guard_input_tty`). Two callers may pass it: the last look of ``ccc
+    prepare-restart``, which types nothing, and the restart park (its typed request and its
+    close), which must ask the proof AGAIN right before the keystroke or the SIGTERM, because
+    a wait can end and start a turn after this read. Never pass it from ``ccc send``,
+    :func:`guarded_paste` or any other path.
     """
     from . import composer
     from .bridge_json import log
@@ -807,7 +810,7 @@ def _guard_input_tty(
     ``bridge_draft_read`` on. Only a box read EMPTY lets the send go (``None``); text is
     ``input_not_empty`` as on iTerm; no read, an unreadable or unrecognised box refuses.
 
-    *waits_only* (read-only callers, :func:`guard_input_empty`) relaxes (b) for the registry
+    *waits_only* (who may pass it: :func:`guard_input_empty`) relaxes (b) for the registry
     status ``shell`` alone: it returns why the session does more than wait (``""`` = its turn
     ended and only its own waits run). It is asked right before the read and again after a box
     read empty, so a turn that begins in between refuses.

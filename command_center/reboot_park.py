@@ -92,7 +92,9 @@ session's own pure waits do not count (:func:`inflight.pure_wait`: exactly its `
 wake-wait`` doorbell or its keep-warm timer): they die with the session, tp types a wake into
 an idle tab without a doorbell, and the session's next Stop arms both again. The same rule
 holds for the typed request, the preparation, the close and the promotion
-(:meth:`Parker._unsettled`). A manifest that does not reopen idle sessions still counts the
+(:meth:`Parker._unsettled`); such a ``shell`` session is proven again right before the
+keystroke and right before the SIGTERM (:func:`only_waits`), as a wait may end any moment.
+A manifest that does not reopen idle sessions still counts the
 doorbell as running at the inventory (:data:`DOORBELL_RUNS`): that session waits for work, so
 it is parked and relaunched, not left behind. A skipped session that starts working
 while the generation is open (its Stop hook fires, or a pass no longer sees it idle, a
@@ -313,10 +315,12 @@ def _default_snapshot() -> str:
     return snapshot.write_snapshot(snapshot._capture()).name  # pylint: disable=protected-access
 
 
-def _default_send(bridge: BridgeDeps, session_id: str, text: str) -> dict[str, Any]:
+def _default_send(
+    bridge: BridgeDeps, session_id: str, text: str, waits_only: Callable[[], str]
+) -> dict[str, Any]:
     from . import bridge_send
 
-    return bridge_send.run_send(bridge, session_id, text, strict_input=True)
+    return bridge_send.run_send(bridge, session_id, text, strict_input=True, waits_only=waits_only)
 
 
 def _default_close_pane(iterm_session_id: str) -> str:
@@ -587,6 +591,37 @@ def _default_activity(entry: dict[str, Any]) -> str:
     return ("in flight: " + ("; ".join(reasons) or "a background task") + named)[:300]
 
 
+def _own_stamp(entry: dict[str, Any]) -> tuple[int, int] | None:
+    path = own_transcript(entry)
+    if path is None:
+        return None
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns
+
+
+def only_waits(
+    activity: Callable[[dict[str, Any]], str], entry: dict[str, Any]
+) -> Callable[[], str]:
+    """The proof that the session of *entry* only waits (``""``), else why not: the park's own
+    rule (*activity*), read anew on every call. For ONE box read, typed request or close: a
+    later call also refuses when the transcript changed since the first one, because a whole
+    turn may have run in between."""
+    first: list[tuple[int, int] | None] = []
+
+    def proof() -> str:
+        try:
+            if not first:
+                first.append(_own_stamp(entry))
+            why = activity(entry)
+            if not why and _own_stamp(entry) != first[0]:
+                why = "a turn ran since the first check"
+        except OSError as exc:
+            why = f"its transcript is unreadable ({type(exc).__name__})"
+        return why
+
+    return proof
+
+
 #: The answers of :func:`compare_boots`.
 BOOT_SAME = "same"
 BOOT_OTHER = "other"
@@ -646,7 +681,7 @@ class ParkDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
 
     bridge: Callable[[], BridgeDeps] = _default_bridge
     snapshot: Callable[[], str] = _default_snapshot
-    send: Callable[[BridgeDeps, str, str], dict[str, Any]] = _default_send
+    send: Callable[[BridgeDeps, str, str, Callable[[], str]], dict[str, Any]] = _default_send
     close_pane: Callable[[str], str] = _default_close_pane
     kill: Callable[[int, int], None] = os.kill
     pid_alive: Callable[[int], bool] = pid_alive
@@ -1448,13 +1483,38 @@ class Parker:
             return None, OWNER_AMBIGUOUS, f"the terminal registry does not hold: {reason}"
         return owner, "", ""
 
-    def _quiet_box(self, entry: dict[str, Any], target: Any) -> None:
-        """Nobody typing into the tab and a provably empty composer (raises BridgeError)."""
+    def _waits_proof(self, entry: dict[str, Any], target: Any) -> Callable[[], str]:
+        """:func:`only_waits` for *entry* with the registry status *target* just showed."""
+        return only_waits(self.deps.activity, {**entry, "raw_status": target.raw_status})
+
+    def _quiet_box(self, entry: dict[str, Any], target: Any, waits_only: Callable[[], str]) -> None:
+        """Nobody typing into the tab and a provably empty composer (raises BridgeError). A
+        ``shell`` session on a tty tab is read only while *waits_only* holds."""
         from . import bridge_target
 
         tab = str(entry["iterm_session_id"])
         bridge_target.guard_user_active(self.bridge, tab)
-        bridge_target.guard_input_empty(self.bridge, tab, target.live, False, strict=True)
+        bridge_target.guard_input_empty(
+            self.bridge, tab, target.live, False, strict=True, waits_only=waits_only
+        )
+
+    def _still_waits(
+        self, entry: dict[str, Any], target: Any, waits_only: Callable[[], str]
+    ) -> str:
+        """The last check of a ``shell`` session before its SIGTERM (``""`` = go): it still
+        only waits and nobody began to type while that was read."""
+        from . import bridge_target
+
+        if not _is_shell(target.raw_status):
+            return ""
+        why = waits_only()
+        if why:
+            return f"not idle ({target.raw_status} ({why}))"
+        try:
+            bridge_target.guard_user_active(self.bridge, str(entry["iterm_session_id"]))
+        except BridgeError as exc:
+            return exc.code
+        return ""
 
     def _revoke(self, entry: dict[str, Any], why: str) -> None:
         """Abort the entry's clean transfer (reservations released); idempotent."""
@@ -1937,6 +1997,7 @@ class Parker:
                 self.bridge,
                 sid,
                 park_request(self.gen, self.handoff(entry), scoped=_scoped(self.data)),
+                self._waits_proof(entry, target),
             )
         except BridgeError as exc:
             if exc.code in _TYPED_CODES:
@@ -2045,7 +2106,7 @@ class Parker:
             if busy:
                 self.note(entry, f"not_idle:{busy}")
                 return
-            self._quiet_box(entry, target)
+            self._quiet_box(entry, target, self._waits_proof(entry, target))
         except BridgeError as exc:
             if exc.code in _GONE_CODES:
                 self.hard(entry, f"{exc.code} after the transfer")
@@ -2173,7 +2234,8 @@ class Parker:
             busy = self._unsettled(entry, target.status, target.raw_status)
             if busy:
                 return f"not idle ({busy})"
-            self._quiet_box(entry, target)
+            waits_only = self._waits_proof(entry, target)
+            self._quiet_box(entry, target, waits_only)
         except BridgeError as exc:
             if exc.code == "incarnation_changed":
                 return "process incarnation changed (pid reused)"
@@ -2185,7 +2247,7 @@ class Parker:
         work = self.deps.inflight(entry)
         if work:
             return "work in flight: " + "; ".join(work)[:200]
-        return ""
+        return self._still_waits(entry, target, waits_only)
 
     def _gone(self, pid: int, start: str) -> bool:
         """The acknowledged incarnation is gone (pid gone, or now another process)."""
@@ -2233,6 +2295,9 @@ class Parker:
             return
         denied = False
         with self.deps.reservations.signal_guard(tid) as problem:
+            if not problem and self._transcript_stamp(entry) != ack["transcript_stamp"]:
+                # taking the lock may have waited: a wait that ended meanwhile started a turn
+                problem = "transcript changed after the acknowledgment"
             if not problem:  # the store's write lock: no abort between check and signal
                 try:
                     self.deps.kill(pid, signal.SIGTERM)

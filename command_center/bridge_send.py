@@ -64,6 +64,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -258,13 +259,36 @@ def _ledger_match(
     input_ledger.mark_matched(deps.store, input_id, match, now_ms=deps.now_ms())
 
 
-def run_send(  # pylint: disable=too-many-statements
-    deps: BridgeDeps, session_id: str, text: str, *, strict_input: bool = False
+def _late_refusal(deps: BridgeDeps, tab: str, waits_only: Callable[[], str]) -> str:
+    """Why nothing may be typed after all (``""`` = go): the restart park's proof and the
+    typing guard once more, after the delivery's rows were written."""
+    why = waits_only()
+    if why:
+        return f"the session does not only wait: {why}"
+    try:
+        guard_user_active(deps, tab)
+    except BridgeError as exc:
+        return exc.message
+    return ""
+
+
+def run_send(  # pylint: disable=too-many-statements,too-many-locals
+    deps: BridgeDeps,
+    session_id: str,
+    text: str,
+    *,
+    strict_input: bool = False,
+    waits_only: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     """Deliver *text*; the §6 ``data`` object (raises :class:`BridgeError` on refusal).
 
     *strict_input* (``ccc reboot-park``): the input-box guard demands a provably empty box
     (:func:`bridge_target.guard_input_empty` ``strict``); everything else is unchanged.
+
+    *waits_only* (``ccc reboot-park`` alone, :func:`reboot_park.only_waits`): a session that
+    is not ``idle`` is typed into only while this proof holds. The input-box guard asks it,
+    and it is asked once more right before the first byte: a turn that began meanwhile gets
+    nothing (``delivery_failed``). ``ccc send`` never passes it.
 
     A delivery that was attempted but not accepted raises with ``data`` attached, so
     the caller still gets the ``delivery_id`` to follow up.
@@ -291,7 +315,9 @@ def run_send(  # pylint: disable=too-many-statements
                 f"session {session_id} reports status {target.raw_status!r}",
             )
         guard_user_active(deps, tab)
-        input_check = guard_input_empty(deps, tab, target.live, fresh, strict=strict_input)
+        input_check = guard_input_empty(
+            deps, tab, target.live, fresh, strict=strict_input, waits_only=waits_only
+        )
         anchor = cb.Anchor.take_or_fresh(path)
         now = deps.now_ms()
         d = Delivery(
@@ -328,7 +354,10 @@ def run_send(  # pylint: disable=too-many-statements
             delivery_id=d.delivery_id,
             now_ms=deps.now_ms(),
         )
-        channel, sent = deps.send_text(tab, text)
+        late = ""
+        if waits_only is not None and status != "idle":
+            late = _late_refusal(deps, tab, waits_only)
+        channel, sent = ("", "none") if late else deps.send_text(tab, text)
         # The window counts from the moment the text is in: a send slowed by load (the
         # launcher may take up to its drive bound) must not eat the correlation time.
         deadline = deps.monotonic() + CORRELATE_SEC
@@ -352,7 +381,7 @@ def run_send(  # pylint: disable=too-many-statements
             input_ledger.mark_failed(
                 deps.store, input_id, input_ledger.REASON_NOT_TYPED, now_ms=deps.now_ms()
             )
-            raise BridgeError("delivery_failed", "nothing reached the tab", data=data)
+            raise BridgeError("delivery_failed", late or "nothing reached the tab", data=data)
         accepted = _accept(deps, d, deadline, channel)
         if isinstance(accepted, Delivery):
             return _settled_elsewhere(accepted, data)
