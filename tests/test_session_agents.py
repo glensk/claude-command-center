@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import math
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -161,6 +163,10 @@ _DONE = (
 )
 
 
+# No wall-clock limit: on a busy machine the default would skip a cold transcript read.
+_inventory = functools.partial(inventory, deadline_s=math.inf)
+
+
 @pytest.fixture(name="store")
 def _store(tmp_path: Path) -> Iterator[Store]:
     with Store(tmp_path / "state.db") as opened:
@@ -192,7 +198,7 @@ def test_inventory_hit_with_meta_seen_reads_nothing(
 ) -> None:
     path = _transcript(tmp_path)
     _write_meta(path, "ag1", "meta d", "meta-t")
-    first = inventory(store, [("s1", path)])
+    first = _inventory(store, [("s1", path)])
     assert first["s1"][0]["description"] == "meta d"
 
     def boom(*_a: object, **_k: object) -> None:
@@ -200,17 +206,17 @@ def test_inventory_hit_with_meta_seen_reads_nothing(
 
     monkeypatch.setattr(session_agents, "running_agents", boom)
     monkeypatch.setattr(session_agents, "_read_meta", boom)
-    assert inventory(store, [("s1", path)]) == first
+    assert _inventory(store, [("s1", path)]) == first
 
 
 def test_inventory_hit_picks_up_late_meta_once(
     store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = _transcript(tmp_path)
-    first = inventory(store, [("s1", path)])
+    first = _inventory(store, [("s1", path)])
     assert first["s1"][0]["description"] == "in desc"
     _write_meta(path, "ag1", "late d", "late-t")
-    second = inventory(store, [("s1", path)])
+    second = _inventory(store, [("s1", path)])
     assert second["s1"][0]["description"] == "late d"
     assert second["s1"][0]["agent_type"] == "late-t"
 
@@ -218,27 +224,27 @@ def test_inventory_hit_picks_up_late_meta_once(
         raise AssertionError("must not re-read")
 
     monkeypatch.setattr(session_agents, "_read_meta", boom)
-    assert inventory(store, [("s1", path)]) == second
+    assert _inventory(store, [("s1", path)]) == second
 
 
 def test_inventory_grown_file_is_a_miss(store: Store, tmp_path: Path) -> None:
     path = _transcript(tmp_path)
-    assert [a["id"] for a in inventory(store, [("s1", path)])["s1"]] == ["ag1"]
+    assert [a["id"] for a in _inventory(store, [("s1", path)])["s1"]] == ["ag1"]
     path.write_text(_LAUNCH + _DONE, encoding="utf-8")
-    assert inventory(store, [("s1", path)])["s1"] == running_agents(path) == []
+    assert _inventory(store, [("s1", path)])["s1"] == running_agents(path) == []
 
 
 def test_inventory_shrunk_file_is_a_miss(store: Store, tmp_path: Path) -> None:
     path = _transcript(tmp_path, _LAUNCH + _DONE)
-    assert inventory(store, [("s1", path)])["s1"] == []
+    assert _inventory(store, [("s1", path)])["s1"] == []
     path.write_text(_LAUNCH, encoding="utf-8")
-    assert [a["id"] for a in inventory(store, [("s1", path)])["s1"]] == ["ag1"]
+    assert [a["id"] for a in _inventory(store, [("s1", path)])["s1"]] == ["ag1"]
 
 
 def test_inventory_malformed_omits_and_persists_nothing(store: Store, tmp_path: Path) -> None:
     path = _transcript(tmp_path, '{"type":"user"}\nnot json\n{"type":"user"}\n')
     targets = [("s1", path), ("s2", None), ("s3", tmp_path / "gone.jsonl")]
-    assert not inventory(store, targets)
+    assert not _inventory(store, targets)
     assert _rows(store) == 0
 
 
@@ -247,7 +253,7 @@ def test_inventory_oversized_agents_not_persisted(
 ) -> None:
     path = _transcript(tmp_path)
     monkeypatch.setattr(session_agents, "MAX_ROW_BYTES", 10)
-    assert [a["id"] for a in inventory(store, [("s1", path)])["s1"]] == ["ag1"]
+    assert [a["id"] for a in _inventory(store, [("s1", path)])["s1"]] == ["ag1"]
     assert _rows(store) == 0
 
 
@@ -272,7 +278,7 @@ def test_inventory_prune_age_and_row_cap(store: Store) -> None:
 def test_inventory_deadline_reports_only_hits(store: Store, tmp_path: Path) -> None:
     warm = _transcript(tmp_path, name="warm")
     cold = _transcript(tmp_path, name="cold")
-    assert set(inventory(store, [("warm", warm)])) == {"warm"}
+    assert set(_inventory(store, [("warm", warm)])) == {"warm"}
     got = inventory(store, [("warm", warm), ("cold", cold)], deadline_s=0)
     assert set(got) == {"warm"}
     assert _rows(store) == 1
@@ -282,4 +288,4 @@ def test_inventory_store_error_omits_everything(tmp_path: Path) -> None:
     path = _transcript(tmp_path)
     broken = Store(tmp_path / "broken.db")
     broken.close()
-    assert not inventory(broken, [("s1", path)])
+    assert not _inventory(broken, [("s1", path)])

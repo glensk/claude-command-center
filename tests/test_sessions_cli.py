@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -444,7 +446,8 @@ def test_subagents_key_with_the_real_inventory_and_an_own_store() -> None:
         ps_reader=lambda: {},
         account_label=lambda cd: cd,
         agents_reader=lambda: [],
-        subagents_reader=session_agents.inventory,
+        # No wall-clock limit: on a busy machine the default would skip the cold read.
+        subagents_reader=functools.partial(session_agents.inventory, deadline_s=math.inf),
     )
     assert [a["id"] for a in entries[0]["agents"]] == ["ag-run", "ag-nometa", "ag-nots"]
     reopened = Store()
