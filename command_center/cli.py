@@ -3369,12 +3369,13 @@ def cmd_fire_attached(args: argparse.Namespace) -> int:
     Claims the delivery via the one-shot conditional ``fire_at → 0`` update — a
     second tab refuses instead of delivering twice — then pins the session's
     account and execs ``claude --resume <id>`` in the session's cwd, the prompt on
-    its stdin, never in argv (tp#1681 L24).
+    its stdin, never in argv (tp#1681 L24). Asks the cold gate right before the claim: a
+    session automation may not start keeps its prompt and nothing is resumed.
     On an exec failure the fire time is re-armed so the daemon retries.
     """
     import time as _time
 
-    from . import accounts
+    from . import accounts, cold_gate
 
     with Store() as store:
         session = store.get(args.session_id)
@@ -3392,6 +3393,11 @@ def cmd_fire_attached(args: argparse.Namespace) -> int:
         )
         if fire_argv is None:
             store.update_fields(args.session_id, fire_at=0)  # no tab-opening retry loop
+            return 1
+        answer = cold_gate.ask(args.session_id, session.config_dir or "")
+        if not answer.start:
+            text = cold_gate.held_text(answer, args.session_id)
+            print(f"parked prompt held: {text}", file=sys.stderr)
             return 1
         if not store.claim_fire(args.session_id):
             print(
@@ -3428,19 +3434,28 @@ def cmd_fire_await(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     the exec (at-most-once), so a second tab for the same token refuses. The account
     is pinned with ``accounts.pin_environ`` — trust is only CHECKED (it was granted at
     arm time), never granted here. A failed exec (or no terminal) hands the row back
-    (``fired`` for a bounded number of retries, then ``blocked``). A ``-F/--fresh``
-    group execs a bare ``claude`` instead — a NEW session, no ``--resume``. Either way the
-    delivery prompt goes on claude's stdin, never in argv (tp#1681 L24).
+    (``fired`` for a bounded number of retries, then ``blocked``). Right before the claim
+    the cold gate is asked once more; a session automation may not start is not resumed and
+    the row goes back to ``fired`` with no attempt counted.
+
+    A ``-F/--fresh`` group execs a bare ``claude`` instead — a NEW session, no ``--resume``.
+    No pass opens it; its user runs this command, so a ``fired`` group is claimed here and
+    TOKEN may be left out. Either way the delivery prompt goes on claude's stdin, never in
+    argv (tp#1681 L24).
     """
     import time as _time
     import uuid
 
-    from . import accounts, await_delivery
+    from . import accounts, await_delivery, cold_gate
     from .await_prompt import delivery_prompt
 
     now = int(_time.time())
     with Store() as store:
         group = store.get_await_group(args.group_id)
+        if group is not None and group.fresh and group.state == "fired":
+            args.token = args.token or group.delivery_token
+            if store.mark_delivering(group.id, args.token, now):
+                group = store.get_await_group(args.group_id)
         if group is None or group.state != "delivering" or group.delivery_token != args.token:
             print(
                 f"error: await group {args.group_id} is not awaiting this delivery", file=sys.stderr
@@ -3491,6 +3506,13 @@ def cmd_fire_await(args: argparse.Namespace) -> int:  # pylint: disable=too-many
             )
             print(f"error: {exc} — refusing to deliver", file=sys.stderr)
             return 1
+        if not group.fresh:
+            answer = cold_gate.ask(group.session_id, group.config_dir)
+            if not answer.start:
+                store.release_delivery(group.id, args.token, now)
+                text = cold_gate.held_text(answer, group.session_id)
+                print(f"await group {group.id} held: {text}", file=sys.stderr)
+                return 1
         if not store.mark_delivered(group.id, args.token, now):
             print(
                 f"error: await group {args.group_id} was claimed by another launcher",
@@ -9079,10 +9101,13 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
 
     p_fireawait = sub.add_parser(
         "fire-await",
-        help="internal: resume a fired `ccc await` group's session with its event",
+        help="resume a fired `ccc await` group's session with its event (internal), or start "
+        "a fired -F group's new session by hand",
     )
     p_fireawait.add_argument("group_id", type=int)
-    p_fireawait.add_argument("token")
+    p_fireawait.add_argument(
+        "token", nargs="?", default="", help="delivery token (a -F group does not need it)"
+    )
     p_fireawait.set_defaults(func=cmd_fire_await)
 
     p_claimfire = sub.add_parser(

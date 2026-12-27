@@ -45,7 +45,7 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import config
+from . import cold_gate, config
 from .adapters.claude import ClaudeAdapter
 from .core import headless_leak_ids, orphan_launched_ids, reconcile, spare_background_agents
 from .models import LiveSession, Session, Status, deadline_badge, now_ms, short_id
@@ -769,6 +769,11 @@ def _deliver_attached_prompts(  # pylint: disable=too-many-arguments
     ``fire-attached`` claims it with the one-shot conditional update, so nothing delivers
     twice. No grace offset: no foreground waiter ever competes for an attached prompt.
 
+    Before either path, and once more inside the paste's claim, :func:`cold_gate.ask` says
+    whether automation may start the session. If not, the prompt and its fire time stay as
+    they are (:func:`_hold_cold`), so every pass asks again; it goes out once the user has
+    typed in the session.
+
     A session that is alive never gets a new tab (a second ``claude --resume`` of a live
     session). A HELD paste (the box holds a draft, the user is typing, the box is not
     drawn yet, another delivery holds the tab) and any other refusal or an untyped paste
@@ -807,7 +812,14 @@ def _deliver_attached_prompts(  # pylint: disable=too-many-arguments
             report.reset_fired.append(job.session_id)
             continue
         live_session = live.get(job.session_id)
-        if live_session is None or not live_session.alive:
+        if live_session is not None and not live_session.alive:
+            live_session = None
+        seat = (live_session.config_dir if live_session else job.config_dir) or ""
+        answer = cold_gate.ask(job.session_id, seat)
+        if not answer.start:
+            _hold_cold(store, cfg, report, job, now, answer)
+            continue
+        if live_session is None:
             _attached_new_tab(store, cfg, report, job, now)
             continue
         _paste_attached(store, cfg, report, job, live_session, now, paste, alive_now)
@@ -845,7 +857,14 @@ def _paste_attached(  # pylint: disable=too-many-arguments,too-many-positional-a
     from . import park
     from .bridge_target import held_notice
 
+    cold: list[cold_gate.Answer] = []
+
     def claim() -> bool:
+        # Right before the paste: the machine may have slept since the first answer.
+        answer = cold_gate.ask(job.session_id, live_session.config_dir or "")
+        if not answer.start:
+            cold.append(answer)
+            return False
         store.update_fields(job.session_id, fire_at=now + park.FIRE_RETRY_SEC)  # lease
         return True
 
@@ -853,7 +872,9 @@ def _paste_attached(  # pylint: disable=too-many-arguments,too-many-positional-a
     result = paste(live_session, (job.prompt or "").strip(), claim)
     code = result.refusal
     if code == "claim_lost":
-        return  # the claim is a plain write; defensive only
+        if cold:
+            _hold_cold(store, cfg, report, job, now, cold[0])
+        return
     if code:
         if result.held or code == "account_conflict" or alive_now(job.session_id):
             _hold_attached(
@@ -880,6 +901,27 @@ def _paste_attached(  # pylint: disable=too-many-arguments,too-many-positional-a
         return
     # Nothing typed into a live session: hold, never a second process for it.
     _hold_attached(store, cfg, report, job, now, "not_typed", f"could not type into {short}'s tab")
+
+
+def _hold_cold(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    store: Store,
+    cfg: config.Config,
+    report: DaemonReport,
+    job: Session,
+    now: int,
+    answer: cold_gate.Answer,
+) -> None:
+    """Automation may not start this session: the prompt and its fire time stay untouched.
+    One notice names the start line, none for a hold that ends by itself (offline)."""
+    report.attached_held.append(f"{short_id(job.session_id).strip()}:{answer.code}")
+    if not answer.notable or job.prompt_held_since:
+        return
+    store.update_fields(job.session_id, prompt_held_since=now, prompt_held_notice_at=now)
+    notify(
+        "⏳ parked prompt held",
+        f"parked prompt held — {cold_gate.held_text(answer, job.session_id)}",
+        cfg.notify,
+    )
 
 
 def _hold_attached(  # pylint: disable=too-many-arguments,too-many-positional-arguments

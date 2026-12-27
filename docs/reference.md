@@ -1651,7 +1651,8 @@ it (`fire_window`):
     with a notification ("parked prompt held — <why>; retrying at HH:MM") on the
     first held pass and once more after 10 min held; a paste whose ⏎ did not go
     out is disarmed with the prompt kept ("press Return in that tab"), never
-    re-pasted. `-N` delivers into the tab
+    re-pasted. A COLD session is left alone: see "The cold gate" under `ccc await`.
+    `-N` delivers into the tab
     immediately through the same guard, minus the typing check (the tab is the one
     you just pressed the chord in): while the box holds a draft, is not drawn yet
     or another delivery holds the tab, the prompt is NOT lost — it is parked on the
@@ -1821,14 +1822,15 @@ columns on first open and its groups read as `(no purpose recorded)` with no ite
 
 **Fresh delivery — `-F/--fresh`.** By default the event resumes THE waiting session
 (`claude --resume <id>`), so it wakes up with its whole old conversation. With `-F` the
-event starts a NEW session instead: `claude "<preamble + prompt>"`, no `--resume`, in
+event is for a NEW session instead: `claude "<preamble + prompt>"`, no `--resume`, in
 the group's folder under the same pinned account — useful when the old context is stale
 or huge and the repo's plan/tickets carry the state. The group still belongs to (and
 occupies the one active slot of) the arming session, and `-C` still closes its tab.
 Stored as `await_groups.fresh` (0/1; an older DB gains the column on first open, its
-groups read as resume). A fresh group is NEVER typed into a live tab — it always takes
-the new-tab `ccc fire-await` path (same at-most-once claim, trust check and hand-back),
-and preflight skips the two checks that only protect a resume (the old transcript, a
+groups read as resume). Automation starts no session, so you start it: a fired fresh group
+stays `fired`, one notification and `ccc await -l` name the command, `ccc fire-await 7`
+(same at-most-once claim, trust check and hand-back; no token needed). It is NEVER typed
+into a live tab, and preflight skips the two checks that only protect a resume (the old transcript, a
 pending attached prompt). The new session's prompt starts with one paragraph:
 
 ```text
@@ -1934,8 +1936,31 @@ cwd is trusted for that account; and the session has no pending attached prompt
 - **closed** → a new tab runs `ccc fire-await <group> <token>`, which claims the outbox
   row by its token BEFORE `claude --resume` (at-most-once). A launcher that fails hands
   the row back, at most 3 times, then blocks it;
-- **fresh group (`-F`)** → always the new-tab path, live session or not: `fire-await`
-  execs `claude --session-id <new uuid> "<preamble + prompt>"` (a new session, no `--resume`; the id is pre-assigned so the input ledger's row is bound to it).
+- **fresh group (`-F`)** → waits for you to run `ccc fire-await <group>`, live session or
+  not (`held`: `7:start_by_hand`); it execs `claude --session-id <new uuid> "<preamble + prompt>"` (a new session, no `--resume`; the id is pre-assigned so the input ledger's row is bound to it).
+
+**The cold gate.** A cold session (its last answer is older than the prompt cache) re-reads
+its whole context at full price, so only you start it. Before ccc delivers an await event or
+an attached prompt, or resumes a session halted on a usage limit, it runs an external script,
+`<cold_gate_script> -q <session id> [-c <config dir>]`, and reads the exit code (5 s
+timeout):
+
+| Exit | Meaning | What ccc does |
+| :--- | :------ | :------------ |
+| 0 | may be started | delivers |
+| 3 | cold; a closed session whose last answer is too old counts too | holds; one notification names the start line |
+| 4 | no network, or the machine is only half awake | holds silently; the next pass asks again |
+| other, timeout, no script | no answer | holds; one notification names `cold_gate_script` |
+
+Held means: nothing is typed or launched, no attempt is counted, the await group stays
+`fired` (`held`: `7:cold`, `7:offline`, `7:no_gate`), an attached prompt keeps its fire time
+and a halted session stays in the queue. The event goes out once you have typed in the
+session. `ccc fire-await` and `ccc fire-attached` ask again right before they start `claude`,
+and a paste asks again right before it types. `ccc await -d` also disarms a held group.
+
+`cold_gate_script` in config.toml is the script's path; `""` (the default) means
+`hooks/cold-gate.py` in the Claude home. ccc ships no such script: **without one, all three
+kinds of delivery are held.** A script that only runs `exit 0` turns the check off.
 
 **The prompt** is a fixed framing (the event is untrusted data from an outside party;
 re-check the source before acting) followed by your template with `{event}` =
@@ -3481,6 +3506,10 @@ session finishes is pruned automatically; legacy rate-limit `failed` entries fro
 older versions are revived into the backoff machinery on the next tick. Inspect
 without acting: `ccc resume-halted --dry-run` (guaranteed to touch neither the queue
 file nor `resume.log`). Disable with `resume_halted = false`.
+
+A COLD session is not revived ("The cold gate" under `ccc await`): right before the reap its
+entry goes back to `queued` with no attempt counted, its tab stays open, and `resume.log`
+gets a `held` row. Most sessions are cold when a limit of several hours resets.
 
 Every dispatched restart and queue/gate transition is appended to
 `<state dir>/resume.log` (TSV: timestamp, event, session id, detail — e.g.

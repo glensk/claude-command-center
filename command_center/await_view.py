@@ -113,8 +113,15 @@ def _clock(epoch: int, now: float) -> str:
 
 
 def delivery_marker(group: AwaitGroup) -> str:
-    """``→ new session`` (``ccc await -F``) or ``→ resume`` — how the event is delivered."""
-    return "→ new session" if group.fresh else "→ resume"
+    """``→ new session`` (``ccc await -F``) or ``→ resume`` — how the event is delivered;
+    a fired ``-F`` group names the command its user starts it with."""
+    if not group.fresh:
+        return "→ resume"
+    if group.state != "fired":
+        return "→ new session"
+    from .await_delivery import start_command  # pylint: disable=import-outside-toplevel
+
+    return f"→ start it: {start_command(group)}"
 
 
 def delivery_mode_text(group: AwaitGroup, cwd: str, root: str | None = None) -> str:

@@ -642,39 +642,44 @@ def test_pin_environ_never_grants_trust(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
 
 # --------------------------------------------------------------------------- -F/--fresh
-def test_fresh_group_with_an_idle_live_session_goes_to_the_launcher(env: dict[str, Any]) -> None:
+def test_a_fired_fresh_group_waits_for_its_user_to_start_it(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Automation started a new session for a ``-F`` group; now one notice names the
+    command, and that command starts it without a token, once."""
     gid = _fired(env, fresh=True)
-    report, typed, launched, notes = _deliver(env, live=[_live(env)])
-    token = env["store"].get_await_group(gid).delivery_token
-    assert not typed and launched == [(gid, token)]
-    assert report.launched == [gid] and _state(env, gid) == "delivering"
-    assert "new session" in notes.messages[0]
+    messages: list[str] = []
+    for now in (NOW + 200, NOW + 260):
+        report, typed, launched, notes = _deliver(env, live=[_live(env)], now=now)
+        assert not typed and not launched and _state(env, gid) == "fired"
+        assert report.held == [f"{gid}:start_by_hand"]
+        messages += notes.messages
+    [message] = messages
+    assert f"`ccc fire-await {gid}`" in message
+    code, execs = _fire_await(monkeypatch, env, gid, "")
+    assert code == 0 and len(execs) == 1 and _state(env, gid) == "delivered"
+    assert _fire_await(monkeypatch, env, gid, "") == (1, [])
 
 
 def test_fresh_group_needs_no_old_transcript_nor_registry(env: dict[str, Any]) -> None:
     for jsonl in Path(env["acct"]).glob("projects/*/*.jsonl"):
         jsonl.unlink()
     gid = _fired(env, fresh=True)
-    typed: list[Any] = []
-    launched: list[Any] = []
+    report = PassReport()
 
     def broken() -> list[LiveSession]:
         raise RuntimeError("registry unreadable")
 
-    def launcher(group_id: int, token: str) -> bool:
-        launched.append((group_id, token))
-        return True
-
     await_delivery.deliver_pending(
         env["store"],
         now=NOW + 200,
-        report=PassReport(),
+        report=report,
         notifier=Notes(),
         discover=broken,
-        paster=_fake_paster(env, typed),
-        launcher=launcher,
+        paster=lambda *_a: pytest.fail("typed"),
+        launcher=lambda *_a: pytest.fail("launched"),
     )
-    assert not typed and [g for g, _t in launched] == [gid]
+    assert report.held == [f"{gid}:start_by_hand"] and _state(env, gid) == "fired"
 
 
 def test_resume_group_still_fails_closed_on_a_broken_registry(env: dict[str, Any]) -> None:

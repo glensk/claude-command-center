@@ -777,6 +777,14 @@ Invariants:
   live-session registry delivers NOTHING that pass (a live session misread as closed
   would be resumed twice). A pending attached prompt (`fire_at > 0`) makes delivery
   WAIT — it is never overwritten.
+- **Cold gate** (`cold_gate.ask`, `cold_gate_script`): before the claim, inside the paste's
+  claim before its CAS, and in `fire-await` right before `mark_delivered`. Anything but
+  exit 0 holds: the group stays `fired`, `delivery_attempts` untouched
+  (`Store.release_delivery` hands back a `delivering` row). Never deliver on a missing or
+  failing script. The same question guards `daemon._deliver_attached_prompts`,
+  `fire-attached` and `resume.apply_actions` (before the reap). A `-F` group is never
+  launched by a pass: its user runs `ccc fire-await <group>`. Tests answer "start"
+  suite-wide (`conftest._stub_cold_gate`; `real_cold_gate` opts out).
 - **Handoff reservation** (`continue-session`): a group whose `transfer_id` names a
   `prepared`/`opened` transfer is RESERVED — it polls and may fire, but `mark_delivering`
   never claims it (delivery defers it) until accept rebinds it to the successor or a

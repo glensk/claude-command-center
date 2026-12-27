@@ -940,6 +940,17 @@ class AwaitStoreMixin:  # pylint: disable=too-many-public-methods  # one per tra
             )
         return state
 
+    def release_delivery(self, group_id: int, token: str, now: int) -> bool:
+        """CAS ``delivering → fired`` under *token* for a delivery that was HELD before
+        anything was typed or launched: the token stays and no attempt is counted."""
+        cur = self.conn.execute(
+            "UPDATE await_groups SET state = 'fired', updated_at = ? "
+            "WHERE id = ? AND state = 'delivering' AND delivery_token = ?",
+            (now, group_id, token),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
     def mark_group_held(self, group_id: int, now: int) -> int:
         """A live delivery of a ``fired`` group was HELD this pass (tp#1867): stamp
         ``held_since`` on the first held pass; return it (``0`` when the group is no longer

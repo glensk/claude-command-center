@@ -38,11 +38,20 @@ The group is an outbox row keyed by its ``delivery_token``:
   A launcher that returns False (or an exec that fails) moves the group back to
   ``fired`` under the same token, at most :data:`MAX_ATTEMPTS` times, then ``blocked``.
 
-* **Fresh group** (``ccc await -F``) — never typed into a tab, live or not: always the
-  new-tab path, whose ``fire-await`` execs ``claude "<preamble + prompt>"`` WITHOUT
-  ``--resume`` (a new session, so a live old session is no double-resume). Preflight
-  skips the two checks that only protect a resume (the old transcript, a pending
-  attached prompt); a failed registry read does not hold it back either.
+* **Cold session** — before any claim, and once more inside the paste's claim,
+  :func:`cold_gate.ask` says whether automation may start the session. Cold (3), offline
+  (4) or no answer: nothing is typed or launched, the group stays ``fired``, no attempt
+  counts (``PassReport.held``, ``"<group>:cold"``). The first cold or unanswered pass
+  sends ONE notice naming the start line. The event goes out once the session is warm
+  again, so after its user typed in it. ``fire-await`` asks again right before its claim
+  and hands a held row back (``Store.release_delivery``).
+
+* **Fresh group** (``ccc await -F``) — automation starts no session, so no pass delivers
+  it: it stays ``fired`` (``"<group>:start_by_hand"``) and ONE notice names the command
+  that starts it (:func:`start_command`). Run by hand, ``fire-await`` execs
+  ``claude "<preamble + prompt>"`` WITHOUT ``--resume``. Preflight skips the two checks
+  that only protect a resume (the old transcript, a pending attached prompt); a failed
+  registry read does not hold its notice back either.
 
 * **Reserved group** — a group whose session is being handed off
   (``await_groups.transfer_id`` names a ``prepared``/``opened`` transfer) is DEFERRED: it
@@ -76,7 +85,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import accounts, livestatus
+from . import accounts, cold_gate, livestatus
 from .await_prompt import delivery_prompt
 from .await_store import AwaitGroup
 from .bridge_target import PasteResult, default_deps, guarded_paste, held_notice
@@ -147,9 +156,8 @@ def preflight(  # pylint: disable=too-many-return-statements  # one per check
 def live_verdict(group: AwaitGroup, live: LiveSession | None) -> str:
     """``closed`` / ``type`` (idle live tab) / ``wait`` (live but not typeable now).
 
-    A fresh group is always ``closed``: it starts a NEW session in a new tab, so the old
-    session's liveness does not matter."""
-    if group.fresh or live is None or not live.alive:
+    A fresh group never gets here: only its user starts it (:func:`_hold_fresh`)."""
+    if live is None or not live.alive:
         return "closed"
     typeable = all(
         (
@@ -212,7 +220,45 @@ class _Ctx:
             )
 
 
-def _deliver_one(ctx: _Ctx, group: AwaitGroup, live: LiveSession | None) -> None:
+def start_command(group: AwaitGroup) -> str:
+    """The command that starts a fired ``-F`` group's new session by hand."""
+    return f"ccc fire-await {group.id}"
+
+
+def _hold_fresh(ctx: _Ctx, group: AwaitGroup) -> None:
+    """A fired ``-F`` group: automation starts no session; one notice names the command."""
+    ctx.report.waiting.append(group.id)
+    ctx.report.held.append(f"{group.id}:start_by_hand")
+    if ctx.store.mark_group_held(group.id, ctx.now) and ctx.store.claim_held_notice(
+        group.id, ctx.now
+    ):
+        kind = _winner_kind(ctx.store, group)
+        ctx.notifier(
+            "ccc await",
+            f"await group {group.id} fired ({kind}); start its new session yourself: "
+            f"`{start_command(group)}`",
+        )
+
+
+def _hold_cold(ctx: _Ctx, group: AwaitGroup, answer: cold_gate.Answer) -> None:
+    """The gate did not say "start": the group stays ``fired``, no attempt; one notice
+    unless the hold ends by itself (offline)."""
+    ctx.report.waiting.append(group.id)
+    ctx.report.held.append(f"{group.id}:{answer.code}")
+    if (
+        answer.notable
+        and ctx.store.mark_group_held(group.id, ctx.now)
+        and ctx.store.claim_held_notice(group.id, ctx.now)
+    ):
+        ctx.notifier(
+            "ccc await",
+            f"await group {group.id} held: {cold_gate.held_text(answer, group.session_id)}",
+        )
+
+
+def _deliver_one(  # pylint: disable=too-many-return-statements  # one per outcome
+    ctx: _Ctx, group: AwaitGroup, live: LiveSession | None
+) -> None:
     session = ctx.store.get(group.session_id)
     reason = preflight(group, session)
     if reason == "wait":
@@ -230,9 +276,16 @@ def _deliver_one(ctx: _Ctx, group: AwaitGroup, live: LiveSession | None) -> None
             )
         return
     assert session is not None  # preflight refused a missing row
+    if group.fresh:
+        _hold_fresh(ctx, group)
+        return
     verdict = live_verdict(group, live)
     if verdict == "wait":
         ctx.report.waiting.append(group.id)
+        return
+    answer = cold_gate.ask(group.session_id, group.config_dir)
+    if not answer.start:
+        _hold_cold(ctx, group, answer)
         return
     if verdict == "type":
         assert live is not None  # live_verdict types only into a live entry
@@ -244,8 +297,9 @@ def _deliver_one(ctx: _Ctx, group: AwaitGroup, live: LiveSession | None) -> None
     kind = _winner_kind(ctx.store, group)
     if ctx.launcher(group.id, token):
         ctx.report.launched.append(group.id)
-        what = "a new session starting" if group.fresh else "session resuming"
-        ctx.notify(group.id, f"await group {group.id} fired ({kind}); {what} in a new tab")
+        ctx.notify(
+            group.id, f"await group {group.id} fired ({kind}); session resuming in a new tab"
+        )
     else:
         ctx.fail(group, token, "no terminal tab could be opened")
 
@@ -255,14 +309,21 @@ def _deliver_one(ctx: _Ctx, group: AwaitGroup, live: LiveSession | None) -> None
 _WAIT_CODES = frozenset({"no_tab", "not_running", "background", "account_conflict"})
 
 
-def _paste_live(  # pylint: disable=too-many-return-statements  # one per D3 outcome
+def _paste_live(  # pylint: disable=too-many-return-statements,too-many-branches  # D3 outcomes
     ctx: _Ctx, group: AwaitGroup, live: LiveSession
 ) -> None:
     """Verdict ``type``: paste the prompt behind the paste guard (tp#1867 D3/D4, P1)."""
     token = group.delivery_token
     claimed: list[bool] = []
+    cold: list[cold_gate.Answer] = []
 
     def claim() -> bool:
+        # Asked again here, right before the paste: the machine may have slept since the
+        # first answer. Before the CAS, so a hold has nothing to undo.
+        answer = cold_gate.ask(group.session_id, group.config_dir)
+        if not answer.start:
+            cold.append(answer)
+            return False
         if not ctx.store.mark_delivering(group.id, token, ctx.now):
             return False
         claimed.append(True)
@@ -284,7 +345,9 @@ def _paste_live(  # pylint: disable=too-many-return-statements  # one per D3 out
         return
     code = result.refusal
     if code == "claim_lost":
-        return  # another deliverer took it
+        if cold:
+            _hold_cold(ctx, group, cold[0])
+        return  # else another deliverer took it
     if code in _WAIT_CODES:
         ctx.report.waiting.append(group.id)
         return

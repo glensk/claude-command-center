@@ -350,6 +350,8 @@ def test_fresh_group_marker_and_delivery_mode_line() -> None:
     fresh = AwaitGroup(id=5, session_id=SID, cwd="/x/proj", until_epoch=int(now) + 60, fresh=True)
     sources = [_src("zoho-reply", '{"ticket": "7"}')]
     assert await_view.delivery_marker(fresh) == "→ new session"
+    fired = AwaitGroup(id=5, session_id=SID, state="fired", fresh=True)
+    assert await_view.delivery_marker(fired) == "→ start it: ccc fire-await 5"
     assert await_view.summary(fresh, sources, now).endswith(" · → new session")
     fields = dict(await_view.detail_lines(await_view.AwaitEntry(fresh, sources, None), "/x"))
     assert fields["Delivery mode"] == "fresh — starts a new session in proj"

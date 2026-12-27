@@ -76,6 +76,7 @@ def pytest_configure(config: pytest.Config) -> None:
         "real_signal: opt OUT of the os.kill / os.killpg guard and the tmux/kill/ccc Popen guard",
         "real_osascript: opt OUT of the osascript Popen guard (see _guard_real_spawns)",
         "real_iterm: opt OUT of the iTerm Python API guard (see _guard_real_iterm_api)",
+        "real_cold_gate: ask the configured gate script (see _stub_cold_gate)",
         "real_title_writer: keep the real surface._write_tty (OSC 2 to a tty; tests use a pty)",
     ):
         config.addinivalue_line("markers", line)
@@ -432,6 +433,17 @@ def _stub_reboot_reservation_tp(monkeypatch: pytest.MonkeyPatch) -> None:
         raise FileNotFoundError("tp is stubbed out in the test suite")
 
     monkeypatch.setattr(reboot_reservations, "spawn_tp", _no_tp)
+
+
+@pytest.fixture(autouse=True)
+def _stub_cold_gate(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every session may be started by automation, and no gate script runs: without one,
+    ccc holds every delivery. ``@pytest.mark.real_cold_gate`` keeps the real question."""
+    if request.node.get_closest_marker("real_cold_gate"):
+        return
+    from command_center import cold_gate
+
+    monkeypatch.setattr(cold_gate, "ask", lambda *_a: cold_gate.Answer(cold_gate.START))
 
 
 @pytest.fixture(autouse=True)

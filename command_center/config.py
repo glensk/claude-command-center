@@ -506,6 +506,9 @@ DEFAULTS: dict[str, object] = {
     "resume_max_attempts": 3,  # give up auto-resuming a session after this many failed tries
     "resume_launch_timeout_sec": 900,  # launched resume idle this long with no progress => retry
     "resume_continue_script": "",  # claude-session-continue.py path ("" = auto-resolve)
+    # The script that says whether automation may start a session (cold_gate.py). "" =
+    # hooks/cold-gate.py in the Claude home. Missing or failing: deliveries are HELD.
+    "cold_gate_script": "",
     "nag_every_n_turns": 1,  # remind to set an AIM every Nth prompt (1=every, 0=never)
     "nudge_unchecked_every_n_turns": 4,  # remind agent to tick finished sub-goals (0 = never)
     "file_lock_enabled": True,  # serialize same-file edits across sessions (PreToolUse lock)
@@ -1537,6 +1540,7 @@ class Config:
     resume_max_attempts: int = 3
     resume_launch_timeout_sec: int = 900
     resume_continue_script: str = ""
+    cold_gate_script: str = ""  # may automation start a session? ("" = default path)
     nag_every_n_turns: int = 1
     nudge_unchecked_every_n_turns: int = 4
     file_lock_enabled: bool = True

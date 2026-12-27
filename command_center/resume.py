@@ -23,6 +23,10 @@ account's limit is active right now, so it invalidates a confirmation persisted 
 an earlier resume cycle (and a leftover signal file) instead of dispatching an
 immediate — premature — resume into the still-active limit.
 
+A COLD session is never revived by automation (:mod:`cold_gate`): right before the reap,
+:func:`_held_by_gate` puts its entry back in the queue, with no attempt counted, and one
+notice names the start line. Once its user typed in it, the planner adopts it as resumed.
+
 Every dispatched resume and queue/gate transition is appended to
 ``app_home()/resume.log`` (TSV: timestamp, event, session id, detail), so "which
 sessions did ccc restart, and when?" is a grep.
@@ -55,7 +59,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config
+from . import cold_gate, config
 from .adapters.claude import ClaudeAdapter
 from .core import reconcile
 from .livestatus import pid_alive as _pid_alive
@@ -80,6 +84,9 @@ _BACKOFF_CAP_MS = 5 * 3600 * 1000
 # account label, which is a non-empty key of ``config.claude_config_dirs()``.
 _DEFAULT_KEY = ""
 UNATTRIBUTED = "?"
+
+# ``Entry.fail_reason`` of an entry the cold gate holds: ``held: <cold_gate code>``.
+_HELD_PREFIX = "held: "
 
 _NOTIFIED: set[str] = set()  # one-shot notify keys for this watcher process
 _REPO_CACHE: dict[str, str] = {}
@@ -331,12 +338,15 @@ def will_auto_resume(
     entries, and legacy rate-limit ``failed`` entries (which the next watcher tick
     revives), keep the ``▶``: they WILL retry. Pass *queue* (one ``load_state()``
     snapshot per render pass) so the TUI does not re-read the queue file per row;
-    ``None`` falls back to a lazy single load.
+    ``None`` falls back to a lazy single load. An entry held as COLD loses the promise
+    too: only its user revives it.
     """
     if not (cfg.resume_halted and is_resumable(session, adapter)):
         return False
     state = queue if queue is not None else load_state()
     entry = state.entries.get(session.session_id)
+    if entry is not None and entry.fail_reason == _HELD_PREFIX + cold_gate.COLD:
+        return False
     if entry is None or entry.state != "failed":
         return True
     return entry.fail_reason == "re-halted on the limit"  # legacy → revived next tick
@@ -852,6 +862,34 @@ def reset_signals_present(accounts_in_play: set[str]) -> set[str]:
     return {account for account in accounts_in_play if _signal_path(account).exists()}
 
 
+def _held_by_gate(action: Action, config_dir: str, state: QueueState, cfg: config.Config) -> bool:
+    """Ask the cold gate about *action*'s session; True = held, its entry is queued again.
+
+    Undoes the planner's dispatch: no attempt, the stagger slot free for another repo, the
+    next try one daemon pass ahead (the watcher may exit until then). The reason is kept in
+    the persisted entry, so a watcher started later does not repeat the notice.
+    """
+    entry = state.entries.get(action.session_id)
+    answer = cold_gate.ask(action.session_id, config_dir)
+    if answer.start:
+        if entry is not None and entry.fail_reason.startswith(_HELD_PREFIX):
+            entry.fail_reason = ""
+        return False
+    text = cold_gate.held_text(answer, action.session_id)
+    _log("held", action.session_id, text)
+    reason = _HELD_PREFIX + answer.code
+    if answer.notable and (entry is None or entry.fail_reason != reason):
+        notify("ccc resume-halted", f"halted session held: {text}", cfg.notify)
+    if entry is not None:
+        entry.state = "queued"
+        entry.launched_at = 0
+        entry.baseline_offset = 0
+        entry.fail_reason = reason
+        entry.retry_not_before = config.hold_lease(cfg, now_ms() // 1000) * 1000
+    state.last_launch_at = 0  # the planner dispatched, so the previous stagger was over
+    return True
+
+
 def apply_actions(  # pylint: disable=too-many-branches,too-many-statements  # one dispatch per action kind
     actions: list[Action],
     state: QueueState,
@@ -862,6 +900,7 @@ def apply_actions(  # pylint: disable=too-many-branches,too-many-statements  # o
     """Perform the planner's effects (mutates *state* for reset-wait bookkeeping)."""
     from . import limitswitch  # pylint: disable=import-outside-toplevel  # cycle-free at call time
 
+    gate_held: dict[str, bool] = {}  # one answer covers a session's reap + launch pair
     for action in actions:
         # Re-checked HERE, not only in the planner: `plan()` also acts on queue entries
         # recorded in earlier ticks, so a session that left `candidates()` (because a
@@ -910,6 +949,12 @@ def apply_actions(  # pylint: disable=too-many-branches,too-many-statements  # o
                     entry.state = "failed"
                     entry.fail_reason = _fail_reason
                 _log("refuse", action.session_id, _fail_reason)
+                continue
+        if action.kind in ("reap", "launch_resume"):
+            if action.session_id not in gate_held:
+                seat = (session_row.config_dir if session_row is not None else "") or ""
+                gate_held[action.session_id] = _held_by_gate(action, seat, state, cfg)
+            if gate_held[action.session_id]:
                 continue
         if action.kind == "reap":
             _reap_fresh(adapter, store, action.session_id)
