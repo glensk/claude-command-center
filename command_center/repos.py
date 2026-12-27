@@ -29,13 +29,13 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
     _direct_run(__file__)
 
-
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import os
 import shlex
 import subprocess
 from pathlib import Path
 
-from . import config, repo_resolver  # pylint: disable=wrong-import-position  # direct-run shim
+from . import config, repo_resolver
 
 # Hidden / tooling dirs that live alongside real categories & repos but aren't either.
 _SKIP = {".git", ".vscode", ".mypy_cache", ".ruff_cache", ".pytest_cache", "__pycache__", ".venv"}
