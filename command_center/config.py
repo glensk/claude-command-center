@@ -570,6 +570,10 @@ DEFAULTS: dict[str, object] = {
     # Shell template to scaffold a new repo, with {category} and {name} placeholders (run via
     # the shell). "" hides/disables the TUI "create new repo" affordance.
     "create_repo_command": "",
+    # "<host>/<owner>" that create_repo_command creates repos under. Read only on a host whose
+    # repos moved to a code root (repo_resolver.py): a new repo's checkout is
+    # <code_root>/<host>/<owner>/<name>. "" there = the TUI refuses to create one.
+    "new_repo_owner": "",
     # launchd agent label prefix (macOS). The periodic daemon agent uses this label; the
     # WatchPaths future-sync agent derives "<prefix>.ccc-future-sync" (the label minus its
     # last dot-segment), like the quota-probe agent.
@@ -1569,6 +1573,7 @@ class Config:
     repo_root: str = ""
     category_colors: dict[str, str] = field(default_factory=dict)
     create_repo_command: str = ""
+    new_repo_owner: str = ""
     launchd_label: str = "com.claude-command-center"
     launchd_external_labels: list[str] = field(default_factory=list)  # skipped by installers
     tmux_session: str = "ccc"

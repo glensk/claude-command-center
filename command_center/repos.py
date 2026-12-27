@@ -209,17 +209,47 @@ def repo_path(category: str, repo: str) -> Path:
     return git_base() / category / repo
 
 
-def parse_repo_path(arg_string: str) -> Path | None:
+class NewRepoRefused(ValueError):
+    """The checkout of a new repo cannot be named; the message says what is missing."""
+
+
+def parse_repo_path(arg_string: str, cfg: config.Config | None = None) -> Path | None:
     """The repo working directory implied by ``<category> <name> …`` create args.
 
     The create command takes ``<category> <repo_name>`` as its first two positional
-    arguments, so the new repo lands at ``<repo_root>/<category>/<name>``. Returns
-    ``None`` when fewer than two positionals are present.
+    arguments. A repo that exists already is where :func:`repo_path` says. A new one lands
+    at ``<repo_root>/<category>/<name>``, or, on a host whose repos moved to a code root
+    (:func:`repo_resolver.uses_code_root`), at the resolver's
+    ``<code_root>/<new_repo_owner>/<name>``. Returns ``None`` when fewer than two
+    positionals are present; raises :class:`NewRepoRefused` when the code-root place is
+    not known (``new_repo_owner`` unset or malformed, a bad name).
     """
     positional = [token for token in shlex.split(arg_string) if not token.startswith("-")]
-    if len(positional) >= 2:
-        return git_base() / positional[0] / positional[1]
-    return None
+    if len(positional) < 2:
+        return None
+    category, name = positional[:2]
+    path = repo_path(category, name)
+    if (
+        not repo_resolver.uses_code_root()
+        or any((r.category, r.name) == (category, name) for r in repo_resolver.entries())
+        or path.is_dir()
+    ):
+        return path
+    owner = (cfg or config.load_config()).new_repo_owner.strip()
+    if not owner:
+        raise NewRepoRefused(
+            f"no host and owner known for the new repo {name!r}: "
+            'set new_repo_owner = "<host>/<owner>" in the config'
+        )
+    parts = owner.split("/")
+    if len(parts) != 2 or any(part in ("", ".", "..") for part in parts):
+        raise NewRepoRefused(f"new_repo_owner must be <host>/<owner>, not {owner!r}")
+    if "/" in name or name in (".", ".."):
+        raise NewRepoRefused(f"{name!r} is not a repo name")
+    found = repo_resolver.new_repo_dir(parts[0], parts[1], name)
+    if found is None:
+        raise NewRepoRefused(f"the code-root resolver names no place for {owner}/{name}")
+    return found
 
 
 def create_repo(arg_string: str, cfg: config.Config | None = None) -> tuple[bool, str]:

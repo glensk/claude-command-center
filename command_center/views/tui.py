@@ -80,6 +80,7 @@ from .. import (
     nixos_overseer,
     quota,
     refreshgate,
+    repo_resolver,
     repos,
     resume,
     routing,
@@ -4661,7 +4662,12 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         def got_args(arg_string: str | None) -> None:
             if not arg_string or not arg_string.strip():
                 return
-            path = repos.parse_repo_path(arg_string)
+            try:
+                path = repos.parse_repo_path(arg_string, self.cfg)
+            except repos.NewRepoRefused as exc:
+                msg = f"Repo not created: {exc}."
+                self.notify(msg, severity="error", timeout=10, markup=False)
+                return
             if path is None:
                 self.notify("Need '<category> <name>' to create a repo.", severity="error")
                 return
@@ -4761,9 +4767,14 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         """
         if (store := self.store) is None or (session := store.get(sid)) is None:
             return
-        if not (session.cwd and os.path.isdir(session.cwd)):
+        try:
+            cwd = repos.launch_cwd(session.cwd or "")  # the checkout may have moved
+        except repo_resolver.RepoHeld as exc:
+            self.notify(f"Job not started: {exc}", severity="error", timeout=10, markup=False)
+            return
+        if not (cwd and os.path.isdir(cwd)):
             self.notify(
-                f"Repo not found: {session.cwd or '?'} — create it first.",
+                f"Repo not found: {cwd or '?'} — create it first.",
                 severity="error",
                 timeout=10,
             )
@@ -4784,14 +4795,14 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
 
             def handle(confirmed: bool | None) -> None:
                 if confirmed:
-                    self._open_job_tab(sid, session.cwd, force=True)
+                    self._open_job_tab(sid, cwd, force=True)
 
             self.push_screen(
                 ConfirmScreen("\n".join(parts), yes_label="Start anyway", no_label="Cancel"),
                 handle,
             )
             return
-        self._open_job_tab(sid, session.cwd)
+        self._open_job_tab(sid, cwd)
 
     def _open_job_tab(self, sid: str, cwd: str, force: bool = False) -> None:
         """Open the new tab running ``ccc start-job`` (``--force`` skips its re-ask)."""

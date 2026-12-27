@@ -273,6 +273,27 @@ def repo_dir(repo: str) -> Path | None:
         return None
 
 
+def uses_code_root() -> bool:
+    """True when at least one repo of this host's registry has moved to the code root; a
+    host whose repos are all still in the tree (or without a resolver) is a plain tree."""
+    found = _resolver()
+    return found is not None and any(
+        entry.get("state", "moved") == "moved" for entry in found[1].repos.values()
+    )
+
+
+def new_repo_dir(host: str, owner: str, repo: str) -> Path | None:
+    """Where the resolver puts the checkout of a repo it does not list yet, else None."""
+    found = _resolver()
+    if found is None:
+        return None
+    cr, reg = found
+    try:
+        return Path(cr.code_dir({"host": host, "owner": owner, "repo": repo}, Path(reg.root)))
+    except (cr.CodeRootError, OSError, ValueError):
+        return None
+
+
 __all__ = [
     "API_VERSION",
     "MODULE_ENV",
@@ -285,8 +306,10 @@ __all__ = [
     "fenced",
     "lookup",
     "module",
+    "new_repo_dir",
     "registry",
     "repo_dir",
     "repo_id",
     "reset",
+    "uses_code_root",
 ]

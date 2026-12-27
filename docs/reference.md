@@ -22,7 +22,10 @@ Where a resume cannot work, `ccc ls` prints the reason instead of the link (`fol
 identified by (repo id, path below the checkout), so the old and the new spelling of one
 file contend. `ccc quiesce <repo>` pauses new starts in one repo and lists its live
 sessions, workers, file locks (also those held from another repo) and queued starts
-(exit 0 quiet, 1 busy); `-l` lists only, `-r` releases. Without the resolver nothing
+(exit 0 quiet, 1 busy); `-l` lists only, `-r` releases. Once a repo of the host has
+moved, a repo created from the TUI gets the path `<code_root>/<host>/<owner>/<name>`: set
+`new_repo_owner = "<host>/<owner>"` in the config to where your `create_repo_command`
+creates it (unset: the TUI says so and creates nothing). Without the resolver nothing
 changes. `CCC_CODEROOT_MODULE` / `CCC_CODEROOT_REGISTRY` point at another resolver or
 registry file (empty: none).
 

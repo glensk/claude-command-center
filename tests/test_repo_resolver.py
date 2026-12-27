@@ -8,14 +8,24 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from coderootstub import Layout, fence, install, set_state
 from storestub import _TTL, _store
 
-from command_center import colors, repo_quiesce, repo_resolver, repos, resume, terminal
+from command_center import (
+    colors,
+    config,
+    repo_quiesce,
+    repo_resolver,
+    repos,
+    resume,
+    terminal,
+)
 from command_center.models import LiveSession
 from command_center.store import Store
+from command_center.views.tui import CommandCenterApp
 
 
 @pytest.fixture(name="layout")
@@ -60,6 +70,65 @@ def test_old_future_job_launches_in_the_new_checkout(layout: Layout) -> None:
     set_state(layout, "alpha", "moved")
     assert repos.launch_cwd(old) == str(layout.new("alpha", ".worktrees.noindex", "w1"))
     assert repos.launch_cwd(str(layout.new("alpha"))) == str(layout.new("alpha"))
+
+
+def test_new_repo_goes_to_the_code_root_once_repos_moved(layout: Layout) -> None:
+    """A repo created on a moved host got a path below the abandoned tree."""
+    cfg = config.Config(new_repo_owner="example.org/team")
+    assert repos.parse_repo_path("llms fresh", cfg) == layout.legacy / "llms" / "fresh"  # a tree
+    set_state(layout, "alpha", "moved")
+    assert repos.parse_repo_path("llms fresh -p", cfg) == layout.new("fresh")
+    # Existing repos stay where they are: moved, still in the tree, in the tree but unlisted.
+    (layout.legacy / "llms" / "unlisted").mkdir()
+    assert repos.parse_repo_path("llms alpha", cfg) == layout.new("alpha")
+    assert repos.parse_repo_path("infra beta", cfg) == layout.old("beta")
+    assert repos.parse_repo_path("llms unlisted", cfg) == layout.legacy / "llms" / "unlisted"
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "missing"),
+    [
+        ("", "fresh", "set new_repo_owner"),
+        ("example.org", "fresh", "<host>/<owner>"),
+        ("example.org/..", "fresh", "<host>/<owner>"),
+        ("example.org/team", "a/b", "not a repo name"),
+    ],
+)
+def test_new_repo_without_a_known_place_is_refused_and_not_created(
+    layout: Layout, owner: str, name: str, missing: str
+) -> None:
+    """The TUI names what is missing and neither runs the create command nor opens a job."""
+    set_state(layout, "alpha", "moved")
+    said: list[str] = []
+    app = SimpleNamespace(
+        cfg=config.Config(new_repo_owner=owner),
+        notify=lambda text, **_kw: said.append(text),
+        push_screen=lambda _screen, done: done(f"llms {name}"),
+        _spawn_repo_create=lambda *_a: pytest.fail("created"),
+        _open_new_job_dialog=lambda *_a: pytest.fail("job dialog opened"),
+    )
+    CommandCenterApp._new_repo_then_job(app, "llms")  # type: ignore[arg-type]
+    assert len(said) == 1 and missing in said[0]
+
+
+def test_tui_starts_a_job_whose_repo_moved(layout: Layout, tmp_path: Path) -> None:
+    """The TUI checked the stored folder and refused a moved repo with "Repo not found"."""
+    said: list[str] = []
+    opened: list[tuple[str, str]] = []
+    with _store(tmp_path) as store:
+        store.create_draft("job", str(layout.old("alpha")), "aim")
+        app = SimpleNamespace(
+            store=store,
+            notify=lambda text, **_kw: said.append(text),
+            _open_job_tab=lambda sid, cwd: opened.append((sid, cwd)),
+        )
+        set_state(layout, "alpha", "moved")
+        layout.old("alpha").rmdir()
+        CommandCenterApp._start_job(app, "job")  # type: ignore[arg-type]
+        assert (said, opened) == ([], [("job", str(layout.new("alpha")))])
+        repos.set_paused("alpha", True)
+        CommandCenterApp._start_job(app, "job")  # type: ignore[arg-type]
+        assert len(opened) == 1 and "paused" in said[0]
 
 
 @pytest.mark.parametrize("hold", ["ambiguous", "fenced", "paused"])
