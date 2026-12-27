@@ -75,10 +75,10 @@ tp#3247 B11x (the runner fixes):
   specs changed since is ``inconclusive``.
 * **Post-boot** — the firing records the generation's fixture launches
   (``generations/<gen>.json``); the changed-boot reconciliation of that generation, once the
-  hold is released, submits each requeued fixture launch through the exact selector pinned
-  to its recorded seat (:func:`relaunch_fixtures`; nothing else would start it), retries
-  ``busy`` within :data:`RECOVERY_BUDGET_SEC` and records each launch's verdict, so a
-  repeated tick sees the admitted successor and starts nothing.
+  hold is released, starts nothing: it names each requeued fixture launch's command, the
+  exact selector pinned to its recorded seat (:func:`relaunch_fixtures`), for a person to
+  type. Later ticks read those launches again for :data:`FOLLOW_FOR`
+  (:func:`follow_fixtures`) and record the ``admitted`` successor or the ``ended`` launch.
 """
 
 from __future__ import annotations
@@ -101,6 +101,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -144,10 +145,10 @@ PREFLIGHT_SLACK = timedelta(minutes=15)
 PREFLIGHT_HOLD_REASON = "update-window drill preflight"
 SUBPROCESS_TIMEOUT_SEC = 120
 TEST_REPO_SUFFIX = "-test"
-#: tp#3247 B11x: the exact selector's contention retry (same launch) and the post-boot
-#: relaunch's recovery budget.
+#: tp#3247 B11x: the exact selector's contention retry while staging (same launch).
 STAGE_RETRY_SEC = 10.0
-RECOVERY_BUDGET_SEC = 300.0
+#: How long later ticks read the fixture launches named after a restart again.
+FOLLOW_FOR = timedelta(days=7)
 #: The exact selector's verdicts worth another try against the same launch.
 RETRY_VERDICTS = frozenset({"busy"})
 LEASED = "leased"
@@ -155,8 +156,8 @@ LEASED = "leased"
 READY_STATES = frozenset({"ready", "waiting"})
 LIVE_STATES = frozenset({"leased", "running"})
 ENDED_STATES = frozenset({"done", "failed", "dead", "cancelled"})
-#: A post-boot relaunch verdict that never starts anything again.
-RELAUNCH_FINAL = frozenset({LEASED, "admitted", "ended"})
+#: A post-boot verdict no later tick reads again.
+RELAUNCH_FINAL = frozenset({"admitted", "ended"})
 NO_NUDGE = {"TP_DISPATCH_NUDGE": "0"}
 CC_WORKER = "cc-worker.py"
 #: tp#3247 B11w: the worker proof's refusal when ``cc-worker.py list -j`` predates B11u.
@@ -642,6 +643,11 @@ def add_launch(doc: Any, item: int) -> tuple[int | None, str]:  # pylint: disabl
     return launch, ""
 
 
+def _selector(launch: int) -> list[str]:
+    """``tp``'s arguments that lease exactly *launch*."""
+    return ["dispatch", "-o", "-i", "-m", "on", "-c", "1", "-F", str(launch)]
+
+
 def _prompt(kind: str, run_id: str, nonce: str) -> str:
     keep = (
         f"Your drill nonce is {nonce}. Keep it only in this conversation: never write it to a "
@@ -794,8 +800,7 @@ class Stager:
         """``tp dispatch -o -i -m on -c 1 -F <launch> -j`` with ``TP_CLAUDE_ACCOUNT`` pinned
         to *seat*; ``busy`` retried against the same launch until *until* → the verdict
         (``tries`` added)."""
-        argv = [self._exe("tp"), "dispatch", "-o", "-i", "-m", "on", "-c", "1"]
-        argv += ["-F", str(launch), "-j"]
+        argv = [self._exe("tp"), *_selector(launch), "-j"]
         tries = 0
         while True:
             tries += 1
@@ -1631,28 +1636,27 @@ def _preflight_receipts(
 # Post-boot relaunch (ccc update-window, changed boot)
 # --------------------------------------------------------------------------- #
 def relaunch_fixtures(deps: DrillDeps, generation: str) -> dict[str, Any] | None:
-    """Submit each requeued fixture launch of the drill *generation* through the exact
-    selector, pinned to its recorded seat (``None``: not a drill generation).
+    """Name the command of each requeued fixture launch of the drill *generation*: the exact
+    selector, pinned to its recorded seat (``None``: not a drill generation). Starts nothing.
 
     Called by the changed-boot reconciliation of ``ccc update-window`` once the hold is
-    released (never on the same boot). ``busy`` is retried within
-    :data:`RECOVERY_BUDGET_SEC`; each launch's verdict is persisted before and after its
-    submission, and a launch already ``leased`` / ``admitted`` (a new attempt running) /
-    ``ended`` is never submitted again."""
+    released (never on the same boot), then by :func:`follow_fixtures`. Each launch's
+    verdict is persisted; ``named`` and ``not_requeued`` are read again on every call until
+    the launch is ``admitted`` (a new attempt running) or ``ended``."""
     path = deps.home() / GENERATIONS_DIR / f"{generation}.json"
     record = _read_json(path)
     if not record or not isinstance(record.get("fixtures"), list):
         return None
     stager = deps.the_stager()
+    record.setdefault("relaunch_at", _stamp(deps))
     state: dict[str, Any] = record.setdefault("relaunch", {})
-    until = deps.monotonic() + RECOVERY_BUDGET_SEC
     for fixture in record["fixtures"]:
         launch = _int_id((fixture or {}).get("launch"))
         if launch is None:
             continue
         key = str(launch)
         if (state.get(key) or {}).get("verdict") in RELAUNCH_FINAL:
-            continue  # a repeated tick: the successor is admitted, nothing starts
+            continue
         row = stager.launch_row(launch)
         st, attempt = str(row.get("state") or ""), str(row.get("attempt_id") or "")
         entry: dict[str, Any] = {"at": _stamp(deps), "state": st or None}
@@ -1661,20 +1665,42 @@ def relaunch_fixtures(deps: DrillDeps, generation: str) -> dict[str, Any] | None
         elif st in ENDED_STATES:
             entry.update(verdict="ended")
         elif st != "ready":
-            entry.update(verdict="not_requeued")  # retried by a later tick
+            entry.update(verdict="not_requeued")  # read again by a later tick
         else:
-            state[key] = {**entry, "verdict": "submitting"}
-            _write_json(path, record)
-            lease = stager.submit(launch, str(fixture.get("seat") or ""), until)
-            entry.update(
-                verdict=str(lease.get("verdict")),
-                reason=lease.get("reason"),
-                attempt=lease.get("attempt"),
-                tries=lease.get("tries"),
-            )
+            seat = str(fixture.get("seat") or "")
+            entry.update(verdict="named", seat=seat, command=start_command(launch, seat))
         state[key] = entry
         _write_json(path, record)
     return {"generation": generation, "relaunch": state}
+
+
+def start_command(launch: int, seat: str) -> str:
+    """The shell line that starts fixture *launch* on *seat*, for a person to type."""
+    argv = ["tp", *_selector(launch)]
+    return f"TP_CLAUDE_ACCOUNT={shlex.quote(seat)} {shlex.join(argv)}"
+
+
+def follow_fixtures(deps: DrillDeps) -> dict[str, Any] | None:
+    """Read the newest drill generation's unsettled fixture launches again
+    (``None``: nothing to follow).
+
+    Its manifest is finished in the tick that names the commands, so the later ticks reach
+    it only here. A generation :func:`relaunch_fixtures` never saw (no restart) is left
+    alone, and one older than :data:`FOLLOW_FOR` is given up."""
+    paths = sorted((deps.home() / GENERATIONS_DIR).glob("*.json"))
+    record = _read_json(paths[-1]) if paths else None
+    state = (record or {}).get("relaunch")
+    if not record or not isinstance(state, dict):
+        return None
+    if all((entry or {}).get("verdict") in RELAUNCH_FINAL for entry in state.values()):
+        return None  # also when empty: not restarted
+    try:
+        since = datetime.fromisoformat(str(record.get("relaunch_at")))
+    except ValueError:
+        return None
+    if deps.now() - since > FOLLOW_FOR:
+        return None
+    return relaunch_fixtures(deps, paths[-1].stem)
 
 
 # --------------------------------------------------------------------------- #

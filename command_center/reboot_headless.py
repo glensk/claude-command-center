@@ -67,6 +67,7 @@ import errno
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -670,9 +671,11 @@ REC_DONE = "finished"
 REC_RECOVERED = "recovered"
 REC_OWNER = "owner"
 REC_OPEN = "open"
-#: One recovery is tried this often; cc-worker asks for a retry 30 s after a lost launch.
-RECOVER_TRIES = 2
-RECOVER_RETRY_SEC = 35.0
+
+
+def recover_command(worker: str, park: str) -> str:
+    """The one line with which the user starts a checkpointed *worker* again."""
+    return shlex.join([CC_WORKER, "reboot-checkpoint", "-r", "-w", worker, "-g", park])
 
 
 def _worker_owners(deps: HeadlessDeps, exe: str, sessions: list[str]) -> dict[str, Any] | None:
@@ -684,36 +687,22 @@ def _worker_owners(deps: HeadlessDeps, exe: str, sessions: list[str]) -> dict[st
     return {str(r["name"]): r.get("owner_session") for r in rows if isinstance(r, dict)}
 
 
-def _recover_worker(
-    deps: HeadlessDeps, exe: str, worker: str, park: str, sleep: Callable[[float], None]
-) -> tuple[str, str]:
-    """``cc-worker.py reboot-checkpoint -r`` (safe to repeat); recovered only by its reply."""
-    why = ""
-    for attempt in range(RECOVER_TRIES):
-        if attempt:
-            sleep(RECOVER_RETRY_SEC)
-        code, out, err = deps.run([exe, "reboot-checkpoint", "-r", "-w", worker, "-g", park, "-j"])
-        doc = _json(out)
-        doc = doc if isinstance(doc, dict) else {}
-        if code == 0 and doc.get("result") == "recovered" and doc.get("successor"):
-            return REC_RECOVERED, f"started again as {doc['successor']}"
-        why = str(doc.get("result") or _tail(code, out, err))[:200]
-    return REC_OPEN, f"not started again: {why}"
-
-
-def recover(
+def recover(  # pylint: disable=too-many-locals  # the reads, then one verdict per entry
     deps: HeadlessDeps,
     data: dict[str, Any],
     park: str,
     owners: dict[str, str],
-    sleep: Callable[[float], None],
+    waiting: dict[str, str],
 ) -> list[dict[str, Any]]:
-    """What became of every ledger entry of *park*, with the relay-owned workers started again.
+    """What became of every ledger entry of *park*. Only reads: nothing is started.
 
     *owners* maps each session that goes on by itself (a successor, or an old session left
-    running) to its park entry: its workers are its own business. A dispatch launch or worker
-    is requeued by its checkpoint and runs again only through the dispatcher, so it is
-    reported open here, never started.
+    running) to its park entry: its workers are its own business. *waiting* maps each old
+    session whose handoff waits for its start line to that transfer. A checkpointed worker
+    without a running owner stays open, named with its command (:func:`recover_command`),
+    behind the handoff its owner waits for; one that has a next generation by now is
+    ``recovered``. A dispatch launch or worker is requeued by its checkpoint and runs again
+    only through the dispatcher.
     """
     entries = (data.get("headless") or {}).get("entries") or []
     exe = deps.which(CC_WORKER)
@@ -721,10 +710,12 @@ def recover(
     sessions = sorted({*owners, *(str(e.get("session_id")) for e in data.get("entries", []))})
     known: dict[str, Any] | None = None
     overseers: dict[str, str] = {}
+    successors: dict[str, str] = {}
     if exe and any(e.get("outcome") == DONE_CHECKPOINT for e in workers):
         known = _worker_owners(deps, exe, sessions) if sessions else {}
         rows = _status(deps, exe, ["reboot-checkpoint", "-s", "-g", park, "-j"])
         overseers = {str(r.get("worker")): str(r.get("overseer") or "") for r in rows or ()}
+        successors = {str(r.get("worker")): str(r.get("superseded_by") or "") for r in rows or ()}
     found: list[dict[str, Any]] = []
     for entry in entries:
         owner, state = "", REC_OPEN
@@ -741,12 +732,17 @@ def recover(
             if overseers.get(name) == "dispatch":
                 owner, why = "dispatcher", "requeued: runs again only through the tp dispatcher"
             elif known is None or not overseers.get(name) or not exe:
-                why = "its owner could not be read: not started again"
+                why = "its owner could not be read: not started"
             elif session in owners:
                 owner, state, why = str(session), REC_OWNER, "left to its owner session"
+            elif successors.get(name):
+                owner, state = str(session or ""), REC_RECOVERED
+                why = f"started again as {successors[name]}"
             else:
                 owner = str(session or "")
-                state, why = _recover_worker(deps, exe, name, park, sleep)
+                why = f"not started: {recover_command(name, park)}"
+                if owner in waiting:
+                    why = f"waits for handoff {waiting[owner]}, {why}"
         found.append(
             {"kind": entry["kind"], **_ident(entry), "owner": owner, "state": state, "detail": why}
         )

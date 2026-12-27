@@ -36,7 +36,9 @@ Two more candidate sets (tp#2172), each from its own indexed query:
   :data:`HEARTBEAT_STALE_MS` and its ``start_pid`` is not provably gone; a transfer with no
   heartbeat (an older build) is live while a ``continue-session start`` runs among the
   source pid's descendants in the pass's ONE ``ps`` table (any such process when the source
-  is unknown). An unreadable ``ps`` counts as live: the transfer is left alone.
+  is unknown). An unreadable ``ps`` counts as live: the transfer is left alone. A stored
+  handoff whose launch nobody claimed is not aborted: it is ``authorized`` again
+  (``wait_again``) and waits for its start line; nothing is launched here.
 * a ``failed`` transfer whose successor recorded an accept refusal (``accept_refused_at``),
   or was orphaned by a ``no-first-turn`` abort (tp#2326 D6: the same stamp, written by the
   abort in ``start`` or in this sweep; a ``no-accept`` abort stamps nothing, that successor
@@ -430,7 +432,8 @@ def _start_live(sweep: _Pass, transfer: Transfer) -> bool:
 
 
 def _abort_dead(sweep: _Pass, transfer: Transfer, watch: Any) -> None:
-    """Abort *transfer* when its successor is dead and no ``start`` drives it any more."""
+    """Abort *transfer* when its successor is dead and no ``start`` drives it any more; a
+    stored handoff whose launch nobody claimed goes back to waiting instead."""
     from . import continue_session
 
     registry = cast("ClaudeAdapter", _SnapshotRegistry(sweep.snapshot))
@@ -440,6 +443,15 @@ def _abort_dead(sweep: _Pass, transfer: Transfer, watch: Any) -> None:
     if not verdict.startswith(continue_session.DEAD_PREFIX) or _start_live(sweep, transfer):
         return
     tid = transfer.transfer_id
+    if continue_session.unclaimed_handoff(transfer, verdict):
+        # A lost step: claimed or launched again since the query. A later pass judges it.
+        if sweep.dry_run or sweep.store.wait_again(transfer, sweep.now):
+            print(
+                f"ccc daemon: handoff {tid}: no tab started its successor; it waits for its "
+                "start line again" + (" (dry run: not written)" if sweep.dry_run else ""),
+                file=sys.stderr,
+            )
+        return
     if sweep.dry_run:
         sweep.report.handoff_aborted.append(tid)
         return

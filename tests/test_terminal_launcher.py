@@ -173,6 +173,8 @@ def test_start_job_launch_no_grant_appends_the_flag(
     assert rec.calls[-1][-1] == "ccc start-job --force --no-grant deadbeef"
     assert terminal.start_job_in_new_tab("deadbeef", force=True, no_grant=True) is True
     assert rec.calls[-1][-1] == "ccc start-job --force --no-grant deadbeef"
+    assert terminal.start_job_in_new_tab("deadbeef", no_grant=True, gate=True) is True
+    assert rec.calls[-1][-1] == "ccc start-job --no-grant --gate deadbeef"
 
 
 def test_api_rung_never_connects_unless_iterm_auth_is_disabled(
@@ -587,6 +589,44 @@ def test_open_tab_backend_override_keeps_iterm(monkeypatch: pytest.MonkeyPatch) 
     assert terminal._open_tab("x", tmux_fallback=False, backend="iterm") == (
         terminal.LAUNCHER_ITERM_APPLESCRIPT
     )
+
+
+@pytest.mark.parametrize("backend", ["iterm", "ghostty"])
+def test_start_line_tab_quotes_the_command_and_never_uses_tmux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, backend: str
+) -> None:
+    """A folder with a space or a removed folder must not break the shown start line, and a
+    refused tab must not turn into a hidden tmux window."""
+    seen: list[str] = []
+    landed = [True]
+
+    def iterm(command: str) -> bool:
+        assert backend == "iterm"
+        seen.append(command)
+        return landed[0]
+
+    def ghostty(command: str, **_kwargs: Any) -> terminal.TabResult:
+        assert backend == "ghostty"
+        seen.append(command)
+        return terminal.TabResult(terminal.TAB_CONFIRMED if landed[0] else terminal.TAB_REFUSED)
+
+    monkeypatch.setattr(config, "load_config", lambda: _cfg("tmux"))
+    monkeypatch.setattr(terminal, "_iterm", iterm)
+    monkeypatch.setattr(terminal, "_iterm_api_tab", lambda _c: False)
+    monkeypatch.setattr(terminal, "_ghostty", ghostty)
+    monkeypatch.setattr(terminal, "_tmux_window", lambda *_a, **_k: pytest.fail("no tmux"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home dir"))
+    folder = tmp_path / "re po"
+    folder.mkdir()
+    shown = "ccc continue-session status 't 1;x' -l"
+
+    assert terminal.start_line_tab(str(folder), "t 1;x", backend) == (
+        terminal.LAUNCHER_ITERM_APPLESCRIPT if backend == "iterm" else terminal.LAUNCHER_GHOSTTY
+    )
+    assert seen[-1] == f"cd '{folder}' && {shown}"
+    landed[0] = False
+    assert terminal.start_line_tab(str(tmp_path / "gone"), "t 1;x", backend) == ""
+    assert seen[-1] == f"cd '{tmp_path / 'home dir'}' && {shown}"
 
 
 def test_ghostty_launcher_membership_and_warning(monkeypatch: pytest.MonkeyPatch) -> None:

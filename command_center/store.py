@@ -1713,10 +1713,13 @@ class Store(  # pylint: disable=too-many-public-methods
         its tab never opened (``reauthorize_unopened``) re-creates its fixed target's draft
         this way, only after the ``authorized → prepared`` CAS. From then on the one-shot
         :meth:`claim_draft` decides: a late ``start-job`` of the earlier attempt and the new
-        tab's cannot both claim it — one successor at most."""
+        tab's cannot both claim it — one successor at most. Only while its transfer is
+        ``prepared``: one that went back to waiting meanwhile keeps its draft withdrawn."""
         cur = self.conn.execute(
             "UPDATE sessions SET archived = 0, updated_at = ? "
-            "WHERE session_id = ? AND draft = 1 AND archived = 1",
+            "WHERE session_id = ? AND draft = 1 AND archived = 1 "
+            "AND EXISTS (SELECT 1 FROM transfers t WHERE t.target_session = "
+            "sessions.session_id AND t.state = 'prepared')",
             (now_ms(), session_id),
         )
         self.conn.commit()

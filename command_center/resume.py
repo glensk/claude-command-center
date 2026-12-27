@@ -352,12 +352,23 @@ def will_auto_resume(
     return entry.fail_reason == "re-halted on the limit"  # legacy → revived next tick
 
 
-def reboot_fenced() -> frozenset[str]:
-    """Sessions an open ``reopen_idle`` manifest has not settled yet: ``ccc reboot-resume``
-    brings them back, so the watcher neither reaps nor opens them (never two openers)."""
+def reboot_fenced(store: Store) -> frozenset[str]:
+    """Sessions the watcher neither reaps nor opens (never two openers): those an open
+    ``reopen_idle`` manifest has not settled yet (``ccc reboot-resume`` brings them back),
+    and the source of every handoff stored for a later launch, until it failed or its
+    successor took over."""
     from . import reboot_resume  # pylint: disable=import-outside-toplevel  # startup cost
 
-    return reboot_resume.unsettled_sessions()
+    return reboot_resume.unsettled_sessions() | store.stored_handoff_sources()
+
+
+def _taken_over(store: Store, session_id: str) -> str:
+    """Who else brings *session_id*'s work back (``""`` = nobody). The fence comes first: a
+    stored handoff leaves it only after ``handed_off_to`` was written."""
+    if session_id in reboot_fenced(store):
+        return "an open reboot manifest or a stored handoff owns this session"
+    row = store.get(session_id)
+    return f"handed off to {row.handed_off_to}" if row is not None and row.handed_off_to else ""
 
 
 def candidates(store: Store, adapter: ClaudeAdapter) -> list[Candidate]:
@@ -365,7 +376,7 @@ def candidates(store: Store, adapter: ClaudeAdapter) -> list[Candidate]:
     from . import limitswitch  # pylint: disable=import-outside-toplevel  # cycle-free at call time
 
     out: list[Candidate] = []
-    fenced = reboot_fenced()
+    fenced = reboot_fenced(store)
     for session in store.list_sessions():
         if session.session_id in fenced:
             continue
@@ -930,9 +941,6 @@ def apply_actions(  # pylint: disable=too-many-branches,too-many-statements  # o
         if session_row is not None and limitswitch.hold_active(session_row):
             _log("skip", action.session_id, "a rate-limit failover owns this session")
             continue
-        if action.kind in ("reap", "launch_resume") and action.session_id in reboot_fenced():
-            _log("skip", action.session_id, "an open reboot manifest owns this session")
-            continue
         if action.kind in ("reap", "launch_resume") and not _resolve_launch_cwd(
             action, session_row.cwd if session_row is not None else "", state
         ):
@@ -955,6 +963,12 @@ def apply_actions(  # pylint: disable=too-many-branches,too-many-statements  # o
                 seat = (session_row.config_dir if session_row is not None else "") or ""
                 gate_held[action.session_id] = _held_by_gate(action, seat, state, cfg)
             if gate_held[action.session_id]:
+                continue
+            # Last, directly before the action: the gate's question takes seconds, in which
+            # a handoff can be stored or its successor can take over.
+            taken = _taken_over(store, action.session_id)
+            if taken:
+                _log("skip", action.session_id, taken)
                 continue
         if action.kind == "reap":
             _reap_fresh(adapter, store, action.session_id)
@@ -1066,8 +1080,10 @@ def tick(cfg: config.Config, *, dry_run: bool = False) -> bool:
         # memory here so the revived entries are observed and planned this same tick;
         # the log rows are written only on the non-dry-run path below.
         maintenance_rows = reconcile_failed_entries(store, state)
-        # Entries of an open reboot manifest sit out this tick with their state unchanged.
-        held = {sid: state.entries.pop(sid) for sid in reboot_fenced() & state.entries.keys()}
+        # Fenced entries (an open reboot manifest, a stored handoff) sit out this tick with
+        # their state unchanged.
+        fenced = reboot_fenced(store) & state.entries.keys()
+        held = {sid: state.entries.pop(sid) for sid in fenced}
         observed = _observe(adapter, store, candidate_ids | set(state.entries), state.entries)
         accounts_in_play = {c.account for c in cands} | {e.account for e in state.entries.values()}
         now = now_ms()
@@ -1143,7 +1159,7 @@ def has_work() -> bool:
         if any(c.session_id not in failed_ids for c in candidates(store, adapter)):
             return True
         now = now_ms()
-        fenced = reboot_fenced()
+        fenced = reboot_fenced(store)
         for session_id, entry in state.entries.items():
             if session_id in fenced:
                 continue

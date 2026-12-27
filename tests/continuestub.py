@@ -6,6 +6,7 @@ Its fixtures (``fixture_session``, ``harness``, ``world``) reach the tests throu
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from collections.abc import Iterator
@@ -110,9 +111,11 @@ class _Harness:  # pylint: disable=too-many-instance-attributes  # + the fake cl
         )
         self.launches: list[str] = []
         self.launch_timeouts: list[float] = []  # each `_launch`'s AppleScript bound (B3a)
+        self.gates: list[bool] = []  # each pinned launch's ``start-job --gate``
         self.launcher = "iterm_api"
         monkeypatch.delenv(terminal.LAUNCH_TIMEOUT_ENV, raising=False)  # the 30 s default
         monkeypatch.setattr(continue_session, "_launch", self._launch)
+        monkeypatch.setattr(continue_session, "_launch_visible", self._launch_visible)
         self.accept_on_sleep = True
         self.clock = 0.0  # the fake monotonic clock: only ``_sleep`` advances it
         monkeypatch.setattr(continue_session, "_sleep", self._sleep)
@@ -138,6 +141,14 @@ class _Harness:  # pylint: disable=too-many-instance-attributes  # + the fake cl
         self.launches.append(target)
         self.launch_timeouts.append(timeout)
         return self.launcher
+
+    def _launch_visible(
+        self, target: str, *, timeout: float, backend: str, gate: bool = False
+    ) -> str:
+        """The pinned opener of ``launch`` (every ``launch`` pins a terminal app)."""
+        del backend
+        self.gates.append(gate)
+        return self._launch(target, timeout=timeout)
 
     def _leave_background(self) -> None:
         self.left_background += 1
@@ -421,9 +432,37 @@ def _authorize(transfer_id: str) -> None:
 
 
 def _source_gone(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The source exited (the registry is empty) and no target transcript exists yet."""
+    """The source exited (the registry is empty), its transcript stands in its account and
+    no target transcript exists yet."""
     monkeypatch.setattr(harness.adapter, "discover", list)
     harness.adapter.transcript = harness.tmp / "no-such-transcript.jsonl"
+    source = _source_transcript(harness)
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("{}\n", encoding="utf-8")
+
+
+def _source_transcript(harness: _Harness) -> Path:
+    """The source's transcript in its recorded account."""
+    return harness.work / "projects" / "-repo" / f"{SID}.jsonl"
+
+
+def _by_hand(monkeypatch: pytest.MonkeyPatch, tty: str = "foreground") -> None:
+    """A plain shell of the user: no Claude session, no automation, and *tty* is
+    ``foreground``, ``background`` or ``none`` (no controlling terminal)."""
+    for name in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "AI_AUTOMATED"):
+        monkeypatch.delenv(name, raising=False)
+    real_open = os.open
+
+    def _open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if path != "/dev/tty":
+            return real_open(path, flags, *args, **kwargs)
+        if tty == "none":
+            raise OSError(errno.ENXIO, "Device not configured")
+        return real_open(os.devnull, os.O_RDONLY)
+
+    monkeypatch.setattr(os, "open", _open)
+    group = os.getpgrp() + (1 if tty == "background" else 0)
+    monkeypatch.setattr(os, "tcgetpgrp", lambda _fd: group)
 
 
 def _launch_cmd(transfer_id: str, *extra: str) -> int:

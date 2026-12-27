@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -167,9 +168,16 @@ def _stub_kill_close(monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], list[s
     killed: list[int] = []
     closed: list[str] = []
 
-    def fake_kill(pid: int, _sig: int) -> None:
+    real_kill = os.kill
+
+    def fake_kill(pid: int, sig: int) -> None:
         # Swallow (don't re-raise) — textual signals its own pid during teardown,
         # so delegating real os.kill here would terminate the test runner.
+        if sig == signal.SIGKILL and pid != os.getpid():
+            # Not the TUI (it sends SIGTERM): `subprocess` ends a child past its timeout and
+            # then waits for it, for ever when this is swallowed (a slow `ps` under load).
+            real_kill(pid, sig)
+            return
         killed.append(pid)
 
     def fake_close(iterm_session_id: str) -> str:

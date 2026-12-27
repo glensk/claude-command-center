@@ -93,6 +93,14 @@ class Machine:  # pylint: disable=too-many-instance-attributes
     salvage_refusal: str = ""
     clock: float = 0.0
     wall: datetime = datetime(2026, 12, 10, 7, 0, tzinfo=UTC)
+    #: The start line tabs asked for: (folder, transfer, backend); what the terminal answers,
+    #: call by call (then ``line_answer``); an exception in the list is raised.
+    lines: list[tuple[str, str, str]] = dataclasses.field(default_factory=list)
+    line_answers: list[str | BaseException] = dataclasses.field(default_factory=list)
+    line_answer: str = "iterm_applescript"
+    #: Transfers a living ``launch`` drives now; those whose unclaimed draft was withdrawn.
+    driven: set[str] = dataclasses.field(default_factory=set)
+    withdrawn: set[str] = dataclasses.field(default_factory=set)
     #: tp's reboot reservation (tp#3247 B5i), on the fake's own clock.
     tp: FakeTp = dataclasses.field(init=False)
 
@@ -145,9 +153,22 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         return ""
 
     def claim(self, tid: str) -> None:
-        """The successor's tab claims its draft (start-job ran)."""
+        """The successor's tab claims its draft (start-job ran); a withdrawn one is gone."""
+        if tid in self.withdrawn:
+            return
         self.claims[tid] = self.claims.get(tid, 0) + 1
         self.transfers[tid].update(target_row="claimed", target_launched_at=5, state="opened")
+
+    def wait_again(self, tid: str) -> str:
+        """``rr._default_wait_again`` on the fake store (the grace is always over)."""
+        t = self.transfers[tid]
+        if t["state"] not in ("prepared", "opened") or t["target_row"] == "claimed":
+            return rr.PUT_NO
+        if tid in self.driven:
+            return rr.PUT_LATER
+        self.withdrawn.add(tid)
+        t["state"] = "authorized"
+        return rr.PUT_BACK
 
     def accept(self, tid: str) -> None:
         self.transfers[tid].update(
@@ -181,6 +202,7 @@ class Machine:  # pylint: disable=too-many-instance-attributes
         wait = int(argv[argv.index("-w") + 1])
         assert "-I" not in argv, argv  # tp#3396 B3: the pinned backend travels as -V
         assert wait == 0 or "-V" in argv, argv  # an opening launch is tab-only
+        assert ("-y" in argv) == (wait > 0), argv  # typed by the user; a finalizing one is not
         if "-V" in argv:
             self.launch_backends.append(argv[argv.index("-V") + 1])
         return self._launch(argv[1], wait)
@@ -202,6 +224,7 @@ class Machine:  # pylint: disable=too-many-instance-attributes
             self.behaviour[tid] = "accept"
             raise _Crash("killed before the authorized → prepared CAS")
         t.update(state="prepared", launch_at=1, target_row="draft")
+        self.withdrawn.discard(tid)
         if how == "crash_after_tab":
             raise _Crash("the tab opened, killed before `opened`")
         if how == "tab_failed":  # no iTerm tab; the draft withdrawn, the transfer failed
@@ -251,6 +274,13 @@ class Machine:  # pylint: disable=too-many-instance-attributes
             self.iterm_up = True
         return error
 
+    def show_line(self, cwd: str, transfer: str, backend: str) -> str:
+        self.lines.append((cwd, transfer, backend))
+        answer = self.line_answers.pop(0) if self.line_answers else self.line_answer
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
     def sleep(self, sec: float) -> None:
         self.clock += sec
         self.wall += timedelta(seconds=sec)
@@ -280,7 +310,14 @@ class Machine:  # pylint: disable=too-many-instance-attributes
             monotonic=lambda: self.clock,
             now=lambda: self.wall,
             reservations=self.tp.reservations(),
+            start_successors=True,
+            show_line=self.show_line,
+            wait_again=self.wait_again,
         )
+
+    def offers(self) -> rr.ResumeDeps:
+        """The deps of a real run: nothing is started, the start line is shown."""
+        return dataclasses.replace(self.deps(), start_successors=False)
 
     def launches(self) -> list[str]:
         return [c[1] for c in self.calls if c[0] == "launch"]

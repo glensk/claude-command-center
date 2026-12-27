@@ -29,6 +29,7 @@ from command_center.transfer_store import (
     PREPARED,
     TRANSFER_STATES,
     TRANSITIONS,
+    UNCLAIMED_NOTE,
     Transfer,
     TransferConflict,
     new_transfer_id,
@@ -493,3 +494,107 @@ def test_an_unhooked_abort_and_the_hooks_phase_exclude_each_other(tmp_path: Path
 
         assert store.transition_transfer(second.transfer_id, FAILED, NOW, unhooked=True)
         assert not store.begin_accept_hooks(second.transfer_id, NOW)
+
+
+# ------------------------------------------------- a launch nobody claimed
+
+
+def _launched(store: Store, state: str) -> Transfer:
+    """A stored handoff launched from ``authorized`` into *state*, its draft unclaimed."""
+    got = _deferred(store)
+    tid = got.transfer_id
+    assert store.authorize_transfer(tid, GEN, _receipt(got), NOW) == ""
+    assert store.transition_transfer(tid, PREPARED, NOW + 1)
+    store.create_draft(got.target_session, "/repo", "aim")
+    if state == OPENED:
+        assert store.note_transfer(tid, NOW + 2, launcher="iterm_api")
+        assert store.transition_transfer(tid, OPENED, NOW + 2)
+    return _read(store, tid)
+
+
+def _read(store: Store, transfer_id: str) -> Transfer:
+    got = store.get_transfer(transfer_id)
+    assert got is not None
+    return got
+
+
+@pytest.mark.parametrize("state", [PREPARED, OPENED])
+def test_an_unclaimed_launch_waits_again_with_its_reservations(tmp_path: Path, state: str) -> None:
+    """The handoff of a launch nobody claimed was lost with its reservations; and the next
+    launch must not be judged by the clock of the old one."""
+    with Store(tmp_path / "db") as store:
+        store.ensure("src-1", cwd="/repo")
+        gid = store.arm_await(
+            "src-1",
+            config_dir="/acct",
+            cwd="/repo",
+            no_codex=False,
+            prompt_template="got {event}",
+            until_epoch=NOW // 1000 + 3600,
+            sources=[SourceSpec(kind="zoho-reply", spec={"schema_version": 1}, watermark="w")],
+            now=NOW // 1000,
+        )
+        seen = _launched(store, state)
+        tid = seen.transfer_id
+        store.record_reservation_intent(tid, "src-1", "tgt-1", GEN, "clean", NOW)
+        store.set_reservation_result(tid, "reserved", NOW, reserved_at="a", expires="b")
+        kept = store.reboot_reservation(tid)
+        assert store.wait_again(seen, NOW + 3)
+        got = _read(store, tid)
+        assert (got.state, got.failure) == (AUTHORIZED, UNCLAIMED_NOTE)
+        assert (got.opened_at, got.launcher, got.target_session) == (0, "", "tgt-1")
+        assert [g.id for g in store.reserved_awaits(tid)] == [gid]
+        assert store.reboot_reservation(tid) == kept
+        assert not store.claim_draft("tgt-1")  # a late start-job
+        assert not store.wait_again(got, NOW + 4)  # it waits already
+        assert not store.restore_withdrawn_draft("tgt-1")  # only a launch brings it back
+        assert store.transition_transfer(tid, PREPARED, NOW + 5)
+        assert store.restore_withdrawn_draft("tgt-1")
+        assert not store.wait_again(seen, NOW + 6)  # judged before this launch
+        assert store.claim_draft("tgt-1") and not store.claim_draft("tgt-1")
+
+
+def test_wait_again_leaves_a_claimed_a_driven_and_a_normal_transfer(tmp_path: Path) -> None:
+    """Only a launch from ``authorized`` that nobody claimed and nobody drives goes back."""
+    with Store(tmp_path / "db") as store:
+        relay = store.create_transfer(_transfer("src-2", target_session="tgt-2"), NOW)
+        store.create_draft("tgt-2", "/repo", "aim")
+        assert not store.wait_again(relay, NOW)
+        assert store.claim_draft("tgt-2")
+        seen = _launched(store, OPENED)
+        assert store.heartbeat_transfer(seen.transfer_id, 7, NOW + 3)
+        assert not store.wait_again(seen, NOW + 4)  # a second launch drives it since
+        driven = _read(store, seen.transfer_id)
+        assert store.claim_draft("tgt-1")
+        claimed = _read(store, seen.transfer_id)
+        assert not store.wait_again(driven, NOW + 5) and not store.wait_again(claimed, NOW + 5)
+        assert _read(store, seen.transfer_id) == claimed and claimed.state == OPENED
+        row = store.get("tgt-1")
+        assert row is not None and not row.archived and not row.draft
+
+
+def test_wait_again_and_a_concurrent_claim_have_one_winner(tmp_path: Path) -> None:
+    """A claim between the withdraw and the state change would start a session whose
+    handoff waits for a second one."""
+    path = tmp_path / "db"
+    with Store(path) as store:
+        seen = _launched(store, OPENED)
+    barrier = threading.Barrier(2)
+    won: dict[str, bool] = {}
+
+    def race(name: str) -> None:
+        with Store(path, check_same_thread=False) as store:
+            barrier.wait()
+            if name == "claim":
+                won[name] = store.claim_draft("tgt-1")
+            else:
+                won[name] = store.wait_again(seen, NOW + 3)
+
+    threads = [threading.Thread(target=race, args=(name,)) for name in ("claim", "wait")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert won["claim"] != won["wait"]
+    with Store(path) as store:
+        assert _read(store, seen.transfer_id).state == (OPENED if won["claim"] else AUTHORIZED)

@@ -26,6 +26,7 @@ from resumestub import (
 
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
+from command_center.continue_session import NOT_BY_HAND, start_command
 
 
 class _Kill(BaseException):
@@ -215,10 +216,10 @@ def test_iterm_start_failure_backs_off(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)])
     machine.iterm_up = False
     machine.start_results = ["open exit 1: unable to find application"]
-    with pytest.raises(rr.NotReady, match="could not be started"):
-        rr.resume(machine.deps())
-    with pytest.raises(rr.NotReady, match="backing off"):
-        rr.resume(machine.deps())  # the next tick inside the back-off: no start
+    assert "could not be started" in rr.resume(machine.deps())["not_ready"]
+    assert (
+        "backing off" in rr.resume(machine.deps())["not_ready"]
+    )  # the next tick inside the back-off: no start
     assert len(machine.starts) == 1 and machine.calls == [] and machine.probes == []
     assert _states(path)[SID_A] == rr.RS_PENDING
     machine.wall += timedelta(seconds=rr.ITERM_BACKOFF_SEC + 1)
@@ -386,7 +387,7 @@ def test_probe_pane_is_closed_by_its_own_id(monkeypatch: pytest.MonkeyPatch) -> 
 def test_b11b_no_tab_note_matches_the_transfer_store() -> None:
     from command_center import transfer_store
 
-    assert rr._NO_TAB == transfer_store.NO_TAB_FAILURE == NO_TAB
+    assert transfer_store.NO_TAB_FAILURE == NO_TAB
     assert transfer_store.REAUTHORIZED_NOTE.startswith(NO_TAB)
 
 
@@ -414,6 +415,73 @@ def test_b11b_uncertain_launch_is_not_retried_blindly(machine: Machine) -> None:
     assert machine.claims == {}
 
 
+def test_launches_nobody_claims_open_no_endless_tabs(machine: Machine) -> None:
+    """The daemon puts an unclaimed launch back to ``authorized``: each tick would open one
+    more tab for it."""
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    machine.behaviour["t-aaaa"] = "tab_unsure"
+    for _tick in range(rr.MAX_LAUNCH_ATTEMPTS + 2):
+        rr.resume(machine.deps())
+        machine.transfers["t-aaaa"]["state"] = "authorized"
+    assert machine.launches() == ["t-aaaa"] * rr.MAX_LAUNCH_ATTEMPTS
+    rec = _rec(path, SID_A)
+    assert rec["state"] == rr.RS_LAUNCH_INTENT and "waits for its start line" in rec["reason"]
+
+
+@pytest.mark.parametrize(
+    ("how", "want"),
+    [
+        ("dead", rr.PUT_BACK),
+        ("no-row", rr.PUT_BACK),
+        ("driven", rr.PUT_LATER),
+        ("driver-gone", rr.PUT_BACK),
+        ("grace", rr.PUT_LATER),
+        ("claimed", rr.PUT_NO),
+        ("relay", rr.PUT_NO),
+    ],
+)
+def test_only_a_dead_unclaimed_launch_waits_again(
+    monkeypatch: pytest.MonkeyPatch, how: str, want: str
+) -> None:
+    """On the real store: a launch that still runs, or was claimed, must keep its state."""
+    from command_center.models import now_ms
+    from command_center.store import Store
+    from command_center.transfer_store import Transfer
+
+    monkeypatch.setattr(rp, "pid_alive", lambda _pid: how != "driver-gone")
+    now = now_ms()
+    then = now if how == "grace" else now - 600_000
+    with Store() as store:
+        row = Transfer(
+            transfer_id="t-left",
+            source_session="src",
+            target_session="tgt",
+            target_label="main",
+            cwd="/work",
+            source_aim="",
+            prompt_sha256="x",
+        )
+        store.create_transfer(row, then)
+        stored = 0 if how == "relay" else then
+        store.conn.execute(
+            "UPDATE transfers SET authorized_at = ?, launch_at = ? WHERE transfer_id = 't-left'",
+            (stored, stored),
+        )
+        store.conn.commit()
+        if how != "no-row":
+            store.create_draft("tgt", "/work", "aim")
+        if how.startswith("driv"):
+            store.heartbeat_transfer("t-left", 7, now)
+        if how == "claimed":
+            assert store.claim_draft("tgt")
+    assert rr.ResumeDeps().wait_again("t-left") == want
+    with Store() as store:
+        got = store.get_transfer("t-left")
+        assert got is not None
+        assert got.state == ("authorized" if want == rr.PUT_BACK else "prepared")
+        assert store.claim_draft("tgt") is (how in ("driven", "grace", "relay"))
+
+
 def test_b11b_late_start_job_of_attempt_one_still_one_successor(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)])
     machine.scripts["t-aaaa"] = ["tab_lost", "late_claim"]
@@ -425,18 +493,21 @@ def test_b11b_late_start_job_of_attempt_one_still_one_successor(machine: Machine
     assert machine.launches() == ["t-aaaa", "t-aaaa"]
 
 
-def test_b11b_attempts_exhausted_is_an_incident_without_a_further_retry(
-    machine: Machine,
-) -> None:
+@pytest.mark.parametrize("how", ["tab_lost", f"refuse:{NOT_BY_HAND}"])
+def test_a_launch_that_never_got_a_tab_is_offered_not_aborted(machine: Machine, how: str) -> None:
+    """Regression: three refused attempts aborted a handoff that was still good. The second
+    case is a typed command that was sent to the background."""
     path = _manifest(machine.root, [_clean(machine, SID_A)])
-    machine.behaviour["t-aaaa"] = "tab_lost"  # iTerm never opens the successor's tab
+    _park_reserved(machine, SID_A, "t-aaaa")
+    machine.behaviour["t-aaaa"] = how
     rr.resume(machine.deps())
     assert machine.launches() == ["t-aaaa"] * rr.MAX_LAUNCH_ATTEMPTS
     rec = _rec(path, SID_A)
-    assert rec["state"] == rr.RS_INCIDENT
-    assert rec["reason"] == f"no terminal tab after {rr.MAX_LAUNCH_ATTEMPTS} launch attempts"
-    assert machine.transfers["t-aaaa"]["state"] == "failed"  # aborted: reservations released
-    assert len(machine.notes) == 1 and "1 incident" in machine.notes[0]
+    assert (rec["state"], rec["reason"]) == (rr.RS_OFFERED, rr.OFFER_NO_TAB)
+    assert machine.transfers["t-aaaa"]["state"] == "authorized" and machine.lines == []
+    assert machine.tp.releases() == [] and machine.tp.slots[SID_A]["transfer"] == "t-aaaa"
+    (note,) = machine.notes
+    assert start_command("t-aaaa") in note and machine.released == ["tok-1"]
     rr.resume(machine.deps())
     assert machine.launches() == ["t-aaaa"] * rr.MAX_LAUNCH_ATTEMPTS  # never retried again
 
@@ -557,8 +628,9 @@ def test_b3_ghostty_absent_is_started_with_its_own_bundle_and_backoff(machine: M
     machine.probe_result = "ghostty"
     machine.iterm_up = False
     machine.start_results = ["open exit 1: unable to find application"]
-    with pytest.raises(rr.NotReady, match="Ghostty is not running and could not be started"):
-        rr.resume(machine.deps())
+    assert (
+        "Ghostty is not running and could not be started" in rr.resume(machine.deps())["not_ready"]
+    )
     assert (machine.root / rr.GHOSTTY_STATE).exists()
     assert not (machine.root / rr.ITERM_STATE).exists()  # the iTerm back-off is untouched
     machine.wall += timedelta(seconds=rr.ITERM_BACKOFF_SEC + 1)
@@ -575,8 +647,7 @@ def test_b3_unconfirmed_ghostty_probe_is_not_proof(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)])
     machine.backends = ["ghostty"]
     machine.probe_result = terminal.LaunchOutcome("ghostty", uncertain=True)
-    with pytest.raises(rr.NotReady, match="ghostty, unconfirmed"):
-        rr.resume(machine.deps())
+    assert "ghostty, unconfirmed" in rr.resume(machine.deps())["not_ready"]
     assert machine.calls == [] and _states(path)[SID_A] == rr.RS_PENDING
 
 
@@ -648,8 +719,7 @@ def test_term_open_tick_takes_its_backend_from_the_probe_never_iterm(
     deps.backend = rr._default_backend
     deps.probe = rr._default_probe
     if not probed:
-        with pytest.raises(rr.NotReady, match="term-open launcher names no terminal"):
-            rr.resume(deps)
+        assert "term-open launcher names no terminal" in rr.resume(deps)["not_ready"]
         assert machine.calls == [] and machine.starts == []
         assert _states(path)[SID_A] == rr.RS_PENDING
         return
@@ -676,8 +746,10 @@ def test_b3_legacy_iterm_only_caller_is_unchanged(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(SystemExit):
         parser.parse_args(["continue-session", "launch", "t-1", "-I", "-V", "ghostty"])
     seen: list[tuple[bool, Any]] = []
+    commands: list[str] = []
 
-    def _open_tab(_command: str, *, tmux_fallback: bool, **knobs: Any) -> str:
+    def _open_tab(command: str, *, tmux_fallback: bool, **knobs: Any) -> str:
+        commands.append(command)
         seen.append((tmux_fallback, knobs.get("backend")))
         return ""
 
@@ -689,3 +761,7 @@ def test_b3_legacy_iterm_only_caller_is_unchanged(monkeypatch: pytest.MonkeyPatc
     launched = continue_session._launch_visible("abc", timeout=5.0, backend="ghostty")
     assert launched == ""
     assert seen == [(False, "iterm"), (False, "ghostty")]
+    commands.clear()  # a launch without -y: the tab asks the cold gate too
+    assert continue_session._launch_iterm_only("abc", timeout=5.0, gate=True) == ""
+    assert continue_session._launch_visible("abc", timeout=5.0, backend="ghostty", gate=True) == ""
+    assert commands == ["ccc start-job --no-grant --gate abc"] * 2

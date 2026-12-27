@@ -15,6 +15,7 @@ from continuestub import (
     _accept_on_first_poll,
     _archived,
     _authorize,
+    _by_hand,
     _claim_after_never_started,
     _claim_inside_withdraw,
     _claim_or_accept,
@@ -44,8 +45,8 @@ def _iterm_script(
     with the target first (a racing ``start-job``) whose result is the launcher."""
     targets: list[str] = []
 
-    def _open(target: str, *, timeout: float) -> str:
-        del timeout
+    def _open(target: str, *, timeout: float, gate: bool = False) -> str:
+        del timeout, gate
         targets.append(target)
         harness.launches.append(target)
         step = steps.pop(0)
@@ -122,14 +123,23 @@ def test_b11b_uncertain_launch_is_not_reauthorized(
     assert got.state == "opened" and got.launcher == "unconfirmed" and not got.failure
 
 
-def test_b11b_ordinary_launch_without_iterm_only_still_fails(
-    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("flags", [[], ["-y"]])
+def test_launch_without_a_pin_is_authorized_again_when_no_tab_opens(
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
 ) -> None:
+    """A launch without ``-V`` failed its transfer when no tab opened: the handoff was lost."""
     doc = _b11b_authorized(harness, capsys, monkeypatch)
+    _by_hand(monkeypatch)
     harness.launcher = ""
-    assert _launch_cmd(doc["transfer"]) == 1
-    got = _b11b_state(doc["transfer"])
-    assert got.state == "failed" and got.failure == "launch: no terminal tab"
+    assert _launch_cmd(doc["transfer"], *flags) == 1
+    assert _b11b_state(doc["transfer"]).state == "authorized"
+    harness.launcher = "iterm_api"
+    assert _launch_cmd(doc["transfer"], *flags) == 0  # the withdrawn draft is restored
+    assert _b11b_state(doc["transfer"]).state == "finalized"
+    assert harness.launches == [doc["target_session"]] * 2
 
 
 def test_b11b_late_start_job_of_attempt_one_opens_no_second_successor(

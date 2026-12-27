@@ -177,15 +177,17 @@ A few features that don't fit in a one-liner but are the reason people keep it r
   running interactive session (mid-turn — a pending permission prompt included — or with work
   in flight; anything not proven idle counts as running; an idle one is left alone and stays
   cold) to write a handoff and end its turn; each is closed only after it is
-  re-verified, and after the restart comes back as a NEW session started from that handoff
-  (`ccc reboot-park` / `ccc reboot-resume`). Sessions that could not park cleanly keep
-  running and get a facts-only salvage successor; headless work checkpoints itself, and
-  `headless_ready` says when every headless entry is proven done.
+  re-verified. After the restart one tab per parked session shows the line that starts a
+  NEW session from its handoff; you type it, nothing starts by itself (`ccc reboot-park` /
+  `ccc reboot-resume`). Sessions that could not park cleanly keep running and get a
+  facts-only salvage handoff; headless work checkpoints itself, and `headless_ready` says
+  when every headless entry is proven done.
 - **Restart the Mac by day without losing a session.** `ccc prepare-restart`, in a plain
   terminal tab, has every working Claude session write its handoff and closes it, keeps the
   idle ones, and prints `SAFE TO RESTART`, or `NOT YET` with what to do per session (typed
-  text in an input box included). After the restart and login the working ones continue as new
-  sessions and the idle ones reopen. `-s` looks again, `-u` goes back, `-n` only shows.
+  text in an input box included). After the restart and login, with the tick agent installed,
+  the idle ones reopen without a prompt, and each working one gets a tab with the line that
+  starts its successor. `-s` looks again, `-u` goes back, `-n` only shows.
 
 ## Commands
 

@@ -37,6 +37,7 @@ from resumestub import (
 from command_center import config, terminal
 from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
+from command_center.continue_session import start_command
 from command_center.livestatus import project_slug
 from command_center.terminal import LaunchOutcome
 
@@ -275,12 +276,24 @@ def test_blocked_account_route_drift(machine: Machine) -> None:
     assert machine.transfers["t-aaaa"]["state"] == "failed"  # reservations released
 
 
-def test_transient_launch_refusal_is_retried_then_blocked(machine: Machine) -> None:
-    path = _manifest(machine.root, [_clean(machine, SID_A)])
+@pytest.mark.parametrize(
+    ("state", "want"), [("authorized", rr.RS_OFFERED), ("prepared", rr.RS_BLOCKED)]
+)
+def test_a_launch_refused_again_and_again_offers_only_a_waiting_handoff(
+    machine: Machine, state: str, want: str
+) -> None:
+    """A locked database is no reason to throw a good handoff away."""
+    entry = _clean(machine, SID_A)
+    entry["resume"] = {"state": rr.RS_LAUNCH_INTENT, "transfer": "t-aaaa"}
+    machine.transfers["t-aaaa"].update(state=state, launch_at=1)
+    path = _manifest(machine.root, [entry])
     machine.behaviour["t-aaaa"] = "refuse:database is locked"
     rr.resume(machine.deps())
     assert machine.launches() == ["t-aaaa"] * rr.MAX_LAUNCH_ATTEMPTS
-    assert _states(path)[SID_A] == rr.RS_BLOCKED
+    assert _states(path)[SID_A] == want
+    kept = "authorized" if want == rr.RS_OFFERED else "failed"
+    assert machine.transfers["t-aaaa"]["state"] == kept
+    assert (start_command("t-aaaa") in machine.notes[0]) is (want == rr.RS_OFFERED)
 
 
 def test_interrupted_park_entry_post_reboot_is_blocked_and_its_transfer_aborted(
@@ -428,6 +441,170 @@ def test_a_reopening_manifest_needs_a_proven_restart(
 
 
 # --------------------------------------------------------------------------- #
+# Offers: the start line instead of a started successor (``start_successors=False``)
+# --------------------------------------------------------------------------- #
+def _line(sid: str, tid: str) -> str:
+    return f"{sid[:8]}: ccc continue-session launch -y {tid}"
+
+
+def _offered_alone(machine: Machine, path: Path, reason: str) -> None:
+    """SID_A's handoff waits for its start line and the generation is finished."""
+    rec = _rec(path, SID_A)
+    assert (rec["state"], rec["reason"]) == (rr.RS_OFFERED, reason)
+    assert list(machine.transfers) == ["t-aaaa"]
+    assert machine.transfers["t-aaaa"]["state"] == "authorized"
+    assert machine.calls == [] and machine.tp.releases() == []
+    assert _load(path)["phase"] == "done" and machine.released == ["tok-1"]
+    assert len(machine.notes) == 1 and _line(SID_A, "t-aaaa") in machine.notes[0]
+
+
+@pytest.mark.parametrize("boot", [NEW_BOOT, OLD_BOOT], ids=["restart", "no-restart"])
+def test_waiting_handoffs_are_offered_and_nothing_is_started(machine: Machine, boot: str) -> None:
+    """Regression: every handoff became a new session by itself, on a cold cache."""
+    assert rr.ResumeDeps().start_successors is False
+    machine.boot = boot
+    path = _manifest(
+        machine.root,
+        [_clean(machine, SID_A), _clean(machine, SID_B), _salvaged(machine, SID_C)],
+    )
+    rr.resume(machine.offers())
+    assert _states(path) == dict.fromkeys((SID_A, SID_B, SID_C), rr.RS_OFFERED)
+    tids = ["t-aaaa", "t-bbbb", "s-cccc"]
+    assert machine.lines == [("/work", tid, "iterm") for tid in tids]
+    assert machine.calls == []  # no launch, no abort
+    assert [machine.transfers[tid]["state"] for tid in tids] == ["authorized"] * 3
+    assert set(machine.tp.slots) == {SID_A, SID_B, SID_C} and machine.tp.releases() == []
+    assert machine.released == ["tok-1"] and len(machine.notes) == 1
+    lines = [_line(s, t) for s, t in zip((SID_A, SID_B, SID_C), tids, strict=True)]
+    assert f"3 offered; start by hand: {'; '.join(lines)}; verified: 0/0" in machine.notes[0]
+    assert "3 waiting for you" in machine.notes[0]
+    data = _load(path)
+    assert data["phase"] == "done" and data["resume"]["counts"]["offered"] == 3
+    rr.resume(machine.offers())  # the next tick
+    assert len(machine.lines) == 3 and len(machine.notes) == 1 and machine.released == ["tok-1"]
+
+
+@pytest.mark.parametrize(
+    ("backend", "answers", "tabs", "reason"),
+    [
+        ("ghostty", ["", "ghostty"], 2, ""),
+        ("ghostty", [""] * 4, rr.MAX_LAUNCH_ATTEMPTS, rr.OFFER_NO_TAB),
+        ("iterm", [LaunchOutcome("", reason="no osascript")] * 4, 3, rr.OFFER_NO_TAB),
+        ("iterm", [""], 1, rr.OFFER_UNSURE),  # a slow Apple event: a tab may be there
+        ("ghostty", [LaunchOutcome("ghostty", uncertain=True)], 1, rr.OFFER_UNSURE),
+    ],
+    ids=["refused-once", "refused", "refused-iterm", "empty-iterm", "uncertain"],
+)
+def test_only_a_refused_start_line_tab_is_tried_again(
+    machine: Machine, backend: str, answers: list[str], tabs: int, reason: str
+) -> None:
+    machine.backends, machine.probe_result = [backend], "ghostty"
+    machine.line_answers = list(answers)
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    rr.resume(machine.offers())
+    rr.resume(machine.offers())
+    assert len(machine.lines) == tabs
+    _offered_alone(machine, path, reason)
+
+
+@pytest.mark.parametrize(
+    ("answers", "tabs", "reason"),
+    [
+        ([_Crash("killed")], 2, ""),
+        ([_Crash("killed"), LaunchOutcome("", reason="no app")], 2, rr.OFFER_UNSURE),
+        ([_Crash("killed"), _Crash("killed again")], 2, rr.OFFER_UNSURE),
+    ],
+    ids=["then-opened", "then-refused", "twice"],
+)
+def test_a_crash_while_the_start_line_opens_gets_one_more_tab(
+    machine: Machine, answers: list[str | BaseException], tabs: int, reason: str
+) -> None:
+    """The same record covers a crash before and after the tab appeared. The two-hour limit
+    must not throw the handoff away either: the Mac may sleep between the attempts."""
+    machine.line_answers = list(answers)
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    for _crash in [a for a in answers if isinstance(a, _Crash)]:
+        with pytest.raises(_Crash):
+            rr.resume(machine.offers())
+        assert _states(path)[SID_A] == rr.RS_OFFER_INTENT  # durable before the tab
+        machine.wall += rr.INCIDENT_AFTER
+    rr.resume(machine.offers())
+    assert len(machine.lines) == tabs
+    _offered_alone(machine, path, reason)
+
+
+@pytest.mark.parametrize("boot", [NEW_BOOT, OLD_BOOT], ids=["restart", "no-restart"])
+def test_an_old_session_open_before_the_authorization_gives_up_the_handoff(
+    machine: Machine, boot: str
+) -> None:
+    machine.boot = boot
+    machine.live.add(SID_A)
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    rr.resume(machine.offers())
+    want = rr.RS_LIVE_FOUND if boot == NEW_BOOT else rr.RS_LEFT_RUNNING
+    assert _states(path)[SID_A] == want and machine.lines == []
+    assert machine.transfers["t-aaaa"]["state"] == "failed"
+    assert "start by hand" not in machine.notes[0]
+
+
+@pytest.mark.parametrize("state", [rr.RS_OFFER_INTENT, rr.RS_PENDING])
+def test_an_old_session_opened_after_the_authorization_keeps_the_handoff(
+    machine: Machine, state: str
+) -> None:
+    """Opened between two attempts, or after a crash before the first one: opening alone
+    changes nothing, so the handoff must not be aborted."""
+    machine.line_answers = [_Crash("killed")]
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    with pytest.raises(_Crash):
+        rr.resume(machine.offers())
+    if state == rr.RS_PENDING:
+        data = _load(path)
+        data["entries"][0]["resume"].update(state=state)
+        data["entries"][0]["resume"].pop("offer")
+        rp.write_manifest(path, data)
+    machine.live.add(SID_A)
+    rr.resume(machine.offers())
+    assert len(machine.lines) == 1
+    _offered_alone(machine, path, rr.OFFER_OLD_OPEN)
+    assert "(close the old session first)" in machine.notes[0]
+
+
+@pytest.mark.parametrize(
+    ("typed", "want"), [(True, rr.RS_ACCEPTED), (False, rr.RS_BLOCKED)], ids=["started", "aborted"]
+)
+def test_a_handoff_settled_between_two_attempts_gets_no_second_tab(
+    machine: Machine, typed: bool, want: str
+) -> None:
+    machine.line_answers = [_Crash("killed")]
+    path = _manifest(machine.root, [_clean(machine, SID_A)])
+    with pytest.raises(_Crash):
+        rr.resume(machine.offers())
+    if typed:
+        machine.accept("t-aaaa")
+    else:
+        machine.transfers["t-aaaa"].update(state="failed", failure="aborted: by hand")
+    rr.resume(machine.offers())
+    assert _states(path)[SID_A] == want and len(machine.lines) == 1
+    assert machine.calls == [] and "start by hand" not in machine.notes[0]
+
+
+def test_an_unclaimed_launch_is_offered_not_launched_again(machine: Machine) -> None:
+    """An older run launched it and the daemon put it back: no further launch, also after
+    the last allowed one."""
+    entry = _clean(machine, SID_A)
+    entry["resume"] = {
+        "state": rr.RS_LAUNCH_INTENT,
+        "transfer": "t-aaaa",
+        "launch_calls": rr.MAX_LAUNCH_ATTEMPTS,
+    }
+    machine.transfers["t-aaaa"].update(state="authorized", launch_at=1)
+    path = _manifest(machine.root, [entry])
+    rr.resume(machine.offers())
+    assert len(machine.lines) == 1
+    _offered_alone(machine, path, "")
+
+
+# --------------------------------------------------------------------------- #
 # Hold release, probe, CLI
 # --------------------------------------------------------------------------- #
 def test_already_expired_hold_is_a_terminal_release(machine: Machine) -> None:
@@ -481,8 +658,7 @@ def test_release_terminal(result: str, final: bool) -> None:
 def test_iterm_not_ready_exits_without_touching_anything(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)])
     machine.probe_result = ""
-    with pytest.raises(rr.NotReady):
-        rr.resume(machine.deps())
+    assert rr.resume(machine.deps())["not_ready"]
     assert machine.calls == [] and _states(path)[SID_A] == rr.RS_PENDING
     args = argparse.Namespace(manifest=None, force=False, dry_run=False, json=False)
     assert rr.run(args, machine.deps()) == rr.EXIT_NOT_READY
@@ -616,6 +792,35 @@ def test_handoff_successors_open_before_idle_tabs(machine: Machine, tabs: _Tabs)
     rr.resume(deps)
     assert order[:2] == ["launch", "idle"]
     assert _states(path) == {SID_A: rr.RS_REOPENED, SID_C: rr.RS_ACCEPTED}
+
+
+def test_idle_tabs_reopen_next_to_an_offered_handoff(machine: Machine, tabs: _Tabs) -> None:
+    path = _reopen_manifest(machine, _idle(SID_A), _clean(machine, SID_C))
+    rr.resume(dataclasses.replace(tabs.deps(), start_successors=False))
+    assert _states(path) == {SID_A: rr.RS_REOPENED, SID_C: rr.RS_OFFERED}
+    assert tabs.opened == [(SID_A, "ghostty", False)]  # its own id, no prompt
+    assert machine.lines == [("/work", "t-cccc", "ghostty")] and machine.calls == []
+    assert "1 reopened, 1 offered; start by hand: " in machine.notes[0]
+
+
+def test_idle_sessions_without_a_terminal_are_named_after_two_hours(
+    machine: Machine, tabs: _Tabs
+) -> None:
+    """One never opened and one opened before the terminal went away: both end by time, and
+    the settling pass opens neither."""
+    opened = _idle(SID_B)
+    opened["resume"] = {"state": rr.RS_REOPEN_INTENT, "open_calls": 1, "open": None}
+    opened["resume"].update(intent_at=machine.wall.timestamp(), cwd="/work")
+    path = _reopen_manifest(machine, _idle(SID_A), opened, _clean(machine, SID_C))
+    machine.probe_result = ""
+    deps = dataclasses.replace(tabs.deps(), start_successors=False)
+    assert rr.resume(deps)["not_ready"]
+    assert machine.transfers["t-cccc"]["state"] == "authorized" and machine.released == []
+    machine.wall += rr.INCIDENT_AFTER
+    assert "not_ready" not in rr.resume(deps)
+    want = {SID_A: rr.RS_INCIDENT, SID_B: rr.RS_INCIDENT, SID_C: rr.RS_OFFERED}
+    assert _states(path) == want and tabs.opened == [] and machine.lines == []
+    assert f"ccc resume-job {SID_A}" in machine.notes[0] and machine.released == ["tok-1"]
 
 
 @pytest.mark.parametrize(

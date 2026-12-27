@@ -445,6 +445,27 @@ def test_the_readout_carries_no_token_or_capsule(ex: Exec) -> None:
     assert "tok-SECRET" not in text and "capsule.md" not in text and '"active"' not in text
 
 
+def test_an_open_worker_is_named_until_its_ledger_shows_a_next_generation(ex: Exec) -> None:
+    """Every read names the same command; once the user ran it, nothing is left to type."""
+    checkpointed = {"kind": rh.KIND_WORKER, "outcome": rh.DONE_CHECKPOINT, "generation": 1}
+    data = {"headless": {"entries": [{**checkpointed, "worker": "w; a"}]}}
+    row: dict[str, Any] = {"worker": "w; a", "overseer": "relay", "superseded_by": None}
+    ex.workers = [{"name": "w; a", "owner_session": "sid-1"}]
+    ex.cw_status = [row]
+    want = f"not started: cc-worker.py reboot-checkpoint -r -w 'w; a' -g {PARK}"
+    for _ in range(2):
+        found = rh.recover(ex.deps(), data, PARK, {"other": "other"}, {})
+        assert [(f["state"], f["owner"], f["detail"]) for f in found] == [
+            (rh.REC_OPEN, "sid-1", want)
+        ]
+    row["superseded_by"] = "w; a-g2"
+    found = rh.recover(ex.deps(), data, PARK, {"other": "other"}, {})
+    assert [(f["state"], f["detail"]) for f in found] == [
+        (rh.REC_RECOVERED, "started again as w; a-g2")
+    ]
+    assert not [c for c in ex.calls if "-r" in c]
+
+
 @pytest.mark.parametrize(
     ("argv", "local"),
     [

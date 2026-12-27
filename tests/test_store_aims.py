@@ -480,6 +480,7 @@ def test_retry_locked_wraps_only_store_methods() -> None:
         "create_transfer",
         "enqueue_terminal_release",
         "get_transfer",
+        "launch_handoffs",
         "pending_reservation_releases",
         "reauthorize_unopened",
         "reboot_reservation",
@@ -490,4 +491,5 @@ def test_retry_locked_wraps_only_store_methods() -> None:
         "transfer_by_key",
         "transfers_of",
         "transition_transfer",
+        "wait_again",
     ]

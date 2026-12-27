@@ -10,7 +10,7 @@ its verdict and restarts the Mac himself. It never starts an update, a restart o
   Then the night's own hold-and-park step (:func:`update_window.attended_park`) with
   ``reopen_idle``: a working session writes its handoff and is closed, an idle one stays open
   and is reopened after the restart, headless work checkpoints. ``window_end`` (now +
-  ``-w``) is recorded: without a restart the login agent brings everything back then.
+  ``-w``) is recorded: without a restart the login agent shows the start lines then.
 * **The last look** (:func:`last_look`) decides the verdict, and ``-s`` repeats it: a fresh
   list of the live sessions of all accounts against the manifest, the registry records nobody
   can read, the ``claude`` processes with a terminal but no record (:func:`strays`), the
@@ -18,7 +18,9 @@ its verdict and restarts the Mac himself. It never starts an update, a restart o
   manifest and writes nothing. :data:`SAFE` only with no problem left; every doubt is a
   problem. Typed text is never printed or stored, only its length.
 * **Undo** (``-u``): an interrupted park is finished without another round over the sessions
-  (``park(finish_only=True)``), then the landed same-boot resume of this manifest runs.
+  (``park(finish_only=True)``), then the landed same-boot resume of this manifest runs. Typed
+  in a plain terminal (:func:`continue_session.typed_by_hand`) it starts the successors;
+  every other caller gets only their start lines, like ``ccc reboot-resume``.
 * **Dry run** (``-n``): the inventory a real run would record. Reads no input box, takes no
   hold.
 
@@ -44,7 +46,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -529,7 +531,7 @@ def _print_verdict(deps: PrepareDeps, result: dict[str, Any]) -> None:
     if result["verdict"] == SAFE:
         print(SAFE_ADVICE)
     if not any(p["kind"] in ("boot", "resume") for p in result["problems"]):
-        print(f"Without a restart everything comes back after {until}, or now with -u.")
+        print(f"Without a restart the start lines are shown after {until}; -u goes back now.")
 
 
 # --------------------------------------------------------------------------- #
@@ -744,7 +746,11 @@ def status(deps: PrepareDeps) -> tuple[int, dict[str, Any]]:
 
 
 def undo(deps: PrepareDeps) -> tuple[int, dict[str, Any]]:
-    """The way back without a restart: finish the book, then the same-boot resume."""
+    """The way back without a restart: finish the book, then the same-boot resume. The only
+    caller that may start successors, and only when the user typed it."""
+    from .continue_session import typed_by_hand
+
+    resume = replace(deps.resume, start_successors=typed_by_hand())
     got = _opened(deps)
     if isinstance(got, str):
         return 1, {"error": got}
@@ -758,13 +764,13 @@ def undo(deps: PrepareDeps) -> tuple[int, dict[str, Any]]:
     try:
         if data.get("phase") != "parked" and not rp.resume_begun(data):
             rp.park(deps.park, generation=path.stem, finish_only=True)
-        result = rr.resume(deps.resume, manifest=path)
+        result = rr.resume(resume, manifest=path)
     except rp.ParkBusy:
         return 1, {"error": "refused: another ccc run is parking or resuming; end it or wait"}
-    except rr.NotReady as exc:
-        return rr.EXIT_NOT_READY, {"error": f"not ready: {exc}; run -u again"}
     except (RuntimeError, ValueError, OSError) as exc:
         return 1, {"error": str(exc)}
+    if result.get("not_ready"):
+        return rr.EXIT_NOT_READY, {"error": f"not ready: {result['not_ready']}; run -u again"}
     after = rp.load_manifest(path)
     done = after.get("phase") == "done"
     result.update(done=done, headless=rr.headless_lines(after))
@@ -783,6 +789,8 @@ def _print_undo(deps: PrepareDeps, result: dict[str, Any]) -> None:
             why = f" ({e['reason']})" if e.get("reason") else ""
             label = _label(bridge, str(e["session_id"]), "", "")
             print(f"  {label}: {e['resume_state']}{why}")
+            if e["resume_state"] == rr.RS_OFFERED:
+                print(f"    {rr.start_line(str(e['transfer']), str(e['reason']))}")
         print(f"  tp hold: {m.get('hold_release') or 'not released yet'}")
     for line in result["headless"]:
         print(f"  {line}")
@@ -826,7 +834,7 @@ def dry_run(deps: PrepareDeps, only: list[str]) -> tuple[int, dict[str, Any]]:
 def _print_dry_run(result: dict[str, Any]) -> None:
     print("dry run, nothing changed")
     for key, head in (
-        ("handoff", "would write a handoff, close, and come back as a new session"),
+        ("handoff", "would write a handoff and close; you start the new session by its line"),
         ("reopen", "idle: would stay open and reopen after the restart"),
         ("refused", "ccc would refuse; close these yourself"),
     ):

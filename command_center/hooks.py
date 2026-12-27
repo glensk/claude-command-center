@@ -883,6 +883,7 @@ def _handle_user_prompt_turn(payload: dict[str, Any], sid: str, cfg: config.Conf
 
 
 def handle_stop(payload: dict[str, Any]) -> int:
+    turn_end = now_ms()
     sid = _session_id(payload)
     if not sid:
         return 0
@@ -890,6 +891,7 @@ def handle_stop(payload: dict[str, Any]) -> int:
         session, _ = ensure_current_session(store, sid, payload.get("cwd", ""))
         # Keep this fast: just record activity and flag a summary refresh for the daemon.
         store.update_fields(sid, last_response_at=now_ms(), needs_summary=True)
+        _end_stale_handoff(store, sid, turn_end)
     _shared_beat(sid)
     # Grade this turn's progress out-of-band (detached, debounced) — never blocks here.
     _maybe_grade_after_turn(sid, session.last_progress_at)
@@ -902,6 +904,24 @@ def handle_stop(payload: dict[str, Any]) -> int:
         json.dump({"decision": "block", "reason": request}, sys.stdout)
         sys.stdout.write("\n")
     return 0
+
+
+def _end_stale_handoff(store: Store, sid: str, turn_end: int) -> None:
+    """The old session went on: end its handoff that waits for its start line.
+
+    Here and not in the prompt hook: a prompt the cold gate blocks, a failed request and an
+    interrupted turn have no Stop, so they leave the handoff alone. One indexed read when
+    there is none. An error is logged; the next completed turn tries again."""
+    from .transfer_store import AUTHORIZED
+
+    try:
+        transfer = store.deferred_transfer(sid)
+        if transfer is None or transfer.state != AUTHORIZED:
+            return
+        if store.end_authorized(transfer.transfer_id, turn_end):
+            _log_event(sid, "handoff-ended", f"{transfer.transfer_id}: the old session went on")
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        _log_event(sid, "handoff-end-failed", f"{type(exc).__name__}: {exc}")
 
 
 def _reboot_park_root() -> Path | None:

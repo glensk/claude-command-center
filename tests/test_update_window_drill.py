@@ -990,39 +990,80 @@ def _generation_record(fake: Fake) -> None:
     )
 
 
-def test_post_boot_relaunch_is_idempotent_across_ticks(fake: Fake) -> None:
+def _shows(run: TpRun, worker: tuple[str, str | None], drive: tuple[str, str | None]) -> None:
+    run.replies["tp launch show 501"] = [(0, _show_doc(501, 101, "box", *worker))]
+    run.replies["tp launch show 502"] = [(0, _show_doc(502, 102, "work", *drive))]
+
+
+def _verdicts(out: dict[str, Any] | None) -> list[str]:
+    assert out is not None
+    return [out["relaunch"][key]["verdict"] for key in ("501", "502")]
+
+
+def test_post_boot_tick_names_the_launches_and_later_ticks_follow_them(
+    fake: Fake, tmp_path: Path
+) -> None:
+    """Regression: the changed-boot tick leased the requeued fixture launches itself. It also
+    finishes the manifest, so later ticks must reach the named launches without one."""
     _generation_record(fake)
     run = TpRun()
-    run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "ready", None)))
-    run.on("tp launch show 502", (0, _show_doc(502, 102, "work", "ready", None)))
-    run.on("tp dispatch 501", (1, _busy(501)), (0, _leased(501, 101, "box", "att-new1")))
-    run.on("tp dispatch 502", (0, _leased(502, 102, "work", "att-new2")))
     deps = _real(fake, run)
-    out = d.relaunch_fixtures(deps, GEN)
-    assert out is not None
-    verdicts = {k: v["verdict"] for k, v in out["relaunch"].items()}
-    assert verdicts == {"501": "leased", "502": "leased"}
-    assert out["relaunch"]["501"]["tries"] == 2
-    envs = [env for argv, env in run.calls if argv[1] == "dispatch"]
-    assert envs == [{"TP_CLAUDE_ACCOUNT": "second"}] * 2 + [{"TP_CLAUDE_ACCOUNT": "main"}]
-    before = len(run.calls)
-    again = d.relaunch_fixtures(deps, GEN)  # B12b's repeated tick
-    assert again is not None and len(run.calls) == before  # nothing read, nothing started
+    wf = WindowFake(tmp_path, _at(7))
+    wf.manifest(GEN, boot="BBBBBBBB-0000-4000-8000-000000000002", created=_at(1))
+
+    def resume(path: Path) -> tuple[int, dict[str, Any] | str]:
+        path.unlink()  # finished
+        return 0, {"manifests": [{"generation": path.stem, "hold_release": "released"}]}
+
+    ticks = dataclasses.replace(
+        wf.deps(),
+        resume=resume,
+        drill_relaunch=lambda gen: d.relaunch_fixtures(deps, gen),
+        drill_follow=lambda: d.follow_fixtures(deps),
+    )
+    assert "drill_relaunch" not in uw.tick(dataclasses.replace(ticks, root=lambda: tmp_path))[1]
+    assert not run.calls  # no restart yet: nothing to follow
+
+    _shows(run, ("ready", None), ("leased", "att-502"))
+    record = uw.tick(ticks)[1]
+    out = record["manifests"][0]["drill_relaunch"]
+    assert _verdicts(out) == ["named", "not_requeued"]
+    command = "TP_CLAUDE_ACCOUNT=second tp dispatch -o -i -m on -c 1 -F 501"
+    assert (out["relaunch"]["501"]["command"], out["relaunch"]["501"]["seat"]) == (
+        command,
+        "second",
+    )
+    assert command in uw._human(record)
     saved = json.loads((fake.home / d.GENERATIONS_DIR / f"{GEN}.json").read_text())
-    assert saved["relaunch"]["502"]["attempt"] == "att-new2"
+    assert saved["relaunch"] == out["relaunch"]
+
+    _shows(run, ("ready", None), ("ready", None))
+    record = uw.tick(ticks)[1]
+    assert _verdicts(record["drill_relaunch"]) == ["named", "named"]
+    assert command in uw._human(record)
+    _shows(run, ("running", "att-new"), ("done", "att-502"))
+    assert _verdicts(uw.tick(ticks)[1]["drill_relaunch"]) == ["admitted", "ended"]
+    before = len(run.calls)
+    assert "drill_relaunch" not in uw.tick(ticks)[1] and len(run.calls) == before  # settled
+    assert not any(argv[1] == "dispatch" for argv, _ in run.calls)
     assert d.relaunch_fixtures(deps, "20261215T000000Z-other") is None  # no drill generation
 
 
-def test_post_boot_relaunch_sees_an_admitted_successor(fake: Fake) -> None:
+def test_named_launches_are_given_up_after_a_week(fake: Fake) -> None:
+    """Regression guard: a command nobody types must not be polled for ever."""
     _generation_record(fake)
     run = TpRun()
-    run.on("tp launch show 501", (0, _show_doc(501, 101, "box", "running", "att-succ")))
-    run.on("tp launch show 502", (0, _show_doc(502, 102, "work", "done", "att-502")))
-    out = d.relaunch_fixtures(_real(fake, run), GEN)
-    assert out is not None
-    assert out["relaunch"]["501"]["verdict"] == "admitted"
-    assert out["relaunch"]["502"]["verdict"] == "ended"
-    assert not any(argv[1] == "dispatch" for argv, _ in run.calls)
+    _shows(run, ("ready", None), ("ready", None))
+    deps = _real(fake, run)
+    d.relaunch_fixtures(deps, GEN)
+    fake.now += d.FOLLOW_FOR
+    assert _verdicts(d.follow_fixtures(deps)) == ["named", "named"]
+    fake.now += timedelta(seconds=1)
+    assert d.follow_fixtures(deps) is None
+
+
+def test_start_command_quotes_the_seat() -> None:
+    assert d.start_command(501, "a b;c").startswith("TP_CLAUDE_ACCOUNT='a b;c' tp dispatch ")
 
 
 def test_update_window_relaunches_only_after_a_changed_boot_release(tmp_path: Path) -> None:

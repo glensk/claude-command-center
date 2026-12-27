@@ -10,8 +10,8 @@ open ``ccc reboot-park`` manifests:
   - boot ids not comparable (:func:`reboot_park.compare_boots`: one unreadable, or an old
     ``kern.boottime`` value) → an error for it (exit 1), the manifest unchanged;
   - boot id changed → ``ccc reboot-resume`` for it (post-reboot mode); once its hold is
-    released, a night drill generation's requeued fixture launches are submitted
-    (``update_window_drill.relaunch_fixtures``, tp#3247 B11x);
+    released, the commands of a night drill generation's requeued fixture launches are
+    named, none is started (``update_window_drill.relaunch_fixtures``, tp#3247 B11x);
   - same boot, park finished (``phase = parked``) and the manifest's window is over →
     ``ccc reboot-resume`` for it (same-boot mode: the restart did not happen);
     still inside its window → rescans the registry (B5d): a session started after the
@@ -319,13 +319,14 @@ def _default_live_sessions() -> list[str]:
 
 
 def _default_resume(manifest: Path) -> tuple[int, dict[str, Any] | str]:
-    """One ``ccc reboot-resume -m`` run → ``(exit status, result or error)``."""
+    """One ``ccc reboot-resume -m`` run → ``(exit status, result or error)``. A terminal that
+    is not ready still has a result: what was settled without it."""
     try:
         result = rr.resume(rr.ResumeDeps(), manifest=manifest)
         errors = [m["error"] for m in result["manifests"] if m["error"]]
-        return (1, f"error: {'; '.join(errors)}") if errors else (0, result)
-    except rr.NotReady as exc:
-        return rr.EXIT_NOT_READY, f"not ready: {exc}"
+        if errors:
+            return 1, f"error: {'; '.join(errors)}"
+        return (rr.EXIT_NOT_READY if result.get("not_ready") else 0), result
     except rp.ParkBusy as exc:
         return 0, f"{WAITING}: {exc}"
     except (RuntimeError, ValueError, OSError) as exc:
@@ -437,11 +438,17 @@ def _default_drill_armed() -> bool:
 
 
 def _default_drill_relaunch(generation: str) -> dict[str, Any] | None:
-    """tp#3247 B11x: the night drill's post-boot relaunch of its requeued fixture launches
+    """tp#3247 B11x: the commands of the night drill's requeued fixture launches
     (``None``: *generation* is no drill generation)."""
     from . import update_window_drill  # pylint: disable=import-outside-toplevel,cyclic-import
 
     return update_window_drill.relaunch_fixtures(update_window_drill.DrillDeps(), generation)
+
+
+def _default_drill_follow() -> dict[str, Any] | None:
+    from . import update_window_drill  # pylint: disable=import-outside-toplevel,cyclic-import
+
+    return update_window_drill.follow_fixtures(update_window_drill.DrillDeps())
 
 
 def _default_log_path() -> Path:
@@ -473,8 +480,10 @@ class TickDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     probe: Callable[[], dict[str, Any]] = _default_probe
     notify: Callable[[str], None] = _default_notify
     drill_armed: Callable[[], bool] = _default_drill_armed
-    #: tp#3247 B11x: the drill generation's post-boot fixture relaunch.
+    #: tp#3247 B11x: the drill generation's requeued fixture launches, named after a restart
+    #: and read again by later ticks.
     drill_relaunch: Callable[[str], dict[str, Any] | None] = _default_drill_relaunch
+    drill_follow: Callable[[], dict[str, Any] | None] = _default_drill_follow
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     tz: tzinfo | None = None  # None = the system's local zone
 
@@ -521,6 +530,8 @@ def _resume(deps: TickDeps, path: Path, step: dict[str, Any], dry_run: bool) -> 
             {k: m.get(k) for k in ("generation", "mode", "phase", "counts", "hold_release")}
             for m in out.get("manifests", [])
         ]
+        if out.get("not_ready"):
+            step["not_ready"] = out["not_ready"]
     else:
         step["result"] = out
         if out.startswith(WAITING):
@@ -730,8 +741,8 @@ def _handle_open(  # pylint: disable=too-many-return-statements  # one per situa
 
 def _drill_relaunch(ctx: _Ctx, gen: str, step: dict[str, Any]) -> None:
     """tp#3247 B11x: after the changed-boot reconciliation released the hold of *gen*, the
-    night drill submits its requeued fixture launches (the dispatcher job is not running, so
-    nothing else would start them). Never on the same boot."""
+    night drill names the commands of its requeued fixture launches; it starts none. Never
+    on the same boot."""
     results = step.get("result")
     released = isinstance(results, list) and any(
         isinstance(m, dict)
@@ -748,6 +759,17 @@ def _drill_relaunch(ctx: _Ctx, gen: str, step: dict[str, Any]) -> None:
         out = {"error": f"{type(exc).__name__}: {exc}"[:200]}
     if out is not None:
         step["drill_relaunch"] = out
+
+
+def _drill_follow(ctx: _Ctx) -> None:
+    """What became of the drill launches an earlier tick named: that tick finished their
+    manifest, so no reconciliation reads them again."""
+    try:
+        out = ctx.deps.drill_follow()
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        out = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    if out is not None:
+        ctx.record["drill_relaunch"] = out
 
 
 def _gate(deps: TickDeps, force: bool, record: dict[str, Any]) -> tuple[bool, str]:
@@ -983,6 +1005,8 @@ def tick(
     opened = rr.open_manifests(deps.root())
     rc = _reconcile(ctx, opened) if opened else _no_manifest(ctx, force)
     if not dry_run:
+        if not opened:
+            _drill_follow(ctx)
         # tp#3247 B5i: the release queue drains on every real tick, open manifest or not
         try:
             record["reservation_cleanup"] = deps.drain_reservations()
@@ -1041,6 +1065,15 @@ def append_log(path: Path, record: dict[str, Any]) -> None:
         stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
 
+def _drill_lines(record: dict[str, Any]) -> list[str]:
+    lines = []
+    for step in [record, *record.get("manifests", [])]:
+        for launch, entry in ((step.get("drill_relaunch") or {}).get("relaunch") or {}).items():
+            command = f": {entry['command']}" if entry.get("command") else ""
+            lines.append(f"  drill launch {launch}: {entry.get('verdict')}{command}")
+    return lines
+
+
 def _human(record: dict[str, Any]) -> str:
     head = "dry run — " if record.get("dry_run") else ""
     where = "in" if record.get("in_window") else "outside"
@@ -1062,6 +1095,9 @@ def _human(record: dict[str, Any]) -> str:
         lines.append(f"  park {record.get('generation')}: {record['result']}")
     for m in record.get("manifests", []):
         lines.append(f"  {m['generation']} [{m.get('phase')}] {m.get('action')}: {m.get('result')}")
+        if m.get("not_ready"):
+            lines.append(f"    not ready: {m['not_ready']}")
+    lines += _drill_lines(record)
     books = [record.get("headless")] + [m.get("headless") for m in record.get("manifests", [])]
     for book in books:
         if not book:

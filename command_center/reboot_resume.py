@@ -20,16 +20,39 @@ just that one). Two modes per manifest:
   backend: :data:`START_STATE`), then the launch path is proven on that backend's rungs only
   (:func:`terminal.iterm_probe_pane` / :func:`terminal.ghostty_probe_pane`), whose pane is
   closed by its own id after the readback (never a tmux window, never a stray shell tab).
-  Not ready inside the tick → exit :data:`EXIT_NOT_READY`, nothing touched. Every entry's
-  successor is launched, unless its old UUID is live again (``live_found``).
+  Not ready inside the tick → ``not_ready`` in the result, exit :data:`EXIT_NOT_READY`,
+  nothing opened. Every entry's successor is launched, unless its old UUID is live again
+  (``live_found``).
 * **same boot** — no restart happened (B5 calls it after the window; only a manifest whose
   park finished, ``phase = parked``). Successors of sources with a clean-exit receipt are
   launched; the requests and deferred transfers of sources still alive are aborted
   (``left_running``); a salvage source launches only once its exit is confirmed.
 
+**Offer or launch** (:attr:`ResumeDeps.start_successors`): by default no successor is started.
+Everything up to the authorization is the same; then one tab shows the handoff's start line
+(``ccc continue-session status <transfer> -l``) and the user starts the successor. What this
+text says about launching applies with ``start_successors=True``, and to following a launch
+that is already under way. Only ``ccc prepare-restart -u`` typed by the user sets it, and only
+such a run opens its tabs with ``launch -y``.
+
+An offering run first settles (:meth:`Resumer.settle`): clock, exit proof, reservation and
+authorization of every entry, before the terminal is asked, and nothing opened. So a terminal
+that never gets ready delays only the tabs. An ``authorized`` handoff is never aborted for its
+age: after :data:`INCIDENT_AFTER` it is ``offered`` without a tab. A launch under way is
+followed; one that nobody claimed and nobody drives goes back to ``authorized``
+(:func:`_default_wait_again`) and is offered: at once when it has no successor row, after
+:data:`INCIDENT_AFTER` when its draft may still be claimed.
+
 Per entry (``entry["resume"]``), each state written durably before the next side effect:
 
-* ``pending`` — not launched yet (``reason`` says what it waits for).
+* ``pending`` — not launched or offered yet (``reason`` says what it waits for).
+* ``offer_intent`` — recorded BEFORE the tab with the start line opens. A recorded refusal is
+  tried again (:data:`MAX_LAUNCH_ATTEMPTS` in all), an attempt without an answer (a crash)
+  exactly once more, an uncertain answer never.
+* ``offered`` — the handoff waits, authorized and with its reservation, for the start line;
+  the notification names the line, tab or not (``reason``: :data:`OFFER_NO_TAB`,
+  :data:`OFFER_UNSURE`; :data:`OFFER_OLD_OPEN`: the old session was open after the
+  authorization, which gives up nothing and opens no tab).
 * ``launch_intent`` — recorded BEFORE ``ccc continue-session launch -V <backend> <transfer>``
   runs (``-V``: the successor opens in a tab of the tick's backend only, never tmux;
   tp#3247 B11, tp#3396 B3). A
@@ -40,7 +63,7 @@ Per entry (``entry["resume"]``), each state written durably before the next side
   nothing (no tab, draft unclaimed, its withdraw won) puts the transfer back to
   ``authorized`` (tp#3247 B11b, ``transfer_store.reauthorize_unopened``): the next pass of
   the SAME run relaunches it (same transfer, same fixed target), counted by
-  :data:`MAX_LAUNCH_ATTEMPTS`; the last such attempt failing is an ``incident``.
+  :data:`MAX_LAUNCH_ATTEMPTS`; after the last such attempt the handoff is ``offered``.
 * ``launched`` — the target claimed its draft (``target_launched_at``).
 * ``accepted`` — the transfer is accepted AND the target's first prompt was seen
   (:func:`continue_session.first_turn_seen`); tab creation and ``SessionStart`` prove
@@ -109,8 +132,9 @@ the proofs.
 
 **One owner**: for a ``reopen_idle`` manifest a run takes the park lock first, then the
 recovery lock (:func:`_owner_locks`), and reloads the manifests under both. Once its hold is
-released, the headless work of such a park is started again or named
-(:func:`reboot_headless.recover`; ``resume.headless``, one line each in the notification).
+released, the headless work of such a park is named, never started: a checkpointed worker
+nobody owns comes with the command that starts it again (:func:`reboot_headless.recover`;
+``resume.headless``, one line each in the notification).
 
 **One tick, one budget** (tp#3247 B11): starting the terminal app, the probe, opening successors and
 awaiting their accepts all share :data:`TICK_SEC`. Opening a target is separate from
@@ -121,9 +145,10 @@ reconcile the accept from the transfer store — one slow target never eats the 
 When every entry is resolved: the tp hold is released with the manifest's token (a
 transient failure is retried by the next run; a hold already expired or released is a
 terminal result), ONE generation-keyed notification with clean / degraded / hard /
-headless / incident / blocked counts plus the verified interactive and headless summary,
-and the manifest is marked ``done``. Its send intent is saved BEFORE the send
-(``resume.notify``): a run that finds the intent without the ``sent`` stamp (a crash
+headless / incident / blocked counts, the start line of every offered handoff and the
+verified interactive and headless summary, and the manifest is marked ``done``. The
+notification's send intent is saved BEFORE the send (``resume.notify``):
+a run that finds the intent without the ``sent`` stamp (a crash
 between send and stamp, or a send that raised) records it ``ambiguous`` and never resends.
 """
 
@@ -198,8 +223,8 @@ START_STATE = {BACKEND_ITERM: ITERM_STATE, BACKEND_GHOSTTY: GHOSTTY_STATE}
 #: A failed start waits this long before the next try, doubling up to the cap.
 ITERM_BACKOFF_SEC = 60.0
 ITERM_BACKOFF_MAX_SEC = 1800.0
-#: Launch calls of one entry left ``authorized`` (refused before the CAS: blocked; a tab
-#: that opened nothing, tp#3247 B11b: incident) before it gives up.
+#: Launch calls of one entry left unclaimed (refused, or a tab that opened nothing) before it
+#: gives up: an ``authorized`` handoff is offered, any other one blocked.
 MAX_LAUNCH_ATTEMPTS = 3
 #: A reopened session counts once its process is still there this long after the first look
 #: (a refused ``--resume`` exits within seconds).
@@ -224,10 +249,14 @@ RS_IDLE = "idle"
 #: An idle session's tab may have been opened / is proven open (``reopen_idle``).
 RS_REOPEN_INTENT = "reopen_intent"
 RS_REOPENED = "reopened"
+#: The tab with the handoff's start line may have been opened / the handoff waits for the user.
+RS_OFFER_INTENT = "offer_intent"
+RS_OFFERED = "offered"
 #: Resume states no further pass changes.
 RESOLVED = frozenset(
     {
         RS_ACCEPTED,
+        RS_OFFERED,
         RS_LIVE_FOUND,
         RS_LEFT_RUNNING,
         RS_INCIDENT,
@@ -239,6 +268,11 @@ RESOLVED = frozenset(
 )
 #: Outcomes that release every recorded reboot reservation of the entry (tp#3247 B5i).
 RELEASING = frozenset({RS_INCIDENT, RS_LIVE_FOUND, RS_LEFT_RUNNING, RS_BLOCKED})
+
+#: Why an ``offered`` entry has no proven tab (``""``: it has one).
+OFFER_NO_TAB = "no tab opened"
+OFFER_UNSURE = "tab not confirmed"
+OFFER_OLD_OPEN = "old session open"
 
 KIND_CLEAN = "clean"
 KIND_DEGRADED = "degraded"
@@ -257,9 +291,14 @@ _FATAL_LAUNCH = ("route drift", "launch: folder", "collision", "the stored first
 HOLD_NOTE = "hold_note"
 #: tp's terminal hold-release refusals (``tp_dispatch_hold._released``): the hold is gone.
 _RELEASE_TERMINAL = ("no dispatcher hold", "wrong token", "stale token")
-#: The failure note of a transfer whose tab opened nothing (``transfer_store.NO_TAB_FAILURE``;
-#: on an ``authorized`` transfer: put back by ``reauthorize_unopened``, tp#3247 B11b).
-_NO_TAB = "launch: no terminal tab"
+#: ``resume.hold_release`` of a hold whose release was given up; its last error follows.
+_GAVE_UP = "gave up: "
+
+#: What became of an unclaimed launch (:attr:`ResumeDeps.wait_again`): it waits for its start
+#: line again / a ``launch`` drives it or its grace runs, ask later / it is no such launch.
+PUT_BACK = "back"
+PUT_LATER = "later"
+PUT_NO = "no"
 
 
 # --------------------------------------------------------------------------- #
@@ -367,6 +406,35 @@ def _default_authorize(transfer_id: str, generation: str, receipt: dict[str, Any
 
     with Store() as store:
         return store.authorize_transfer(transfer_id, generation, receipt, now_ms())
+
+
+def _default_wait_again(transfer_id: str) -> str:
+    """Put a launch nobody claimed back to ``authorized`` (``Store.wait_again``), once its
+    grace is over and no living ``launch`` drives it, as the daemon's sweep does."""
+    from . import continue_session as cs
+    from .adapters.claude import ClaudeAdapter
+    from .handoff_sweep import HEARTBEAT_STALE_MS
+    from .models import now_ms
+    from .store import Store
+
+    with Store() as store:
+        transfer = store.get_transfer(transfer_id)
+        if transfer is None or transfer.state not in ("prepared", "opened"):
+            return PUT_NO
+        row = store.get(transfer.target_session)
+        if row is not None and not row.draft:
+            return PUT_NO  # claimed
+        now = now_ms()
+        verdict = cs.successor_state(store, ClaudeAdapter(), transfer, now)
+        if verdict == cs.STARTING:
+            return PUT_LATER
+        if not cs.unclaimed_handoff(transfer, verdict):
+            return PUT_NO
+        beat, pid = transfer.start_heartbeat_at, transfer.start_pid
+        if beat and now - beat <= HEARTBEAT_STALE_MS and (not pid or rp.pid_alive(pid)):
+            return PUT_LATER
+        # A lost step: claimed or launched again since the read. The next pass reads it.
+        return PUT_BACK if store.wait_again(transfer, now) else PUT_LATER
 
 
 def run_tp_hold(*args: str) -> tuple[subprocess.CompletedProcess[str] | None, str]:
@@ -539,6 +607,13 @@ def _default_reopen(entry: dict[str, Any], backend: str, new_session: bool) -> s
     )
 
 
+def _default_show_line(cwd: str, transfer: str, backend: str) -> str:
+    """Open one *backend* tab that shows *transfer*'s start line; the launcher's outcome."""
+    from . import terminal
+
+    return terminal.start_line_tab(cwd, transfer, backend)
+
+
 def _default_terminal_tty(terminal_id: str) -> str:
     from . import terminal
 
@@ -586,6 +661,12 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
     monotonic: Callable[[], float] = time.monotonic
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     reservations: Reservations = field(default_factory=_default_reservations)
+    #: False: a waiting handoff is only offered (a tab with its start line, ``show_line``).
+    #: True: its successor is launched (only ``prepare-restart -u`` typed by the user).
+    start_successors: bool = False
+    show_line: Callable[[str, str, str], str] = _default_show_line
+    #: An unclaimed launch back to waiting: :data:`PUT_BACK` / ``PUT_LATER`` / ``PUT_NO``.
+    wait_again: Callable[[str], str] = _default_wait_again
     #: Reopening an idle session (``reopen_idle``): its checks, its one open, its proof.
     reopen_check: Callable[[dict[str, Any]], ReopenCheck] = _default_reopen_check
     reopen: Callable[[dict[str, Any], str, bool], str] = _default_reopen
@@ -597,8 +678,8 @@ class ResumeDeps:  # pylint: disable=too-many-instance-attributes  # one seam pe
 
 
 class NotReady(RuntimeError):
-    """The terminal app cannot open a tab yet — exit :data:`EXIT_NOT_READY`, the next tick
-    retries."""
+    """The terminal app cannot open a tab yet, the next tick retries. Never leaves
+    :func:`resume`: its result says ``not_ready``."""
 
 
 # --------------------------------------------------------------------------- #
@@ -734,8 +815,10 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         self.gen = str(data["generation"])
         self.legacy = int(data.get("version") or rp.VERSION) < 2
         self._live: set[str] = set()
-        #: The tick's shared deadline (monotonic), set by :meth:`run`.
+        #: The tick's shared deadline (monotonic), set by :meth:`begin`.
         self.until = float("inf")
+        #: False while :meth:`settle` runs: no tab opens, whatever time is left.
+        self.opens = True
 
     # -- persistence ------------------------------------------------------- #
     def _stamp(self) -> str:
@@ -917,26 +1000,68 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
     # -- steps ------------------------------------------------------------- #
     def step(self, entry: dict[str, Any]) -> None:
         """Advance *entry* as far as it can go in this pass."""
-        if self._overdue(entry):
+        if self.rec(entry)["state"] == RS_OFFER_INTENT:  # bounded by its attempts, not by time
+            self._offer_again(entry)
+        elif self._overdue(entry):
             return
         if self.rec(entry)["state"] == RS_PENDING:
             self._start(entry)
         if self.rec(entry)["state"] in (RS_LAUNCH_INTENT, RS_LAUNCHED):
             self._reconcile(entry, launched_now=False)
 
-    def _overdue(self, entry: dict[str, Any]) -> bool:
-        """The bounded incident: unresolved :data:`INCIDENT_AFTER` after the first attempt."""
+    def _late(self) -> bool:
+        """:data:`INCIDENT_AFTER` has passed since the generation's first attempt."""
         first = (self.data.get("resume") or {}).get("first_attempt_at")
         try:
             since = datetime.fromisoformat(str(first)) if first else None
         except ValueError:
             since = None
-        if since is None or self.deps.now() - since < INCIDENT_AFTER:
+        return since is not None and self.deps.now() - since >= INCIDENT_AFTER
+
+    def _overdue(self, entry: dict[str, Any]) -> bool:
+        """The time limit: an entry unresolved :data:`INCIDENT_AFTER` after the first attempt
+        is an incident, unless its handoff waits or its launch goes on. True = this step is
+        done."""
+        if not self._late():
             return False
+        if self._keep_late(entry):
+            return True
         rec = self.rec(entry)
         last = f"{rec['state']}: {rec.get('reason') or '-'}"
         self.incident(entry, f"unresolved 2 h after the first recovery attempt ({last})")
         return True
+
+    def _keep_late(self, entry: dict[str, Any]) -> bool:
+        """What the time limit never throws away: an ``authorized`` handoff is offered, a
+        launch nobody claimed first goes back to it, one claimed less than
+        :data:`INCIDENT_AFTER` ago (the user typed the line meanwhile) is followed."""
+        rec = self.rec(entry)
+        tid = str(rec.get("transfer") or "")
+        info = self.deps.transfer(tid) if tid else None
+        state = str(info.get("state") or "") if info is not None else ""
+        if info is None or (self.deps.start_successors and state != "authorized"):
+            return False
+        launched = int(info.get("target_launched_at") or 0)
+        claimed = launched > 0 or info.get("target_row") == "claimed"
+        if state in ("prepared", "opened") and not claimed:
+            got = self.deps.wait_again(tid)
+            if got == PUT_LATER:
+                self.note(entry, f"launch_unconfirmed: transfer {state}, just launched")
+                return True
+            if got != PUT_BACK:
+                return False
+            state = "authorized"
+        if state == "authorized":
+            self._offer_untabbed(entry)
+            return True
+        if state not in _UNDER_WAY:
+            return False
+        if rec["state"] not in (RS_LAUNCH_INTENT, RS_LAUNCHED):
+            self.set_state(entry, RS_LAUNCH_INTENT, "found under way")
+        self._reconcile(entry, launched_now=False)
+        since = max(launched, int(info.get("launch_at") or 0)) / 1000
+        recent = self.deps.now().timestamp() - since < INCIDENT_AFTER.total_seconds()
+        return rec["state"] in RESOLVED or recent
 
     def incident(self, entry: dict[str, Any], reason: str) -> None:
         """Terminal: every transfer of *entry* aborted (best effort, the result kept as
@@ -965,6 +1090,11 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         if self.source_live(entry):
             self._source_running(entry)
             return
+        waiting = "" if self.deps.start_successors else self._authorized(entry)
+        if waiting:  # by an earlier run: never planned, blocked or aborted again
+            if self._protect(entry, waiting):
+                self._offer(entry, waiting)
+            return
         if self.legacy:
             plan = self._legacy_plan(entry)
         else:
@@ -978,16 +1108,128 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         if not self._protect(entry, tid):
             return
         problem = self._authorize(entry, tid, receipt)
-        if problem is None:
-            return
         if problem:
             self.block(entry, problem)
+        elif problem is not None:
+            self._go_on(entry, tid)
+
+    def _go_on(self, entry: dict[str, Any], tid: str) -> None:
+        """The authorized handoff *tid*: offered to the user, or its successor launched."""
+        if self.deps.start_successors:
+            self._launch(entry, tid)
+        else:
+            self._offer(entry, tid)
+
+    def _authorized(self, entry: dict[str, Any]) -> str:
+        """The entry's chosen transfer while it is ``authorized`` (``""``: it is not)."""
+        tid = str(self.rec(entry).get("transfer") or "")
+        info = self.deps.transfer(tid) if tid else None
+        return tid if info is not None and info.get("state") == "authorized" else ""
+
+    # -- the offer --------------------------------------------------------- #
+    def _offer(self, entry: dict[str, Any], tid: str) -> None:
+        """One tab with *tid*'s start line, nothing started: the intent saved before the
+        call, its answer after it. Only a recorded refusal is tried again, up to
+        :data:`MAX_LAUNCH_ATTEMPTS`; an attempt without an answer (a crash) gets one more."""
+        rec = self.rec(entry)
+        if not self.opens:
+            if rec["state"] == RS_PENDING:
+                self.note(entry, "authorized: its tab waits for the terminal")
             return
-        self._launch(entry, tid)
+        offer = rec.setdefault("offer", {"calls": 0, "lost": 0, "answer": "none"})
+        if offer["answer"] == "intent":
+            offer["lost"] += 1
+            offer["answer"] = "lost"
+            self.save()
+        if offer["lost"] > 1:
+            self.set_state(entry, RS_OFFERED, OFFER_UNSURE)
+            return
+        if self.until - self.deps.monotonic() < OPEN_WAIT_SEC:
+            self.note(entry, "tick budget spent: the next tick opens it")
+            return
+        offer["calls"] += 1
+        offer["answer"] = "intent"
+        self.set_state(entry, RS_OFFER_INTENT, "")
+        outcome = self.deps.show_line(str(entry.get("cwd") or ""), tid, self.backend)
+        tab, why = self._tab(outcome)
+        # The answer and what follows from it are one write: no crash falls in between.
+        if tab is not None:
+            offer.update(answer="opened", tab=tab)
+            self.set_state(entry, RS_OFFERED, OFFER_UNSURE if tab["uncertain"] else "")
+            return
+        offer.update(answer="refused", why=why)
+        if offer["lost"]:
+            self.set_state(entry, RS_OFFERED, OFFER_UNSURE)
+        elif offer["calls"] >= MAX_LAUNCH_ATTEMPTS:
+            self.set_state(entry, RS_OFFERED, OFFER_NO_TAB)
+        else:
+            self.set_state(entry, RS_OFFER_INTENT, f"{OFFER_NO_TAB}: {why or '-'}")
+
+    def _offer_untabbed(self, entry: dict[str, Any]) -> None:
+        """Offered without a further tab: the notification carries the line."""
+        offer = self.rec(entry).get("offer") or {}
+        if self.source_live(entry):
+            reason = OFFER_OLD_OPEN
+        elif offer.get("lost") or offer.get("answer") == "intent":
+            reason = OFFER_UNSURE
+        else:
+            reason = OFFER_NO_TAB
+        self.set_state(entry, RS_OFFERED, reason)
+
+    def _end_late_offers(self) -> None:
+        """After this tick's attempts: an offer past the time limit gets no further one (a
+        terminal that is never ready would keep the generation, and its hold, for ever)."""
+        if self.deps.start_successors or not self._late():
+            return
+        for entry in self.pending():
+            if self.rec(entry)["state"] == RS_OFFER_INTENT:
+                self._offer_untabbed(entry)
+
+    def _offer_again(self, entry: dict[str, Any]) -> None:
+        """The next attempt of an offer, after reading what became of its handoff."""
+        tid = str(self.rec(entry).get("transfer") or "")
+        info = self.deps.transfer(tid) if tid else None
+        state = str(info.get("state") or "") if info is not None else ""
+        if state in _UNDER_WAY:  # the user typed the line meanwhile
+            self.set_state(entry, RS_LAUNCH_INTENT, "found under way")
+        elif self.source_live(entry):
+            self._source_running(entry)
+        elif info is None:
+            self.block(entry, f"no such transfer {tid or '?'}")
+        elif state == "failed":  # given up by the user or by the old session's next turn
+            self.block(entry, f"transfer {tid} failed: {info.get('failure') or '-'}")
+        else:
+            self._go_on(entry, tid)
+
+    def _tab(self, outcome: str) -> tuple[dict[str, Any] | None, str]:
+        """The launcher's answer: the tab it opened or may have opened, else ``None`` and
+        why nothing opened."""
+        from . import terminal
+
+        why = terminal.launch_reason(outcome)
+        if not outcome and (self.backend != BACKEND_ITERM or why):
+            return None, why
+        # iTerm's empty answer can hide a slow Apple event: never proof of no tab
+        return {
+            "launcher": str(outcome),
+            "uncertain": not outcome or terminal.launch_uncertain(outcome),
+            "terminal_id": str(getattr(outcome, "terminal_id", "") or ""),
+        }, ""
 
     def _source_running(self, entry: dict[str, Any]) -> None:
         """The old UUID is live: post-reboot ``live_found`` (Q1), same boot
-        ``left_running`` — its transfers aborted FIRST, no successor, no kill."""
+        ``left_running`` — its transfers aborted FIRST, no successor, no kill.
+
+        Without ``start_successors`` a handoff authorized before that is kept: opening the
+        old session changes nothing, only its next completed turn ends the handoff."""
+        if not self.deps.start_successors:
+            if self._authorized(entry):
+                self.set_state(entry, RS_OFFERED, OFFER_OLD_OPEN)
+                return
+            info = self.deps.transfer(str(self.rec(entry).get("transfer") or ""))
+            if info is not None and info.get("state") in _UNDER_WAY:
+                self.set_state(entry, RS_LAUNCH_INTENT, "found under way")
+                return
         state = RS_LIVE_FOUND if self.mode == MODE_POST_REBOOT else RS_LEFT_RUNNING
         why = (
             "old session live after the restart"
@@ -1226,8 +1468,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         return ""
 
     def _launch(self, entry: dict[str, Any], tid: str) -> None:
-        """``launch_intent`` durably, THEN ``continue-session launch -V <backend>``, then
-        reconcile.
+        """``launch_intent`` durably, THEN ``continue-session launch -V <backend> -y``, then
+        reconcile. ``-y``: only a run the user typed gets here (:meth:`_go_on`).
 
         The call only OPENS the target (at most :data:`OPEN_WAIT_SEC`, clamped to the tick's
         budget); its accept is reconciled by later passes. Under :data:`MIN_OPEN_SEC` left,
@@ -1239,7 +1481,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         rec = self.rec(entry)
         rec["launch_calls"] = int(rec.get("launch_calls") or 0) + 1
         self.set_state(entry, RS_LAUNCH_INTENT, "")
-        code, out, err = self.deps.ccc(["launch", tid, "-w", str(wait), "-V", self.backend, "-j"])
+        argv = ["launch", tid, "-w", str(wait), "-V", self.backend, "-y", "-j"]
+        code, out, err = self.deps.ccc(argv)
         rec["last_launch"] = {
             "code": code,
             "message": _tail(err) or _tail(out),
@@ -1292,10 +1535,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             if any(m in message for m in _FATAL_LAUNCH):
                 self.block(entry, f"launch refused: {message}")
             elif int(rec.get("launch_calls") or 0) >= MAX_LAUNCH_ATTEMPTS:
-                if state == "authorized" and str(info.get("failure") or "").startswith(_NO_TAB):
-                    self.incident(
-                        entry, f"no terminal tab after {MAX_LAUNCH_ATTEMPTS} launch attempts"
-                    )
+                if state == "authorized":
+                    self._offer_untabbed(entry)  # nothing opened: the handoff waits
                 else:
                     self.block(
                         entry, f"launch refused {MAX_LAUNCH_ATTEMPTS} times: {message or '-'}"
@@ -1303,12 +1544,22 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             else:
                 self.note(entry, f"launch not under way: {message or '-'}")
             return
+        if state == "prepared" and not self.deps.start_successors:
+            if self.deps.wait_again(tid) != PUT_BACK:  # just launched, or claimed since
+                self.note(entry, "launch_unconfirmed: transfer prepared, no target row yet")
+                return
+            state = "authorized"  # a waiting ``prepared`` one would be failed by a sweep
         if state == "authorized" and self.source_live(entry):
             self._source_running(entry)
             return
+        calls = int(rec.get("launch_calls") or 0)
+        if self.deps.start_successors and state == "authorized" and calls >= MAX_LAUNCH_ATTEMPTS:
+            # Put back by ``wait_again`` after each launch: never one more tab per grace.
+            self.note(entry, f"no tab started it in {calls} launches: waits for its start line")
+            return
         if not self._protect(entry, tid):
             return
-        self._launch(entry, tid)  # proven unclaimed: nothing can have opened
+        self._go_on(entry, tid)  # proven unclaimed: nothing can have opened
 
     # -- idle sessions (``reopen_idle``) ------------------------------------ #
     def _idle_open(  # pylint: disable=too-many-return-statements  # one per outcome
@@ -1325,6 +1576,8 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         settled = self._closed_since(entry)
         if settled:
             self.set_state(entry, RS_IDLE, settled)
+            return
+        if not self.opens:
             return
         if self.until - self.deps.monotonic() < OPEN_WAIT_SEC:
             self.note(entry, "tick budget spent: the next tick opens it")
@@ -1351,17 +1604,10 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
 
     def _opened(self, entry: dict[str, Any], outcome: str) -> None:
         """Record what the launcher answered; only a proven non-open is tried again."""
-        from . import terminal
-
         rec = self.rec(entry)
-        why = terminal.launch_reason(outcome)
-        if outcome or (self.backend == BACKEND_ITERM and not why):
-            # iTerm's empty answer can hide a slow Apple event: never proof of no tab
-            rec["open"] = {
-                "launcher": str(outcome),
-                "uncertain": not outcome or terminal.launch_uncertain(outcome),
-                "terminal_id": str(getattr(outcome, "terminal_id", "") or ""),
-            }
+        tab, why = self._tab(outcome)
+        if tab is not None:
+            rec["open"] = tab
             self.save()
         elif rec["open_calls"] >= MAX_LAUNCH_ATTEMPTS:
             self.incident(
@@ -1431,6 +1677,43 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         return None
 
     # -- the run ----------------------------------------------------------- #
+    def begin(self, until_mono: float) -> None:
+        """Start the clock (the time limit counts from the first run) and save it."""
+        self.until = until_mono
+        meta = self.data.setdefault("resume", {})
+        if meta.get("mode") != self.mode:
+            meta.update({"mode": self.mode, "started_at": self._stamp()})
+        meta.setdefault("first_attempt_at", self._stamp())
+        self.save()
+
+    def settle(self, until_mono: float) -> None:
+        """Everything that needs no terminal, before it is asked: exit proof, reservation,
+        authorization, the time limit, a launch under way. Opens nothing, starts nothing."""
+        self.begin(until_mono)
+        self.refresh_live()
+        self.opens = False
+        try:
+            self._pass()
+        finally:
+            self.opens = True
+
+    def without_terminal(self) -> None:
+        """The end of a settled run whose terminal did not get ready: look for the idle tabs
+        opened before, end what is past the time limit."""
+        self.refresh_live()
+        self._look()
+        self._end_late_offers()
+        if not self.pending():
+            self.finish()
+
+    def _look(self) -> None:
+        for entry in self.pending():
+            if (
+                reopens(self.data, entry, self.mode)
+                and self.rec(entry)["state"] == RS_REOPEN_INTENT
+            ):
+                self._idle_look(entry)
+
     def _pass(self) -> None:
         """One pass: handoff successors, then every idle tab, then the proofs."""
         idle = [e for e in self.pending() if reopens(self.data, e, self.mode)]
@@ -1440,20 +1723,14 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         for entry in idle:
             if self.rec(entry)["state"] == RS_PENDING:
                 self._idle_open(entry)
-        for entry in idle:
-            if self.rec(entry)["state"] == RS_REOPEN_INTENT:
-                self._idle_look(entry)
+        if self.opens:  # a look needs the tick's terminal app
+            self._look()
 
     def pending(self) -> list[dict[str, Any]]:
         return [e for e in self.data["entries"] if self.rec(e)["state"] not in RESOLVED]
 
     def run(self, until_mono: float) -> None:
-        self.until = until_mono
-        meta = self.data.setdefault("resume", {})
-        if meta.get("mode") != self.mode:
-            meta.update({"mode": self.mode, "started_at": self._stamp()})
-        meta.setdefault("first_attempt_at", self._stamp())
-        self.save()
+        self.begin(until_mono)
         while True:
             self.refresh_live()
             self._pass()
@@ -1461,6 +1738,7 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
             if not self.pending() or left <= 0:
                 break
             self.deps.sleep(min(PASS_SEC, left))  # never past the tick's budget
+        self._end_late_offers()
         if not self.pending():
             self.finish()
 
@@ -1487,7 +1765,7 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         except ValueError:
             overdue = True
         if overdue:  # bounded: the generation finishes, the failure stays on record
-            meta["hold_release"] = f"gave up: {meta['hold_attempts'][-1]['result']}"
+            meta["hold_release"] = f"{_GAVE_UP}{meta['hold_attempts'][-1]['result']}"
             self.save()
             return True
         return False
@@ -1518,24 +1796,43 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
 
     def _recover_headless(self, meta: dict[str, Any]) -> None:
         """An attended restart (``reopen_idle``): after the hold's release its headless work
-        is started again or named, once per generation."""
-        book = self.data.get("headless")
-        if not self.data.get(rp.REOPEN_IDLE) or not book or "headless" in meta:
+        is named. Starts nothing, so a run after an interrupted one reads it afresh."""
+        if not self.data.get(rp.REOPEN_IDLE) or not self.data.get("headless"):
             return
-        owners: dict[str, str] = {}
-        for entry in self.data["entries"]:
-            rec, sid = self.rec(entry), str(entry["session_id"])
-            if rec["state"] == RS_ACCEPTED:
-                owners.update({sid: sid, str(rec.get("target") or sid): sid})
-            elif rec["state"] in (RS_LIVE_FOUND, RS_LEFT_RUNNING):
-                owners[sid] = sid
         try:
-            found = rh.recover(self.deps.headless, self.data, self.gen, owners, self.deps.sleep)
+            owners, waiting = self._headless_owners()
+            found = rh.recover(self.deps.headless, self.data, self.gen, owners, waiting)
         except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             why = f"headless recovery failed: {type(exc).__name__}: {exc}"[:300]
             found = [{"kind": "ledger", "owner": "", "state": rh.REC_OPEN, "detail": why}]
         meta["headless"] = found
         self.save()
+
+    def _headless_owners(self) -> tuple[dict[str, str], dict[str, str]]:
+        """The *owners* and *waiting* of :func:`reboot_headless.recover`. An offered handoff
+        is read again: a hold that was slow to release leaves time to type its line."""
+        owners: dict[str, str] = {}
+        waiting: dict[str, str] = {}
+        for entry in self.data["entries"]:
+            rec, sid = self.rec(entry), str(entry["session_id"])
+            target = str(rec.get("target") or sid)
+            accepted = rec["state"] == RS_ACCEPTED
+            if rec["state"] == RS_OFFERED:
+                tid = str(rec.get("transfer") or "")
+                info = self.deps.transfer(tid) or {}
+                accepted = info.get("state") in ("accepted", "finalized")
+                target = str(info.get("target_session") or target)
+                if info.get("state") == "failed":  # the old session went on, or given up
+                    self.refresh_live()
+                    if self.source_live(entry):
+                        owners[sid] = sid
+                elif not accepted:
+                    waiting[sid] = tid
+            if accepted:
+                owners.update({sid: sid, target: sid})
+            elif rec["state"] in (RS_LIVE_FOUND, RS_LEFT_RUNNING):
+                owners[sid] = sid
+        return owners, waiting
 
     def _notify_once(self, meta: dict[str, Any], counts: dict[str, int]) -> None:
         """The generation's ONE notification: its send intent saved BEFORE the send, the
@@ -1565,13 +1862,24 @@ class Resumer:  # pylint: disable=too-many-public-methods,too-many-instance-attr
         self.save()
 
 
-COUNT_KEYS = ("clean", "degraded", "hard", "headless", "incident", "blocked", "idle", "reopened")
+COUNT_KEYS = (
+    "clean",
+    "degraded",
+    "hard",
+    "headless",
+    "incident",
+    "blocked",
+    "idle",
+    "reopened",
+    "offered",
+)
 
 
 def outcome_counts(data: dict[str, Any]) -> dict[str, int]:
     """clean / degraded (accepted successors) / hard (old session left running or live
     again) / headless / incident / blocked / idle (not running at the park, not
-    relaunched) / reopened (an idle session back in its own tab)."""
+    relaunched) / reopened (an idle session back in its own tab) / offered (a handoff that
+    waits for its start line)."""
     counts = dict.fromkeys(COUNT_KEYS, 0)
     for entry in data.get("entries", []):
         rec = entry.get("resume") or {}
@@ -1590,13 +1898,16 @@ def outcome_counts(data: dict[str, Any]) -> dict[str, int]:
             counts["idle"] += 1
         elif state == RS_REOPENED:
             counts["reopened"] += 1
+        elif state == RS_OFFERED:
+            counts["offered"] += 1
     return counts
 
 
 def verified_counts(data: dict[str, Any]) -> dict[str, int]:
     """The verified summary: interactive successors resumed (accepted AND first prompt
-    seen: ``accepted``) of the entries that needed one, and headless executors whose
-    checkpoint the ledger PROVED (``readout`` entries ``done``) of those it tracked."""
+    seen: ``accepted``) of the entries that needed one, the offered ones apart, and headless
+    executors whose checkpoint the ledger PROVED (``readout`` entries ``done``) of those it
+    tracked."""
     entries = data.get("entries", [])
     interactive = [
         e for e in entries if not e.get("headless") and e.get("state") != rp.ST_IDLE_SKIPPED
@@ -1605,11 +1916,12 @@ def verified_counts(data: dict[str, Any]) -> dict[str, int]:
     readout: Any = book.get("readout") if isinstance(book, dict) else None
     found: Any = readout.get("entries") if isinstance(readout, dict) else None
     ledger = [e for e in found or [] if isinstance(e, dict)]
+    states = [(e.get("resume") or {}).get("state") for e in interactive]
+    offered = states.count(RS_OFFERED)
     return {
-        "interactive_resumed": sum(
-            1 for e in interactive if (e.get("resume") or {}).get("state") == RS_ACCEPTED
-        ),
-        "interactive_total": len(interactive),
+        "interactive_resumed": states.count(RS_ACCEPTED),
+        "interactive_total": len(interactive) - offered,
+        "interactive_offered": offered,
         "headless_verified": sum(1 for e in ledger if e.get("done") is True),
         "headless_total": len(ledger) or sum(1 for e in entries if e.get("headless")),
     }
@@ -1620,13 +1932,21 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
     text = f"ccc reboot-resume {data.get('generation')} {what}: " + ", ".join(
         f"{counts[key]} {key}"
         for key in COUNT_KEYS
-        if key != "reopened" or data.get(rp.REOPEN_IDLE)
+        if (key != "reopened" or data.get(rp.REOPEN_IDLE)) and (key != "offered" or counts[key])
     )
+    lines = start_lines(data)
+    if lines:
+        text += f"; start by hand: {'; '.join(lines)}"
     ver = verified_counts(data)
+    waiting = f"{ver['interactive_offered']} waiting for you, " if lines else ""
     text += (
         f"; verified: {ver['interactive_resumed']}/{ver['interactive_total']} interactive "
-        f"resumed, {ver['headless_verified']}/{ver['headless_total']} headless checkpointed"
+        f"resumed, {waiting}"
+        f"{ver['headless_verified']}/{ver['headless_total']} headless checkpointed"
     )
+    released = str((data.get("resume") or {}).get("hold_release") or "")
+    if released.startswith(_GAVE_UP):
+        text += f"; tp dispatcher hold NOT released: {released.removeprefix(_GAVE_UP)}"
     live = [
         str(e.get("session_id"))[:8]
         for e in data.get("entries", [])
@@ -1649,6 +1969,25 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
     for line in headless_lines(data):
         text += f"; {line}"
     return text
+
+
+def start_lines(data: dict[str, Any]) -> list[str]:
+    """``<old session>: <start line>`` of every offered entry."""
+    lines = []
+    for entry in data.get("entries", []):
+        rec = entry.get("resume") or {}
+        if rec.get("state") == RS_OFFERED:
+            line = start_line(str(rec.get("transfer") or ""), str(rec.get("reason") or ""))
+            lines.append(f"{str(entry.get('session_id'))[:8]}: {line}")
+    return lines
+
+
+def start_line(transfer: str, reason: str) -> str:
+    """The start line of one handoff offered for *reason*, with what has to happen first."""
+    from .continue_session import start_command
+
+    hint = " (close the old session first)" if reason == OFFER_OLD_OPEN else ""
+    return f"{start_command(transfer)}{hint}"
 
 
 def headless_lines(data: dict[str, Any]) -> list[str]:
@@ -1748,6 +2087,28 @@ def _wait_for_app(deps: ResumeDeps, root: Path, deadline: float, backend: str) -
         deps.sleep(min(PROBE_RETRY_SEC, left))
 
 
+def _terminal(
+    deps: ResumeDeps, root: Path, until: float, runs: list[Resumer], result: dict[str, Any]
+) -> str:
+    """The tick's backend, resolved ONCE (the start, the probe and every child's ``-V``
+    agree, even when the config changes mid-tick) and proven ready when an entry needs
+    it; recorded in *result* and in *runs*. ``""``, or why nothing can open now."""
+    try:
+        backend = deps.backend()
+        result["backend"] = backend
+        for one in runs:
+            one.backend = backend
+        if any(needs_terminal(one.data, one.mode) for one in runs):
+            if deps.monotonic() >= until:
+                raise NotReady("no time left in this tick for the terminal")
+            result.update(_wait_for_app(deps, root, until, backend))
+    except NotReady as exc:
+        return str(exc)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return f"the terminal check failed: {type(exc).__name__}: {exc}"[:300]
+    return ""
+
+
 def _summary(path: Path, data: dict[str, Any], mode: str | None, error: str) -> dict[str, Any]:
     return {
         "generation": data.get("generation"),
@@ -1778,6 +2139,41 @@ def _picked(root: Path, manifest: Path | None) -> list[tuple[Path, dict[str, Any
     return [] if data.get("phase") == "done" else [(manifest, data)]
 
 
+def _advance(
+    deps: ResumeDeps,
+    root: Path,
+    work: list[tuple[Path, dict[str, Any], str | None]],
+    until: float,
+    result: dict[str, Any],
+) -> None:
+    """Drive the manifests of *work* that have a mode: settle them all (offers only), finish
+    the resolved ones, then wait for the terminal and open. A terminal that is not ready is
+    *result*'s ``not_ready``, set while an entry still waits for it."""
+    if not any(mode for _, _, mode in work):
+        return
+    bridge = deps.bridge()
+    runs = [Resumer(deps, bridge, path, data, mode) for path, data, mode in work if mode]
+    if not deps.start_successors:
+        for one in runs:
+            one.settle(until)
+    for one in [one for one in runs if not one.pending()]:
+        runs.remove(one)
+        one.begin(until)
+        one.finish()  # its hold never waits for a terminal
+    if not runs:
+        return
+    why = _terminal(deps, root, until, runs, result)
+    if not why:
+        for one in runs:
+            one.run(until)
+        return
+    if not deps.start_successors:
+        for one in runs:
+            one.without_terminal()
+    if any(one.pending() for one in runs):
+        result["not_ready"] = why
+
+
 def resume(
     deps: ResumeDeps,
     *,
@@ -1806,18 +2202,8 @@ def resume(
             for p, d in _picked(root, manifest)
             if park_held or not d.get(rp.REOPEN_IDLE)  # one opened since: the next run
         ]
-        backend = ""
-        if any(m for _, _, m in work):
-            # ONCE per tick (tp#3396 B3): the start, the probe and every child's `-V` agree,
-            # even when the config changes mid-tick.
-            backend = deps.backend()
-            result["backend"] = backend
-        if any(needs_terminal(d, m) for _, d, m in work):
-            result.update(_wait_for_app(deps, lock_root, until, backend))
-        bridge = deps.bridge() if any(m for _, _, m in work) else None
+        _advance(deps, lock_root, work, until, result)
         for path, data, mode in work:
-            if mode is not None and bridge is not None:
-                Resumer(deps, bridge, path, data, mode, backend=backend).run(until)
             error = mode_error(data, boot, force)
             result["manifests"].append(_summary(path, data, mode, error))
     result["reservation_cleanup"] = drain_reservations(deps.reservations)
@@ -1866,11 +2252,11 @@ def run(args: argparse.Namespace, deps: ResumeDeps | None = None) -> int:
             force=args.force,
             dry_run=args.dry_run,
         )
-    except NotReady as exc:
-        print(f"not ready: {exc}", file=sys.stderr)
-        return EXIT_NOT_READY
     except (RuntimeError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     _print(result, args.json, sys.stdout)
+    if result.get("not_ready"):
+        print(f"not ready: {result['not_ready']}", file=sys.stderr)
+        return EXIT_NOT_READY
     return 1 if any(m["error"] for m in result["manifests"]) else 0

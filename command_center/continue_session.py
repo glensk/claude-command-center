@@ -40,10 +40,11 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import late_messages, planned_break
+from . import cold_gate, late_messages, planned_break
 from .foreground import ForegroundChild, terminal_ok
 
 if TYPE_CHECKING:
@@ -529,20 +530,23 @@ def _launch(target_session: str, *, timeout: float, policy: LaunchPolicy | None 
     return terminal.start_job_launch(target_session, timeout=timeout, no_grant=True)
 
 
-def _launch_visible(target_session: str, *, timeout: float, backend: str) -> str:
+def _launch_visible(
+    target_session: str, *, timeout: float, backend: str, gate: bool = False
+) -> str:
     """:func:`_launch` on the pinned GUI *backend*'s rungs only, never tmux
     (``continue-session launch -V iterm|ghostty``, tp#3396 B3; ``-I`` = ``-V iterm``, tp#3247
-    B11: a reboot transfer's successor); ``""`` when that backend opened nothing."""
+    B11: a reboot transfer's successor); ``""`` when that backend opened nothing. *gate*:
+    the tab asks the cold gate again before it claims the draft (``start-job --gate``)."""
     from . import terminal
 
     return terminal.start_job_launch(
-        target_session, timeout=timeout, no_grant=True, tab_only=True, backend=backend
+        target_session, timeout=timeout, no_grant=True, tab_only=True, backend=backend, gate=gate
     )
 
 
-def _launch_iterm_only(target_session: str, *, timeout: float) -> str:
+def _launch_iterm_only(target_session: str, *, timeout: float, gate: bool = False) -> str:
     """:func:`_launch_visible` on iTerm (``continue-session launch -I``, tp#3247 B11)."""
-    return _launch_visible(target_session, timeout=timeout, backend="iterm")
+    return _launch_visible(target_session, timeout=timeout, backend="iterm", gate=gate)
 
 
 def _launch_timeout(deadline: float) -> float:
@@ -1418,6 +1422,11 @@ class SuccessorDied(StartRefused):
     """The successor died and the one automatic relaunch did not save it (exit 1)."""
 
 
+class LaunchUnclaimed(Exception):
+    """No tab claimed the draft of a stored handoff: it waits for its start line again
+    (``launch`` prints that line and exits :data:`EXIT_HELD`)."""
+
+
 def _dry_run(
     transfer: Any, src: Source, text: str, as_json: bool, sidecars: Sidecars = NO_SIDECARS
 ) -> int:
@@ -1744,6 +1753,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     prompt: str | None = None,
     iterm_only: bool = False,
     visible_tab: str = "",
+    gate: bool = False,
     opener: Callable[..., str] | None = None,
     policy: LaunchPolicy | None = None,
     guard: planned_break.StartGuard | None = None,
@@ -1765,7 +1775,8 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
     on that GUI backend's rungs only (:func:`_launch_visible`), never tmux;
     when that tab provably opened nothing the transfer goes back to ``authorized`` for a
     retry (:func:`_late_launch`, tp#3247 B11b), and the retry's launch restores the
-    withdrawn draft here, after its ``authorized → prepared`` CAS. *opener*
+    withdrawn draft here, after its ``authorized → prepared`` CAS. *gate* (``launch``
+    without ``-y``): the tab asks the cold gate itself before its claim. *opener*
     (``start -T``): the launcher to use instead of the ladder
     (:meth:`foreground.ForegroundChild.launch`, the successor in this terminal).
 
@@ -1780,7 +1791,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
 
     *guard* (``start -b``, tp#3656): asked directly before the launcher; a refusal is
     :class:`BreakRefused` and nothing opens."""
-    from .transfer_store import OPENED, PREPARED, REAUTHORIZED_NOTE
+    from .transfer_store import OPENED, PREPARED, WITHDRAWN_NOTES
 
     if transfer.state not in (PREPARED, OPENED):
         return None
@@ -1792,7 +1803,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         _checked_profile(transfer.launch_profile)
     except StartRefused as exc:
         return _profile_refused(store, transfer, exc)
-    if visible_tab and transfer.state == PREPARED and transfer.failure == REAUTHORIZED_NOTE:
+    if visible_tab and transfer.state == PREPARED and transfer.failure in WITHDRAWN_NOTES:
         store.restore_withdrawn_draft(transfer.target_session)  # B11b: the retry's draft
     _create_successor(store, transfer, src, text, prompt=prompt)
     target_row = store.get(transfer.target_session)
@@ -1813,7 +1824,7 @@ def _open_target(  # pylint: disable=too-many-arguments,too-many-return-statemen
         planned_break.leave_close_pause(transfer, guard.pauses[planned_break.PAUSE_CLOSE])
     # Here, not in the accept: that one runs inside the successor's 60 s prompt hook.
     _pause_break(store, transfer, guard, planned_break.PAUSE_ACCEPT)
-    launched = _pick_opener(opener, visible_tab, tab_policy)(  # never started: (re)launch it
+    launched = _pick_opener(opener, visible_tab, tab_policy, gate)(  # never started: (re)launch
         transfer.target_session, timeout=_launch_timeout(deadline)
     )
     launcher = _trusted_launch(launched) or _late_launch(
@@ -1853,17 +1864,20 @@ def _record_launch(store: Store, transfer: Any, launcher: str, launched_ms: int)
 
 
 def _pick_opener(
-    opener: Callable[..., str] | None, visible_tab: str, policy: LaunchPolicy | None
+    opener: Callable[..., str] | None,
+    visible_tab: str,
+    policy: LaunchPolicy | None,
+    gate: bool = False,
 ) -> Callable[..., str]:
     """The launcher ``_open_target`` calls: *opener* (``-T``), else the pinned *visible_tab*
-    backend (``launch -V``/``-I``), else :func:`_launch` under a tab-only *policy*, else
-    :func:`_launch`."""
+    backend (``launch -V``/``-I``; every ``launch`` pins one, so only these know *gate*),
+    else :func:`_launch` under a tab-only *policy*, else :func:`_launch`."""
     if opener is not None:
         return opener
     if visible_tab == "iterm":
-        return _launch_iterm_only  # the legacy `-I` seam, unchanged
+        return functools.partial(_launch_iterm_only, gate=gate)
     if visible_tab:
-        return functools.partial(_launch_visible, backend=visible_tab)
+        return functools.partial(_launch_visible, backend=visible_tab, gate=gate)
     if policy is not None and policy.tab_only:
         return functools.partial(_launch, policy=policy)
     return _launch
@@ -2083,17 +2097,37 @@ def _unconfirmed_launch(transfer: Any) -> str:
     return LAUNCHER_UNCONFIRMED
 
 
+def unclaimed_handoff(transfer: Any, verdict: str) -> bool:
+    """Is *transfer* a stored handoff launched from ``authorized`` whose successor never
+    started (*verdict*)? It waits for its start line again, it is never failed for that."""
+    return (
+        verdict == DEAD_PREFIX + NEVER_STARTED
+        and transfer.authorized_at > 0
+        and transfer.launch_at > 0
+    )
+
+
 def _abort_dead(store: Store, transfer: Any, verdict: str) -> Any | None:
     """Abort *transfer* for its dead successor (D3's core); ``None`` once it is failed, or
     the re-read transfer when it was accepted meanwhile (then it is finalized, not
     relaunched) or, for ``never-started``, its draft was claimed before the abort could
     withdraw it (tp#2449 D2: the successor started; still ``prepared``/``opened``, the
     wait goes on). A ``no-first-turn`` abort that changed the row also stamps the orphan
-    close (tp#2326 D6): the daemon closes that successor's tab once it is idle."""
-    from .transfer_store import ACCEPTED, FINALIZED, OPENED, PREPARED
+    close (tp#2326 D6): the daemon closes that successor's tab once it is idle.
+
+    A stored handoff whose successor never started (:func:`unclaimed_handoff`) is not
+    aborted: it goes back to ``authorized`` (``wait_again``) and is returned like that. When
+    that step is refused (claimed, or launched again since), the re-read transfer is
+    returned as it is."""
+    from .transfer_store import ACCEPTED, FAILED, FINALIZED, OPENED, PREPARED
 
     why = verdict.removeprefix(DEAD_PREFIX)
     now = _now_ms()
+    if unclaimed_handoff(transfer, verdict):
+        if not store.wait_again(transfer, now):
+            _sleep(ACCEPT_POLL_SEC)  # the caller judges it again: never in a tight loop
+        current = store.get_transfer(transfer.transfer_id)
+        return None if current is None or current.state == FAILED else current
     code, message = abort_transfer(
         store,
         transfer.transfer_id,
@@ -2188,8 +2222,11 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
 
     A planned-break transfer (tp#3656) is replaced once at most and only on proof
     (:func:`_replaceable`); *guard* is asked before the replacement and before each launch.
+
+    A *deferred* transfer nobody claimed is not dead: it is ``authorized`` again and this
+    raises :class:`LaunchUnclaimed`.
     """
-    from .transfer_store import ACCEPTED, FAILED, FINALIZED
+    from .transfer_store import ACCEPTED, AUTHORIZED, FAILED, FINALIZED
 
     watch = SuccessorWatch.from_env()
     deadline = _monotonic() + max(0.0, float(args.wait))
@@ -2205,6 +2242,7 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
         sidecars=sidecars,
         prompt=deferred.prompt if deferred is not None else None,
         visible_tab=deferred.visible_tab if deferred is not None else "",
+        gate=deferred is not None and deferred.gate,
         opener=here.launch if here is not None else None,
         policy=policy,
         guard=guard,
@@ -2219,8 +2257,11 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     while dead:
         why = dead.removeprefix(DEAD_PREFIX)
         healed = _abort_dead(store, current, dead)
-        if healed is not None and healed.state in (ACCEPTED, FINALIZED):
+        if healed is not None and healed.state in (ACCEPTED, FINALIZED, AUTHORIZED):
             current = healed  # accepted between the verdict and the abort: finalize it
+            break  # (or a stored handoff that waits again)
+        if healed is not None and deferred is not None and _monotonic() >= deadline:
+            current = healed
             break
         if healed is not None:  # tp#2449: claimed between the verdict and the withdraw
             current, dead = _wait_accepted_or_dead(
@@ -2274,9 +2315,11 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
     if current is None or current.state == FAILED:
         print(f"error: transfer {transfer.transfer_id} failed: {current and current.failure}")
         return 1
+    if current.state == AUTHORIZED:  # put back by this call, the daemon or another launch
+        raise LaunchUnclaimed(transfer.transfer_id)
     if current.state not in (ACCEPTED, FINALIZED):
         rerun = (
-            f"`ccc continue-session launch {transfer.transfer_id}`"
+            f"`{start_command(transfer.transfer_id)}`"
             if deferred is not None
             else "the same start command"
         )
@@ -3130,10 +3173,12 @@ def persisted_degraded_note(transfer: Any) -> str:
 class DeferredLaunch:
     """What :func:`_drive` needs for a deferred transfer's launch: its stored prompt, and
     the GUI backend whose rungs alone open the target (``launch -V iterm|ghostty``, tp#3396
-    B3; ``launch -I`` = ``iterm``, tp#3247 B11; ``""`` = the normal ladder)."""
+    B3; ``launch -I`` = ``iterm``, tp#3247 B11; ``""`` = the normal ladder), and whether the
+    tab asks the cold gate again before it claims the draft (every launch without ``-y``)."""
 
     prompt: str
     visible_tab: str = ""
+    gate: bool = True
 
     @property
     def iterm_only(self) -> bool:
@@ -3184,7 +3229,7 @@ def _deferred_conflict(store: Store, sid: str, active: Any, later: bool) -> str:
     if deferred is not None:
         return (
             f"transfer {deferred.transfer_id} of {sid} is {deferred.state} (stored for a later "
-            f"launch): `ccc continue-session launch {deferred.transfer_id}` once authorized, "
+            f"launch): `{start_command(deferred.transfer_id)}` once authorized, "
             f"or `ccc continue-session abort {deferred.transfer_id}` first"
         )
     if later and active is not None:
@@ -3319,7 +3364,7 @@ def _say_deferred(transfer: Any, args: argparse.Namespace, *, reused: bool, code
     print(
         f"{transfer.state}: transfer {transfer.transfer_id}{again}{note} — successor "
         f"{transfer.target_session} on {transfer.target_label}, nothing launched; once "
-        f"authorized: ccc continue-session launch {transfer.transfer_id}",
+        f"authorized: {start_command(transfer.transfer_id)}",
         file=sys.stdout if code == 0 else sys.stderr,
     )
     return code
@@ -3379,6 +3424,186 @@ def launch_refusal(store: Store, adapter: ClaudeAdapter, transfer: Any) -> str:
     return ""
 
 
+# `launch`: the handoff still waits for the user and the start line was printed. The message
+# begins with "held: " (the cold gate did not say start) or with UNCLAIMED_TEXT.
+EXIT_HELD = 75
+UNCLAIMED_TEXT = "unclaimed: no tab started the new session, the handoff waits again"
+
+NOT_BY_HAND = (
+    "-y/--by-hand is only for a line you type yourself in a terminal: not inside a Claude "
+    "session, not under AI_AUTOMATED, not in the background — nothing launched"
+)
+
+
+def _foreground_tty() -> bool:
+    """Does this process run in the foreground of a controlling terminal? ``/dev/tty`` opens
+    only with one: a launchd job, cron and an agent's tool shell have none."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        return os.tcgetpgrp(fd) == os.getpgrp()
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def typed_by_hand() -> bool:
+    """Was this command typed by the user in a plain terminal: no Claude session around it,
+    no ``AI_AUTOMATED``, in the foreground of a controlling terminal?
+
+    A guard against automatic callers, not a proof of a person: a program that opens a
+    terminal and types there passes it."""
+    if os.environ.get("CLAUDECODE") or _env_session() or os.environ.get("AI_AUTOMATED"):
+        return False
+    return _foreground_tty()
+
+
+def source_may_start(transfer: Any) -> cold_gate.Answer:
+    """May automation start the successor of *transfer* now? The cold gate's answer about
+    its source; only ``.start`` goes on.
+
+    The gate also says yes to a NEW session, one without a transcript. A source with a
+    stored handoff has worked before, so no transcript in its recorded account is no
+    answer, never a yes."""
+    from . import accounts, livestatus
+
+    root = Path(transfer.source_config_dir or accounts.default_config_dir())
+    found = livestatus.find_transcript([root / "projects"], transfer.cwd, transfer.source_session)
+    if found is None:
+        return cold_gate.Answer(cold_gate.NO_ANSWER, "its transcript was not found")
+    return cold_gate.ask(transfer.source_session, transfer.source_config_dir)
+
+
+def start_command(transfer_id: str) -> str:
+    """The one line with which the user starts the successor of a stored handoff."""
+    return f"ccc continue-session launch -y {shlex.quote(transfer_id)}"
+
+
+def _stored_handoff(transfer: Any) -> bool:
+    """Was *transfer* stored for a later launch? A normal relay has no start line."""
+    return bool(transfer.prep_key or transfer.authorized_at)
+
+
+def waits_for_start(store: Store, transfer: Any) -> bool:
+    """Does the stored handoff *transfer* wait for its start line? ``authorized``, or
+    launched without any successor having claimed the draft."""
+    from .transfer_store import AUTHORIZED, OPENED, PREPARED
+
+    if transfer.state == AUTHORIZED:
+        return True
+    if transfer.state not in (PREPARED, OPENED) or transfer.authorized_at <= 0:
+        return False
+    target = store.get(transfer.target_session)
+    return transfer.target_launched_at <= 0 and (target is None or bool(target.draft))
+
+
+def _reserved_until(store: Store, transfer_id: str) -> str:
+    """The local date and time up to which tp confirmed the reservation (``""`` = none)."""
+    from .transfer_store import RES_RESERVED
+
+    got = store.reboot_reservation(transfer_id)
+    if got is None or got.state != RES_RESERVED or got.release_state:
+        return ""
+    try:
+        until = datetime.fromisoformat(got.expires)
+    except ValueError:
+        return ""
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=UTC)
+    if until <= datetime.now(UTC):
+        return ""
+    return until.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _facts_only_line(transfer: Any) -> str:
+    """What a salvage handoff says about itself (``""`` = not a salvage)."""
+    try:
+        written = sidecar_path(transfer, DEGRADED_SUFFIX).read_text("utf-8").strip()
+    except (OSError, ValueError):  # no sidecar, or a row without a handoff path
+        return ""
+    if written == "written":
+        return "Only facts were saved."
+    return "Only facts were saved, the session wrote no handoff."
+
+
+def start_line_text(store: Store, transfer: Any) -> str:
+    """What the user reads about the stored handoff of *transfer*: while it waits, the line
+    that starts it and the one that gives it up; afterwards what became of it. *transfer*
+    is read again from *store*."""
+    from .models import short_id
+    from .transfer_store import DEFERRED, FAILED
+
+    current = store.get_transfer(transfer.transfer_id) or transfer
+    tid = shlex.quote(current.transfer_id)
+    if not _stored_handoff(current):
+        return f"Transfer {tid} is not a stored handoff, it has no start line."
+    if current.state == FAILED:
+        reason = current.failure.removeprefix(ABORT_PREFIX).rstrip(".")
+        return f"Given up: {reason or 'no reason recorded'}."
+    if current.state == DEFERRED:
+        return f"Transfer {tid} is not ready to start: its old session is not confirmed closed."
+    if not waits_for_start(store, current):
+        return f"Already started as session {short_id(current.target_session).strip()}."
+    facts = _facts_only_line(current)
+    until = _reserved_until(store, current.transfer_id)
+    folder = current.cwd
+    home = str(Path.home())
+    if folder == home or folder.startswith(home + os.sep):
+        folder = "~" + folder[len(home) :]
+    lines = [
+        f"Session {short_id(current.source_session).strip()} was closed with a handoff. "
+        "Nothing has been started.",
+        *([facts] if facts else []),
+        "To go on in a new session, type:",
+        "",
+        f"  {start_command(current.transfer_id)}",
+        "",
+        f"Account: {current.target_label}. Folder: {folder}",
+        *([f"Its tp items stay reserved until {until}."] if until else []),
+        f"To give it up: ccc continue-session abort {tid}",
+    ]
+    return "\n".join(lines)
+
+
+def held_launch_text(store: Store, transfer: Any, answer: cold_gate.Answer) -> str:
+    """Why the launch of *transfer* is held (*answer*), then its start line."""
+    if answer.code == cold_gate.COLD:
+        why = "the old session is cold, so only you start its successor"
+    elif answer.code == cold_gate.OFFLINE:
+        why = "no network"
+    else:
+        why = f"cannot tell whether the old session is cold: {answer.why}"
+    return f"held: {why}\n{start_line_text(store, transfer)}"
+
+
+def _launch_hold(store: Store, transfer: Any) -> str:
+    """The message of a launch the cold gate holds (``""`` = go on). A launch whose
+    successor claimed its draft, or was accepted, is not asked: it only waits or finalizes."""
+    from .transfer_store import AUTHORIZED, OPENED, PREPARED
+
+    if transfer.state not in (AUTHORIZED, PREPARED, OPENED) or transfer.target_launched_at > 0:
+        return ""
+    target = store.get(transfer.target_session)
+    if target is not None and not target.draft:
+        return ""
+    answer = source_may_start(transfer)
+    return "" if answer.start else held_launch_text(store, transfer, answer)
+
+
+def successor_hold(store: Store, target_session: str) -> str:
+    """The message of a tab (``start-job --gate``) the cold gate holds (``""`` = claim the
+    draft *target_session*). It reads only; a job that is no handoff's target has no source
+    to ask about, so it is held too."""
+    for transfer in store.transfers_of(target_session):
+        if transfer.target_session == target_session:
+            answer = source_may_start(transfer)
+            return "" if answer.start else held_launch_text(store, transfer, answer)
+    return f"held: job {target_session} belongs to no handoff, so --gate has nobody to ask about"
+
+
 def _launch_out(args: argparse.Namespace, transfer: Any, code: int, message: str) -> int:
     if getattr(args, "json", False):
         doc: dict[str, Any] = {"transfer": getattr(transfer, "transfer_id", transfer), "code": code}
@@ -3388,7 +3613,8 @@ def _launch_out(args: argparse.Namespace, transfer: Any, code: int, message: str
         print(json.dumps(doc))
         return code
     print(
-        message if code == 0 else f"error: {message}", file=sys.stdout if code == 0 else sys.stderr
+        message if code in (0, EXIT_HELD) else f"error: {message}",
+        file=sys.stdout if code == 0 else sys.stderr,
     )
     return code
 
@@ -3400,11 +3626,24 @@ def cmd_launch(args: argparse.Namespace) -> int:  # pylint: disable=too-many-ret
     (``launch_at`` set, still ``prepared``/``opened``/``accepted``/``finalized``), which
     goes on through the same draft claim and accept wait (a claimed draft is never
     relaunched). Revalidates the route, the folder trust, the target transcript (a
-    collision, never a resume) and that the source is gone, then moves it to ``prepared``
-    and drives it like ``start`` with the stored first prompt."""
+    collision, never a resume) and that the source is gone, asks the cold gate about the
+    source (:func:`_launch_hold`; anything but its yes changes nothing, prints the start
+    line and exits :data:`EXIT_HELD`), then moves it to ``prepared`` and drives it like
+    ``start`` with the stored first prompt.
+
+    The tab asks once more before it claims (``start-job --gate``, :func:`successor_hold`).
+    When no tab claims the draft within the launch grace, the transfer goes back to
+    ``authorized``, the start line is printed and the exit code is :data:`EXIT_HELD` too.
+
+    ``-y`` asks no gate and is refused unless :func:`typed_by_hand`. Without ``-V``/``-I``
+    the tab is pinned to the configured terminal app: only a pinned launch goes back to
+    ``authorized`` when no tab opens."""
+    from . import terminal
     from .store import Store
     from .transfer_store import ACCEPTED, AUTHORIZED, FINALIZED, OPENED, PREPARED
 
+    if args.by_hand and not typed_by_hand():
+        return _launch_out(args, args.transfer, 1, NOT_BY_HAND)
     adapter = _adapter()
     with Store() as store:
         transfer = store.get_transfer(args.transfer)
@@ -3423,6 +3662,9 @@ def cmd_launch(args: argparse.Namespace) -> int:  # pylint: disable=too-many-ret
             problem = launch_refusal(store, adapter, transfer)
             if problem:
                 return _launch_out(args, transfer, 1, problem)
+        held = "" if args.by_hand else _launch_hold(store, transfer)
+        if held:
+            return _launch_out(args, transfer, EXIT_HELD, held)
         if args.dry_run:
             return _launch_out(
                 args,
@@ -3454,8 +3696,15 @@ def cmd_launch(args: argparse.Namespace) -> int:  # pylint: disable=too-many-ret
             config_dir=current.source_config_dir,
         )
         try:
-            deferred = DeferredLaunch(prompt, visible_tab=_visible_tab(args))
+            pinned = _visible_tab(args) or terminal.gui_backend()
+            deferred = DeferredLaunch(prompt, visible_tab=pinned, gate=not args.by_hand)
+            # A retry of an old launch: the daemon must see that somebody drives it again.
+            store.heartbeat_transfer(current.transfer_id, os.getpid(), _now_ms())
             return _drive(store, current, src, text, args, rewrite=False, deferred=deferred)
+        except LaunchUnclaimed:
+            current = store.get_transfer(current.transfer_id) or current
+            message = f"{UNCLAIMED_TEXT}\n{start_line_text(store, current)}"
+            return _launch_out(args, current, EXIT_HELD, message)
         except SuccessorDied as exc:
             return _launch_out(args, current, 1, str(exc))
 
@@ -4121,10 +4370,9 @@ def recovery_step(transfer: Any, target_is_draft: bool, first_turn: bool | None 
         "finalized": "nothing — the handoff is complete",
         "deferred": (
             "nothing yet — stored for a later launch; it is authorized with its park "
-            f"generation and the source's clean-exit receipt, then `ccc continue-session "
-            f"launch {tid}`" + abort
+            f"generation and the source's clean-exit receipt, then `{start_command(tid)}`" + abort
         ),
-        "authorized": f"`ccc continue-session launch {tid}`" + abort,
+        "authorized": f"`{start_command(tid)}`" + abort,
         "failed": f"fix the cause ({transfer.failure or '?'}) and start a new transfer",
     }.get(transfer.state, "?")
 
@@ -4181,10 +4429,45 @@ def _status_open_sources(args: argparse.Namespace) -> int:
     return 0
 
 
+def _status_start_line(args: argparse.Namespace) -> int:
+    """``status -l``: the start line of one transfer or one old session (``-s``), else of
+    every waiting handoff. The session this runs in plays no part."""
+    from .store import Store
+
+    if args.json or args.open_sources:
+        print("error: -l/--start-line takes no -j/--json and no -o", file=sys.stderr)
+        return 2
+    with Store() as store:
+        if args.transfer:
+            one = store.get_transfer(args.transfer)
+            if one is None or not _stored_handoff(one):
+                print(f"no stored handoff {args.transfer}", file=sys.stderr)
+                return 1
+            found = [one]
+        elif args.session:
+            mine = [
+                t
+                for t in store.transfers_of(args.session)
+                if t.source_session == args.session and _stored_handoff(t)
+            ]
+            if not mine:
+                print(f"no stored handoff of session {args.session}", file=sys.stderr)
+                return 1
+            # the waiting one, else what became of the newest
+            found = [next((t for t in mine if waits_for_start(store, t)), mine[0])]
+        else:
+            found = [t for t in store.launch_handoffs() if waits_for_start(store, t)]
+        texts = [start_line_text(store, t) for t in found]
+    print("\n\n".join(texts) if texts else "No handoff is waiting for its start.")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """``continue-session status``: state, snapshot and the recovery step."""
     from .store import Store
 
+    if getattr(args, "start_line", False):
+        return _status_start_line(args)
     if getattr(args, "open_sources", False):
         return _status_open_sources(args)
     with Store() as store:
@@ -5167,7 +5450,13 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
     p_accept.add_argument("transfer", help="the transfer id from the handoff preamble")
     p_accept.add_argument("-j", "--json", action="store_true", help="JSON output")
 
-    p_status = verbs.add_parser("status", help="a transfer's state and its recovery step")
+    p_status = verbs.add_parser(
+        "status",
+        help="a transfer's state and its recovery step",
+        epilog="example:\n  ccc continue-session status -l                  # every waiting "
+        "handoff\n  ccc continue-session status t0123456789ab -l",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p_status.add_argument("transfer", nargs="?", help="transfer id (default: this session's)")
     p_status.add_argument("-s", "--session", help="list the transfers of this session id")
     p_status.add_argument(
@@ -5176,6 +5465,13 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
         action="store_true",
         help="list the planned-break handoffs (start -b) whose old session still runs, and "
         "whether ccc still closes it; read-only",
+    )
+    p_status.add_argument(
+        "-l",
+        "--start-line",
+        action="store_true",
+        help="print the line that starts a stored handoff (of the transfer or -s; with "
+        "neither of every waiting one), or what became of it; read-only",
     )
     p_status.add_argument("-j", "--json", action="store_true", help="JSON output")
 
@@ -5201,9 +5497,16 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
             "existing target transcript is a collision, never a resume), refuse while the "
             "source is live, then open the target with the stored handoff as its first "
             "prompt and wait for its accept. Anything not authorized is refused; a retry "
-            "of a launch already under way goes on waiting."
+            "of a launch already under way goes on waiting. Without -y the cold gate is "
+            "asked first: when the source is cold, offline or cannot be judged, nothing is "
+            f"launched, the line to type is printed and the exit code is {EXIT_HELD}. The "
+            f"same when no tab starts the target within {LAUNCH_GRACE_S} s: the transfer "
+            "waits again."
         ),
-        epilog="example:\n  ccc continue-session launch t0123456789ab -j",
+        epilog=(
+            "examples:\n  ccc continue-session launch t0123456789ab -j\n"
+            "  ccc continue-session launch -y t0123456789ab"
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_launch.add_argument("transfer", help="the transfer id (see `continue-session status`)")
@@ -5221,13 +5524,20 @@ def add_parser(sub: Any) -> None:  # pylint: disable=too-many-statements
         choices=("iterm", "ghostty"),
         default="",
         help="open the target in a tab of this terminal app only, never a tmux window "
-        "(reboot-resume pins the backend it probed)",
+        "(default: the configured one; reboot-resume pins the backend it probed)",
     )
     pin.add_argument(
         "-I",
         "--iterm-only",
         action="store_true",
         help="the same as -V iterm (kept for older callers)",
+    )
+    p_launch.add_argument(
+        "-y",
+        "--by-hand",
+        action="store_true",
+        help="you start it yourself: launch also when the source is cold (only typed in a "
+        "plain terminal, refused inside a Claude session and for automated callers)",
     )
     p_launch.add_argument(
         "-n", "--dry-run", action="store_true", help="check and report; launch nothing"

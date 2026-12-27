@@ -423,6 +423,27 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   await reservation, never in the dead-transfer scan; every launch clock is
   `Transfer.clock_start`, never `created_at` alone. `start-job` refuses a transfer target
   whose transcript exists (collision), so a successor never resumes.
+- **Only the user starts a stored handoff.** `launch` without `-y` holds unless
+  `source_may_start` (source transcript found AND the cold gate says start) says yes, and its
+  tab asks again (`start-job -c`) right before `claim_draft`; a hold changes nothing and exits
+  75. `-y` asks nothing and needs `typed_by_hand()`. `reboot-resume` only offers
+  (`ResumeDeps.start_successors` False): it opens a tab with `status <transfer> -l`. Only
+  `prepare-restart -u` typed by the user sets it and passes `-y`; never add another caller.
+  Every `launch` pins a terminal app, so a tab that did not open returns to `authorized`.
+- **An unclaimed launch waits again** (`Store.wait_again`, one transaction): `prepared` or
+  `opened` → `authorized` with the draft withdrawn, only for a transfer launched from
+  `authorized`, unclaimed, with no accept begun and unchanged `launch_at` / heartbeat. The
+  dead-transfer sweep and the waiting `launch` (exit 75) use it for `never-started` instead
+  of failing the transfer (`unclaimed_handoff`); `wait_again` itself does not check the launch
+  grace or whether a `launch` still drives the transfer, so every caller does. A normal relay
+  is failed by the sweep like any dead successor.
+- **The old session goes on: the handoff ends** (`hooks._end_stale_handoff`,
+  `Store.end_authorized`): its next completed turn moves exactly `authorized → failed` and
+  releases the await groups and the tp reservation. The Stop hook, never the prompt hook: a
+  blocked prompt, a failed request, an interrupted turn and a headless `claude -p --resume`
+  (its hooks are skipped) end nothing. A launch that moved first keeps the transfer. The
+  halted-session watcher leaves every stored handoff's source alone (`resume.reboot_fenced`,
+  from `deferred` until `failed` or `handed_off_to`).
 - **Launch truth is claim vs withdraw, never the launcher's return value.** The successor
   started iff its `start-job` CASed `claim_draft` (needs `archived = 0`); it did not iff the
   relay won `withdraw_draft` first. Every abort path withdraws BEFORE the failed CAS; a lost
@@ -891,6 +912,10 @@ tab and return 0; no tab available → exit 1 without exec-ing (an `--auto` disp
 fixture). Do **not** relax `prune_headless` to "fix" a vanished job — deliberately headless
 subagent runs (`claude -p`) are *supposed* to stay invisible; the tab is what makes a real job
 visible. Tests: `tests/test_start_job_tty.py`.
+
+**A stored handoff's tab asks a second question.** `launch` without `-y` puts `-c/--gate` on
+the tab's `start-job` (the no-terminal hop passes it on): without the cold gate's yes it
+claims and starts nothing, prints the start line and exits 75 ("The session handoff").
 
 **The one launch without a tab: `continue-session start -T`** (`foreground.py`). A person's
 interactive shell may run the relay successor in its own foreground: `start` refuses `-T`

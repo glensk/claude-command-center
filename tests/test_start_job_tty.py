@@ -101,10 +101,8 @@ def test_start_job_without_tty_opens_a_tab_instead_of_exec(
 
     opened: dict[str, object] = {}
 
-    def _fake_tab(
-        session_id: str, force: bool = False, auto: bool = False, no_grant: bool = False
-    ) -> bool:
-        opened.update(session_id=session_id, force=force, auto=auto, no_grant=no_grant)
+    def _fake_tab(session_id: str, **kwargs: object) -> bool:
+        opened.update(kwargs, session_id=session_id)
         return True
 
     monkeypatch.setattr("command_center.terminal.start_job_in_new_tab", _fake_tab)
@@ -116,7 +114,13 @@ def test_start_job_without_tty_opens_a_tab_instead_of_exec(
 
     rc = cli.cmd_start_job(argparse.Namespace(session_id="job-tty", force=True, auto=False))
     assert rc == 0
-    assert opened == {"session_id": "job-tty", "force": True, "auto": False, "no_grant": False}
+    assert opened == {
+        "session_id": "job-tty",
+        "force": True,
+        "auto": False,
+        "no_grant": False,
+        "gate": False,
+    }
     # The draft must be untouched: the tab's own `ccc start-job` is what claims it.
     session = store.get("job-tty")
     assert session is not None
@@ -352,7 +356,7 @@ def test_resume_without_tty_opens_a_tab_instead_of_exec(
     monkeypatch.setattr("command_center.accounts.live_conflict", lambda _sid: False)
     monkeypatch.setattr(
         "command_center.cli._adapter",
-        lambda: type("A", (), {"transcript_path": lambda *a, **k: Path("/x.jsonl")})(),
+        type("A", (), {"transcript_path": lambda *a, **k: Path("/x.jsonl")}),
     )
 
     opened: dict[str, object] = {}
@@ -444,10 +448,11 @@ def test_start_job_no_grant_passes_a_trusted_cwd_without_writing(
     assert (Path.home() / ".claude.json").read_text(encoding="utf-8") == before
 
 
-def test_start_job_no_grant_survives_the_tab_hop(
+def test_start_job_no_grant_and_gate_survive_the_tab_hop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No terminal: the re-opened tab carries ``no_grant`` (or it would grant there)."""
+    """No terminal: the re-opened tab carries ``no_grant`` (or it would grant there) and
+    ``gate`` (or it would start a cold session's successor unasked)."""
     from command_center import cli
 
     _make_draft(tmp_path, monkeypatch).close()
@@ -460,11 +465,30 @@ def test_start_job_no_grant_survives_the_tab_hop(
 
     monkeypatch.setattr("command_center.terminal.start_job_in_new_tab", _fake_tab)
     _exec_stub(monkeypatch)
-    rc = cli.cmd_start_job(
-        argparse.Namespace(session_id="job-tty", force=True, auto=False, no_grant=True)
-    )
-    assert rc == 0
-    assert opened == {"session_id": "job-tty", "force": True, "auto": False, "no_grant": True}
+    assert cli.main(["start-job", "-F", "-G", "-c", "job-tty"]) == 0
+    assert opened == {
+        "session_id": "job-tty",
+        "force": True,
+        "auto": False,
+        "no_grant": True,
+        "gate": True,
+    }
+
+
+def test_start_job_gate_without_a_handoff_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--gate`` on a plain job has no old session to ask about: held, never a silent yes."""
+    from command_center import cli
+
+    store = _make_draft(tmp_path, monkeypatch, cwd=str(tmp_path))
+    _a_tty(monkeypatch)
+    seen = _exec_stub(monkeypatch)
+    assert cli.main(["start-job", "--gate", "job-tty"]) == 75
+    assert "belongs to no handoff" in capsys.readouterr().err and not seen
+    session = store.get("job-tty")
+    assert session is not None and session.draft
+    store.close()
 
 
 def test_start_job_withdrawn_between_guard_and_claim_names_the_withdraw(

@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 import reapworld
 
-from command_center import closelog, config, reboot_park
+from command_center import closelog, cold_gate, config, reboot_park
 from command_center import resume as resume_module
 from command_center.config import Config
 from command_center.models import LiveSession, now_ms
@@ -47,6 +47,7 @@ from command_center.resume import (
     will_auto_resume,
 )
 from command_center.store import Store
+from command_center.transfer_store import Transfer
 
 NOW = 1_000_000_000_000  # arbitrary epoch ms
 # The reset gate is keyed per Claude account. These planner tests are single-account, so
@@ -884,3 +885,83 @@ def test_watcher_leaves_a_session_an_open_reboot_manifest_owns(
         resume_module.apply_actions(actions, state, store, adapter, _cfg())
     assert [c.session_id for c in found] == ([] if reopen else ["s1"])
     assert launched == ([] if reopen else ["s1", "s1"])
+
+
+def _hand_off(store: Store, state: str) -> None:
+    """Session ``s1`` with a handoff in *state*, stored for a later launch (``relay``: a
+    normal one, just prepared)."""
+    handoff = Transfer("t1", "s1", "s2", prompt_sha256="d", prep_key="g:s1", park_generation="g")
+    if state == "relay":
+        store.create_transfer(Transfer("t1", "s1", "s2"), 1)
+        return
+    store.create_transfer(handoff, 1, state="deferred")
+    receipt = {"generation": "g", "source_session": "s1", "pid": 1, "process_start": "x"}
+    if state != "deferred":
+        assert store.authorize_transfer("t1", "g", receipt | {"payload_digest": "d"}, 2) == ""
+    steps = ["prepared", "opened", "accepted", "finalized"]
+    for step in steps[: steps.index(state) + 1] if state in steps else []:
+        if step == "finalized":
+            store.set_handoff_lineage("s1", "s2", 3)
+        assert store.transition_transfer("t1", step, 3)
+
+
+@pytest.mark.parametrize("asked", [False, True], ids=["before", "while the gate is asked"])
+@pytest.mark.parametrize(
+    "state", ["deferred", "authorized", "prepared", "opened", "accepted", "finalized", "relay"]
+)
+def test_watcher_leaves_the_source_of_a_stored_handoff_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, asked: bool
+) -> None:
+    """The manifest closes before the handoff ends: the watcher then revived the halted old
+    session next to its successor, also when the handoff came while the gate was asked."""
+    entry = {"session_id": "s1", "state": reboot_park.ST_IDLE_SKIPPED}
+    reboot_park.write_manifest(
+        config.app_home() / "reboot-park" / "g1.json",
+        {"version": 2, "generation": "g1", "phase": "done", "reopen_idle": True}
+        | {"entries": [entry]},
+    )
+    done: list[str] = []
+    real_resumable = resume_module.is_resumable
+    monkeypatch.setattr(resume_module, "is_resumable", lambda *_a: True)
+    monkeypatch.setattr(resume_module, "reconcile", lambda *_a: None)
+    monkeypatch.setattr(resume_module.ClaudeAdapter, "is_halted", lambda *_a: True)
+    monkeypatch.setattr(resume_module, "_reap_fresh", lambda *_a: done.append("reap"))
+
+    def launch(*_a: object, **_k: object) -> bool:
+        done.append("launch")
+        return True
+
+    monkeypatch.setattr(resume_module, "_launch_resume", launch)
+    adapter: Any = resume_module.ClaudeAdapter()
+    actions = [Action(kind, "s1", str(tmp_path)) for kind in ("reap", "launch_resume")]
+    free = state == "relay"
+    with Store() as store:
+        store.ensure("s1", str(tmp_path))
+        if asked:
+
+            def ask(*_a: object) -> cold_gate.Answer:
+                _hand_off(store, state)
+                return cold_gate.Answer(cold_gate.START)
+
+            monkeypatch.setattr(cold_gate, "ask", ask)
+        else:
+            _hand_off(store, state)
+        apply_actions(actions, QueueState(), store, adapter, _cfg())
+        assert done == (["reap", "launch"] if free else [])
+        if state == "finalized":  # over: the successor has the work
+            row = store.get("s1")
+            assert row is not None and not real_resumable(row, adapter)
+            return
+        assert [c.session_id for c in candidates(store, adapter)] == (["s1"] if free else [])
+    if free or state == "accepted":
+        return
+    queued = Entry("s1", "/r", str(tmp_path), launched_at=7, state="resuming")
+    save_state(QueueState(entries={"s1": queued}))
+    assert not has_work() and tick(_cfg(resume_halted=True))
+    assert load_state().entries == {"s1": queued} and not done
+    with Store() as store:
+        assert store.transition_transfer("t1", "failed", 4)
+        assert [c.session_id for c in candidates(store, adapter)] == ["s1"]
+        monkeypatch.setattr(cold_gate, "ask", lambda *_a: cold_gate.Answer(cold_gate.START))
+        apply_actions(actions, QueueState(), store, adapter, _cfg())
+    assert has_work() and done == ["reap", "launch"]

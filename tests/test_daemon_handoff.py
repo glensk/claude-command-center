@@ -38,7 +38,7 @@ from command_center.daemon import DaemonReport
 from command_center.models import LiveSession, now_ms
 from command_center.snapshot import PsRow
 from command_center.store import Store
-from command_center.transfer_store import ACCEPTED
+from command_center.transfer_store import ACCEPTED, OPENED, Transfer
 
 # ------------------------------------------------------------------ the query
 
@@ -322,6 +322,39 @@ def test_dry_run_reports_and_touches_nothing(spawns: _Spawns) -> None:
         before.close_requested_at,
     )
     assert not handoff_sweep.pacing_path().exists()
+
+
+@pytest.mark.parametrize(
+    ("stored", "claimed", "state"),
+    [(True, False, "authorized"), (True, True, "failed"), (False, False, "failed")],
+)
+def test_the_sweep_keeps_only_a_stored_handoff_nobody_claimed(
+    spawns: _Spawns, stored: bool, claimed: bool, state: str
+) -> None:
+    """A stored handoff whose tab never started was failed and lost. A normal relay, and a
+    successor that started but never accepted, still fail."""
+    tid = "tsweep000001"
+    with Store() as store:
+        store.ensure(SRC, "/repo")
+        store.create_draft(DST, "/repo", "aim")
+        store.create_transfer(Transfer(transfer_id=tid, source_session=SRC, target_session=DST), 1)
+        assert store.transition_transfer(tid, OPENED, 3)
+        if claimed:
+            assert store.claim_draft(DST)
+        store.conn.execute(
+            "UPDATE transfers SET authorized_at = ?, launch_at = ?, start_heartbeat_at = 4, "
+            "target_launched_at = ?",
+            (int(stored), 2 * int(stored), 5 * int(claimed)),
+        )
+        store.conn.commit()
+    report = _sweep({}, dry_run=True)
+    assert _state(tid) == "opened" and not _row(DST).archived
+    assert report.handoff_aborted == ([] if state == "authorized" else [tid])
+    for _pass in range(2):
+        report = _sweep({})
+        assert _state(tid) == state and not report.handoff_errors
+        assert bool(_row(DST).archived) is not claimed
+    assert not spawns.calls  # it opens nothing and closes nothing
 
 
 def test_daemon_cli_prints_the_handoff_fields(

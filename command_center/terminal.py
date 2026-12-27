@@ -1179,7 +1179,12 @@ def _job_repo_held(session_id: str) -> str:
 
 
 def start_job_in_new_tab(
-    session_id: str, force: bool = False, auto: bool = False, no_grant: bool = False
+    session_id: str,
+    force: bool = False,
+    auto: bool = False,
+    no_grant: bool = False,
+    *,
+    gate: bool = False,
 ) -> bool:
     """Open a new terminal tab that launches a parked future job via ``ccc start-job``.
 
@@ -1191,9 +1196,10 @@ def start_job_in_new_tab(
     ``--auto`` (unattended dispatch, e.g. the daemon's parked-prompt fire): guards
     are never bypassed — a tripped one disarms the job instead of asking. *no_grant*
     passes ``--no-grant`` (the futuresync launch toggle, tp#1528, and the continue-session
-    successor launch, tp#1534): folder trust is only checked, never granted.
+    successor launch, tp#1534): folder trust is only checked, never granted. *gate* passes
+    ``--gate``: the tab asks the cold gate about the handoff's source before it claims.
     """
-    return bool(start_job_launch(session_id, force=force, auto=auto, no_grant=no_grant))
+    return bool(start_job_launch(session_id, force=force, auto=auto, no_grant=no_grant, gate=gate))
 
 
 def start_job_launch(
@@ -1206,6 +1212,7 @@ def start_job_launch(
     tab_only: bool = False,
     backend: str | None = None,
     iterm_only: bool = False,
+    gate: bool = False,
 ) -> str:
     """Launch ``ccc start-job <id>`` in a new tab and report the rung that landed it.
 
@@ -1243,6 +1250,8 @@ def start_job_launch(
     *iterm_only* (tp#3247 B11: a reboot transfer's successor) is the legacy alias for
     ``backend="iterm", tab_only=True``: the iTerm rungs only, never a tmux window, whatever
     the configured launcher mode; ``""`` when iTerm cannot open the tab.
+
+    *gate* (``continue-session launch`` without ``-y``) passes ``--gate``.
     """
     from . import automated
 
@@ -1257,6 +1266,7 @@ def start_job_launch(
         (" --force" if force else "")
         + (" --auto" if auto else "")
         + (" --no-grant" if no_grant else "")
+        + (" --gate" if gate else "")
     )
     command = f"ccc start-job{flag} {shlex.quote(session_id)}"
     resolved = pinned_backend(backend) if backend else resolve_backend(allow_tmux=not tab_only)
@@ -3367,6 +3377,19 @@ def fire_await_in_new_tab(group_id: int, token: str) -> bool:
     if mode == LAUNCHER_TMUX:
         return bool(_tmux_window(command))
     return bool(_open_tab(command, tmux_fallback=True, backend=mode, env=surface_env()))
+
+
+def start_line_tab(cwd: str, transfer: str, backend: str) -> str:
+    """Open a tab that shows the start line of the waiting handoff *transfer*.
+
+    The tab runs ``ccc continue-session status <transfer> -l`` in *cwd* (the home folder
+    when *cwd* is gone) and keeps its shell; no Claude session is started. It opens on the
+    GUI *backend* only, never as a tmux window. Returns the outcome of :func:`_open_tab`
+    unchanged.
+    """
+    folder = cwd if os.path.isdir(cwd) else os.path.expanduser("~")
+    command = f"cd {shlex.quote(folder)} && ccc continue-session status {shlex.quote(transfer)} -l"
+    return _open_tab(command, tmux_fallback=False, backend=backend, env=surface_env())
 
 
 def _iterm(command: str, timeout: float | None = None) -> bool:

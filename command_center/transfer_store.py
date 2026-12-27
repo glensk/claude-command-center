@@ -25,7 +25,8 @@ judged by the launch timeout or the daemon's dead-transfer scan, whose clock sta
 authorization / launch (:attr:`Transfer.clock_start`), never at ``created_at``.
 ``prepared → authorized`` is no generic edge (:data:`TRANSITIONS`): only
 :meth:`TransferStoreMixin.reauthorize_unopened` takes it, for an iTerm-only launch that
-provably opened nothing (tp#3247 B11b).
+provably opened nothing (tp#3247 B11b), and :meth:`TransferStoreMixin.wait_again`, from
+``opened`` too, for a launch whose draft nobody claimed.
 
 ``prepared`` = validated and snapshot written; ``opened`` = a launcher accepted the
 successor's ``start-job``; ``accepted`` = the successor ran ``continue-session accept`` and
@@ -113,9 +114,17 @@ ORIGIN_BREAK = "break"
 NO_TAB_FAILURE = "launch: no terminal tab"
 #: The note :meth:`TransferStoreMixin.reauthorize_unopened` leaves (tp#3247 B11b).
 REAUTHORIZED_NOTE = f"{NO_TAB_FAILURE}; returned to authorized for a retry"
+#: The note :meth:`TransferStoreMixin.wait_again` leaves.
+UNCLAIMED_NOTE = "launch: no tab started the successor; waits for its start line again"
+#: The failure :meth:`TransferStoreMixin.end_authorized` records.
+WENT_ON_FAILURE = "aborted: the old session went on"
+#: The notes of a transfer whose draft stays withdrawn until its next launch restores it.
+WITHDRAWN_NOTES = (REAUTHORIZED_NOTE, UNCLAIMED_NOTE)
 
 # The legal edges of the state machine (from → allowed targets). ``prepared → authorized``
-# is deliberately absent: only :meth:`TransferStoreMixin.reauthorize_unopened` takes it.
+# and ``opened → authorized`` are deliberately absent: only
+# :meth:`TransferStoreMixin.reauthorize_unopened` and :meth:`TransferStoreMixin.wait_again`
+# take them.
 TRANSITIONS: dict[str, tuple[str, ...]] = {
     PREPARED: (OPENED, FAILED),
     OPENED: (ACCEPTED, FAILED),
@@ -734,13 +743,49 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
         self.conn.commit()
 
     def deferred_transfer(self, source_session: str) -> Transfer | None:
-        """The one ``deferred`` / ``authorized`` transfer of *source_session*, if any."""
+        """The one ``deferred`` / ``authorized`` transfer of *source_session*, if any.
+
+        Every Stop hook asks this: the first state list repeats the condition of
+        ``idx_transfers_live_source``, without it SQLite scans the table."""
         row = self.conn.execute(
             "SELECT * FROM transfers WHERE source_session = ? "
+            "AND state IN ('prepared', 'opened', 'accepted', 'deferred', 'authorized') "
             "AND state IN ('deferred', 'authorized')",
             (source_session,),
         ).fetchone()
         return _row_to_transfer(row) if row is not None else None
+
+    def end_authorized(self, transfer_id: str, turn_end: int) -> bool:
+        """CAS ``authorized → failed``: the source completed a turn at *turn_end* (epoch ms),
+        so its stored handoff is out of date.
+
+        Exactly that edge, unlike :meth:`transition_transfer`: a launch that moved the
+        transfer first keeps it, its draft and its reservations (``False``, nothing
+        changed), and a launch that comes second finds it ``failed``. The await groups go
+        back to the source and the reboot reservation's release is enqueued in the same
+        transaction. A turn that ended before the authorization is the one that wrote the
+        handoff and never ends it. No :func:`retry_locked`: the caller is a hook."""
+        with immediate(self.conn):
+            cur = self.conn.execute(
+                "UPDATE transfers SET state = 'failed', failure = ?, updated_at = ? "
+                "WHERE transfer_id = ? AND state = 'authorized' AND authorized_at <= ?",
+                (WENT_ON_FAILURE, turn_end, transfer_id, turn_end),
+            )
+            won = cur.rowcount == 1
+            if won:
+                release_groups(self.conn, transfer_id, turn_end // 1000)
+                enqueue_reservation_release(self.conn, transfer_id, turn_end)
+        return won
+
+    def stored_handoff_sources(self) -> set[str]:
+        """The sources whose handoff was stored for a later launch and is not over: waiting
+        for it, launched, or accepted and not yet finalized. Never a normal relay's."""
+        rows = self.conn.execute(
+            "SELECT source_session FROM transfers "
+            "WHERE state IN ('prepared', 'opened', 'accepted', 'deferred', 'authorized') "
+            "AND (state = 'deferred' OR authorized_at > 0)"
+        ).fetchall()
+        return {str(row[0]) for row in rows}
 
     @_locked_retried(writes=True)
     def authorize_transfer(
@@ -803,6 +848,58 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
                 (REAUTHORIZED_NOTE, now, transfer_id),
             )
         return cur.rowcount == 1
+
+    @_locked_retried(writes=True)
+    def wait_again(self, seen: Transfer, now: int) -> bool:
+        """CAS ``prepared|opened → authorized`` for a stored handoff whose launch nobody
+        claimed: it waits for its start line again instead of being ``failed``.
+
+        One transaction withdraws the unclaimed draft and moves the transfer, so a
+        concurrent :meth:`Store.claim_draft` either came first (``False``, nothing changed)
+        or finds a withdrawn draft. Same transfer id and fixed target; the await and reboot
+        reservations are kept. The next launch restores the draft.
+
+        *seen* is the row the caller judged: a launch started since then (``launch_at``), or
+        a ``launch`` that drives it now (``start_heartbeat_at``), is ``False`` too. So is a
+        transfer never launched from ``authorized``, such as a normal relay."""
+        try:
+            with immediate(self.conn):
+                cur = self.conn.execute(
+                    "UPDATE transfers SET state = 'authorized', failure = ?, opened_at = 0, "
+                    "launcher = '', updated_at = ? "
+                    "WHERE transfer_id = ? AND state IN ('prepared', 'opened') "
+                    "AND authorized_at > 0 AND launch_at > 0 AND launch_at = ? "
+                    "AND start_heartbeat_at = ? AND target_launched_at = 0 AND hooks_at = 0 "
+                    "AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.session_id = "
+                    "transfers.target_session AND s.draft != 1)",
+                    (
+                        UNCLAIMED_NOTE,
+                        now,
+                        seen.transfer_id,
+                        seen.launch_at,
+                        seen.start_heartbeat_at,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise _CasLost
+                self.conn.execute(
+                    "UPDATE sessions SET archived = 1, updated_at = ? "
+                    "WHERE session_id = ? AND draft = 1",
+                    (now, seen.target_session),
+                )
+        except _CasLost:
+            return False
+        return True
+
+    @_locked_retried(writes=False)
+    def launch_handoffs(self) -> list[Transfer]:
+        """Every transfer launched or to be launched from ``authorized`` and not yet
+        accepted or failed, oldest first."""
+        rows = self.conn.execute(
+            "SELECT * FROM transfers WHERE state IN ('authorized', 'prepared', 'opened') "
+            "AND authorized_at > 0 ORDER BY created_at, transfer_id"
+        ).fetchall()
+        return [_row_to_transfer(row) for row in rows]
 
     def active_transfer(self, source_session: str) -> Transfer | None:
         """The one prepared / opened / accepted transfer of *source_session*, if any."""

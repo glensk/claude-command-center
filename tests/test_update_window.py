@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
+from resumestub import SID_A, SID_B, Machine, _clean, _Crash, _manifest, _rec, _states
 from windowstub import BOOT, ZRH, Fake, _at
 
 from command_center import reboot_park as rp
@@ -223,7 +225,189 @@ def test_post_reboot_not_ready_exits_75(fake: Fake) -> None:
     fake.resume_rc = rr.EXIT_NOT_READY
     rc, rec = uw.tick(fake.deps())
     assert rc == rr.EXIT_NOT_READY
-    assert rec["manifests"][0]["result"] == "not ready: no iTerm"
+    (step,) = rec["manifests"]
+    assert step["not_ready"] == "no iTerm" and step["result"][0]["phase"] == "parked"
+    assert "not ready: no iTerm" in uw._human(rec)
+
+
+# --------------------------------------------------------------------------- #
+# The tick's resume without a ready terminal, and launches left over from before
+# --------------------------------------------------------------------------- #
+@pytest.fixture(name="night")
+def _night(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Machine:
+    """The faked machine behind :func:`uw._default_resume`, with the deps of a real run."""
+    machine = Machine(root=tmp_path / "reboot-park")
+    deps = machine.offers()
+    monkeypatch.setattr(rr, "ResumeDeps", lambda: deps)
+    return machine
+
+
+def _line(tid: str) -> str:
+    return f"ccc continue-session launch -y {tid}"
+
+
+def _no_terminal(night: Machine, how: str) -> None:
+    deps = rr.ResumeDeps()
+
+    def slow(_backend: str) -> str:
+        night.sleep(rr.TICK_SEC)
+        return ""
+
+    def broken() -> str:
+        raise (rr.NotReady if how == "unknown-backend" else OSError)("no terminal")
+
+    if how == "never-ready":
+        night.probe_result = ""
+    elif how == "slow-probe":
+        deps.probe = slow
+    else:
+        deps.backend = broken
+
+
+def _left(night: Machine, **transfer: Any) -> Path:
+    """An entry whose launch an earlier run recorded; its transfer as given."""
+    entry = _clean(night, SID_A)
+    entry["resume"] = {"state": rr.RS_LAUNCH_INTENT, "kind": "clean", "transfer": "t-aaaa"}
+    night.transfers["t-aaaa"].update(launch_at=1, **transfer)
+    return _manifest(night.root, [entry])
+
+
+def _aborts(night: Machine) -> list[list[str]]:
+    return [c for c in night.calls if c[0] == "abort"]
+
+
+@pytest.mark.parametrize("how", ["never-ready", "slow-probe", "unknown-backend", "broken-backend"])
+def test_without_a_terminal_the_handoffs_are_authorized_then_offered(
+    night: Machine, how: str
+) -> None:
+    """Regression: the run stopped at the terminal, before anything was authorized or its
+    clock started, so the tp hold stayed for ever."""
+    _no_terminal(night, how)
+    path = _manifest(night.root, [_clean(night, SID_A), _clean(night, SID_B)])
+    rc, out = uw._default_resume(path)
+    assert rc == rr.EXIT_NOT_READY and isinstance(out, dict) and out["not_ready"]
+    assert _states(path) == {SID_A: rr.RS_PENDING, SID_B: rr.RS_PENDING}
+    assert {t["state"] for t in night.transfers.values()} == {"authorized"}
+    assert night.released == [] and night.notes == []
+    night.wall += rr.INCIDENT_AFTER
+    rc, out = uw._default_resume(path)
+    assert rc == 0 and isinstance(out, dict) and "not_ready" not in out
+    assert out["manifests"][0]["hold_release"] == "released"
+    uw._default_resume(path)
+    for sid in (SID_A, SID_B):
+        rec = _rec(path, sid)
+        assert (rec["state"], rec["reason"]) == (rr.RS_OFFERED, rr.OFFER_NO_TAB)
+    assert {t["state"] for t in night.transfers.values()} == {"authorized"}
+    assert night.lines == [] and night.calls == [] and night.tp.releases() == []
+    assert night.released == ["tok-1"] and len(night.notes) == 1
+    assert _line("t-aaaa") in night.notes[0] and _line("t-bbbb") in night.notes[0]
+
+
+def test_settling_opens_nothing_when_it_uses_up_the_tick(night: Machine) -> None:
+    deps = rr.ResumeDeps()
+    authorize = deps.authorize
+
+    def slow(*args: Any) -> str:
+        night.sleep(rr.TICK_SEC)
+        return authorize(*args)
+
+    deps.authorize = slow
+    night.iterm_up = False
+    path = _manifest(night.root, [_clean(night, SID_A), _clean(night, SID_B)])
+    rc, _out = uw._default_resume(path)
+    assert rc == rr.EXIT_NOT_READY
+    assert {t["state"] for t in night.transfers.values()} == {"authorized"}
+    assert night.lines == night.starts == night.probes == night.calls == []
+    rc, _out = uw._default_resume(path)  # the next tick has its whole time
+    assert rc == 0 and len(night.lines) == 2 and night.released == ["tok-1"]
+
+
+def test_an_offer_whose_terminal_is_gone_ends_with_its_line(night: Machine) -> None:
+    """A lost attempt is owed one more, but without a terminal that one never comes."""
+    night.line_answers = [_Crash("killed")]
+    path = _manifest(night.root, [_clean(night, SID_A)])
+    with pytest.raises(_Crash):
+        uw._default_resume(path)
+    _no_terminal(night, "never-ready")
+    assert uw._default_resume(path)[0] == rr.EXIT_NOT_READY
+    assert _states(path)[SID_A] == rr.RS_OFFER_INTENT and night.released == []
+    night.wall += rr.INCIDENT_AFTER
+    assert uw._default_resume(path)[0] == 0
+    assert _rec(path, SID_A)["reason"] == rr.OFFER_UNSURE and len(night.lines) == 1
+    assert night.released == ["tok-1"] and _line("t-aaaa") in night.notes[0]
+    assert night.transfers["t-aaaa"]["state"] == "authorized"
+
+
+def test_a_prepared_launch_without_a_successor_row_waits_again(night: Machine) -> None:
+    """Offered as ``prepared`` the handoff would be swept away; while a ``launch`` drives it
+    it is left alone."""
+    path = _left(night, state="prepared")
+    night.driven.add("t-aaaa")
+    uw._default_resume(path)
+    assert night.transfers["t-aaaa"]["state"] == "prepared" and night.lines == []
+    assert _rec(path, SID_A)["reason"].startswith("launch_unconfirmed")
+    night.driven.clear()
+    _no_terminal(night, "never-ready")
+    assert uw._default_resume(path)[0] == rr.EXIT_NOT_READY
+    assert night.transfers["t-aaaa"]["state"] == "authorized" and night.lines == []
+    night.probe_result = "iterm_applescript"
+    assert uw._default_resume(path)[0] == 0
+    assert _states(path)[SID_A] == rr.RS_OFFERED and len(night.lines) == 1
+    assert _aborts(night) == [] and night.launches() == []
+
+
+@pytest.mark.parametrize("state", ["prepared", "opened"])
+def test_an_unclaimed_draft_waits_and_is_offered_after_two_hours(
+    night: Machine, state: str
+) -> None:
+    path = _left(night, state=state, target_row="draft")
+    uw._default_resume(path)
+    assert _states(path)[SID_A] == rr.RS_LAUNCH_INTENT and night.withdrawn == set()
+    night.wall += rr.INCIDENT_AFTER
+    night.driven.add("t-aaaa")  # the user has just typed the line
+    uw._default_resume(path)
+    assert _states(path)[SID_A] == rr.RS_LAUNCH_INTENT and night.released == []
+    night.driven.clear()
+    assert uw._default_resume(path)[0] == 0
+    assert _states(path)[SID_A] == rr.RS_OFFERED and _line("t-aaaa") in night.notes[0]
+    night.claim("t-aaaa")  # a late start-job
+    assert night.claims == {} and night.transfers["t-aaaa"]["state"] == "authorized"
+    assert _aborts(night) == [] and night.launches() == [] and night.lines == []
+
+
+@pytest.mark.parametrize(
+    ("accepts", "want"), [(True, rr.RS_ACCEPTED), (False, rr.RS_INCIDENT)], ids=["accepts", "never"]
+)
+def test_a_claimed_launch_is_followed_past_the_time_limit(
+    night: Machine, accepts: bool, want: str
+) -> None:
+    """A successor started shortly before the limit must not be aborted by it; one that
+    never accepts still ends."""
+    path = _left(night, state="prepared", target_row="draft")
+    uw._default_resume(path)
+    night.wall += rr.INCIDENT_AFTER
+    night.claim("t-aaaa")
+    night.transfers["t-aaaa"]["target_launched_at"] = int(night.wall.timestamp() * 1000)
+    uw._default_resume(path)
+    assert _states(path)[SID_A] == rr.RS_LAUNCHED and _aborts(night) == []
+    if accepts:
+        night.accept("t-aaaa")
+    night.wall += rr.INCIDENT_AFTER
+    uw._default_resume(path)
+    assert _states(path)[SID_A] == want and night.lines == []
+    assert bool(_aborts(night)) is not accepts
+
+
+def test_a_hold_release_that_was_given_up_is_named(night: Machine) -> None:
+    night.release_results = ["refused: database is locked"] * (2 * rr.RELEASE_TRIES)
+    path = _manifest(night.root, [_clean(night, SID_A)])
+    uw._default_resume(path)
+    assert night.notes == [] and len(night.released) == rr.RELEASE_TRIES
+    night.wall += rr.INCIDENT_AFTER
+    uw._default_resume(path)
+    (note,) = night.notes
+    assert "tp dispatcher hold NOT released: refused: database is locked" in note
+    assert _line("t-aaaa") in note and rp.load_manifest(path)["phase"] == "done"
 
 
 def test_interrupted_park_is_continued(fake: Fake) -> None:

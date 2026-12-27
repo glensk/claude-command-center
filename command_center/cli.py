@@ -4612,6 +4612,7 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
                 force=getattr(args, "force", False),
                 auto=getattr(args, "auto", False),
                 no_grant=getattr(args, "no_grant", False),
+                gate=getattr(args, "gate", False),
             ):
                 print(
                     f"no terminal here — opened job {args.session_id} in a new tab instead "
@@ -4819,6 +4820,15 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
                 file=sys.stderr,
             )
             return 1
+        # (0e) The cold gate, as late as possible: this tab can run long after its launcher
+        # asked (sleep, a slow terminal). Anything but a yes leaves the store as it is.
+        if getattr(args, "gate", False):
+            from . import continue_session
+
+            held = continue_session.successor_hold(store, args.session_id)
+            if held:
+                print(held, file=sys.stderr)
+                return continue_session.EXIT_HELD
         # (b) promote ATOMICALLY: with several possible launchers (the park waiter, a
         # daemon dispatch tab, a manual start-job) exactly one may pass this line.
         # os.getpid(): _exec_in replaces THIS process with claude, so this pid is the
@@ -9090,6 +9100,14 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         help="check folder trust, never grant it (the futuresync launch toggle and the "
         "continue-session successor launch); every other guard behaves as a manual start",
     )
+    p_startjob.add_argument(
+        "-c",
+        "--gate",
+        action="store_true",
+        help="internal (`continue-session launch` without -y): ask the cold gate about the "
+        "handoff's old session right before the start; without its yes nothing is started, "
+        "the start line is printed and the exit code is 75",
+    )
     p_startjob.set_defaults(func=cmd_start_job)
 
     p_fireattached = sub.add_parser(
@@ -9898,7 +9916,8 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
             "continue-session transfer; the session is closed only after its process, "
             "payload and transcript are revalidated, and its exit leaves a clean-exit "
             "receipt. Anything else at the deadline is left running as `hard` with a "
-            "facts-only salvage transfer. `ccc reboot-resume` brings them back. Only "
+            "facts-only salvage transfer. `ccc reboot-resume` then opens a tab with the "
+            "line that starts each successor; you type it. Only "
             "RUNNING sessions are parked (mid-turn, or a background task, doorbell or "
             "subagent in flight): an idle one is recorded `idle_skipped` and left alone, "
             "never relaunched (-a parks it too; -o parks the named sessions as they are)."
@@ -9950,8 +9969,11 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         description=(
             "Run it in a plain terminal tab, wait for SAFE TO RESTART, then restart the Mac "
             "yourself; ccc never starts an update, a restart or a logout. A working session "
-            "writes its handoff, is closed and comes back as a NEW session; an idle one stays "
-            "open and is reopened after the restart; headless work checkpoints. NOT YET names "
+            "writes its handoff and is closed; after the restart a tab shows the line that "
+            "starts its successor, and no session starts by itself (`ccc continue-session "
+            "status -l` prints the waiting lines again). An idle one stays open and is "
+            "reopened after the restart, without a prompt; headless work checkpoints, and "
+            "a worker without an owner is named with its command. NOT YET names "
             "each session and what to do about it. Exit 0 only when safe (rehearsal: when "
             "nothing is left to do). Codex sessions and plain shells do not come back."
         ),
@@ -9970,8 +9992,8 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         type=float,
         default=240,
         metavar="MIN",
-        help="minutes you have for the restart; without one everything is brought back then "
-        "(default 240, at most 659)",
+        help="minutes you have for the restart; without one the start lines of the closed "
+        "sessions are shown then (default 240, at most 659)",
     )
     p_prep.add_argument(
         "-o",
@@ -9989,7 +10011,9 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "-u",
         "--undo",
         action="store_true",
-        help="no restart after all: bring the closed sessions back and release the tp hold",
+        help="no restart after all: release the tp hold and, typed in a plain terminal, "
+        "start the successors of the closed sessions; inside a Claude session, for automated "
+        "callers or without a terminal only show their start lines",
     )
     p_prep_mode.add_argument(
         "-n",
@@ -10002,19 +10026,26 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
 
     p_rresume = sub.add_parser(
         "reboot-resume",
-        help="bring back the sessions `ccc reboot-park` parked, as NEW sessions from their "
-        "handoffs (after the restart, or when none came)",
+        help="show the start line of each session `ccc reboot-park` parked (after the "
+        "restart, or when none came); starts no session",
         description=(
-            "Walk every open reboot-park manifest under the recovery lock. After a restart "
-            "(boot id changed, or -f): wait for iTerm to open tabs, then launch each parked "
-            "session's prepared transfer (`continue-session launch`) as a NEW session — "
-            "clean ones authorized by the park's clean-exit receipt, salvage ones (degraded) "
-            "once the source's exit is confirmed; an old session live again is left running "
-            "and its transfer aborted. Same boot: successors of cleanly exited sources are "
-            "launched, the transfers of sources still alive aborted. Never reopens an old "
-            "conversation, never types a prompt. An entry unresolved 2 h after the first "
-            "attempt becomes an incident. When every entry is resolved the tp dispatcher "
-            "hold is released, the manifest marked done and one notification sent."
+            "Walk every open reboot-park manifest under the recovery lock. No session is "
+            "started: for each parked session with a handoff, one tab shows the line that "
+            "starts its successor, and you type it. Exit proof, tp reservation and "
+            "authorization are settled first, then the terminal is waited for. After a "
+            "restart (boot id changed, or -f): clean handoffs are authorized by the park's "
+            "clean-exit receipt, salvage ones (degraded) once the source's exit is "
+            "confirmed; an old session live again is left running and its transfer aborted; "
+            "an idle session of `ccc prepare-restart` is reopened without a prompt. Same "
+            "boot: the same for cleanly exited sources, the transfers of sources still "
+            "alive aborted. Never types a prompt. A waiting handoff is never aborted for "
+            "its age: with no tab after 2 h it is only named. Any other entry unresolved "
+            "2 h after the first attempt becomes an incident. When every entry is resolved "
+            "the tp dispatcher hold is released, the manifest marked done and one "
+            "notification sent, with all start lines. `ccc continue-session status -l` "
+            "prints the waiting lines again. A checkpointed worker without an owner is "
+            "named with its command, not started. tp keeps a waiting session's items "
+            "reserved for at most 7 days."
         ),
     )
     p_rresume.add_argument(

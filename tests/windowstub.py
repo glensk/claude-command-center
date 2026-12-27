@@ -184,9 +184,11 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
 
     def _resume(self, manifest: Path) -> tuple[int, dict[str, Any] | str]:
         self.resumes.append(manifest)
+        step = {"generation": manifest.stem, "mode": "x", "phase": "done"}
         if self.resume_rc == rr.EXIT_NOT_READY:
-            return rr.EXIT_NOT_READY, "not ready: no iTerm"
-        return 0, {"manifests": [{"generation": manifest.stem, "mode": "x", "phase": "done"}]}
+            step["phase"] = "parked"
+            return rr.EXIT_NOT_READY, {"manifests": [step], "not_ready": "no iTerm"}
+        return 0, {"manifests": [step]}
 
     def manifest(
         self,

@@ -149,7 +149,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc rm` · `ccc prune` — drop a tracked row / delete leftovers (contentless, headless `claude -p`, and dead-launched jobs that never had a turn).
 - `ccc peek` (`--print`) · `ccc jump` — the macOS peek panel / the ccc↔session toggle.
 - `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards (other launchers: the live Claude session list, reopened through the launcher without window geometry).
-- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc prepare-restart` (`-d/--deadline MIN`, `-w/--wait MIN`, `-o/--only SID`, `-s/--status`, `-u/--undo`, `-n/--dry-run`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) · `ccc update-window-drill` (`-P`, `-F`, `-a`, `-t HH:MM`, `-s`, `-u`, `-r`, `-i UUID`, `-W N`, `-D N`, `-S KIND=LABEL`, `-j`) — park every running interactive session before an automatic macOS update restart and bring each back as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
+- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc prepare-restart` (`-d/--deadline MIN`, `-w/--wait MIN`, `-o/--only SID`, `-s/--status`, `-u/--undo`, `-n/--dry-run`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) · `ccc update-window-drill` (`-P`, `-F`, `-a`, `-t HH:MM`, `-s`, `-u`, `-r`, `-i UUID`, `-W N`, `-D N`, `-S KIND=LABEL`, `-j`) — park every running interactive session before an automatic macOS update restart and show the line that starts each one again as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
 - `ccc sessions` · `ccc inspect` · `ccc send` · `ccc answer` · `ccc close` · `ccc lineage` · `ccc user-aims` · `ccc delivery` · `ccc events` · `ccc sent` · `ccc name` (all `-j`) — the voice-bridge JSON CLI: list, read, message, answer and close live sessions, list a session's predecessors, every session's hand-set AIM and done flag, what ccc itself typed into a session; see "The voice-bridge JSON CLI" below.
 - `ccc draft-check -s SID [-j]` — is a live session's input box provably empty? Prints one state (`empty`, `text`, `typing` or `unknown`) with a short reason, never the text; read-only, also for a busy session. `unknown` = not provable: no draft read on this terminal, `bridge_draft_read` off on Ghostty, an ambiguous tab or any error. Exit 0 for every state, 2 for wrong usage.
 - `ccc input-ledger [-S | -A [-F] | -D] [-j]` — show, arm or disarm the input ledger's coverage watermark (the read side of `ccc sent`); see "The input ledger" below.
@@ -172,7 +172,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc daemon [--install|--uninstall|--status|--dry-run]` — the background housekeeper (launchd on macOS, systemd `--user` on Linux).
 - `ccc resume-halted [--watch|--dry-run]` — auto-resume rate-limit-halted sessions once the limit resets.
 - `ccc switch-on-limit` (`-s/--session`, `-c/--cwd`, `-t/--transcript`, `-D/--dry-run`) — the rate-limit FAILOVER for one halted session: move it to an account that still has quota instead of waiting for the reset. Spawned by the `StopFailure` hook the instant a turn dies on a limit, and called by the daemon as a backstop. `-D` prints the decision and changes nothing. Exit 0 = a switch was dispatched, 1 = nothing to do (the reason is printed and appended to `events.log`).
-- `ccc continue-session state|template|drain|start|launch|abort|accept|status|collect|facts|lean-check` — hand a session's work to a NEW Claude Code session (its own session id, never `--resume`) from a handoff document; the cheap alternative to the same-session `switch-account` (`/…-cache-write-hit`), whose first turn re-writes the whole conversation into the other organization's prompt cache. `state [-s SID] [-j]` (read-only: AIM, unchecked sub-goals, cwd, account, observed model, `no_codex`, the in-flight inventory, lineage), `template` (the handoff template: the model writes only its three model sections), `collect [-s SID] [-j|-m] [-S] [-p capture|finalize] [-F]` (the code facts a handoff carries: `-m` previews and writes nothing, `-S` captures the in-flight work BEFORE the drain), `drain [-t SEC]` (blocks until the in-flight detector is clear, exit 1 on timeout), `start -A LABEL [-P/--pick] (-f FILE | -C/--capped | -F/--facts-only) [-I/--await-idle] [-X/--outside -s SID [-B/--allow-burst]] [-D/--drain SEC] [-s] [-O] [-E] [-w SEC] [-n] [-j]` (`-P` makes `-A` the base account and picks the successor's account by the relay rule of `ccc quota -n`; `-D` first waits ≤ 60 s for the in-flight detector to clear, else exit 1 with no transfer; `-w` is clamped so the call fits one 600 s Bash call; collect and freeze the facts, compose them with the model part, validate, launch the successor, wait for `accept`, finalize; `-j` prints JSON on a dry run `-n` only, a real start prints plain lines), `start … -L/--later -K/--key KEY [-F | -f FILE [-G/--source-gone]]` (store the validated handoff as a DEFERRED transfer and launch nothing; `-K` makes a retry idempotent, `-F` stores a facts-only salvage for a busy or gone source, `-G` prepares a handoff whose source is gone), `launch <transfer> [-w SEC] [-n] [-j]` (launch an `authorized` deferred transfer as a NEW session; anything else refused), `accept <transfer> [-j]` (in the successor: runs `handoff_hooks`, then accepts), `status [<transfer>|-s SID] [-j]` (state, snapshot, recovery step), `facts <transfer|sid> [-j] [-k KEY]` (read-only: the frozen facts snapshot a handoff was composed from, the place every size cut points to). `lean-check [-s SID] [-j] [-r SEC]` (read-only, tp#1681 L19c: may the relay hook hand over by code, `start --facts-only --await-idle` without a model-written turn? `ready` only with an AIM, a next step while the session answered within `-r` seconds (default 3600) or a `collect -S` capture that young, a valid required `handoff_facts` provider and an unconsumed relaunch record with a readable capsule per running subagent; one-line JSON `{"version": 1, "session_id", "ready", "missing": ["aim"|"next_action"|"facts_providers"|"capsule:<agent>"|"session"], "aim", "next_action": "next_step"|"capture"|"", "providers": [names], "agents": [{"id", "capsule"}]}`; exit 0 ready, 1 not; writes nothing, not even the stale-counter reset `state` does). Full story: "Hand a session to a new one" below. Shipped as `/cwork-to-cpriv`, `/cpriv-to-cwork`, `/cwork-continue-in-new-session` and `/cpriv-continue-in-new-session`.
+- `ccc continue-session state|template|drain|start|launch|abort|accept|status|collect|facts|lean-check` — hand a session's work to a NEW Claude Code session (its own session id, never `--resume`) from a handoff document; the cheap alternative to the same-session `switch-account` (`/…-cache-write-hit`), whose first turn re-writes the whole conversation into the other organization's prompt cache. `state [-s SID] [-j]` (read-only: AIM, unchecked sub-goals, cwd, account, observed model, `no_codex`, the in-flight inventory, lineage), `template` (the handoff template: the model writes only its three model sections), `collect [-s SID] [-j|-m] [-S] [-p capture|finalize] [-F]` (the code facts a handoff carries: `-m` previews and writes nothing, `-S` captures the in-flight work BEFORE the drain), `drain [-t SEC]` (blocks until the in-flight detector is clear, exit 1 on timeout), `start -A LABEL [-P/--pick] (-f FILE | -C/--capped | -F/--facts-only) [-I/--await-idle] [-X/--outside -s SID [-B/--allow-burst]] [-D/--drain SEC] [-s] [-O] [-E] [-w SEC] [-n] [-j]` (`-P` makes `-A` the base account and picks the successor's account by the relay rule of `ccc quota -n`; `-D` first waits ≤ 60 s for the in-flight detector to clear, else exit 1 with no transfer; `-w` is clamped so the call fits one 600 s Bash call; collect and freeze the facts, compose them with the model part, validate, launch the successor, wait for `accept`, finalize; `-j` prints JSON on a dry run `-n` only, a real start prints plain lines), `start … -L/--later -K/--key KEY [-F | -f FILE [-G/--source-gone]]` (store the validated handoff as a DEFERRED transfer and launch nothing; `-K` makes a retry idempotent, `-F` stores a facts-only salvage for a busy or gone source, `-G` prepares a handoff whose source is gone), `launch <transfer> [-w SEC] [-V iterm\|ghostty] [-I] [-y] [-n] [-j]` (launch an `authorized` deferred transfer as a NEW session; anything else refused; `-y`: you start it yourself; exit 75 = still waits for you), `accept <transfer> [-j]` (in the successor: runs `handoff_hooks`, then accepts), `status [<transfer>|-s SID] [-j|-l]` (state, snapshot, recovery step; `-l` prints the line that starts a stored handoff), `facts <transfer|sid> [-j] [-k KEY]` (read-only: the frozen facts snapshot a handoff was composed from, the place every size cut points to). `lean-check [-s SID] [-j] [-r SEC]` (read-only: may the relay hook hand over by code, `start --facts-only --await-idle` without a model-written turn? `ready` only with an AIM, a next step while the session answered within `-r` seconds (default 3600) or a `collect -S` capture that young, a valid required `handoff_facts` provider and an unconsumed relaunch record with a readable capsule per running subagent; one-line JSON `{"version": 1, "session_id", "ready", "missing": ["aim"|"next_action"|"facts_providers"|"capsule:<agent>"|"session"], "aim", "next_action": "next_step"|"capture"|"", "providers": [names], "agents": [{"id", "capsule"}]}`; exit 0 ready, 1 not; writes nothing, not even the stale-counter reset `state` does). Full story: "Hand a session to a new one" below. Shipped as `/cwork-to-cpriv`, `/cpriv-to-cwork`, `/cwork-continue-in-new-session` and `/cpriv-continue-in-new-session`.
 - `ccc codex-switch` (`-t/--target`, `-n/--dry-run`, `-p/--pid`, `-i/--input`) · `ccc codex-switch-now` · `ccc codex-switch-exec <token> [-S]` — the Codex twin of `switch-account -N`: move a LIVE Codex TUI thread to another ChatGPT login (`CODEX_HOME`) in the same iTerm tab / tmux pane, zero model tokens, so it works after "Usage limit reached". Codex has no account beyond `$CODEX_HOME/auth.json`, so the move is: quit the TUI, port the thread's rollout into the target home, relaunch `codex … resume <thread>` there. The trigger is a `UserPromptSubmit` hook (client-side, runs BEFORE any request; its `{"decision":"block"}` cancels the prompt) — `$CODEX_HOME/hooks/codex-switch-hook.py` pipes the payload into `ccc codex-switch`, registered once in the shared `config.toml` with a `hooks.state` trust row per seat (the key embeds each seat's own config path; the hash is `sha256:` of the canonical JSON of the normalized handler, `codex-rs/hooks/src/engine/discovery.rs::hook_hash`). Type `/switch [seat[!]]` WITH a leading space (the composer rejects an unknown slash command; a leading space or a `/` inside the name bypasses that check), or `//switch`, `/switch/`, `switch`. The seat is a label (`default`/`private`/an extra), a `codex_seat_aliases` alias (`["work=default", "gl=private"]`) or the login e-mail; bare `/switch` takes the seat oracle's best OTHER seat (`codex_homes_in_order(probe=False)`: cooldowns, refusals, 100 % windows, pins, fill policy and the weekly `codex_seat_rota` all honoured — a seat whose week belongs to a colleague is never the automatic pick); an explicit seat the oracle does not list is refused unless spelled `<seat>!`, and the forced switch's note then names the block it overrode (`forced past ccc's seat oracle on 'default' (rota: 14.9.–20.9. used by alice)`). Planning (hook side) fails closed with the reason as the block: the `transcript_path` must be a real rollout under a registered seat whose `session_meta` names the thread; the codex process is the OUTERMOST exact-name `codex` ancestor, foreground on its tty, with a `CODEX_HOME` agreeing with the transcript's home — from Codex 0.179 the hook runs under the shared `codex app-server` daemon instead (no tty, its environment that of whichever tab started it), so the TUI is the foreground `codex` on a tty with the transcript's `CODEX_HOME` and the thread's cwd (`-C` or `$PWD`), an argv naming the thread breaking a tie, anything else refused as ambiguous, and `$TMUX_PANE`/`$ITERM_SESSION_ID` come from that TUI's environment; the target must be logged in, not hold the thread's writer lock (`flock` probe on `thread-writer-locks/<uuid>.lock`), its SQLite row (if any) must name the mirrored path, a `-p/--profile` must exist identically as `<home>/<name>.config.toml` there; `--remote` sessions and unknown codex options refuse (complete allow-list of 0.153.4's TUI options, before and after `resume`, `=`/attached-short spellings included; `-i`, positionals and `resume`'s selector flags are dropped). The launch is a 0600 record under `<app_home>/codex-switch/<token>.json` (exe, options, carried env — the launcher families `AI_* TP_* CCC_* CLAUDE_SESSION_* CODEX_*` minus Codex's storage-routing names and secret-shaped names; values never appear in reasons, logs or argv). `codex-switch-now` (detached) waits for the hook process to exit, re-binds the pid to the tab, types `/quit` (never a signal — the TUI has no SIGTERM handler), waits for the process to be gone, the tty to sit at a shell prompt twice a second apart and the source writer lock to be released (≤ 90 s: Codex 0.179's daemon unloads a thread ~60 s after its last TUI left; the prompt is re-checked after), then ports the rollout by PREFIX-MERGE (the target's existing copy must be a prefix after nulling `rate_limits` on both sides; its own bytes are kept so its seat telemetry and Codex's byte-offset history projection stay intact, only the new tail is scrubbed; a longer or differing copy is set aside as `*.switch-diverged-<ts>` and the switch refused) and types `ccc codex-switch-exec <token>`, which `execve`s codex under the target `CODEX_HOME`. Any failure after the source exited types `… -S` instead (the source seat comes back — the tab never ends dead); before it, the TUI is left alive. Everything lands in `events.log` (`codex-switch`) and, on abort, a desktop notification with the manual command. A `<thread>.pending` marker (240 s) refuses a second `/switch` while one is in flight. The relaunched session lands IDLE. Tests: `tests/test_codex_switch.py`.
 - `ccc toggle-idle` · `ccc tab-symbol` · `ccc tag` · `ccc copilot-usage` · `ccc codex-usage` — mute idle popups / per-repo badge / typed @tags / refresh Copilot usage / refresh the live OpenAI Codex usage.
 - `ccc restart-tui` — restart the running ccc TUI in its own tab (for automations that changed ccc's code/config).
@@ -624,7 +624,7 @@ free-text fields are never executed, only `printf`-ed.
 
 - No periodic snapshot. The only automatic one is taken by `ccc reboot-park` at the start
   of a macOS update park (see "macOS update restart" below); otherwise you run it before
-  the reboot. A park's sessions come back as NEW sessions through `ccc reboot-resume`, not
+  the reboot. A park's sessions go on as NEW sessions through `ccc reboot-resume`, not
   through `restore-snapshot`.
 - The full layout needs `launcher = "iterm"` and its Python API; no AppleScript,
   Terminal.app or tmux backend (`launcher = "tmux"` refuses: tmux keeps its own layout).
@@ -642,13 +642,14 @@ free-text fields are never executed, only `printf`-ed.
 - Codex CLI panes come back as a shell + note (there is no reliable `codex resume` map).
 - A tmux session running *inside* an iTerm pane is not descended into.
 
-### macOS update restart — park before, come back as new sessions (`ccc update-window`)
+### macOS update restart — park before, go on in new sessions (`ccc update-window`)
 
 macOS installs an automatic update at night and restarts the machine; every Claude session
 that was running dies mid-thought. `ccc update-window` parks them first: each interactive
-session writes a handoff, is closed cleanly, and after the restart comes back as a **NEW
-session started from that handoff** (a deferred `continue-session` transfer) — never by
-reopening the old conversation, never by typing a prompt into a resumed one. Headless work
+session writes a handoff and is closed cleanly. After the restart one tab per handoff shows
+the line that starts a **NEW session from that handoff** (a deferred `continue-session`
+transfer). You type it: no session starts by itself, no old conversation is reopened and no
+prompt is typed into one. Headless work
 (tp dispatcher launches, `cc-worker.py` workers) checkpoints through its own executor. The
 feature is inert until you install the agent.
 
@@ -798,43 +799,77 @@ target collision revalidated; anything not authorized refused; never a `--resume
 
 **Resume.** `ccc reboot-resume [-n] [-f] [-m PATH] [-j]` takes the recovery lock (a
 concurrent run is refused), reloads every manifest not `done` under it (`-m`: just that
-one) and launches only the park's prepared transfers through `continue-session launch`.
-**Post-reboot** (boot id changed, or `-f/--force`): when an entry still needs an
-interactive successor (a headless-only generation never does), iTerm is made ready first —
-not running, it is started once with `/usr/bin/open -g -b com.googlecode.iterm2` (a failed
-start backs off from 60 s, doubling up to 30 min, recorded in `.iterm-start.state` under the
-manifest root), then a probe pane proves an iTerm tab opens (iTerm rungs only, never tmux)
-and that exact pane is closed by its session id (not ready = exit 75, the next tick
-retries). Every entry's successor is launched with `continue-session launch -I` (iTerm tab
-only, never a tmux window) unless its old UUID is live again. **Same boot** (park finished, window over, no restart): successors
-of cleanly exited sources are launched, the transfers of sources still alive aborted. Clean
-transfers are authorized with the clean-exit receipt; salvage ones (degraded — the first
-prompt opens with a degraded-recovery note: reconcile the worktree and pending actions
-first) only after the source's exit is confirmed. A version-1 manifest (no transfer) is
-prepared via `start -L -G` only with source-exit evidence, else `blocked`. `-n` prints the
-open manifests and changes nothing.
+one) and handles only the park's prepared transfers. It starts no session. For each handoff
+it opens one tab in the old session's folder, which runs `ccc continue-session status
+<transfer> -l`:
 
-One run has ONE budget (300 s) shared by the iTerm start, the probe, opening successors and
-awaiting their accepts. Opening is separate from accepting: each `launch` call waits at most
-45 s (clamped to what is left; under 15 s left, the entry is opened by the next tick), and
+```text
+Session 1a2b3c4d was closed with a handoff. Nothing has been started.
+To go on in a new session, type:
+
+  ccc continue-session launch -y t0123456789ab
+
+Account: work. Folder: ~/code/example
+Its tp items stay reserved until 2027-01-03 07:10.
+To give it up: ccc continue-session abort t0123456789ab
+```
+
+The reservation line appears only when tp confirmed one; a salvage adds that only facts were
+saved. After the start the same command says `Already started as session X.`, after an
+abort `Given up: <reason>.` A lost tab loses nothing: `ccc continue-session status -s <old
+session id> -l` prints the line again, and `status -l` alone prints every waiting one. The
+idle sessions of a `prepare-restart` manifest are reopened under their old id, without a
+prompt. The only run that starts successors is `ccc prepare-restart -u` typed in a plain
+terminal.
+
+The order of one run: first **settle** every entry (clock, exit proof, tp reservation,
+authorization), opening nothing; finish the manifests with nothing left to do; then make the
+**terminal** app (iTerm2 or Ghostty, by `launcher`) ready; then **offer** (open the tabs).
+To make it ready, an app that is not running is started once with `/usr/bin/open -g -b
+<bundle id>` (a failed start backs off from 60 s, doubling up to 30 min; iTerm2's is recorded
+in `.iterm-start.state` under the manifest root), then a probe pane proves a tab opens
+(never tmux) and that exact pane is closed by its id. A terminal that is not ready is
+`not_ready` in the result and exit 75 while an entry still waits, and the next tick retries;
+the handoffs are already authorized and the other entries settled. **Post-reboot** (boot id
+changed, or `-f/--force`): an old UUID that is live again keeps its work, its transfer is
+aborted. **Same boot** (park finished, window over, no restart): the successors of cleanly
+exited sources are offered, the transfers of sources still alive aborted. Clean transfers
+are authorized with the clean-exit receipt; salvage ones (degraded — the first prompt opens
+with a degraded-recovery note: reconcile the worktree and pending actions first) only after
+the source's exit is confirmed. A version-1 manifest (no transfer) is prepared via `start -L
+-G` only with source-exit evidence, else `blocked`. `-n` prints the open manifests and
+changes nothing.
+
+**The 2 h limit.** 2 h after the first recovery attempt, a handoff that is `authorized` is
+never aborted: it is `offered` without a tab (`no tab opened`) and the notification carries
+its line. A launch under way that nobody claimed goes back to `authorized` and is offered
+the same way. Every other unresolved entry becomes an `incident`.
+
+One run has ONE budget (300 s) shared by the settling pass, the app start, the probe and the
+tabs, plus, with `-u`, the launches and their accepts: each `launch` call waits at most
+45 s (clamped to what is left; under 15 s left, the entry waits for the next tick), and
 later passes pick the accept up from the transfer store, so one slow successor never uses
 the whole budget.
 
 | Resume state | Meaning |
 | :-- | :-- |
-| `pending` | not launched yet; `reason` says what it waits for |
-| `launch_intent` | recorded BEFORE `continue-session launch`; a retry relaunches only a proven unclaimed launch, an unclaimed draft stays `launch_unconfirmed` (no second tab, no second prompt); a tab that provably opened nothing returns the transfer to `authorized` and the same run relaunches it (same transfer, same target), at most 3 attempts, then `incident` |
+| `pending` | not offered or launched yet; `reason` says what it waits for |
+| `offer_intent` | recorded BEFORE the tab with the start line opens; a recorded refusal is tried again (3 attempts in all), an attempt without an answer exactly once more, an uncertain answer never |
+| `offered` | the handoff waits, `authorized` and with its reservation, for the start line; the notification names the line (`reason`: `no tab opened`, `tab not confirmed`, or `old session open` — no tab, close the old session first) |
+| `launch_intent` | (`prepare-restart -u`, or a launch found under way) recorded BEFORE `continue-session launch`; a retry relaunches only a proven unclaimed launch, an unclaimed draft stays `launch_unconfirmed` (no second tab, no second prompt); a tab that provably opened nothing returns the transfer to `authorized` and the same run relaunches it (same transfer, same target), at most 3 attempts, then `offered` |
 | `launched` | the target claimed its draft |
 | `accepted` | the transfer is accepted AND the target's first prompt was seen |
 | `live_found` | the old UUID is live: its transfer aborted, no successor, no kill |
 | `left_running` | same boot, the source is still alive: its transfers aborted |
-| `incident` | still unresolved 2 h after the first recovery attempt, or the launched transfer failed: terminal, transfer aborted, evidence kept, never replayed |
+| `incident` | still unresolved 2 h after the first recovery attempt (a waiting handoff is `offered` instead), or the launched transfer failed: terminal, transfer aborted, evidence kept, never replayed |
 | `blocked` | cannot be launched (refused account, no transfer, route drift, …) |
 | `idle` | the park left it `idle_skipped`: nothing launched, nothing aborted, also when its old UUID is live |
 
 When every entry is resolved, the hold is released, ONE notification reports the clean /
-degraded / hard / headless / incident / blocked / idle counts plus a verified summary
-(interactive successors accepted with their first prompt seen, of those needed; headless
+degraded / hard / headless / incident / blocked / idle counts (and `offered`, when there are
+any), every start line (`start by hand: <old session>: ccc continue-session launch -y
+<transfer>; …`), plus a verified summary (interactive successors accepted with their first
+prompt seen, of those needed, the offered ones counted apart as waiting for you; headless
 checkpoints the ledger proved, of those it tracked), and the manifest is marked `done`
 — so the next window can park again. The send intent (keyed by the generation) is saved
 before the send; a run that finds it without the `sent` stamp, or a send that raised,
@@ -863,8 +898,10 @@ per-source lock, inherited by the tp child, serializes the writes.
   salvage left without a reservation is flagged `reservation_missing`, counted degraded and
   named in the notification; a recovery entry still without protection meets the two-hour
   incident. A reported different owner is kept, never overwritten.
-- **Seven-day cap.** tp ends a reservation nobody removed after seven days; ccc normally
-  removes it long before (abort, terminal outcome).
+- **Seven-day cap.** tp ends a reservation nobody removed after seven days. An offered
+  handoff keeps it until its successor accepts, the handoff is given up, or that cap; after
+  the cap the start line still works, but tp may have released the items to another session.
+  The start line text names the date.
 - **Release points.** The `failed` transition of a transfer enqueues its release in the same
   transaction (manual or daemon abort, a revoked clean transfer, a failed launch); the
   terminal outcomes `incident`, `live_found`, `left_running` and `blocked` enqueue every
@@ -884,9 +921,9 @@ plain terminal tab: `ccc prepare-restart [-d MIN] [-w MIN] [-o SID] [-j]`, wait 
 `SAFE TO RESTART`, then restart the Mac yourself. It never starts an update, a restart or a
 logout; a pending macOS update is only named. It refuses inside a Claude session, with a park
 manifest already open, while the night drill is armed, or without the tp hold. It then takes
-the night's hold-and-park step with `reopen_idle`: a working session writes its handoff, is
-closed and comes back as a new session; an idle one stays open and is reopened after the
-restart; headless work checkpoints. `-d` (default 20) is the time for the handoffs, `-w`
+the night's hold-and-park step with `reopen_idle`: a working session writes its handoff and
+is closed, and after the restart a tab shows the line that starts its successor; an idle one
+stays open and is reopened after the restart, without a prompt; headless work checkpoints. `-d` (default 20) is the time for the handoffs, `-w`
 (default 240, at most 659) the time for the restart, recorded as the manifest's `window_end`;
 the hold lasts one hour longer. While it waits it names the sessions that wait for your answer
 and says what each other one waits for (the end of its turn, or the background work by name).
@@ -916,17 +953,19 @@ text is never printed, only its length. Codex sessions and plain shells do not c
 | Option | What it does |
 | :-- | :-- |
 | `-s/--status` | the last look and the verdict again; changes nothing |
-| `-u/--undo` | no restart after all: an interrupted park is finished without asking or closing anyone, then the same-boot resume runs and the hold is released; refused while another process parks or resumes |
+| `-u/--undo` | no restart after all: an interrupted park is finished without asking or closing anyone, then the same-boot resume runs and the hold is released; refused while another process parks or resumes. Typed in a plain terminal it starts the successors (`launch -y`); inside a Claude session, under `AI_AUTOMATED`, in the background or without a terminal it shows the start lines only |
 | `-n/--dry-run` | which sessions would write a handoff, reopen or be refused; reads no input box, takes no hold |
 | `-o/--only SID` | rehearsal: only these sessions, no headless work; the verdict is `REHEARSAL` |
 
-Without a restart the tick does the same as `-u` once `window_end` is over. For a
-`reopen_idle` manifest a resume takes the park lock before its own, and once it has begun no
-park touches the manifest again; a tick that finds the lock taken logs `wait`. After the hold
-is released a checkpointed worker whose owner session did not come back is started again
-(`cc-worker.py reboot-checkpoint -r`); one with a continued owner is left to it, and a requeued
-`tp` launch is reported open (only the dispatcher runs it again). The notification names every
-headless entry.
+Without a restart the tick runs the same resume once `window_end` is over, but it only shows
+the start lines. For a `reopen_idle` manifest a resume takes the park lock before its own,
+and once it has begun no park touches the manifest again; a tick that finds the lock taken
+logs `wait`. A checkpointed worker whose owner session did not come back is not started: it
+is named with its command (`cc-worker.py reboot-checkpoint -r -w <worker> -g <generation>`),
+behind `waits for handoff <transfer>` when its owner still waits for the start line (a
+reopened idle session does not count as its owner). One with a continued owner is left to
+it, and a requeued `tp` launch is reported open (only the dispatcher runs it again). The
+notification names every headless entry.
 
 **Rollback.** `ccc install-update-window -u` boots the agent out and removes its plist; no
 tick runs after that. An open manifest can still be finished by hand with `ccc
@@ -1017,6 +1056,15 @@ only the interactive fixtures (`only`) under a drill-only window override (now t
 never shuts down; it reports the typed fixture's clean close (`exited`/`pane_closed` after a
 park-claimed typed request) and both executor receipts (`checkpointed_exited`), exit 0 only
 with all three (2 = inconclusive).
+
+**After a drill's restart** the drill's two headless fixtures are only named, never started:
+once the hold is released, each requeued launch gets the verdict `named` with the command
+for you to type, pinned to its seat (`TP_CLAUDE_ACCOUNT=<seat> tp dispatch … <launch>`). It
+shows in the drill's `generations/<generation>.json` (`relaunch`), in the tick's JSON
+(`manifests[].drill_relaunch`, later ticks `drill_relaunch`) and in its text output (`drill
+launch <id>: named: <command>`), not in the notification. For 7 days later ticks read the
+launches again and record `admitted` or `ended`. The interactive fixtures get start lines
+like any parked session.
 
 **Park without terminal proof.** A failed `ccc snapshot` is recorded (`snapshot_error`) and
 never moves an entry out of `pending`, so the Stop hook can still claim it. While it is set,
@@ -3244,8 +3292,8 @@ compare-and-set (`authorize_transfer`) moves it to `authorized` only with its pa
 generation and the source's clean-exit receipt (`generation`, `source_session`, `pid`,
 `process_start`, `payload_digest` = the transfer's `prompt_sha256`); the launch grace and the
 daemon's timeout start at the authorization / launch, never at `created_at`. `ccc
-continue-session launch <transfer> [-w S] [-V {iterm,ghostty}] [-I] [-n] [-j]` (`-V/--visible-tab`: the
-target opens in a tab of that backend only, never a tmux window; `-I/--iterm-only` = `-V iterm`) refuses anything not `authorized` (a
+continue-session launch <transfer> [-w S] [-V {iterm,ghostty}] [-I] [-y] [-n] [-j]` (`-V/--visible-tab`: the
+target opens in a tab of that backend only, never a tmux window; `-I/--iterm-only` = `-V iterm`; without either, the configured terminal app) refuses anything not `authorized` (a
 retry of a launch already under way goes on waiting), revalidates the route (the label
 still names the same account directory and only it, enabled and logged in, the launch
 profile resolves) and the folder trust, refuses while the source is live and when the fixed
@@ -3253,6 +3301,24 @@ target already has a transcript (a collision, never a resume), then opens the ta
 through the usual draft claim, input ledger and accept path with the stored prompt; a dead
 successor is never relaunched. `start-job` refuses any transfer target whose transcript
 already exists, so a transfer launch never takes the `--resume` branch.
+
+**Who may start a stored handoff.** Without `-y`, `launch` first asks the cold gate ("The
+cold gate" above) about the old session. Only its yes goes on, and only when that session's transcript is found in its
+recorded account. Cold, no network or no answer: nothing changes, the start line is printed
+and the exit code is 75. The tab's own `start-job -c/--gate` asks once more right before it
+claims the draft; on no it starts nothing, prints the line and exits 75. `-y/--by-hand` asks
+nothing and is only for you: it is refused inside a Claude session, under `AI_AUTOMATED` and
+without a controlling terminal in the foreground (a guard against automatic callers, not a
+proof of a person). The only code that passes it is `ccc prepare-restart -u` typed by you.
+The same exit 75 ends a `launch` whose tab nobody claimed within 120 s: the transfer is
+`authorized` again, not `failed` (with a `-w` under 120 s `launch` exits 3 and the daemon's
+sweep puts it back later). Running the typed line twice starts one session.
+
+**A waiting handoff and its old session.** It waits without a time limit. It ends when you
+start it, `abort` it, or the old session is reopened and completes its next turn (its Stop
+hook gives the handoff up, and the `ccc await` groups and the tp reservation go back to
+it). Opening the old session, a prompt alone or an interrupted turn ends nothing. tp keeps
+its reservation of the old session's items for at most 7 days.
 
 **Launch truth and late launches (tp#2449).** Whether the successor started is decided by the
 store, not by the launcher: `claim_draft` (its tab's `start-job` took the draft; it now requires
@@ -3265,10 +3331,9 @@ claimed its draft anyway (during the grace, or between the last check and the wi
 transfer is `opened` with the launcher `unconfirmed` and the normal accept wait follows. Without
 a claim, a still-`prepared` transfer has its draft withdrawn once the grace ends and is failed
 (`launch: no terminal tab`); an `opened` re-run whose relaunch reports failure never withdraws.
-An iTerm-only `continue-session launch -I` of an authorized transfer (a reboot successor) is
-not failed then: its transfer goes back to `authorized` (same id, same fixed target, its
-reservations kept, the draft left withdrawn), and the next `launch -I` restores the draft after
-its `authorized → prepared` CAS, so a late `start-job` of the earlier tab and the new tab's
+A `continue-session launch` of an authorized transfer is not failed then: its transfer goes
+back to `authorized` (same id, same fixed target, its reservations kept, the draft left
+withdrawn), and the next `launch` restores the draft after its `authorized → prepared` CAS, so a late `start-job` of the earlier tab and the new tab's
 compete for one claim — one successor at most.
 A withdrawn draft that a tab later starts is refused: `start-job` exits 1 with `job <id> was
 withdrawn by its launcher (...)`, and `ccc mark-done --undo`, `ccc restore-job` and

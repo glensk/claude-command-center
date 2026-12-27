@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -17,7 +20,9 @@ from typing import Any
 import pytest
 import resumestub
 from bridgestub import SID, TAB, fixture_screen, turn_end, user
+from continuestub import _by_hand
 from parkstub import BOOT, NOW, Machine, waiting_session
+from resumestub import SID_A, SID_B, _rec, _states
 from tpfake import NO_DATABASE
 from windowstub import ZRH, Fake
 
@@ -28,6 +33,7 @@ from command_center import reboot_park as rp
 from command_center import reboot_resume as rr
 from command_center import update_window as uw
 from command_center.adapters import claude as claude_adapter
+from command_center.continue_session import start_command
 from command_center.snapshot import PsRow
 from command_center.tab_titles import ItermPane, uuid_of
 
@@ -83,7 +89,7 @@ class Desk:  # pylint: disable=too-many-instance-attributes  # one knob per chec
         park.conversation = lambda entry: self.conversations.get(str(entry["session_id"]), "")
         park.now = lambda: self.fake.now
         park.sleep = self._sleep
-        resume = self.resume.deps()
+        resume = self.resume.offers()
         resume.transfer = rr.ResumeDeps().transfer  # the store the park's transfers are in
         resume.ccc = self.machine.ccc
         resume.reopen_check = lambda _entry: rr.ReopenCheck(self.refusal)
@@ -111,7 +117,8 @@ class Desk:  # pylint: disable=too-many-instance-attributes  # one knob per chec
 
 
 @pytest.fixture(name="desk")
-def _desk(machine: Machine, tmp_path: Path) -> Desk:
+def _desk(machine: Machine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Desk:
+    _by_hand(monkeypatch, "none")  # whoever runs the tests
     desk = Desk(machine, tmp_path)
     # the park names its own generation: the handoff goes where the request says
     machine.write_handoff = lambda sid=SID: _handoff(desk, sid)  # type: ignore[method-assign]
@@ -576,6 +583,168 @@ def test_ctrl_c_before_the_manifest_gives_the_hold_back(desk: Desk) -> None:
     assert desk.fake.releases == ["tok-1"] and not desk.manifests()
 
 
+def _tick(desk: Desk, resume_deps: rr.ResumeDeps, monkeypatch: pytest.MonkeyPatch) -> uw.TickDeps:
+    """The login tick with its real resume on *resume_deps*."""
+    tick = desk.fake.deps()
+
+    def tick_resume(manifest: Path) -> tuple[int, dict[str, Any] | str]:
+        with monkeypatch.context() as patch:
+            patch.setattr(rr, "ResumeDeps", lambda: resume_deps)
+            return uw._default_resume(manifest)  # pylint: disable=protected-access
+
+    tick.resume = tick_resume
+    return tick
+
+
+def _closed_sessions(desk: Desk) -> Path:
+    """A finished attended park of two working sessions, both closed, no restart since."""
+    entries = [resumestub._clean(desk.resume, sid) for sid in (SID_A, SID_B)]  # pylint: disable=protected-access
+    path = resumestub._manifest(desk.machine.root, entries)  # pylint: disable=protected-access
+    desk.edit(lambda m: m.update(reopen_idle=True))
+    return path
+
+
+def _undo(desk: Desk) -> int:
+    """``prepare-restart -u`` with its real defaults: the resume deps never ask for a start."""
+    args = cli.build_parser().parse_args(["prepare-restart", "-u"])
+    resume = desk.resume.offers()
+    resume.headless = desk.fake.deps().headless
+    return pr.run(args, dataclasses.replace(desk.deps(), resume=resume))
+
+
+@pytest.mark.parametrize(
+    ("tty", "env", "starts"),
+    [
+        ("foreground", "", True),
+        ("foreground", "CLAUDECODE", False),
+        ("foreground", "AI_AUTOMATED", False),
+        ("background", "", False),
+        ("none", "", False),
+    ],
+)
+def test_undo_starts_successors_only_when_the_user_typed_it(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, tty: str, env: str, starts: bool
+) -> None:
+    """Everybody else gets the start lines, and no session is started."""
+    _by_hand(monkeypatch, tty)
+    if env:
+        monkeypatch.setenv(env, "1")
+    path = _closed_sessions(desk)
+    assert _undo(desk) == 0
+    opened = [c for c in desk.resume.calls if c[0] == "launch"]
+    (note,) = desk.resume.notes
+    if starts:
+        assert [c[1] for c in opened] == ["t-aaaa", "t-bbbb"] and all("-y" in c for c in opened)
+        assert set(_states(path).values()) == {rr.RS_ACCEPTED} and desk.resume.lines == []
+        return
+    assert opened == [] and [line[1] for line in desk.resume.lines] == ["t-aaaa", "t-bbbb"]
+    assert set(_states(path).values()) == {rr.RS_OFFERED}
+    assert start_command("t-aaaa") in note and start_command("t-bbbb") in note
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "followed"),
+    [
+        ("claim", "crash_before_cas", True),  # died at the second launch
+        ("crash_after_tab", "accept", True),  # died with the first tab open, not claimed yet
+        ("crash_before_cas", "accept", False),  # died before the first launch did anything
+    ],
+)
+def test_a_tick_follows_the_launch_of_a_dead_undo_and_offers_the_rest(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, first: str, second: str, followed: bool
+) -> None:
+    """A second successor of the same session would work on the same files."""
+    _by_hand(monkeypatch)
+    path, machine = _closed_sessions(desk), desk.resume
+    machine.behaviour.update({"t-aaaa": first, "t-bbbb": second})
+    with pytest.raises(resumestub._Crash):  # pylint: disable=protected-access
+        _undo(desk)
+    launched = machine.launches()
+    tick = _tick(desk, machine.offers(), monkeypatch)
+    uw.tick(tick)
+    assert _rec(path, SID_B)["state"] == rr.RS_OFFERED
+    if followed:
+        assert _rec(path, SID_A)["state"] in (rr.RS_LAUNCH_INTENT, rr.RS_LAUNCHED)
+        if first == "crash_after_tab":
+            machine.claim("t-aaaa")
+        machine.accept("t-aaaa")
+        uw.tick(tick)
+    assert _rec(path, SID_A)["state"] == (rr.RS_ACCEPTED if followed else rr.RS_OFFERED)
+    assert machine.launches() == launched  # no tick starts anything
+    assert machine.claims == ({"t-aaaa": 1} if followed else {})
+    assert [line[1] for line in machine.lines] == (["t-bbbb"] if followed else ["t-aaaa", "t-bbbb"])
+    assert rp.load_manifest(path)["phase"] == "done"
+
+
+_DRIVER = """\
+import fcntl, json, sys, termios
+from command_center import reboot_park
+if sys.argv[1] == "tty":
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+argv = ["launch", "t-aaaa", "-w", "5", "-V", "iterm", "-y", "-j"]
+print(json.dumps(reboot_park._default_ccc(argv)))
+"""
+_FAKE_LAUNCH = """\
+import json
+from command_center import continue_session as cs
+def launch(args):
+    print(json.dumps({"by_hand": args.by_hand, "typed": cs.typed_by_hand()}))
+    return 0
+cs._VERBS["launch"] = launch
+"""
+
+
+@pytest.mark.slow(reason="fresh interpreters on a pseudo-terminal")
+@pytest.mark.parametrize("terminal", ["tty", "none"])
+def test_the_launch_child_keeps_the_terminal_of_the_typed_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    """The real ``_default_ccc`` child, only its ``launch`` faked: without the caller's
+    controlling terminal every ``-y`` of a typed ``-u`` would be refused."""
+    for name in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "AI_AUTOMATED"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "fake").mkdir()
+    (tmp_path / "fake" / "sitecustomize.py").write_text(_FAKE_LAUNCH, encoding="utf-8")
+    (tmp_path / "driver.py").write_text(_DRIVER, encoding="utf-8")
+    guarded = os.environ["PYTHONPATH"]  # the suite's child guard stays first and loads the fake
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([guarded, str(tmp_path / "fake")]))
+    master, slave = os.openpty()
+    try:
+        got = subprocess.run(
+            [sys.executable, str(tmp_path / "driver.py"), terminal],
+            stdin=slave,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+            start_new_session=True,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
+    code, out, err = json.loads(got.stdout)
+    assert code == 0, err
+    assert json.loads(out) == {"by_hand": True, "typed": terminal == "tty"}
+
+
+def test_only_the_typed_undo_launches_by_hand() -> None:
+    """``-y`` skips the cold gate: no other code of ccc may pass it to a launch."""
+    launches, starts = [], []
+    for path in sorted(Path(pr.__file__).parent.rglob("*.py")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if '"launch"' in line and ('"-y"' in line or '"--by-hand"' in line):
+                launches.append(path.name)
+            if "start_successors=" in line and "``" not in line:
+                starts.append((path.name, line.strip()))
+    assert launches == ["reboot_resume.py"]
+    assert starts == [
+        (
+            "prepare_restart.py",
+            "resume = replace(deps.resume, start_successors=typed_by_hand())",
+        )
+    ]
+
+
 def test_one_owner_at_a_time(
     desk: Desk, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -584,14 +753,7 @@ def test_one_owner_at_a_time(
     assert desk.run() == 0
     (path,) = desk.manifests()
     before = path.read_bytes()
-    tick, resume_deps = desk.fake.deps(), desk.deps().resume
-
-    def tick_resume(manifest: Path) -> tuple[int, dict[str, Any] | str]:
-        with monkeypatch.context() as patch:
-            patch.setattr(rr, "ResumeDeps", lambda: resume_deps)
-            return uw._default_resume(manifest)  # pylint: disable=protected-access
-
-    tick.resume = tick_resume
+    tick = _tick(desk, desk.deps().resume, monkeypatch)
     desk.fake.now = NOW + timedelta(hours=5)
     with rp.park_lock(path.parent):
         assert desk.run("-u") == 1
@@ -614,50 +776,128 @@ def _checkpointed(kind: str, **ident: Any) -> dict[str, Any]:
     return {"kind": kind, "outcome": rh.DONE_CHECKPOINT, "detail": "checkpoint", **ident}
 
 
-def test_a_relay_owned_worker_starts_once_and_a_requeued_launch_stays_open(desk: Desk) -> None:
-    """Of three checkpointed entries only the worker nobody else owns is started, once."""
-    gone, back = resumestub.SID_A, resumestub.SID_B
-    path = resumestub._manifest(  # pylint: disable=protected-access
-        desk.machine.root,
-        [
-            resumestub._entry(gone, rp.ST_IDLE_SKIPPED),  # pylint: disable=protected-access
-            resumestub._clean(desk.resume, back),  # pylint: disable=protected-access
-        ],
-    )
+def _owned(desk: Desk, owners: dict[str, str | None]) -> None:
+    """What cc-worker answers: checkpointed workers and the session that owns each."""
+    rows = [{"name": name, "owner_session": sid} for name, sid in owners.items()]
+    status = [{"worker": name, "overseer": "relay"} for name in owners]
+    desk.fake.answers["list -n -j"] = (0, json.dumps(rows), "")
+    desk.fake.answers["reboot-checkpoint -s"] = (0, json.dumps(status), "")
+
+
+def _workers(desk: Desk, sids: tuple[str, ...], owners: dict[str, str | None]) -> Path:
+    """A finished attended park of *sids*, with a checkpointed worker per *owners* row and
+    one requeued launch."""
+    entries = [resumestub._clean(desk.resume, sid) for sid in sids]  # pylint: disable=protected-access
+    path = resumestub._manifest(desk.machine.root, entries)  # pylint: disable=protected-access
+    work = [_checkpointed(rh.KIND_WORKER, worker=name, generation=1) for name in owners]
+    work.append(_checkpointed(rh.KIND_LAUNCH, launch=7, attempt="a1"))
+    desk.edit(lambda m: m.update(reopen_idle=True, headless={"entries": work}))
+    _owned(desk, owners)
+    return path
+
+
+def _headless(path: Path) -> dict[str, tuple[str, str]]:
+    """``(state, detail)`` of every headless entry of a finished manifest."""
     data = rp.load_manifest(path)
-    data["reopen_idle"] = True
-    data["headless"] = {
-        "entries": [
-            _checkpointed(rh.KIND_WORKER, worker="alone", generation=1),
-            _checkpointed(rh.KIND_WORKER, worker="owned", generation=1),
-            _checkpointed(rh.KIND_LAUNCH, launch=7, attempt="a1"),
-        ]
+    assert data["phase"] == "done"
+    return {
+        str(i.get("worker") or i["kind"]): (i["state"], i["detail"])
+        for i in data["resume"]["headless"]
     }
-    rp.write_manifest(path, data)
-    owners = [{"name": "alone", "owner_session": gone}, {"name": "owned", "owner_session": back}]
-    desk.fake.answers.update(
-        {
-            "list -n -j": (0, json.dumps(owners), ""),
-            "reboot-checkpoint -s": (
-                0,
-                json.dumps([{"worker": w["name"], "overseer": "relay"} for w in owners]),
-                "",
-            ),
-            "reboot-checkpoint -r": (0, '{"result": "recovered", "successor": "alone-2"}', ""),
-        }
-    )
-    deps = desk.resume.deps()
+
+
+def _command(worker: str) -> str:
+    return f"cc-worker.py reboot-checkpoint -r -w {worker} -g {resumestub.GEN}"
+
+
+def test_after_a_restart_workers_are_named_and_none_is_started(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The login tick used to start a worker nobody owned."""
+    owners = {"alone one": None, "waits": SID_A, "live": resumestub.SID_C}
+    path = _workers(desk, (SID_A, resumestub.SID_C), owners)
+    desk.resume.boot, desk.resume.live = resumestub.NEW_BOOT, {resumestub.SID_C}
+    deps = desk.resume.offers()
     deps.headless = desk.fake.deps().headless
+    tick = _tick(desk, deps, monkeypatch)
+    for _ in range(3):
+        uw.tick(tick)
+    alone = "not started: " + _command("'alone one'")
+    waits = f"waits for handoff t-aaaa, not started: {_command('waits')}"
+    found = _headless(path)
+    assert found["alone one"] == (rh.REC_OPEN, alone) and found["waits"] == (rh.REC_OPEN, waits)
+    assert found["live"][0] == rh.REC_OWNER and found["launch"][0] == rh.REC_OPEN
+    (note,) = desk.resume.notes
+    assert alone in note and waits in note and _command("live") not in note
+    assert "headless launch 7, owner dispatcher: open" in note
+    assert not [c for c in desk.fake.calls if "-r" in c]
+
+
+def test_a_typed_undo_names_the_worker_of_a_waiting_handoff_only(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One successor starts, the other launch is refused: both kinds of owner in one run.
+    The start line stands below its session."""
+    _by_hand(monkeypatch)
+    path = _workers(desk, (SID_A, SID_B), {"owned": SID_A, "waits": SID_B})
+    desk.resume.behaviour["t-bbbb"] = "refuse:database is locked"
+    assert _undo(desk) == 0
+    assert list(_states(path).values()) == [rr.RS_ACCEPTED, rr.RS_OFFERED]
+    waits = f"waits for handoff t-bbbb, not started: {_command('waits')}"
+    found = _headless(path)
+    assert found["owned"][0] == rh.REC_OWNER and found["waits"] == (rh.REC_OPEN, waits)
+    out = capsys.readouterr().out
+    lines = [line.strip() for line in out.splitlines()]
+    offered = next(i for i, line in enumerate(lines) if ": offered (" in line)
+    assert lines[offered + 1] == start_command("t-bbbb")
+    assert start_command("t-aaaa") not in out and waits in out
+    assert not [c for c in desk.fake.calls if "-r" in c]
+
+
+def test_undo_says_to_close_an_old_session_that_is_open_again(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _closed_sessions(desk)
+    desk.resume.transfers["t-aaaa"]["state"] = "authorized"
+    desk.edit(lambda m: m["entries"][0].update(resume={"state": "pending", "transfer": "t-aaaa"}))
+    desk.resume.live = {SID_A}
+    assert _undo(desk) == 0
+    assert _rec(path, SID_A)["reason"] == rr.OFFER_OLD_OPEN
+    lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
+    assert f"{start_command('t-aaaa')} (close the old session first)" in lines
+    assert start_command("t-bbbb") in lines
+
+
+@pytest.mark.parametrize(
+    ("then", "owner", "want"),
+    [
+        ("typed", "target-t-aaaa", rh.REC_OWNER),
+        ("went on", SID_A, rh.REC_OWNER),
+        ("given up", SID_A, rh.REC_OPEN),
+    ],
+)
+def test_a_slow_hold_release_reads_the_offered_owner_again(
+    desk: Desk, then: str, owner: str, want: str
+) -> None:
+    """The user can settle the handoff before the hold is released: its worker then belongs
+    to the session that goes on. Nothing is sent before that, and one message in all."""
+    path = _workers(desk, (SID_A,), {"mine": SID_A})
+    machine = desk.resume
+    machine.release_results = ["tp failed: TimeoutExpired"] * rr.RELEASE_TRIES
+    deps = machine.offers()
+    deps.headless = desk.fake.deps().headless
+    rr.resume(deps, manifest=path)
+    assert _rec(path, SID_A)["state"] == rr.RS_OFFERED and machine.notes == []
+    if then == "typed":
+        machine.accept("t-aaaa")
+    else:
+        machine.transfers["t-aaaa"].update(state="failed", failure=then)
+    if then == "went on":
+        machine.live = {SID_A}
+    _owned(desk, {"mine": owner})
     for _ in range(2):
         rr.resume(deps, manifest=path)
-    after = rp.load_manifest(path)
-    assert after["phase"] == "done"
-    assert [i["state"] for i in after["resume"]["headless"]] == [
-        rh.REC_RECOVERED,
-        rh.REC_OWNER,
-        rh.REC_OPEN,
-    ]
-    starts = [c for c in desk.fake.calls if "-r" in c]
-    assert [c[1:5] for c in starts] == [["reboot-checkpoint", "-r", "-w", "alone"]]
-    (note,) = desk.resume.notes
-    assert "alone-2" in note and "headless launch 7, owner dispatcher: open" in note
+    state, detail = _headless(path)["mine"]
+    assert state == want and "waits for handoff" not in detail
+    assert (_command("mine") in detail) is (want == rh.REC_OPEN)
+    assert len(machine.notes) == 1

@@ -248,6 +248,10 @@ SITES: dict[Key, tuple[int, str]] = {
         "exempt: opens a `tmux attach` tab; no Claude prompt",
     ),
     ("terminal", "launch_ccc_tab", "_open_tab"): (1, "exempt: opens the ccc TUI; no Claude prompt"),
+    ("terminal", "start_line_tab", "_open_tab"): (
+        1,
+        "exempt: prints a handoff's start line in a shell; no Claude prompt",
+    ),
     ("terminal", "_open_tab", "_iterm"): (1, "exempt: " + _INNER.format("_open_tab")),
     ("terminal", "_open_tab", "_iterm_api_tab"): (1, "exempt: " + _INNER.format("_open_tab")),
     ("terminal", "_open_tab", "_tmux_window"): (1, "exempt: " + _INNER.format("_open_tab")),

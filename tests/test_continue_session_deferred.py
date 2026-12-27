@@ -2,6 +2,7 @@
 
 Start -P account pick, the wake-wait doorbell, deferred transfers and reboot reservations.
 """
+# pylint: disable=too-many-lines  # one stored handoff from defer to launch, gate and abort
 
 from __future__ import annotations
 
@@ -16,19 +17,25 @@ from continuestub import (
     KEY,
     SID,
     _Adapter,
+    _arm_await,
     _as_successor,
     _authorize,
+    _by_hand,
     _defer,
     _Harness,
     _hooks,
     _launch_cmd,
     _only_transfer,
     _source_gone,
+    _source_transcript,
+    _state,
+    _transfer,
 )
 
-from command_center import cli, continue_session, inflight
+from command_center import cli, cold_gate, continue_session, hooks, inflight
 from command_center.adapters import claude as claude_adapter
 from command_center.store import Store
+from command_center.transfer_store import DEFERRED, Transfer
 
 # ------------------------------------------------------------- start -P (tp#2877 B8)
 
@@ -485,6 +492,585 @@ def test_launch_never_relaunches_a_dead_successor(
         assert len(store.transfers_of(SID)) == 1  # no second transfer, no new target
 
 
+class _Gate:
+    """The cold gate with a settable answer; it keeps what it was asked."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+        self.code = code
+        self.asked: list[tuple[str, str]] = []
+        monkeypatch.setattr(cold_gate, "ask", self._ask)
+
+    def _ask(self, session_id: str, config_dir: str = "") -> cold_gate.Answer:
+        self.asked.append((session_id, config_dir))
+        return cold_gate.Answer(self.code, "script not found" if self.code == "no_gate" else "")
+
+
+def _stored(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """An authorized handoff of a source that is gone."""
+    doc = _defer(harness, capsys)
+    _authorize(doc["transfer"])
+    _source_gone(harness, monkeypatch)
+    return doc
+
+
+@pytest.mark.parametrize(
+    ("code", "transcript", "why"),
+    [
+        (cold_gate.COLD, True, "is cold"),
+        (cold_gate.OFFLINE, True, "no network"),
+        (cold_gate.NO_ANSWER, True, "script not found"),
+        (cold_gate.START, False, "transcript was not found"),
+    ],
+)
+def test_launch_without_a_yes_of_the_gate_starts_nothing(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    transcript: bool,
+    why: str,
+) -> None:
+    """``launch`` started the successor of a cold source without asking anyone."""
+    doc = _stored(harness, capsys, monkeypatch)
+    tid = doc["transfer"]
+    if not transcript:
+        _source_transcript(harness).unlink()
+    gate = _Gate(monkeypatch, code)
+    before = _transfer(tid).to_dict()
+    assert _launch_cmd(tid, "-j") == continue_session.EXIT_HELD == 75
+    out = json.loads(capsys.readouterr().out)
+    line = f"ccc continue-session launch -y {tid}"
+    assert out["state"] == "authorized" and why in out["message"] and line in out["message"]
+    assert _launch_cmd(tid) == 75
+    err = capsys.readouterr().err
+    assert line in err and "error:" not in err
+    assert _transfer(tid).to_dict() == before and harness.launches == []
+    _source_gone(harness, monkeypatch)  # with its transcript again, and warm: as before
+    gate.code = cold_gate.START
+    assert _launch_cmd(tid) == 0
+    assert gate.asked[-1] == (SID, str(harness.work))
+    assert harness.launches == [doc["target_session"]]
+
+
+def test_launch_retry_asks_the_gate_until_the_draft_is_claimed(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry opened a second tab for a cold source; a claimed or accepted launch is only
+    waited for and finalized, whatever the gate says."""
+    doc = _stored(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    harness.accept_on_sleep = False
+    assert _launch_cmd(tid, "-w", "0") == continue_session.EXIT_WAITING
+    assert _state(tid) == "opened"
+    gate = _Gate(monkeypatch, cold_gate.COLD)
+    assert _launch_cmd(tid, "-w", "0") == 75
+    assert _state(tid) == "opened" and harness.launches == [target]
+    with Store() as store:
+        assert store.claim_draft(target)
+    gate.asked.clear()
+    assert _launch_cmd(tid, "-w", "0") == continue_session.EXIT_WAITING
+    with Store() as store:
+        assert store.transition_transfer(tid, "accepted", 9)
+    assert _launch_cmd(tid, "-w", "0") == 0
+    assert _state(tid) == "finalized"
+    assert not gate.asked and harness.launches == [target]
+
+
+def test_launch_by_hand_starts_a_cold_source_once(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The line the user types starts one successor, also when it is typed twice; none while
+    the old session is open again."""
+    doc = _stored(harness, capsys, monkeypatch)
+    _by_hand(monkeypatch)
+    gate = _Gate(monkeypatch, cold_gate.COLD)
+    with monkeypatch.context() as reopened:
+        reopened.setattr(continue_session, "_source_alive", lambda *_a: True)
+        assert _launch_cmd(doc["transfer"], "-y") == 1
+    assert _state(doc["transfer"]) == "authorized" and harness.launches == []
+    assert _launch_cmd(doc["transfer"], "-y") == 0
+    assert _launch_cmd(doc["transfer"], "-y") == 0
+    assert harness.launches == [doc["target_session"]] and not gate.asked
+    assert harness.gates == [False]  # nor does the tab ask
+
+
+class _Tab:
+    """The ``ccc start-job`` a launched tab runs; the claude it would become is counted."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from command_center import accounts
+
+        self.started: list[list[str]] = []
+        monkeypatch.setattr(accounts, "pin_environ", lambda *_a, **_k: None)
+        monkeypatch.setattr("command_center.cli.os.execvp", self._exec)
+
+    def _exec(self, _file: str, argv: list[str]) -> None:
+        self.started.append(argv)
+
+    @staticmethod
+    def run(target: str, *extra: str) -> int:
+        return cli.main(["start-job", "--no-grant", *extra, target])
+
+
+def _dump() -> list[str]:
+    with Store() as store:
+        return list(store.conn.iterdump())
+
+
+@pytest.mark.parametrize("state", ["prepared", "opened"])
+@pytest.mark.parametrize(
+    ("code", "transcript", "why"),
+    [
+        (cold_gate.COLD, True, "is cold"),
+        (cold_gate.OFFLINE, True, "no network"),
+        (cold_gate.NO_ANSWER, True, "script not found"),
+        (cold_gate.START, False, "transcript was not found"),
+    ],
+)
+def test_tab_without_a_yes_of_the_gate_claims_nothing(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    code: str,
+    transcript: bool,
+    why: str,
+) -> None:
+    """A tab that ran long after its launcher's question started a source gone cold."""
+    from datetime import UTC, datetime
+
+    from tpfake import FakeTp
+
+    from command_center import reboot_reservations
+
+    doc = _stored(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    tp = FakeTp(now=lambda: datetime.now(UTC))
+    monkeypatch.setattr(reboot_reservations, "spawn_tp", tp.run)
+    assert (
+        reboot_reservations.Reservations()
+        .reserve(transfer=tid, source=SID, target=target, generation="gen-1", role="clean")
+        .ok
+    )
+    harness.accept_on_sleep = False
+    tab = _Tab(monkeypatch)
+    if state == "opened":
+        assert _launch_cmd(tid, "-w", "0") == continue_session.EXIT_WAITING
+    else:  # the launcher was killed while its tab opened
+        with monkeypatch.context() as patch:
+            patch.setattr(harness, "launch_timeouts", None)
+            with pytest.raises(AttributeError):
+                _launch_cmd(tid, "-w", "0")
+    assert _state(tid) == state and harness.gates == [True]
+    gate = _Gate(monkeypatch, code)
+    if not transcript:
+        _source_transcript(harness).unlink()
+    before, slots = _dump(), json.dumps(tp.slots, default=str)
+    capsys.readouterr()
+    assert tab.run(target, "--gate") == continue_session.EXIT_HELD
+    err = capsys.readouterr().err
+    assert why in err and f"  ccc continue-session launch -y {tid}\n" in err
+    assert "Its tp items stay reserved until" in err
+    assert _dump() == before and json.dumps(tp.slots, default=str) == slots
+    assert not tab.started
+    gate.asked.clear()
+    _by_hand(monkeypatch)
+    assert _launch_cmd(tid, "-y", "-w", "0") == continue_session.EXIT_WAITING
+    assert harness.gates == [True, False] and harness.launches == [target, target]
+    assert tab.run(target) == 0
+    assert tab.run(target) == 1  # its draft is taken
+    assert len(tab.started) == 1 and target in tab.started[0] and not gate.asked
+
+
+def _one_clock(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wall clock of launch, store and daemon follows the harness's fake clock."""
+    from command_center import handoff_sweep, models
+    from command_center import store as store_module
+
+    base = models.now_ms()
+
+    def _now() -> int:
+        return base + int(harness.clock * 1000)
+
+    monkeypatch.setattr(continue_session, "_now_ms", _now)
+    for module in (handoff_sweep, store_module):
+        monkeypatch.setattr(module, "now_ms", _now)
+
+
+@pytest.mark.parametrize("who", ["launch", "launch -j", "sweep prepared", "sweep opened"])
+def test_unclaimed_launch_waits_again_and_the_typed_line_starts_it_once(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, who: str
+) -> None:
+    """The waiting launch, or the daemon after it, failed the handoff of a held tab two
+    minutes later; the typed line then found nothing to start."""
+    from command_center import daemon
+
+    doc = _stored(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    _one_clock(harness, monkeypatch)
+    harness.accept_on_sleep = False
+    tab = _Tab(monkeypatch)
+    waits = _start_line(capsys, tid)
+    if who.startswith("launch"):
+        assert _launch_cmd(tid, *who.split()[1:]) == continue_session.EXIT_HELD
+        assert harness.clock < continue_session.LAUNCH_GRACE_S + 10
+        out, err = capsys.readouterr()
+        text = f"{continue_session.UNCLAIMED_TEXT}\n{waits}"
+        if who.endswith("-j"):
+            answer = json.loads(out.splitlines()[-1])
+            assert (answer["code"], answer["state"]) == (75, "authorized")
+            assert answer["message"] + "\n" == text
+        else:
+            assert err == text
+    else:
+        if who.endswith("opened"):
+            assert _launch_cmd(tid, "-w", "0") == continue_session.EXIT_WAITING
+        else:  # the launcher was killed while its tab opened
+            with monkeypatch.context() as patch:
+                patch.setattr(harness, "launch_timeouts", None)
+                with pytest.raises(AttributeError):
+                    _launch_cmd(tid, "-w", "0")
+        assert _state(tid) == who.split()[1]
+        harness.clock += continue_session.LAUNCH_GRACE_S + 1
+        for _pass in range(2):
+            with Store() as store:
+                report = daemon.DaemonReport()
+                daemon._run_handoff_finalize(store, {}, report, False)
+            assert not report.handoff_aborted and not report.handoff_errors
+    assert _state(tid) == "authorized" and harness.launches == [target]
+    assert _start_line(capsys, tid) == waits
+    assert tab.run(target, "--gate") == 1 and not tab.started  # the late tab
+    harness.clock += 9 * 3600
+    _by_hand(monkeypatch)
+    _Gate(monkeypatch, cold_gate.COLD)
+    assert _launch_cmd(tid, "-y", "-w", "4") == continue_session.EXIT_WAITING
+    assert _state(tid) == "opened" and harness.launches == [target, target]
+    assert tab.run(target) == 0 and tab.run(target) == 1
+    assert len(tab.started) == 1
+    harness.accept_on_sleep = True
+    assert _launch_cmd(tid, "-y") == 0
+    assert _state(tid) == "finalized" and harness.launches == [target, target]
+
+
+@pytest.mark.parametrize("winner", ["claim", "another launch", "daemon"])
+def test_launch_that_loses_the_step_back_follows_what_happened(
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    winner: str,
+) -> None:
+    """A tab that claims, or a launch that takes over, right before the step back keeps the
+    handoff; the waiting launch ends without failing it."""
+    doc = _stored(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    _one_clock(harness, monkeypatch)
+    harness.accept_on_sleep = False
+    real = Store.wait_again
+    steps: list[bool] = []
+
+    def _late(store: Store, seen: Transfer, now: int) -> bool:
+        if winner == "claim" and not steps:
+            assert store.claim_draft(target)
+        elif winner == "another launch":
+            assert store.heartbeat_transfer(tid, 1, now + 1)
+        elif winner == "daemon":
+            assert real(store, seen, now)
+        steps.append(real(store, seen, now))
+        return steps[-1]
+
+    monkeypatch.setattr(Store, "wait_again", _late)
+    wait = continue_session.LAUNCH_GRACE_S + 6
+    code = _launch_cmd(tid, "-w", str(wait))
+    assert not any(steps) and harness.clock <= wait + 4  # it ends, whatever refuses the step
+    if winner == "daemon":
+        assert code == continue_session.EXIT_HELD and _state(tid) == "authorized"
+    else:
+        assert code == continue_session.EXIT_WAITING and _state(tid) == "opened"
+        with Store() as store:
+            row = store.get(target)
+        assert row is not None and not row.archived and bool(row.draft) is (winner != "claim")
+    assert harness.launches == [target]
+
+
+def test_late_tab_next_to_a_new_one_asks_too_and_only_one_claims(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two tabs of two launches past the first check: both ask, one starts claude."""
+    doc = _stored(harness, capsys, monkeypatch)
+    target = doc["target_session"]
+    harness.accept_on_sleep = False
+    for _attempt in range(2):
+        assert _launch_cmd(doc["transfer"], "-w", "0") == continue_session.EXIT_WAITING
+    assert harness.gates == [True, True]
+    tab = _Tab(monkeypatch)
+    asked: list[str] = []
+
+    def _ask(session_id: str, _config_dir: str = "") -> cold_gate.Answer:
+        asked.append(session_id)
+        if len(asked) == 1:  # the new tab runs through while the late one waits
+            assert tab.run(target, "--gate") == 0
+        return cold_gate.Answer(cold_gate.START)
+
+    monkeypatch.setattr(cold_gate, "ask", _ask)
+    assert tab.run(target, "--gate") == 1
+    assert "already claimed" in capsys.readouterr().err
+    assert asked == [SID, SID] and len(tab.started) == 1
+
+
+@pytest.mark.parametrize(
+    ("variable", "tty"),
+    [
+        ("CLAUDECODE", "foreground"),
+        ("CLAUDE_CODE_SESSION_ID", "foreground"),
+        ("AI_AUTOMATED", "foreground"),
+        ("", "none"),
+        ("", "background"),
+    ],
+)
+def test_launch_by_hand_is_refused_for_automatic_callers(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    tty: str,
+) -> None:
+    """``-y`` must not let an agent, a job or a background shell pass the gate."""
+    doc = _stored(harness, capsys, monkeypatch)
+    before = _transfer(doc["transfer"]).to_dict()
+    _by_hand(monkeypatch, tty)
+    if variable:
+        monkeypatch.setenv(variable, "1")
+    assert _launch_cmd(doc["transfer"], "-y") == 1
+    assert "-y/--by-hand is only for" in capsys.readouterr().err
+    assert _transfer(doc["transfer"]).to_dict() == before and harness.launches == []
+
+
+def _start_line(capsys: pytest.CaptureFixture[str], *argv: str) -> str:
+    capsys.readouterr()
+    assert cli.main(["continue-session", "status", "-l", *argv]) == 0
+    return capsys.readouterr().out
+
+
+def test_start_line_follows_the_state_of_the_handoff(
+    harness: _Harness, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost tab lost the line; a started or given-up handoff must not show it again."""
+    doc = _stored(harness, capsys, monkeypatch)
+    tid, target = doc["transfer"], doc["target_session"]
+    line = f"  ccc continue-session launch -y {tid}\n"
+    text = _start_line(capsys, tid)
+    assert text.startswith(f"Session {SID[:8]} was closed with a handoff. Nothing has been")
+    assert line in text and f"To give it up: ccc continue-session abort {tid}\n" in text
+    assert "\nAccount: private. Folder: " in text
+    assert "reserved until" not in text and "Only facts" not in text
+    assert _start_line(capsys, "-s", SID) == _start_line(capsys) == text
+    harness.accept_on_sleep = False
+    assert _launch_cmd(tid, "-w", "0") == continue_session.EXIT_WAITING
+    assert _state(tid) == "opened" and _start_line(capsys, tid) == text
+    with Store() as store:
+        assert store.claim_draft(target)
+    started = f"Already started as session {target[:8]}.\n"
+    assert _start_line(capsys, tid) == _start_line(capsys, "-s", SID) == started
+    assert _start_line(capsys) == "No handoff is waiting for its start.\n"
+
+
+def test_start_line_of_two_waiting_reserved_and_aborted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without a transfer only one line was shown; the reservation date and the abort
+    reason were missing."""
+    _tp, tid = _b5i_reserved(monkeypatch)
+    other = "tb5i00000002"
+    with Store() as store:
+        store.create_transfer(
+            Transfer(transfer_id=other, source_session=SID, prep_key="gen-b5i:other"),
+            2,
+            state=DEFERRED,
+        )
+        assert "not ready to start" in continue_session.start_line_text(
+            store, store.get_transfer(other)
+        )
+        for ident, source in ((tid, B5I_SRC), (other, SID)):
+            transfer = store.get_transfer(ident)
+            assert transfer is not None
+            receipt = {
+                "generation": transfer.park_generation or "gen",
+                "source_session": source,
+                "pid": 1,
+                "process_start": "x",
+                "payload_digest": transfer.prompt_sha256,
+            }
+            store.conn.execute(
+                "UPDATE transfers SET state = 'authorized', authorized_at = 5, "
+                "exit_receipt = ? WHERE transfer_id = ?",
+                (json.dumps(receipt), ident),
+            )
+        store.conn.commit()
+    both = _start_line(capsys)
+    assert f"launch -y {tid}\n" in both and f"launch -y {other}\n" in both
+    assert both.count("Its tp items stay reserved until 2") == 1
+    _b5i_abort(capsys, tid)
+    assert _start_line(capsys, tid) == "Given up: test.\n"
+
+
+def _held_by(tid: str) -> tuple[str, list[int], str]:
+    """The state of the handoff, the await groups it holds and its reservation's release."""
+    with Store() as store:
+        reservation = store.reboot_reservation(tid)
+        assert reservation is not None
+        groups = [group.id for group in store.reserved_awaits(tid)]
+    return _state(tid), groups, reservation.release_state
+
+
+def _reserved_handoff(harness: _Harness, capsys: pytest.CaptureFixture[str]) -> tuple[str, str]:
+    """A ``deferred`` handoff that holds an await group and a reboot reservation."""
+    doc = _defer(harness, capsys)
+    tid, target = doc["transfer"], doc["target_session"]
+    _arm_await(SID)
+    with Store() as store:
+        store.record_reservation_intent(tid, SID, target, "gen-1", "clean", 1)
+    return tid, target
+
+
+def _turn_ends() -> None:
+    """The Stop hook of the old session."""
+    assert hooks.handle_stop({"session_id": SID, "cwd": "/repo"}) == 0
+
+
+@pytest.mark.parametrize("prompt", ["go on", "<task-notification>done</task-notification>"])
+def test_completed_turn_of_the_old_session_ends_its_waiting_handoff(
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+) -> None:
+    """The reopened old session worked on, and its outdated handoff could still be started
+    next to it. A prompt alone, which may be blocked or fail, ends nothing."""
+    tid, _target = _reserved_handoff(harness, capsys)
+    _authorize(tid)
+    _source_gone(harness, monkeypatch)
+    before = _transfer(tid).to_dict()
+    state, groups, _release = _held_by(tid)
+    assert state == "authorized" and len(groups) == 1
+    assert hooks.handle_user_prompt({"session_id": SID, "cwd": "/repo", "prompt": prompt}) == 0
+    assert _transfer(tid).to_dict() == before
+    assert _held_by(tid) == ("authorized", groups, "")
+    _turn_ends()
+    assert _held_by(tid) == ("failed", [], "pending")
+    with Store() as store:
+        group = store.get_await_group(groups[0])
+    assert group is not None and (group.session_id, group.state) == (SID, "armed")
+    assert _start_line(capsys, tid) == "Given up: the old session went on.\n"
+    _by_hand(monkeypatch)
+    assert _launch_cmd(tid, "-y") == 1
+    assert harness.launches == []
+    ended = _transfer(tid).to_dict()
+    _turn_ends()  # the next turns find nothing to end
+    assert _transfer(tid).to_dict() == ended
+
+
+@pytest.mark.parametrize("case", ["deferred", "authorized after the turn", "store error"])
+def test_stop_that_must_not_end_the_handoff_leaves_it_alone(
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """The Stop of the turn that wrote the handoff could end it, and a locked store could
+    fail the hook."""
+    import sqlite3
+
+    from command_center import config
+
+    tid, _target = _reserved_handoff(harness, capsys)
+    if case != "deferred":
+        _authorize(tid)
+    if case == "authorized after the turn":
+        with Store() as store:
+            store.conn.execute("UPDATE transfers SET authorized_at = ?", (4_000_000_000_000,))
+            store.conn.commit()
+    if case == "store error":
+
+        def _locked(*_args: Any) -> bool:
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(Store, "end_authorized", _locked)
+    before, held = _transfer(tid).to_dict(), _held_by(tid)
+    _turn_ends()
+    assert _transfer(tid).to_dict() == before and _held_by(tid) == held
+    log = config.app_home() / "events.log"
+    logged = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert ("handoff-end-failed\tOperationalError" in logged) is (case == "store error")
+
+
+@pytest.mark.parametrize("launched_before", [False, True])
+@pytest.mark.parametrize("first", ["stop", "launch"])
+def test_stop_against_a_launch_has_one_winner(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    harness: _Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    launched_before: bool,
+) -> None:
+    """Each side has read ``authorized`` when the other one moves the handoff: a generic
+    abort then failed the transfer of a successor that was already opening."""
+    tid, target = _reserved_handoff(harness, capsys)
+    _authorize(tid)
+    _source_gone(harness, monkeypatch)
+    harness.accept_on_sleep = False
+    if launched_before:
+        assert _launch_cmd(tid, "-w", "0") == continue_session.EXIT_WAITING
+        with Store() as store:
+            assert store.wait_again(_transfer(tid), 9)
+        harness.launches.clear()
+    groups = _held_by(tid)[1]
+    codes: list[int] = []
+    if first == "stop":
+        move = Store.transition_transfer
+
+        def _late_move(store: Store, transfer_id: str, to_state: str, now: int, **kw: Any) -> bool:
+            if to_state == "prepared":
+                _turn_ends()
+            return move(store, transfer_id, to_state, now, **kw)
+
+        monkeypatch.setattr(Store, "transition_transfer", _late_move)
+        codes.append(_launch_cmd(tid, "-w", "0"))
+    else:
+        look = Store.deferred_transfer
+
+        def _late_look(store: Store, source: str) -> Transfer | None:
+            seen = look(store, source)
+            codes.append(_launch_cmd(tid, "-w", "0"))
+            return seen
+
+        monkeypatch.setattr(Store, "deferred_transfer", _late_look)
+        _turn_ends()
+    with Store() as store:
+        draft = store.get(target)
+        claimed = store.claim_draft(target)
+    if first == "stop":
+        assert codes == [1] and _held_by(tid) == ("failed", [], "pending")
+        assert harness.launches == [] and not claimed
+        assert draft is None or draft.archived
+    else:
+        assert codes == [continue_session.EXIT_WAITING]
+        assert _held_by(tid) == ("opened", groups, "") and len(groups) == 1
+        assert harness.launches == [target] and claimed
+
+
+def test_the_lookup_of_every_stop_uses_an_index() -> None:
+    """A Stop without a handoff scanned the whole table of transfers."""
+    with Store() as store:
+        seen: list[str] = []
+        store.conn.set_trace_callback(seen.append)
+        assert store.deferred_transfer(SID) is None
+        store.conn.set_trace_callback(None)
+        plan = [str(row[3]) for row in store.conn.execute("EXPLAIN QUERY PLAN " + seen[0])]
+    assert plan == ["SEARCH transfers USING INDEX idx_transfers_live_source (source_session=?)"]
+
+
 def test_successor_grace_starts_at_the_launch_not_at_creation(
     harness: _Harness, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -581,7 +1167,6 @@ def _b5i_reserved(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, str]:
     from tpfake import FakeTp
 
     from command_center import reboot_reservations
-    from command_center.transfer_store import DEFERRED, Transfer
 
     tp = FakeTp(now=lambda: datetime.now(UTC))
     monkeypatch.setattr(reboot_reservations, "spawn_tp", tp.run)
@@ -720,6 +1305,10 @@ def test_salvage_note_says_no_valid_handoff_otherwise(
     head = Path(doc["prompt_path"]).read_text(encoding="utf-8").split("\n\n", 1)[0]
     assert continue_session.DEGRADED_NONE in head
     assert continue_session.DEGRADED_WRITTEN not in head
+    _authorize(doc["transfer"])  # the start line says that no handoff was written
+    assert "Only facts were saved, the session wrote no handoff.\n" in _start_line(
+        capsys, doc["transfer"]
+    )
 
 
 def test_salvage_note_follows_the_persisted_fact_not_a_replaced_handoff(
