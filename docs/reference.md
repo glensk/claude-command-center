@@ -3760,7 +3760,7 @@ runs `--watch`, so a rename gets its badge back within ~2 s; log in
 
 `--sync` (and the daemon, every pass — see below) is **marker-preserving**: it
 rewrites only the `<emoji> repo` *core* of a tab title, so a tab flagged
-"waiting" by `set-iterm-wait-marker.sh` stays `🔴 <emoji> repo` rather than being
+"waiting" by `set-wait-marker.sh` stays `🔴 <emoji> repo` rather than being
 reset to `<emoji> repo`.
 
 A staff-bound tab is the exception (tp#1366): its title is always `<symbol> <tab_name>` of the agent,

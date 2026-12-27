@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     from .models import Session
     from .store import Store
 
-# The "waiting for input" marker that ``set-iterm-wait-marker.sh`` prepends to a
+# The "waiting for input" marker that ``set-wait-marker.sh`` prepends to a
 # tab title (overridable there via ``$CLAUDE_WAIT_MARKER``). The title-sync below
 # preserves it, so seeding a badge never strips a session's "waiting" indicator.
 _DEFAULT_WAIT_MARKER = "🔴 "

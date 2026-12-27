@@ -34,7 +34,7 @@ from pathlib import Path
 # adjacent badges share a shape or a color family. Width-2 emoji throughout
 # (uniform cell width); only widely-supported, no-variation-selector glyphs.
 #
-# Never 🔴 (tp#1988): it IS the wait marker ("🔴 ") that set-iterm-wait-marker.sh
+# Never 🔴 (tp#1988): it IS the wait marker ("🔴 ") that set-wait-marker.sh
 # strips from the front of a title, so a 🔴-badged tab lost its badge on the next
 # prompt and every later compare-and-swap took the badge for the marker.
 # Never 🟧 or 🟦 either (tp#3593): they were the retired work/private markers.
