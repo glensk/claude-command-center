@@ -14,7 +14,17 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from .. import accounts, await_view, cachettl, colors, config, repos, resume, tabsymbol
+from .. import (
+    accounts,
+    await_view,
+    cachettl,
+    colors,
+    config,
+    repos,
+    resume,
+    resume_target,
+    tabsymbol,
+)
 from ..adapters.base import Adapter
 from ..adapters.claude import ClaudeAdapter
 from ..core import Row, build_rows
@@ -138,7 +148,8 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     home_memo: dict[str, str] | None = None,  # render()'s config_dir → home marker memo
     home_dir: str | None = None,  # str(Path.home()), resolved once by render()
     folder_memo: dict[str, str] | None = None,  # render()'s cwd → folder cell memo
-    quote_memo: dict[str, str] | None = None,  # render()'s cwd → openterm:// quoting memo
+    quote_memo: dict[str, str] | None = None,  # render()'s folder → openterm:// quoting memo
+    targets: resume_target.ResumeTargets | None = None,  # render()'s stored → present folder memo
 ) -> list[str]:
     session = row.session
     status = row.status
@@ -148,11 +159,20 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
     if session.session_id in resume_armed_ids:
         icon += _paint(_RESUME_GREEN, HALTED_RESUME_ICON, enabled)
 
+    # The folder as it is NOW: a moved checkout shows and opens its new place, a folder that
+    # is gone keeps its name without a link.
+    target = (targets or resume_target.ResumeTargets(adapter)).resolve(session)
     cwd_key = session.cwd or ""
     folder = folder_memo.get(cwd_key) if folder_memo is not None else None
     if folder is None:
-        display = _truncate_left(_collapse_home(session.cwd or "?", home_dir), _FOLDER_WIDTH)
-        folder = folder_link(session.cwd or ".", label=display, width=_FOLDER_WIDTH, color=enabled)
+        display = _truncate_left(_collapse_home(target.folder or "?", home_dir), _FOLDER_WIDTH)
+        folder = folder_link(
+            target.folder or ".",
+            label=display,
+            width=_FOLDER_WIDTH,
+            color=enabled,
+            link=target.exists,
+        )
         if folder_memo is not None:
             folder_memo[cwd_key] = folder
     # Per-repo colored badge before the folder (matches the TUI + the user's tabs): a live
@@ -287,12 +307,13 @@ def _render_row(  # pylint: disable=too-many-branches,too-many-statements,too-ma
         indent = "  " * (row.dep_depth - 1)
         line1 = _paint(_SEVERITY_COLOR["red"], f"{indent}|--> ", enabled) + line1
 
-    # Secondary dim line: resume command + blocked-on + next-step preview.
+    # Secondary dim line: resume command + blocked-on + next-step preview. The command links
+    # to the folder it works in; where it cannot work, the reason replaces the link.
     resume_cmd = f"c --resume {session.session_id}"
     resume_link = (
-        osc8_link(f"openterm://{_quote(session.cwd, quote_memo)}", resume_cmd)
-        if session.cwd
-        else resume_cmd
+        f"{resume_cmd} ({target.problem})"
+        if target.problem
+        else osc8_link(f"openterm://{_quote(target.folder, quote_memo)}", resume_cmd)
     )
     extras = [f"↳ {resume_link}"]
     if marker := handoff_marker(session):
@@ -424,6 +445,7 @@ def render(
     home_memo: dict[str, str] = {}
     folder_memo: dict[str, str] = {}
     quote_memo: dict[str, str] = {}
+    targets = resume_target.ResumeTargets(adapter)
     home_dir = str(Path.home())
     out: list[str] = []
     counts: dict[Status, int] = {}
@@ -446,6 +468,7 @@ def render(
                 home_dir=home_dir,
                 folder_memo=folder_memo,
                 quote_memo=quote_memo,
+                targets=targets,
             )
         )
     summary = "  ".join(

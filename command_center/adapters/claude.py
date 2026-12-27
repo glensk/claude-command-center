@@ -1367,6 +1367,21 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods,too-many-instanc
         self._transcript_cache[session_id] = (resolved, time.monotonic())
         return resolved
 
+    def resume_folders(self, folder: str, config_dir: str | None = None) -> list[str]:
+        """The project folders ``claude --resume <id>`` started in *folder* looks in.
+
+        Claude Code reads only *folder*'s own project folder under the account it runs on
+        (any account when *config_dir* is unknown), so unlike :meth:`transcript_path` this
+        never falls back to another account or project folder. Not memoized: a listing keeps
+        the answer per folder (:class:`command_center.resume_target.ResumeTargets`).
+        """
+        homes = [Path(config_dir).expanduser()] if config_dir else list(self.homes.values())
+        return [
+            found
+            for home in homes
+            for found in livestatus.project_folders(home / "projects", folder)
+        ]
+
     def _resolve_cwd(self, cwd: str) -> str:
         """``os.path.realpath(cwd)``, memoized per folder for ``_TRANSCRIPT_NEG_TTL`` seconds.
 
@@ -1411,13 +1426,13 @@ class ClaudeAdapter:  # pylint: disable=too-many-public-methods,too-many-instanc
             return None
         if not stored.startswith(self._projects_prefixes()):
             return None
-        path = Path(stored)
         try:
-            st = path.stat()
+            st = os.stat(stored)  # the plain string: once per session, thousands per pass
         except OSError:
             return None
         if not stat.S_ISREG(st.st_mode):
             return None
+        path = Path(stored)
         self._transcript_cache[session_id] = (path, time.monotonic())
         return path, st
 

@@ -15,7 +15,10 @@ key, or `$GIT_BASE`); sessions are grouped by the first folder beneath it (e.g.
 repo whose checkout moved to `<code_root>/<host>/<owner>/<repo>` keeps its category in the
 dashboard and in the future-job picker. Every start (`start-job`, `resume`, `resume-job`,
 the TUI resume, the auto-resume queue) runs in the directory the repo's checkout is in
-now; the stored cwd and the transcript paths are never rewritten. A file lock is
+now; the stored cwd and the transcript paths are never rewritten. `ccc ls` shows and links
+that directory too, and `ccc show -j` names it as `resume_cwd` (`cwd` stays as recorded).
+Where a resume cannot work, `ccc ls` prints the reason instead of the link (`folder gone`,
+`no conversation`, …; `resume_problem` in `ccc show -j`). A file lock is
 identified by (repo id, path below the checkout), so the old and the new spelling of one
 file contend. `ccc quiesce <repo>` pauses new starts in one repo and lists its live
 sessions, workers, file locks (also those held from another repo) and queued starts

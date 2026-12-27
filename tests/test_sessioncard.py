@@ -56,6 +56,8 @@ CARD_KEYS = {
     "done_at",
     "transcript",
     "resume",
+    "resume_cwd",
+    "resume_problem",
     "prompt",
     "start_date",
     "start_when",
@@ -265,6 +267,7 @@ def test_running_card(env: tuple[Store, Path]) -> None:
         {"text": "write test", "checked": False},
     ]
     assert card["resume"] == f"c --resume {sid}"
+    assert card["resume_cwd"] == card["cwd"] and card["resume_problem"] == "no conversation"
     assert card["prompt"] is None and card["start_date"] is None and card["start_when"] is None
     assert card["conversation"] is None
 
@@ -274,7 +277,7 @@ def test_running_card(env: tuple[Store, Path]) -> None:
         assert f"\n## {heading}\n" in text
     assert "- [x] find bug\n- [ ] write test" in text
     assert "write the failing test" in text and "CI red" in text
-    assert f"Resume: `c --resume {sid}`" in text
+    assert f"Resume: `c --resume {sid}` (no conversation)" in text
     assert "## Prompt\n" not in text and "## Conversation" not in text
 
 

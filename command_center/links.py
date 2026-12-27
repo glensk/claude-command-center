@@ -51,9 +51,17 @@ def _folder_color(name: str) -> tuple[int, int, int]:
 
 
 def folder_link(
-    path: Path | str, label: str | None = None, width: int = 0, color: bool = True
+    path: Path | str,
+    label: str | None = None,
+    width: int = 0,
+    color: bool = True,
+    *,
+    link: bool = True,
 ) -> str:
-    """Coloured, padded, clickable folder cell (``openterm://`` under iTerm2/WezTerm)."""
+    """Coloured, padded, clickable folder cell (``openterm://`` under iTerm2/WezTerm).
+
+    ``link=False`` keeps the look without the hyperlink (a folder that does not exist).
+    """
     path = Path(path)
     text = label if label is not None else path.name
     padded = text.ljust(width) if width else text
@@ -62,7 +70,7 @@ def folder_link(
         visible = f"{ESC}[38;2;{red};{green};{blue}m{padded}{ESC}[0m"
     else:
         visible = padded
-    if os.environ.get("TERM_PROGRAM", "") in _OPENTERM_TERMS:
+    if link and os.environ.get("TERM_PROGRAM", "") in _OPENTERM_TERMS:
         encoded = urllib.parse.quote(str(path), safe="")
         return osc8_link(f"openterm://{encoded}", visible)
     return visible

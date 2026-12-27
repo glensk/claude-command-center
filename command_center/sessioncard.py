@@ -28,7 +28,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 from pathlib import Path
 from typing import Any
 
-from . import config, livestatus, transcript_cache
+from . import config, livestatus, resume_target, transcript_cache
 from .adapters import ClaudeAdapter
 from .future_files import cwd_to_repo, display_hash
 from .models import (
@@ -261,6 +261,7 @@ def build_card(  # pylint: disable=too-many-locals  # one flat record, one place
     checked, total = store.progress(sid)
     scan = store.get_transcript_scan(sid)
     is_draft = bool(session.draft)
+    target = resume_target.ResumeTargets(adapter).resolve(session)
     body: str | None = None
     if conversation:
         body = "".join(text for text, _tag in view_for(adapter, session).segments)
@@ -298,6 +299,10 @@ def build_card(  # pylint: disable=too-many-locals  # one flat record, one place
         "done_at": iso_date(session.done_at),
         "transcript": str(transcript_path(session)),
         "resume": "" if is_draft else f"c --resume {sid}",
+        # ``cwd`` is the folder as recorded; the command works in ``resume_cwd`` (its checkout
+        # may have moved), or nowhere while ``resume_problem`` is set.
+        "resume_cwd": "" if is_draft else target.folder,
+        "resume_problem": "" if is_draft else target.problem,
         "prompt": (session.prompt or session.aim or "") if is_draft else None,
         "start_date": (session.start_date or "") if is_draft else None,
         "start_when": (session.start_when or "") if is_draft else None,
@@ -360,6 +365,10 @@ def render_text(card: dict[str, Any]) -> str:
     transcript_body = f"`{card['transcript']}`"
     if card["resume"]:
         transcript_body += f"\n\nResume: `{card['resume']}`"
+        if card["resume_problem"]:
+            transcript_body += f" ({card['resume_problem']})"
+        else:
+            transcript_body += f" in `{card['resume_cwd']}`"
     parts.append(_section("Transcript", transcript_body))
     if card["conversation"] is not None:
         parts.append(_section("Conversation", card["conversation"]))

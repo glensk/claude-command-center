@@ -196,6 +196,30 @@ def project_slug(cwd: str) -> str:
     return _NON_ALNUM_RE.sub("-", cwd)
 
 
+def _project_slugs(cwd: str, resolve: Callable[[str], str]) -> list[str]:
+    """The slugs of *cwd*'s own project folder: as given, then symlink-resolved."""
+    slugs = [project_slug(cwd)]
+    resolved = resolve(cwd)
+    if resolved != cwd:
+        slugs.append(project_slug(resolved))
+    return slugs
+
+
+def project_folders(projects_dir: Path, cwd: str) -> list[str]:
+    """*cwd*'s OWN project folder(s) under *projects_dir*, whether or not they exist: where
+    :func:`project_transcript` looks, for a caller probing many sessions of one *cwd*."""
+    found: list[str] = []
+    for slug in _project_slugs(cwd, os.path.realpath) if cwd else ():
+        if len(slug) <= PROJECT_SLUG_MAX:
+            found.append(str(projects_dir / slug))
+            continue
+        try:
+            found += sorted(map(str, projects_dir.glob(f"{slug[:PROJECT_SLUG_MAX]}-*")))
+        except OSError:
+            continue
+    return found
+
+
 def project_transcript(
     projects_dir: Path,
     cwd: str,
@@ -215,11 +239,7 @@ def project_transcript(
     if not cwd:
         return None
     name = f"{session_id}.jsonl"
-    slugs = [project_slug(cwd)]
-    resolved = resolve(cwd)
-    if resolved != cwd:
-        slugs.append(project_slug(resolved))
-    for slug in slugs:
+    for slug in _project_slugs(cwd, resolve):
         if len(slug) <= PROJECT_SLUG_MAX:
             candidate = projects_dir / slug / name
             if candidate.is_file():

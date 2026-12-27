@@ -120,8 +120,10 @@ def _load(path: Path) -> ModuleType | None:
 def registry() -> Any | None:
     """This host's registry (the resolver's cached object), or None."""
     cr = module()
-    if cr is None:
-        return None
+    return None if cr is None else _registry(cr)
+
+
+def _registry(cr: ModuleType) -> Any | None:
     override = os.environ.get(REGISTRY_ENV)
     if override is not None and not override:
         return None
@@ -133,7 +135,7 @@ def registry() -> Any | None:
 
 def _resolver() -> tuple[ModuleType, Any] | None:
     cr = module()
-    reg = registry() if cr is not None else None
+    reg = _registry(cr) if cr is not None else None
     return None if cr is None or reg is None else (cr, reg)
 
 

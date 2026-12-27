@@ -9,10 +9,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from coderootstub import install, set_state
 
-from command_center import accounts
+from command_center import accounts, repos
+from command_center.adapters import ClaudeAdapter
 from command_center.adapters.base import Adapter
 from command_center.core import Row
+from command_center.livestatus import project_slug
 from command_center.models import Session, Status
 from command_center.store import Store
 from command_center.views import ls as ls_view
@@ -222,6 +225,57 @@ def test_render_resolves_the_badge_once_per_folder(
     assert opened == ["b1"]
     for line, session in zip(lines[::2], sessions, strict=False):
         assert f"{real_symbol(session.cwd)} " in line
+
+
+def test_resume_link_follows_a_moved_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: a session recorded before its checkout moved linked to (and showed) the
+    old, missing folder. The row must use the folder ``ccc resume`` starts in, mapped once
+    per repo, and link only where ``claude --resume`` finds the transcript from there."""
+    layout = install(tmp_path, monkeypatch)
+    set_state(layout, "alpha", "moved")
+    set_state(layout, "beta", "retired")  # names no checkout: the start is held
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    old, new = str(layout.old("alpha")), str(layout.new("alpha"))
+    home = tmp_path / "claude"
+    for sid, folder in (("ok1", new), ("ok2", new), ("stray", old)):
+        slug_dir = home / "projects" / project_slug(folder)
+        slug_dir.mkdir(parents=True, exist_ok=True)
+        (slug_dir / f"{sid}.jsonl").write_text("{}\n", encoding="utf-8")
+    cases = [  # id, stored folder, folder now, the reason shown instead of a link
+        ("ok1", old, new, ""),
+        ("ok2", old, new, ""),
+        ("stray", old, new, "conversation belongs to another folder"),
+        ("never", old, new, "no conversation"),
+        ("gone", f"{old}/w1", f"{new}/w1", "folder gone"),
+        ("held", str(layout.old("beta")), str(layout.old("beta")), "repo location unclear"),
+        ("blank", "", "", "no folder recorded"),
+    ]
+    rows = [
+        Row(Session(session_id=sid, cwd=cwd, aim="x"), None, Status.DONE, 0, 0)
+        for sid, cwd, _now, _why in cases
+    ]
+    monkeypatch.setattr(ls_view, "build_rows", lambda *_a, **_k: rows)
+    monkeypatch.setattr(ls_view, "_awaiting_block", lambda *_a, **_k: [])
+    mapped: list[str] = []
+    real_launch_cwd = repos.launch_cwd
+
+    def counted(cwd: str) -> str:
+        mapped.append(cwd)
+        return real_launch_cwd(cwd)
+
+    monkeypatch.setattr(repos, "launch_cwd", counted)
+
+    lines = ls_view.render(cast(Store, None), ClaudeAdapter(home)).splitlines()
+
+    for (sid, _cwd, now, why), line1, line2 in zip(cases, lines[::2], lines[1::2], strict=False):
+        uri = f"openterm://{ls_view._quote(now)}\x1b"
+        assert ls_view._truncate_left(now or "?", ls_view._FOLDER_WIDTH) in line1, sid
+        assert (uri in line1) == (sid not in ("gone", "blank")), sid
+        assert (f"c --resume {sid} ({why})" in line2) if why else (uri in line2), sid
+        assert ("openterm://" in line2) == (not why), sid
+    assert mapped == [old, str(layout.old("beta"))]  # once per repo, not per row or folder
 
 
 def test_render_row_shows_claude_version() -> None:
