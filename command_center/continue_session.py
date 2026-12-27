@@ -457,11 +457,13 @@ class LaunchPolicy:
     first launch and the relaunch). ``tab_only``: the source runs in a GUI terminal surface,
     so the successor opens as a *backend* tab or not at all — never a tmux window, also
     under ``start -X`` and without ``osascript`` (then the refusal names that reason).
-    ``reason`` says what the source evidence was."""
+    ``reason`` says what the source evidence was, ``source_app`` which GUI app hosts the
+    source (``ghostty`` / ``iterm``; ``""`` = unknown)."""
 
     backend: str
     tab_only: bool = False
     reason: str = ""
+    source_app: str = ""
 
 
 class TabRefused(StartRefused):
@@ -495,7 +497,7 @@ def launch_policy(store: Store, src: Source) -> LaunchPolicy:  # pylint: disable
         return LaunchPolicy(backend, reason=f"the source runs in a tmux pane ({tty})")
     app = terminal.gui_app_in_ancestry(src.pid, table)
     if app:
-        return LaunchPolicy(backend, True, f"the source runs in {_app_name(app)} ({tty})")
+        return LaunchPolicy(backend, True, f"the source runs in {_app_name(app)} ({tty})", app)
     row = store.get(src.session_id)
     if panes is not None and row is not None and row.iterm_session_id:
         return LaunchPolicy(backend, True, f"the source runs in an iTerm2 session ({tty})")
@@ -1883,9 +1885,19 @@ def _trusted_launch(launched: str) -> str:
 
 def _tab_refusal(transfer: Any, policy: LaunchPolicy, launched: str) -> str:
     """The error line of a tab-only relay that opened no tab (tp#3396 B4): the backend, the
-    reason and the fix."""
+    reason and the fix. Only an iTerm2 launcher for a source in Ghostty is a launcher
+    mismatch; any other refusal is about the tab itself (probe, Automation grant)."""
     from . import terminal
 
+    mismatch = policy.source_app == terminal.BACKEND_GHOSTTY and (
+        policy.backend == terminal.BACKEND_ITERM
+    )
+    fix = (
+        "`ccc config set launcher ghostty` (this session runs in Ghostty)"
+        if mismatch
+        else "check the tab with `ccc terminal-probe -j` and the Automation grant under System "
+        "Settings › Privacy & Security › Automation"
+    )
     why = terminal.launch_reason(launched) or (
         "the tab was not confirmed and the successor never claimed its draft"
         if terminal.launch_uncertain(launched)
@@ -1895,9 +1907,7 @@ def _tab_refusal(transfer: Any, policy: LaunchPolicy, launched: str) -> str:
         f"no {_app_name(policy.backend)} tab opened for successor {transfer.target_session} "
         f"(launcher {policy.backend}: {why}); {policy.reason}, so a relay never falls back to "
         f"tmux — transfer {transfer.transfer_id} did not open and THIS session stays "
-        "authoritative; keep working here. Fix: `ccc config set launcher ghostty` when this "
-        "session runs in Ghostty, prove the tab with `ccc terminal-probe -j`, then run start "
-        "again"
+        f"authoritative; keep working here. Fix: {fix}, then run start again"
     )
 
 

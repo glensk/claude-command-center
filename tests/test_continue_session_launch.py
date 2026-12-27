@@ -485,6 +485,31 @@ def test_launch_policy_comes_from_the_source(monkeypatch: pytest.MonkeyPatch) ->
         )
 
 
+@pytest.mark.parametrize(
+    ("app", "launcher"), [("ghostty", "iterm"), ("ghostty", "ghostty"), ("iterm", "iterm")]
+)
+def test_tab_refusal_fix_follows_the_reason(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    app: str,
+    launcher: str,
+) -> None:
+    """Regression: a refusal under the right launcher told the user to set that launcher."""
+    from command_center import terminal
+
+    _source_terminal(monkeypatch, app=app)
+    _ghostty_relay(monkeypatch)
+    monkeypatch.setattr(terminal, "_configured_launcher", lambda: launcher)
+    _recorded_launches(monkeypatch, harness, [terminal.LaunchOutcome("", reason="refused")])
+    harness.accept_on_sleep = False
+    assert harness.start() == 1
+    fix = capsys.readouterr().err.strip().splitlines()[-1].partition(" Fix: ")[2]
+    mismatch = app != launcher
+    assert ("ccc config set launcher ghostty" in fix) is mismatch
+    assert ("ccc terminal-probe -j" in fix and "Automation" in fix) is not mismatch
+
+
 def test_gui_source_refused_ghostty_fails_withdraws_and_never_tmux(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -510,7 +535,6 @@ def test_gui_source_refused_ghostty_fails_withdraws_and_never_tmux(
     last = capsys.readouterr().err.strip().splitlines()[-1]
     assert last.startswith("error: no Ghostty tab opened for successor")
     assert "launcher ghostty" in last and "-1743" in last and "Ghostty (/dev/ttys004)" in last
-    assert "ccc config set launcher ghostty" in last and "ccc terminal-probe -j" in last
 
 
 def test_outside_start_against_a_gui_source_is_tab_only(
