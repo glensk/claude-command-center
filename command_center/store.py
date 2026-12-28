@@ -22,6 +22,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import dataclasses
 import json
+import operator
 import os
 import re
 import sqlite3
@@ -598,18 +599,27 @@ class _SessionReader:
         ]
         self.bools = [(name, i) for name, i in self.columns if name in _BOOL_COLUMNS]
         present = {name for name, _ in self.columns}
+        self.names = [name for name, _ in self.columns]
+        self.pick = operator.itemgetter(*(i for _, i in self.columns)) if self.columns else None
+        # Session fields this SELECT does not carry keep the dataclass default.
+        self.missing = {k: v for k, v in _SESSION_DEFAULTS.items() if k not in present}
         self.fast = _SESSION_PLAIN_INIT and _SESSION_FIELDS - _SESSION_DEFAULTS.keys() <= present
 
     def build(self, values: Sequence[Any]) -> Session:
-        data: dict[str, Any] = {name: values[i] for name, i in self.columns}
-        for name, i in self.bools:
-            data[name] = bool(values[i])
-        if not self.fast:
+        if not self.fast or self.pick is None or len(self.names) < 2:
+            data: dict[str, Any] = {name: values[i] for name, i in self.columns}
+            for name, i in self.bools:
+                data[name] = bool(values[i])
             return Session(**data)
+        # ``pick`` + ``zip`` read all ~120 columns without a Python-level loop per row.
+        fields: dict[str, Any] = dict(zip(self.names, self.pick(values), strict=True))
+        for name, i in self.bools:
+            fields[name] = bool(values[i])
+        if self.missing:
+            fields.update(self.missing)
         session: Session = object.__new__(Session)
-        fields = dict(_SESSION_DEFAULTS)
-        fields.update(data)
-        session.__dict__.update(fields)
+        # The new dict becomes the instance's own (no copy), past any frozen __setattr__.
+        object.__setattr__(session, "__dict__", fields)
         return session
 
 
@@ -1143,11 +1153,35 @@ class Store(  # pylint: disable=too-many-public-methods
         rows = _read_sessions(self.conn, _SESSION_SELECT + " WHERE s.session_id = ?", (session_id,))
         return rows[0] if rows else None
 
-    def list_sessions(self, include_archived: bool = False) -> list[Session]:
+    def list_sessions(self, include_archived: bool = False, *, where: str = "") -> list[Session]:
+        """Every session in insertion order; un-archived ones only unless *include_archived*.
+
+        *where* is a constant SQL condition on ``s`` (never user input) that drops rows the
+        caller's own test would drop anyway. A row costs ~120 columns to build, and most rows
+        are finished ones a daemon step never looks at. The caller keeps its Python test: this
+        is always a fresh read, never a remembered answer.
+        """
+        clauses = [] if include_archived else ["s.archived = 0"]
+        if where:
+            clauses.append(f"({where})")
         sql = _SESSION_SELECT
-        if not include_archived:
-            sql += " WHERE s.archived = 0"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        if where:
+            sql += " ORDER BY s.rowid"  # an index the condition picks must not reorder rows
         return _read_sessions(self.conn, sql)
+
+    def session_statuses(self) -> set[str]:
+        """The distinct ``status`` values of the un-archived sessions."""
+        rows = self.conn.execute("SELECT DISTINCT status FROM sessions WHERE archived = 0")
+        return {str(row[0]) for row in rows}
+
+    def session_folders(self, include_archived: bool = False) -> list[tuple[str, str]]:
+        """``(session_id, cwd)`` of every session, without building the rows."""
+        sql = "SELECT session_id, cwd FROM sessions"
+        if not include_archived:
+            sql += " WHERE archived = 0"
+        return [(str(row[0]), row[1]) for row in self.conn.execute(sql + " ORDER BY rowid")]
 
     def list_relevant_sessions(
         self,
@@ -1455,7 +1489,7 @@ class Store(  # pylint: disable=too-many-public-methods
         headless = set(headless_ids)
         orphans = set(orphan_ids)
         out: list[Session] = []
-        for session in self.list_sessions(include_archived=True):
+        for session in self.list_sessions(include_archived=True, where="s.done = 0 AND s.keep = 0"):
             if session.session_id in protect or session.done or session.keep:
                 continue
             if session.session_id in headless or session.session_id in orphans:

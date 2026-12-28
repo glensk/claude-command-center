@@ -1550,14 +1550,15 @@ def _run_locked(  # pylint: disable=too-many-locals
     repo_options = _repo_options()
     sidecar = _load_sidecar()
 
-    sessions = store.list_sessions()
-    db_by_id: dict[str, object] = {s.session_id: s for s in sessions if s.draft}
+    db_by_id: dict[str, object] = {
+        s.session_id: s for s in store.list_sessions(where="s.draft = 1") if s.draft
+    }
     canonical_abs = {
         sid: _abs_path(cfg, s.future_file)  # type: ignore[attr-defined]
         for sid, s in db_by_id.items()
         if s.future_file  # type: ignore[attr-defined]
     }
-    taken = {display_hash(s.session_id) for s in sessions}
+    taken = {display_hash(sid) for sid, _cwd in store.session_folders()}
 
     if not jobs_on:
         files = []

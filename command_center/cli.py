@@ -8037,6 +8037,69 @@ def _add_ls(sub: Any) -> None:
     )
 
 
+def _add_daemon(sub: Any) -> None:
+    """`ccc daemon` — launchd / systemd starts one pass every few minutes."""
+    p_daemon = sub.add_parser(
+        "daemon",
+        help="background housekeeper: reap idle, done-check, summaries, sub-goals, alerts",
+        description=(
+            "The daemon is the command center's background housekeeper. One pass "
+            "reaps idle interactive sessions (SIGTERM; transcript kept — resume by id), "
+            "runs done-check commands, regenerates summaries / next-steps, auto-derives "
+            "and ticks sub-goals, and fires deadline / stale alerts. Run it periodically "
+            "via a launchd agent (installed below), or one-shot / --loop by hand."
+        ),
+        epilog=(
+            "control:\n"
+            "  ccc daemon                  run one pass right now\n"
+            "  ccc daemon --dry-run -v     preview what a pass would do\n"
+            "  ccc daemon --loop           run continuously in this terminal\n"
+            "  ccc daemon --install        install + start the service (launchd/systemd)\n"
+            "  ccc daemon --uninstall      stop + remove the service\n"
+            "  ccc daemon --status         is the recurring service running?\n"
+            "\n"
+            "recurring service: launchd agent (macOS) or systemd --user timer (Linux).\n"
+            "is it running / where are the logs:\n"
+            "  ccc daemon --status\n"
+            "  ~/.claude/command-center/daemon.log   (and daemon.err)\n"
+            "\n"
+            "tunables (interval, reaper on/off, auto-progress) live in the TUI Settings\n"
+            "screen (press 's') or ~/.claude/command-center/config.toml."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_daemon.add_argument("--once", action="store_true", help="run a single pass (the default)")
+    p_daemon.add_argument("--loop", action="store_true", help="run continuously")
+    p_daemon.add_argument("--interval", type=int, help="seconds between passes in --loop")
+    p_daemon.add_argument("--dry-run", action="store_true", help="show actions without doing them")
+    p_daemon.add_argument("--no-reap", action="store_true", help="skip auto-closing idle sessions")
+    p_daemon.add_argument("--no-summary", action="store_true", help="skip LLM summary regeneration")
+    p_daemon.add_argument(
+        "--no-progress", action="store_true", help="skip auto-derive/auto-check of sub-goals"
+    )
+    p_daemon.add_argument("--no-alerts", action="store_true", help="skip deadline/stale alerts")
+    p_daemon.add_argument("-v", "--verbose", action="store_true", help="list affected session ids")
+    p_daemon.add_argument(
+        "--install",
+        action="store_true",
+        help="install + start the recurring service (launchd on macOS, systemd --user on Linux)",
+    )
+    p_daemon.add_argument(
+        "--uninstall", action="store_true", help="stop + remove the recurring service"
+    )
+    p_daemon.add_argument(
+        "--status", action="store_true", help="report whether the recurring service is running"
+    )
+    p_daemon.add_argument(
+        "--print",
+        metavar="LABEL",
+        dest="print_label",
+        help="print the launchd plist --install would write for LABEL; writes and loads "
+        "nothing (macOS)",
+    )
+    p_daemon.set_defaults(func=cmd_daemon)
+
+
 _HOT_SUBCOMMANDS: dict[str, Callable[[Any], None]] = {
     "ls": _add_ls,
     "statusline": _add_statusline,
@@ -8045,6 +8108,7 @@ _HOT_SUBCOMMANDS: dict[str, Callable[[Any], None]] = {
     "hook": _add_hook,
     "tab-symbol": _add_tab_symbol,
     "await": _add_await,
+    "daemon": _add_daemon,
 }
 
 
@@ -9691,65 +9755,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     )
     p_init.set_defaults(func=cmd_init)
 
-    p_daemon = sub.add_parser(
-        "daemon",
-        help="background housekeeper: reap idle, done-check, summaries, sub-goals, alerts",
-        description=(
-            "The daemon is the command center's background housekeeper. One pass "
-            "reaps idle interactive sessions (SIGTERM; transcript kept — resume by id), "
-            "runs done-check commands, regenerates summaries / next-steps, auto-derives "
-            "and ticks sub-goals, and fires deadline / stale alerts. Run it periodically "
-            "via a launchd agent (installed below), or one-shot / --loop by hand."
-        ),
-        epilog=(
-            "control:\n"
-            "  ccc daemon                  run one pass right now\n"
-            "  ccc daemon --dry-run -v     preview what a pass would do\n"
-            "  ccc daemon --loop           run continuously in this terminal\n"
-            "  ccc daemon --install        install + start the service (launchd/systemd)\n"
-            "  ccc daemon --uninstall      stop + remove the service\n"
-            "  ccc daemon --status         is the recurring service running?\n"
-            "\n"
-            "recurring service: launchd agent (macOS) or systemd --user timer (Linux).\n"
-            "is it running / where are the logs:\n"
-            "  ccc daemon --status\n"
-            "  ~/.claude/command-center/daemon.log   (and daemon.err)\n"
-            "\n"
-            "tunables (interval, reaper on/off, auto-progress) live in the TUI Settings\n"
-            "screen (press 's') or ~/.claude/command-center/config.toml."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    p_daemon.add_argument("--once", action="store_true", help="run a single pass (the default)")
-    p_daemon.add_argument("--loop", action="store_true", help="run continuously")
-    p_daemon.add_argument("--interval", type=int, help="seconds between passes in --loop")
-    p_daemon.add_argument("--dry-run", action="store_true", help="show actions without doing them")
-    p_daemon.add_argument("--no-reap", action="store_true", help="skip auto-closing idle sessions")
-    p_daemon.add_argument("--no-summary", action="store_true", help="skip LLM summary regeneration")
-    p_daemon.add_argument(
-        "--no-progress", action="store_true", help="skip auto-derive/auto-check of sub-goals"
-    )
-    p_daemon.add_argument("--no-alerts", action="store_true", help="skip deadline/stale alerts")
-    p_daemon.add_argument("-v", "--verbose", action="store_true", help="list affected session ids")
-    p_daemon.add_argument(
-        "--install",
-        action="store_true",
-        help="install + start the recurring service (launchd on macOS, systemd --user on Linux)",
-    )
-    p_daemon.add_argument(
-        "--uninstall", action="store_true", help="stop + remove the recurring service"
-    )
-    p_daemon.add_argument(
-        "--status", action="store_true", help="report whether the recurring service is running"
-    )
-    p_daemon.add_argument(
-        "--print",
-        metavar="LABEL",
-        dest="print_label",
-        help="print the launchd plist --install would write for LABEL; writes and loads "
-        "nothing (macOS)",
-    )
-    p_daemon.set_defaults(func=cmd_daemon)
+    _add_daemon(sub)
 
     p_rh = sub.add_parser(
         "resume-halted",

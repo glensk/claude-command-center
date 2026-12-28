@@ -523,3 +523,22 @@ def test_token_scoped_close_with_a_stale_token_is_a_noop(tmp_path: Path) -> None
     assert row is not None and (row.close_requested_at, row.close_token) == (0, "")
     assert store.ensure_close_armed("s1", 3_000_000) not in ("", token)  # debt gone: new arm
     store.close()
+
+
+def test_list_sessions_where_keeps_order_and_reads_fresh(tmp_path: Path) -> None:
+    """The daemon's narrow reads return the rows its Python tests kept from the full list, in
+    the same order (an index must not reorder them), and never a remembered answer."""
+    path = tmp_path / "narrow.db"
+    with Store(path) as store, Store(path) as peer:
+        for sid, fire_at in (("late", 30), ("none", 0), ("early", 10), ("hidden", 20)):
+            store.ensure(sid, cwd="/repo")
+            store.update_fields(sid, fire_at=fire_at)
+        store.update_fields("hidden", archived=True)
+        full = [s for s in store.list_sessions() if s.fire_at > 0]
+        assert store.list_sessions(where="s.fire_at > 0") == full
+        assert [s.session_id for s in full] == ["late", "early"]
+        peer.update_fields("none", status="working")
+        assert store.session_statuses() == {s.status for s in store.list_sessions()}
+        assert "working" in store.session_statuses()
+        assert [sid for sid, _ in store.session_folders()] == ["late", "none", "early"]
+        assert ("hidden", "/repo") in store.session_folders(include_archived=True)

@@ -50,7 +50,8 @@ class ListStore:
     def __init__(self, *sessions: Session) -> None:
         self.sessions = list(sessions)
 
-    def list_sessions(self) -> list[Session]:
+    def list_sessions(self, *, where: str = "") -> list[Session]:
+        del where  # only narrows the read; the caller tests every row itself
         return self.sessions
 
 

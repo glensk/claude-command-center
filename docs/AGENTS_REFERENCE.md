@@ -120,6 +120,14 @@ The invariants that keep it under a few seconds:
   while `Session.__init__` is the plain generated one (`Session(**data)` with ~120
   keywords was most of a 4,300-row read). The first-AIM sub-selects use
   `idx_aim_history_first` (`session_id, created_at, id`).
+- **A daemon pass reads each fact once and only the rows it needs.** `ccc daemon` built all
+  ~4,400 rows about 16 times per pass. A step that wants a few rows names them in SQL
+  (`Store.list_sessions(where=…)`, `session_statuses`, `session_folders`) and keeps its Python
+  test, so *where* may only drop rows that test drops; each step still reads the store afresh
+  (network and lock waits lie between the steps), nothing is remembered. The one reuse is
+  within the pass: `headless_leak_ids(done=…)` takes the transcripts `reconcile_pass` really
+  read (`ReconcilePass.read`), never a prior row kept after a failed read. `daemon` is a hot
+  subcommand.
 - **`config.load_config()` is memoized** on the file's `(path, mtime_ns, size)` and returns
   a deep copy; every writer of `config.toml` goes through `save_config` (which invalidates).
   Hot per-row paths pass the resolved `root` down (`tabsymbol.cell_for(..., root=)`).

@@ -563,25 +563,25 @@ def release_terms(
 
     A Ghostty or Terminal.app tab has no UUID to watch; its binding is the registry's
     claude incarnation on a tty. A row is released once that incarnation is provably gone
-    (:func:`incarnation_gone` on one fresh ``ps`` read) and the session is not live in the
-    registry: :meth:`Store.release_term_binding` clears its tty and launcher id under a
-    CAS that re-probes the incarnation. An unreadable ``ps`` judges nothing (fail closed).
+    (:func:`incarnation_gone` on one fresh ``ps`` read, taken after the rows were read, so a
+    claude that binds in between is never missing from it; no bound row outside the registry
+    means no ``ps``) and the session is not live in the registry:
+    :meth:`Store.release_term_binding` clears its tty and launcher id under a CAS that
+    re-probes the incarnation. An unreadable ``ps`` judges nothing (fail closed).
     *dry_run* writes nothing and reports what would be released.
     """
     from . import snapshot, terminal  # lazy
 
     result = TermRelease(dry_run=dry_run)
+    live_ids = _live_ids(live)
+    bound = [row for row in store.list_term_bound_sessions() if row.session_id not in live_ids]
+    if not bound:
+        return result
     table = terminal.ps_table()
     if not table or snapshot.ps_timed_out(table):
         result.skipped = SKIP_PS_UNREADABLE
         return result
-    live_ids = _live_ids(live)
-    rows = [
-        row
-        for row in store.list_term_bound_sessions()
-        if row.session_id not in live_ids
-        and incarnation_gone(row.term_pid, row.term_pid_start, table)
-    ]
+    rows = [row for row in bound if incarnation_gone(row.term_pid, row.term_pid_start, table)]
     if dry_run:
         result.released = rows
         return result

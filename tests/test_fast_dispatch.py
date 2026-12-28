@@ -37,6 +37,9 @@ _HOT_ARGVS: list[list[str]] = [
     ["tab-symbol", "--release-gone"],
     ["mem-token"],
     ["ls"],
+    ["daemon"],
+    ["daemon", "--dry-run", "--no-alerts", "-v"],
+    ["daemon", "--loop", "--interval", "60"],
 ]
 
 

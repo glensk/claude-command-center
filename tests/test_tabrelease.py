@@ -912,6 +912,9 @@ def test_registry_bindings_release_only_gone_incarnations(
         )
         table.clear()
         assert tabrelease.release_terms(store, (), dry_run=dry_run).skipped == "ps unreadable"
+        # Every bound row is live: nothing to judge, so no ``ps`` runs.
+        monkeypatch.setattr(terminal, "ps_table", lambda: pytest.fail("ps ran"))
+        assert not tabrelease.release_terms(store, set(ttys), dry_run=dry_run).skipped
 
 
 _SURF_START = "Sat Dec 19 13:16:53 2026"

@@ -205,6 +205,48 @@ def test_headless_leak_ids_reads_the_persisted_fact(
     store.close()
 
 
+def test_headless_leak_ids_reuses_only_what_the_same_pass_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The daemon hands its reconcile pass in: a transcript that pass read is not scanned
+    twice, while an archived row (reconcile skips it) and one whose read failed there (its
+    kept prior row says headless) are scanned here, so a stale row never prunes a session.
+    """
+    from command_center.adapters import ClaudeAdapter
+    from command_center.core import headless_leak_ids, reconcile_pass
+
+    proj = tmp_path / "projects" / "-repo"
+    proj.mkdir(parents=True)
+    for sid in ("junk", "shelved", "flaky"):
+        (proj / f"{sid}.jsonl").write_text('{"type": "queue-operation"}\n', encoding="utf-8")
+    store = Store(tmp_path / "s.db")
+    for sid in ("junk", "shelved", "flaky"):
+        store.ensure(sid, cwd="/repo")
+    store.update_fields("shelved", archived=True)
+    adapter = ClaudeAdapter(claude_home=tmp_path)
+    monkeypatch.setattr(adapter, "discover", lambda: [])
+    headless_leak_ids(store, adapter, set())  # "flaky" now has a persisted headless row
+    (proj / "flaky.jsonl").write_text('{"type": "last-prompt"}\n', encoding="utf-8")
+
+    scanned: list[str] = []
+    real, broken = adapter.scan_transcript, {"flaky"}
+
+    def _scan(cwd: str, session_id: str, prior: TranscriptScan | None) -> TranscriptScan | None:
+        scanned.append(session_id)
+        if session_id in broken:
+            raise OSError("read failed")
+        return real(cwd, session_id, prior)
+
+    monkeypatch.setattr(adapter, "scan_transcript", _scan)
+    done = reconcile_pass(store, adapter)
+    assert done.read == {"junk"}
+    scanned.clear()
+    broken.clear()
+    assert headless_leak_ids(store, adapter, set(), done) == {"junk", "shelved"}
+    assert sorted(scanned) == ["flaky", "shelved"]
+    store.close()
+
+
 def test_headless_leak_ids_falls_back_without_the_scan_capability(tmp_path: Path) -> None:
     """A stub adapter with no ``scan_transcript`` keeps the legacy per-session probe."""
     from command_center.core import headless_leak_ids

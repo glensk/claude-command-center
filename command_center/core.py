@@ -98,7 +98,9 @@ class Row:  # pylint: disable=too-many-instance-attributes  # a plain record
         )
 
 
-def headless_leak_ids(store: Store, adapter: Adapter, live_ids: set[str]) -> set[str]:
+def headless_leak_ids(
+    store: Store, adapter: Adapter, live_ids: set[str], done: ReconcilePass | None = None
+) -> set[str]:
     """Ids of parked rows whose transcript is a headless ``claude -p`` one-shot.
 
     These leaked in (stamped with the launching session's AIM) before the hook
@@ -116,6 +118,10 @@ def headless_leak_ids(store: Store, adapter: Adapter, live_ids: set[str]) -> set
     ``scan_transcript`` is a concrete-adapter capability, not part of the
     :class:`Adapter` protocol — an adapter without it (stubs in tests) falls back to the
     per-session ``is_oneshot_headless`` probe.
+
+    *done* is the :func:`reconcile_pass` the SAME daemon pass just made: a transcript it
+    read (``done.read``) is not read again, its fact is taken from ``done.scans``. Every
+    other row, including one whose read failed there, is scanned here as before.
     """
     scan_fn = getattr(adapter, "scan_transcript", None)
     if scan_fn is None:
@@ -125,16 +131,20 @@ def headless_leak_ids(store: Store, adapter: Adapter, live_ids: set[str]) -> set
             if session.session_id not in live_ids
             and adapter.is_oneshot_headless(session.cwd, session.session_id)
         }
-    scans = store.transcript_scans()
+    scans = store.transcript_scans() if done is None else done.scans
+    already_read = done.read if done is not None else frozenset()
     dirty: list[TranscriptScan] = []
     hits: set[str] = set()
-    for session in store.list_sessions(include_archived=True):
-        sid = session.session_id
+    for sid, cwd in store.session_folders(include_archived=True):
         if sid in live_ids:
             continue
         prior = scans.get(sid)
+        if prior is not None and sid in already_read:
+            if prior.headless is True:
+                hits.add(sid)
+            continue
         try:
-            new = scan_fn(session.cwd, sid, prior)
+            new = scan_fn(cwd, sid, prior)
         except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
             # A read failure is not a fact (see scan_transcript § Property P): persist
             # nothing and let the next pass retry.
@@ -212,7 +222,10 @@ def orphan_launched_ids(store: Store, adapter: Adapter, live_ids: set[str]) -> s
         return set()
     candidates = [
         session
-        for session in store.list_sessions(include_archived=True)
+        for session in store.list_sessions(
+            include_archived=True,
+            where="s.draft = 0 AND s.prompt_count = 0 AND s.status = 'parked'",
+        )
         if session.session_id not in live_ids
         and session.agent == "claude"
         and not session.draft
@@ -351,6 +364,7 @@ def _transcript_facts(
     session: Session,
     scans: dict[str, TranscriptScan],
     dirty: list[TranscriptScan],
+    read: set[str] | None = None,
 ) -> tuple[str, bool]:
     """The session's ``(observed model label, uses-Codex)`` from ONE transcript pass.
 
@@ -361,7 +375,8 @@ def _transcript_facts(
     which is the case for every done/parked session.
 
     *scans* is updated in place and every row whose transcript actually changed is appended
-    to *dirty* for one batched write at the end of the pass. ``scan_transcript`` is a
+    to *dirty* for one batched write at the end of the pass; the id of every transcript that
+    was really read goes into *read* (a kept prior row does not). ``scan_transcript`` is a
     concrete-adapter capability, not part of the :class:`Adapter` protocol, so an adapter
     without it (stubs in tests) falls back to the legacy per-fact reads.
     """
@@ -386,6 +401,8 @@ def _transcript_facts(
         if prior is None:
             return "", job_hit
         return model_label(prior.model), job_hit or prior.codex
+    if read is not None:
+        read.add(sid)
     if new is not prior:  # identity: the same object means the file was untouched
         scans[sid] = new
         dirty.append(new)
@@ -496,6 +513,10 @@ class ReconcilePass:
     one read instead of two.
     """
 
+    read: frozenset[str] = frozenset()
+    """The ids whose transcript this pass read successfully, so ``scans`` holds this pass's
+    fact and not a prior row kept after a failed or empty read."""
+
 
 def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
     store: Store,
@@ -520,6 +541,7 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
     codex_exhausted = codex_block is not None
     scans = store.transcript_scans()
     dirty: list[TranscriptScan] = []
+    read: set[str] = set()
     live_by_id: dict[str, LiveSession] = {ls.session_id: ls for ls in adapter.discover()}
     # Handed-off sources whose successor took over (transfer accepted/finalized): ONE
     # query per pass. Each is closed as done once its own process is gone (below).
@@ -536,7 +558,7 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
         # One transcript pass for BOTH facts (model + Codex marker); see _transcript_facts.
         observed_model, uses_codex = ("", False)
         if stored is not None:
-            observed_model, uses_codex = _transcript_facts(adapter, stored, scans, dirty)
+            observed_model, uses_codex = _transcript_facts(adapter, stored, scans, dirty, read)
         status = derive_status(
             live,
             stored,
@@ -613,7 +635,7 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
         # to read once the process is gone, and today's settings default must never backfill
         # a historical row). Accumulate so a no-change pass writes nothing (byte-stable).
         updates: dict[str, object] = {}
-        model, _ = _transcript_facts(adapter, session, scans, dirty)
+        model, _ = _transcript_facts(adapter, session, scans, dirty, read)
         if model and model != (session.model or ""):
             updates["model"] = model
         if session.handed_off_to and not session.done:
@@ -674,7 +696,9 @@ def reconcile_pass(  # pylint: disable=too-many-locals,too-many-branches,too-man
         sessions = refreshed
     if relevance is None:
         _recover_shared_ops(store)
-    return ReconcilePass(scans=scans, live_by_id=live_by_id, sessions=sessions)
+    return ReconcilePass(
+        scans=scans, live_by_id=live_by_id, sessions=sessions, read=frozenset(read)
+    )
 
 
 def _recover_shared_ops(store: Store) -> None:

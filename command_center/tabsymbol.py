@@ -1048,7 +1048,9 @@ def sync_live(store: Store, *, force: bool = False) -> list[str]:
     from .store import pid_alive  # lazy
 
     cfg = config.load_config()
-    owners = tab_owners(s for s in store.list_sessions() if not s.done and tab_key(s))
+    owners = tab_owners(
+        s for s in store.list_sessions(where="s.done = 0") if not s.done and tab_key(s)
+    )
     inheriting = _inheriting(store)
     plans: list[TitlePlan] = []
     badged: list[str] = []

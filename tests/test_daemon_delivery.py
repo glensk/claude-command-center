@@ -182,7 +182,7 @@ def test_the_sweep_runs_before_reconcile(
     def _boom(*_a: Any, **_k: Any) -> None:
         raise RuntimeError("registry unreadable")
 
-    monkeypatch.setattr(daemon, "reconcile", _boom)
+    monkeypatch.setattr(daemon, "reconcile_pass", _boom)
     with pytest.raises(RuntimeError):
         _pass()
     assert _row(busy, did).state == "completed"

@@ -362,6 +362,8 @@ def run_pass(  # pylint: disable=too-many-arguments
     if deliver:
         report.channels = record_channel_health(store, now, channel_probe) or {}
         if delivery is None:
+            if not store.await_groups_in("fired", "delivering"):
+                return report  # nothing to deliver or reclaim: skip the delivery imports
             from . import await_delivery  # pylint: disable=import-outside-toplevel
 
             delivery = await_delivery.deliver_pending

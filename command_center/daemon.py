@@ -47,7 +47,12 @@ from typing import TYPE_CHECKING
 
 from . import cold_gate, config
 from .adapters.claude import ClaudeAdapter
-from .core import headless_leak_ids, orphan_launched_ids, reconcile, spare_background_agents
+from .core import (
+    headless_leak_ids,
+    orphan_launched_ids,
+    reconcile_pass,
+    spare_background_agents,
+)
 from .models import LiveSession, Session, Status, deadline_badge, now_ms, short_id
 from .notify import notify
 from .store import Store
@@ -275,7 +280,7 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
         # and the candidate query are isolated; skipped on dry-run.
         _sweep_deliveries(store, report, dry_run)
 
-        reconcile(store, adapter)
+        reconciled = reconcile_pass(store, adapter)
         live = {ls.session_id: ls for ls in adapter.discover()}
         now = now_ms()
 
@@ -304,7 +309,7 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
             victims = spare_background_agents(
                 store.prunable_sessions(
                     protect_ids=live.keys(),
-                    headless_ids=headless_leak_ids(store, adapter, set(live)),
+                    headless_ids=headless_leak_ids(store, adapter, set(live), reconciled),
                     orphan_ids=orphan_launched_ids(store, adapter, set(live)),
                 )
             )
@@ -317,7 +322,7 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
         _run_handoff_finalize(store, live, report, dry_run)
 
         if do_reap and cfg.reap:
-            for session in store.list_sessions():
+            for session in store.list_sessions(where="s.done = 0 AND s.keep = 0"):
                 live_session = live.get(session.session_id)
                 if live_session is None or not live_session.alive:
                     continue
@@ -346,7 +351,7 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
                         session.session_id, status=Status.PARKED.value, auto_closed=True
                     )
 
-        for session in store.list_sessions():
+        for session in store.list_sessions(where="s.done = 0 AND s.done_check_cmd != ''"):
             if dry_run or session.done or not session.done_check_cmd:
                 continue
             if _run_check(session.done_check_cmd, session.cwd):
@@ -572,7 +577,7 @@ def _refresh_copilot_usage(
 
     if not cfg.copilot_usage or dry_run:
         return
-    active = usage.has_active_work(s.status for s in store.list_sessions())
+    active = usage.has_active_work(store.session_statuses())
     throttle = usage.adaptive_interval(
         cfg.copilot_usage_refresh_sec, cfg.copilot_usage_refresh_active_sec, active=active
     )
@@ -599,7 +604,7 @@ def _refresh_claude_usage(
 
     if not cfg.claude_usage or dry_run:
         return
-    active = usage.has_active_work(s.status for s in store.list_sessions())
+    active = usage.has_active_work(store.session_statuses())
     throttle = usage.adaptive_interval(
         cfg.claude_usage_refresh_sec, cfg.claude_usage_refresh_active_sec, active=active
     )
@@ -634,7 +639,7 @@ def _refresh_codex_usage(
 
     if not cfg.codex_usage or dry_run:
         return
-    active = usage.has_active_work(s.status for s in store.list_sessions())
+    active = usage.has_active_work(store.session_statuses())
     throttle = usage.adaptive_interval(
         cfg.codex_usage_refresh_sec, cfg.codex_usage_refresh_active_sec, active=active
     )
@@ -660,7 +665,7 @@ def _refresh_agy_usage(
 
     if not cfg.agy_usage or dry_run:
         return
-    active = usage.has_active_work(s.status for s in store.list_sessions())
+    active = usage.has_active_work(store.session_statuses())
     throttle = usage.adaptive_interval(
         cfg.agy_usage_refresh_sec, cfg.agy_usage_refresh_active_sec, active=active
     )
@@ -691,7 +696,7 @@ def _fire_reset_jobs(store: Store, cfg: config.Config, report: DaemonReport, dry
     now = int(time.time())
     due = [
         s
-        for s in store.list_sessions()
+        for s in store.list_sessions(where="s.draft = 1 AND s.fire_at > 0")
         if s.draft
         and not s.archived
         and 0 < s.fire_at <= now - park.FIRE_GRACE_SEC
@@ -791,7 +796,7 @@ def _deliver_attached_prompts(  # pylint: disable=too-many-arguments
     alive_now = still_alive or _default_still_alive
     due = [
         s
-        for s in store.list_sessions()
+        for s in store.list_sessions(where="s.draft = 0 AND s.fire_at > 0")
         if not s.draft and not s.archived and (s.prompt or "").strip() and 0 < s.fire_at <= now
     ]
     for job in due:
@@ -1113,7 +1118,7 @@ def _run_limit_switch(
     """
     from . import limitswitch  # pylint: disable=import-outside-toplevel  # module convention
 
-    for session in store.list_sessions():
+    for session in store.list_sessions(where="s.done = 0"):
         live_session = live.get(session.session_id)
         if live_session is None or not live_session.alive or session.done:
             continue
@@ -1196,7 +1201,7 @@ def _backfill_versions(store: Store, adapter: ClaudeAdapter, dry_run: bool) -> N
     """
     if dry_run:
         return
-    for session in store.list_sessions():
+    for session in store.list_sessions(where="s.draft = 0 AND COALESCE(s.version, '') = ''"):
         if session.version or session.draft:
             continue
         version = adapter.claude_version(session.cwd, session.session_id)
@@ -1281,7 +1286,7 @@ def _run_alerts(store: Store, cfg: config.Config, report: DaemonReport, dry_run:
     state = _load_alert_state()
     changed = False
 
-    for session in store.list_sessions():
+    for session in store.list_sessions(where="s.done = 0 AND s.draft = 0"):
         if session.done or session.draft:  # a not-yet-started future job can't be stale/overdue
             continue
         reason = _alert_reason(session, cfg, today)
