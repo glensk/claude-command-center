@@ -79,6 +79,16 @@ TODO_ACTION_RE = re.compile(
 #: The ``(brief D<n>)`` reference that ends a ``You [decision]`` line (Decision brief
 #: convention); the ``D<n>`` names an entry of the ``## Decision briefs`` section.
 BRIEF_REF_RE = re.compile(r"\s*\(brief\s+(?P<ref>D\d+)\)\s*[.;,]?\s*$", re.IGNORECASE)
+#: A line's tail with the brief AND a question id: ``(brief D1) (tp#12/Q3)``,
+#: ``(brief D1, tp#12/Q3)``, ``(tp#12/Q3, brief D1)``. Only read, never cut: consumers key on
+#: the text and find the question id in it.
+_QUESTION_ID = r"(?:\w+#\w+|script:[\w-]+)/Q\d+"
+_TAIL_SEP = r"(?:\s*[,;]\s*|\s+|\s*\)\s*[,;]?\s*\(\s*)"
+BRIEF_TAIL_RE = re.compile(
+    rf"\((?P<first>{_QUESTION_ID}{_TAIL_SEP})?brief\s+(?P<ref>D\d+)"
+    rf"(?(first)|{_TAIL_SEP}{_QUESTION_ID})\)\s*[.;,]?\s*$",
+    re.IGNORECASE,
+)
 TP_ID_RE = re.compile(r"\btp#(\d+)\b")
 #: The line that opens a ``**Decision brief**`` block (before an AskUserQuestion call or
 #: as a free block of a reply), bare or titled: ``**Decision brief (Q1: cache)**``.
@@ -952,7 +962,8 @@ def todo_actions(reply: str, final: str | None = None) -> list[dict[str, Any]]:
 
     One ``{kind, text, tp_id, brief_ref, brief}`` per line, in order: ``kind`` is the
     bracket's content lower-cased (``decision``, ``sudo``, ``ui|login`` …), ``text`` the
-    line after the colon without its ``(brief D<n>)`` marker, ``tp_id`` the first
+    line after the colon without its ``(brief D<n>)`` marker (kept when a question id
+    follows it or shares its parentheses, :data:`BRIEF_TAIL_RE`), ``tp_id`` the first
     ``tp#N`` of the line or else of its ``### tp#N …`` group heading, ``brief_ref`` the
     ``D<n>`` and ``brief`` the matching ``## Decision briefs`` entry (``None`` when absent).
 
@@ -978,7 +989,8 @@ def todo_actions(reply: str, final: str | None = None) -> list[dict[str, Any]]:
         kind = "|".join(k.strip().lower() for k in m.group("kind").split("|") if k.strip())
         text = m.group("text").strip()
         ref_m = BRIEF_REF_RE.search(text)
-        ref = ref_m.group("ref").upper() if ref_m else None
+        found = ref_m or BRIEF_TAIL_RE.search(text)
+        ref = found.group("ref").upper() if found else None
         if ref_m:
             text = text[: ref_m.start()].rstrip()
         tp = TP_ID_RE.search(text)

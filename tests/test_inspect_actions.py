@@ -10,6 +10,7 @@ from bridgestub import SID, World, ask, assistant, question, run_cli, tool_resul
 from command_center import config
 from command_center.adapters import claude_bridge as cb
 from command_center.bridge_inspect import account_fields
+from command_center.decision_briefs import decisions_of
 
 BRIEF = """\
 **Decision brief**
@@ -77,6 +78,39 @@ def test_brief_ref_without_a_matching_entry_is_null() -> None:
     assert cb.todo_actions(reply) == [
         {"kind": "decision", "text": "A or B?", "tp_id": None, "brief_ref": "D9", "brief": None}
     ]
+
+
+@pytest.mark.parametrize(
+    ("line", "text", "ref"),
+    [
+        # the brief and a question id share the tail: the brief is found, the text stays whole
+        ("pick alpha (brief D1) (tp#12/Q3)", "pick alpha (brief D1) (tp#12/Q3)", "D1"),
+        ("pick alpha (brief D1, tp#12/Q3)", "pick alpha (brief D1, tp#12/Q3)", "D1"),
+        ("pick alpha (tp#12/Q3, brief d1).", "pick alpha (tp#12/Q3, brief d1).", "D1"),
+        # the forms known before: the marker is cut as ever
+        ("pick alpha (brief D1)", "pick alpha", "D1"),
+        ("pick alpha (tp#12/Q3) (brief D1)", "pick alpha (tp#12/Q3)", "D1"),
+        # no brief at the tail
+        ("pick alpha (tp#12/Q3)", "pick alpha (tp#12/Q3)", None),
+        ("as (brief D1) (tp#12/Q3) says, pick", "as (brief D1) (tp#12/Q3) says, pick", None),
+        ("as (brief D1) says, pick (tp#12/Q3)", "as (brief D1) says, pick (tp#12/Q3)", None),
+    ],
+)
+def test_a_brief_next_to_a_question_id_is_found_and_the_text_stays(
+    line: str, text: str, ref: str | None
+) -> None:
+    """A brief marker followed by a question id was lost; consumers key on the line text, so
+    finding it must not change the text, the question or the handoff's line."""
+    briefs = "## Decision briefs\n\n**D1 cache**\nBackground: the cache is old.\n"
+    reply = f"{briefs}\n## To-do list\n\n1. You [decision]: {line}\n"
+    [action] = cb.todo_actions(reply)
+    assert (action["text"], action["brief_ref"]) == (text, ref)
+    assert (action["brief"] is not None) == (ref is not None)
+    assert [q.text for q in cb.todo_questions(reply)] == [text]
+    decisions = decisions_of(reply)
+    assert decisions is not None
+    # the marker stands in the handoff's line once
+    assert [(d.text, d.card) for d in decisions] == [(line, 3 if "/Q3" in line else 0)]
 
 
 def test_todo_questions_see_group_headings_and_drop_the_brief_marker() -> None:

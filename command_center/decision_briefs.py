@@ -133,8 +133,10 @@ def decisions_of(message: str) -> list[Decision] | None:
     out = []
     for action in bridge.todo_actions(message):
         if "decision" in action["kind"].split("|"):
-            ref = f" (brief {action['brief_ref']})" if action["brief_ref"] else ""
-            out.append(_decision(action["text"] + ref, action["tp_id"]))
+            text = action["text"]
+            if action["brief_ref"] and not bridge.BRIEF_TAIL_RE.search(text):
+                text += f" (brief {action['brief_ref']})"  # the bridge cut the marker
+            out.append(_decision(text, action["tp_id"]))
     return out
 
 

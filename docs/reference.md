@@ -5249,8 +5249,10 @@ The last seven fields are additive (`schema_version` stays 1); absent values are
   (numbered, bulleted or bare) of the last `## To-do list` of the current turn's reply,
   `### tp#N …` group headings included. `kind` is the bracket's content lower-cased
   (`decision`, `sudo`, `login`, `ui`, `secret`, `ui|login` …); `text` is the rest of the line
-  without its `(brief D<n>)` marker; `tp_id` the first `tp#N` on the line, else the one of
-  its group heading; `brief_ref` the `D<n>` of that marker and `brief` the matching
+  without its `(brief D<n>)` marker (kept in `(brief D1) (tp#12/Q3)`, `(brief D1, tp#12/Q3)`
+  and `(tp#12/Q3, brief D1)`, where a question id ends the line with it); `tp_id` the first
+  `tp#N` on the line, else the one of its group heading; `brief_ref` the `D<n>` of that marker
+  and `brief` the matching
   `**D<n> …**` entry of the reply's `## Decision briefs` section. `actions` is filled in
   every state — act on it only while `state` is `idle`.
 - `brief` — for a pending AskUserQuestion: the LAST block that opens with the line
