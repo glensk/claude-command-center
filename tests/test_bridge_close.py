@@ -139,6 +139,20 @@ def test_shell_without_transcript_is_busy(tmp_path: Path, monkeypatch: pytest.Mo
     nothing_signalled(world)
 
 
+def test_idle_without_transcript_names_the_way_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: the refusal said only "no transcript found", with no id and no next step."""
+    world, deps = install(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.ClaudeAdapter, "transcript_path", lambda *_a, **_k: None)
+    with pytest.raises(BridgeError) as err:
+        bridge_close.run_close(deps, SID)
+    assert err.value.code == "unobservable"
+    for part in (f"session {SID}", "`ccc sessions -j`", "by hand", f"`ccc close -s {SID}`"):
+        assert part in err.value.message
+    nothing_signalled(world)
+
+
 def test_open_turn_is_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world, deps = install(tmp_path, monkeypatch)
     world.append(make_prompt("u2", "another one"))

@@ -194,6 +194,18 @@ def _disposable(staff_agent: str) -> Callable[[str], bool] | None:
     return inflight.staff_doorbell(staff_agent) if staff_agent else None
 
 
+def _no_transcript(sid: str, staff_agent: str = "") -> str:
+    """The no-transcript refusal: the id looked up and the ways forward. The missing file is
+    the TARGET's (``-s``), never the calling shell's; without it idle cannot be proven."""
+    retry = f"ccc close -s {sid}" + (f" -A {staff_agent}" if staff_agent else "")
+    return (
+        f"no transcript found for session {sid} (the -s target, not the calling shell), so it "
+        "cannot be proven idle; a tab that never got a prompt has none. Wrong id: "
+        "`ccc sessions -j` lists the live ones. Right id: close that tab by hand, or once it "
+        f"has finished a turn run `{retry}`"
+    )
+
+
 def _idle_gate(adapter: ClaudeAdapter, sid: str, live: Any, staff_agent: str = "") -> None:
     """Idle is mandatory: registry idle, no picker, no open turn, nothing in flight."""
     from .adapters.claude_agents import contract_status
@@ -215,7 +227,7 @@ def _idle_gate(adapter: ClaudeAdapter, sid: str, live: Any, staff_agent: str = "
     if contract_status(live.raw_status, turn_active) != "idle":
         raise _refusal(sid, "busy", f"session is {live.raw_status or 'unknown'}, not idle")
     if ins is None:
-        raise _refusal(sid, "unobservable", "no transcript found for the session")
+        raise _refusal(sid, "unobservable", _no_transcript(sid, staff_agent))
     if ins.turn_active is not False:
         raise _refusal(sid, "busy", "a turn is open in the transcript")
     with _Store() as store:
