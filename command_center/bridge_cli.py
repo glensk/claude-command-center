@@ -64,9 +64,12 @@ transcript, type into its tab and follow deliveries up (``bridge_inspect`` …
 ``bridge_events``). Message text travels on stdin only. Without ``-j`` the same data is
 printed as indented JSON and a refusal as one ``❌`` line on stderr; the exit codes are
 the same either way.
+
+``inspect -b -N -j`` answers for many sessions in one start: ids on stdin, JSON Lines
+instead of the one envelope (:func:`bridge_inspect.run_inspect_batch`).
 """
 
-# pylint: disable=import-outside-toplevel
+# pylint: disable=import-outside-toplevel,too-many-lines  # one parser + handler per command
 
 from __future__ import annotations
 
@@ -613,10 +616,51 @@ def _run(
     return EXIT_OK
 
 
+class _BatchFlag(argparse.Action):
+    """``inspect -b``: the ids come on stdin, so ``-s`` is not required in this call.
+
+    ``-s`` stays a required option otherwise: argparse's own refusal of a missing one is
+    what a caller recognises a ccc without ``-b`` by.
+    """
+
+    def __init__(
+        self, option_strings: list[str], dest: str, session: argparse.Action, **kwargs: Any
+    ) -> None:
+        super().__init__(option_strings, dest, nargs=0, default=False, help=kwargs.get("help"))
+        self._session = session
+
+    def __call__(self, _parser: Any, namespace: argparse.Namespace, *_args: Any) -> None:
+        self._session.required = False
+        setattr(namespace, self.dest, True)
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     from .bridge_inspect import run_inspect
 
+    if args.batch:
+        return _cmd_inspect_batch(args)
     return _run(args, lambda deps: run_inspect(deps, args.session, use_llm=not args.no_llm))
+
+
+def _cmd_inspect_batch(args: argparse.Namespace) -> int:
+    """``ccc inspect -b -N -j``: every refusal comes before the first reading (exit 2)."""
+    from .bridge_inspect import batch_ids, run_inspect_batch
+
+    try:
+        if args.session is not None:
+            raise usage("usage", "-b/--batch reads the session ids from stdin: not with -s")
+        if not args.no_llm:
+            raise usage("usage", "-b/--batch needs -N/--no-llm: a batch never calls a model")
+        if not args.json:
+            raise usage("usage", "-b/--batch needs -j/--json: it prints JSON Lines")
+        ids = batch_ids(sys.stdin)
+    except BridgeError as err:
+        if args.json:
+            emit(envelope(False, None, err))
+        else:
+            log(f"❌ {err.code}: {err.message}")
+        return err.exit_code
+    return run_inspect_batch(ids)
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -796,10 +840,18 @@ def _add_transcript_parsers(sub: Any) -> None:
             "prompt (head, <= 500) and a pending decision (AskUserQuestion picker, or "
             "'You [decision]:' to-do lines while idle) with a spoken-briefing summary; "
             "also cwd, config_dir, account, every 'You [kind]:' to-do line (actions) and "
-            "the '**Decision brief**' blocks (brief)."
+            "the '**Decision brief**' blocks (brief). With -b -N -j: many sessions in one "
+            "start, ids on stdin (one per line, 1 to 200), JSON Lines out."
         ),
     )
-    p.add_argument("-s", "--session", required=True, help="Claude session id")
+    session = p.add_argument("-s", "--session", required=True, help="Claude session id")
+    p.add_argument(
+        "-b",
+        "--batch",
+        action=_BatchFlag,
+        session=session,
+        help="session ids from stdin, one per line (instead of -s; needs -N and -j)",
+    )
     p.add_argument("-N", "--no-llm", action="store_true", help="skip the voice-brief LLM summary")
     _json_flag(p)
     p.set_defaults(func=cmd_inspect)

@@ -31,6 +31,16 @@ picker), from the transcript alone whatever the registry says; ``state`` keeps t
 word, so an idle session holding a background task reads ``state: busy, turn_active:
 false``. ``raw_status``: the registry's own word before the §6 mapping (``shell``, ``busy``,
 …), ``null`` when the session is not live — diagnostics only.
+
+``ccc inspect -b -N -j`` (:func:`run_inspect_batch`) answers for the 1 to
+:data:`BATCH_MAX` session ids on stdin (:func:`batch_ids`) in one start. JSON Lines, each
+flushed at once: ``{"batch": 1, "n": <ids>}``; per id, in input order, ``{"begin": <id>}``
+directly before its reading and ``{"id": <id>, "envelope": {…}}`` after it; last ``{"end":
+<ids answered>}``. ``batch`` is the version of this format. An envelope is the single
+call's, read from registry, store and transcript at that moment; whatever goes wrong with
+one session stays in its envelope (``too_large`` above :data:`ENVELOPE_MAX_BYTES`). The exit
+code is 0 once ``end`` is out. ccc sets no time limit: a caller that needs one measures from
+``begin``. A batch never calls a model.
 """
 
 from __future__ import annotations
@@ -49,12 +59,14 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 import json
 import os
 import re
+import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
+from . import bridge_target
 from .adapters import claude_bridge as cb
 from .adapters.claude_agents import contract_status
-from .bridge_json import BridgeError
+from .bridge_json import EXIT_OK, BridgeError, emit, envelope, outcome, usage
 from .bridge_send import inspect_transcript
 from .bridge_target import find_live, is_live
 
@@ -66,6 +78,12 @@ BRIEF_CACHE_MAX = 200
 LIVE_STATES = frozenset({"busy", "idle", "waiting", "blocked"})
 TICKET_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_-]{0,15}#\d+\b")
 _BRIEF_REPLY_MAX = 4000
+#: ``ccc inspect -b``: the version of its line format, its most ids, the characters it
+#: accepts on stdin and the largest envelope it prints (encoded bytes).
+BATCH_VERSION = 1
+BATCH_MAX = 200
+BATCH_STDIN_MAX = 65536
+ENVELOPE_MAX_BYTES = 4 * 1024 * 1024
 
 _BRIEF_PROMPT = """You brief a person, by voice, on an AI coding session that needs a decision.
 Session goal: {aim}
@@ -205,6 +223,58 @@ def run_inspect(deps: BridgeDeps, session_id: str, *, use_llm: bool = True) -> d
         "turn_active": ins.turn_active,
         "raw_status": raw_status,
     }
+
+
+def batch_ids(stdin: TextIO | None) -> list[str]:
+    """The session ids of a batch, in input order, each once; a usage error otherwise.
+
+    One full session id per line, blank lines ignored, read to the end of *stdin*.
+    """
+    from .bridge_inputs import parse_session  # pylint: disable=import-outside-toplevel
+
+    if stdin is None or stdin.isatty():
+        raise usage("stdin_required", "the session ids must come on stdin, one per line")
+    try:
+        text = stdin.read(BATCH_STDIN_MAX + 1)
+    except UnicodeDecodeError as exc:
+        raise usage("invalid_session", "stdin is not text in the expected encoding") from exc
+    if len(text) > BATCH_STDIN_MAX:
+        raise usage("usage", f"more than {BATCH_STDIN_MAX} characters on stdin")
+    lines = [line.strip() for line in text.split("\n")]
+    ids = list(dict.fromkeys(parse_session(line[:80]) for line in lines if line))
+    if not 1 <= len(ids) <= BATCH_MAX:
+        raise usage("usage", f"{len(ids)} session ids on stdin (1 to {BATCH_MAX})")
+    return ids
+
+
+def _batch_envelope(session_id: str) -> str:
+    """The envelope ``ccc inspect -s ID -N -j`` prints for *session_id*, as JSON text."""
+    env, _code = outcome(
+        lambda: run_inspect(bridge_target.default_deps(), session_id, use_llm=False)
+    )
+    try:
+        text = json.dumps(env, ensure_ascii=False)
+        size = len(text.encode(sys.stdout.encoding or "utf-8"))
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # half a surrogate pair
+        error = BridgeError("internal", f"the answer cannot be printed: {type(exc).__name__}")
+        return json.dumps(envelope(False, None, error))
+    if size > ENVELOPE_MAX_BYTES:
+        error = BridgeError("too_large", f"answer of {size} bytes (max {ENVELOPE_MAX_BYTES})")
+        return json.dumps(envelope(False, None, error))
+    return text
+
+
+def run_inspect_batch(ids: list[str]) -> int:
+    """Print the JSON Lines of ``ccc inspect -b`` for *ids* (see the module text)."""
+    emit({"batch": BATCH_VERSION, "n": len(ids)})
+    for session_id in ids:
+        emit({"begin": session_id})
+        # the envelope goes out as the text the single call prints, never re-serialised
+        text = _batch_envelope(session_id)
+        sys.stdout.write(f'{{"id": "{session_id}", "envelope": {text}}}\n')
+        sys.stdout.flush()
+    emit({"end": len(ids)})
+    return EXIT_OK
 
 
 def account_fields(config_dir: str) -> dict[str, str | None]:

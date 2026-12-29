@@ -5104,6 +5104,7 @@ answer live Claude Code sessions. Code: `command_center/bridge_cli.py` and the
 ccc sessions -j                                    # every live session of every account
 ccc inspect -s <session-id> -j                     # state, last reply/prompt, pending decision
 ccc inspect -s <session-id> -N -j                  # the same without the voice-brief LLM summary
+printf '%s\n' <id> <id> | ccc inspect -b -N -j     # … of up to 200 sessions in one start (JSON Lines)
 echo 'run the tests' | ccc send -s <session-id> -j # type a message into the session's tab
 echo '{"decision_id": "…", "answers": [{"question_index": 0, "option_indices": [1]}]}' \
   | ccc answer -s <session-id> -j                  # answer its AskUserQuestion picker
@@ -5120,7 +5121,8 @@ ccc sent -s <session-id> -a 2026-11-16T15:00:00Z -j   # what ccc typed into it
 
 ### The envelope
 
-With `-j/--json`, stdout carries exactly one JSON line; logs go to stderr only:
+With `-j/--json`, stdout carries exactly one JSON line (`ccc inspect -b` prints several, see
+there); logs go to stderr only:
 
 ```json
 {"schema_version": 1, "ok": true, "data": {}, "error": null}
@@ -5211,7 +5213,7 @@ hand-set name (ccc generates none, tp#1808); `-R` drops a hand-set name (e.g.
 rename_command}`; codes `name_taken`, `invalid_name`, `not_found`, `ambiguous_session`,
 `usage` (`-R` with a name).
 
-### `ccc inspect` (`-s/--session ID`, `-N/--no-llm`, `-j/--json`)
+### `ccc inspect` (`-s/--session ID` or `-b/--batch`, `-N/--no-llm`, `-j/--json`)
 
 Reads the session's transcript. `data`:
 
@@ -5272,6 +5274,29 @@ The last seven fields are additive (`schema_version` stays 1); absent values are
 
 Every `brief` (top-level and per action) is raw markdown, at most 4000 characters, head kept
 (cut with `…`). A `todo_line` decision's question text drops the `(brief D<n>)` marker too.
+
+**Many sessions in one start**: `ccc inspect -b -N -j` reads full session ids from stdin to its
+end, one per line (1 to 200; a repeated id counts once, blank lines are ignored), and prints
+JSON Lines, each flushed at once:
+
+```json
+{"batch": 1, "n": 2}
+{"begin": "<id 1>"}
+{"id": "<id 1>", "envelope": {"schema_version": 1, "ok": true, "data": {}, "error": null}}
+{"begin": "<id 2>"}
+{"id": "<id 2>", "envelope": {"schema_version": 1, "ok": false, "data": null, "error": {"code": "transcript_missing", "message": "…"}}}
+{"end": 2}
+```
+
+`batch` is the version of the format. The ids come in input order. `begin` is printed directly
+before the session's registry entry, store row and transcript are read, and the envelope is the
+one `ccc inspect -s <id> -N -j` would print at that moment, so an error stays with its session.
+An envelope above 4 MiB is replaced by the error `too_large`. The exit code is 0 once `end` is
+out, whatever the envelopes say; output without `end` is incomplete. ccc sets no time limit: a
+caller that wants one per session measures from `begin`. Usage errors (exit 2, one plain
+envelope, nothing read): `-b` with `-s`, without `-N` (a batch never calls a model) or without
+`-j`, no id, more than 200, `invalid_session`, `stdin_required`. A ccc without `-b` answers with
+its usage error for the missing `-s/--session`.
 
 ### `ccc send` (`-s/--session ID`, `-j/--json`)
 

@@ -91,8 +91,8 @@ def emit(env: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def run_json(body: Callable[[], dict[str, Any]]) -> int:
-    """Run *body*, print its result as ONE envelope and return the exit code.
+def outcome(body: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], int]:
+    """Run *body*; its result as ``(envelope, exit code)``.
 
     A :class:`BridgeError` becomes ``ok: false`` (with its ``data``, if any) and its exit
     code; any other exception is ``internal`` (exit 3, the traceback goes to stderr).
@@ -100,14 +100,19 @@ def run_json(body: Callable[[], dict[str, Any]]) -> int:
     try:
         data = body()
     except BridgeError as err:
-        emit(envelope(False, err.data, err))
-        return err.exit_code
+        return envelope(False, err.data, err), err.exit_code
     except Exception as exc:  # pylint: disable=broad-exception-caught  # exit 3, never a trace on stdout
         _LOG.exception("internal error")
-        emit(envelope(False, None, BridgeError("internal", f"{type(exc).__name__}: {exc}")))
-        return EXIT_INTERNAL
-    emit(envelope(True, data))
-    return EXIT_OK
+        error = BridgeError("internal", f"{type(exc).__name__}: {exc}")
+        return envelope(False, None, error), EXIT_INTERNAL
+    return envelope(True, data), EXIT_OK
+
+
+def run_json(body: Callable[[], dict[str, Any]]) -> int:
+    """Run *body*, print its result as ONE envelope and return the exit code (:func:`outcome`)."""
+    env, code = outcome(body)
+    emit(env)
+    return code
 
 
 def log(message: str) -> None:
