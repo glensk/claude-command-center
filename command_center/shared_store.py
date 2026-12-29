@@ -24,6 +24,11 @@ lock-timing log (a separate file, so a timing row adds no database write).
 
 ccc-private bookkeeping (the pinned epoch, the process → incarnation map, a pending
 ``/clear`` hand-over) stays in ``state.db``, in tables created only when the store is on.
+
+The owner's file comes in two formats, told apart by its ``user_version`` alone: below
+:data:`VIEWS_VERSION` the owner's ``holdings`` table says what a session holds; from it on
+the view ``core_claim_v1`` does (tp#3876), and readers use :func:`open_reader`. The three
+``ccc_*`` tables and the ``meta`` keys are the same in both.
 """
 
 from __future__ import annotations
@@ -37,9 +42,11 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
     _direct_run(__file__)
 
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import json
 import os
 import sqlite3
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
@@ -58,6 +65,8 @@ EPOCH_KEY = "holder_authority_epoch"
 #: The owner's maintenance marker: ``meta.backend = 'maintenance'`` fences every writer.
 BACKEND_KEY = "backend"
 MAINTENANCE = "maintenance"
+#: The first ``user_version`` of the owner's file with the ``core_*_v1`` views (tp#3876).
+VIEWS_VERSION = 1000
 
 #: Lock waits, measured 2026-11-21 12:12-16:50 UTC (tp#2372 FB11) from ``TP_TIMING_LOG``:
 #: ccc's own holds are tiny (1 800 statusline beats p95 0.63 ms, max 18 ms; 41 hook beats
@@ -154,6 +163,62 @@ def configured_path(cfg: config.Config | None = None) -> Path | None:
     raw = (cfg if cfg is not None else config.load_config()).shared_store_path
     raw = str(raw or "").strip()
     return Path(raw).expanduser() if raw else None
+
+
+def _number(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _open_views(path: Path, timeout: float) -> sqlite3.Connection:
+    """``mode=rw`` with ``query_only``: the owner's rule for readers of a file with views.
+
+    Closing does no checkpoint (Python 3.12+): that is the owner's job. Never creates the
+    file.
+    """
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=timeout)
+    try:
+        if sys.version_info >= (3, 12):
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        conn.execute("PRAGMA query_only = ON")
+    except sqlite3.Error:
+        conn.close()
+        raise
+    return conn
+
+
+def open_reader(path: Path, timeout: float) -> tuple[sqlite3.Connection, bool]:
+    """A reading connection (``sqlite3.Row`` rows) and whether the file has the views.
+
+    ``mode=ro``, as ever, below :data:`VIEWS_VERSION`; :func:`_open_views` from it on, also
+    when ``mode=ro`` cannot open the file (a WAL file nobody else has open: it depends on
+    SQLite's build). SQLite itself is asked for the number, never the file's header: closing
+    a plain file handle drops every POSIX lock this process holds on the database, and with
+    them the protection of a :class:`SharedStore` open in the same process. Raises
+    ``sqlite3.Error`` for a file that cannot be read.
+    """
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
+    refused: sqlite3.OperationalError | None = None
+    try:
+        views = _number(conn) >= VIEWS_VERSION
+    except sqlite3.OperationalError as exc:
+        conn.close()
+        if exc.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY):
+            raise
+        refused, views = exc, True
+    except sqlite3.Error:
+        conn.close()
+        raise
+    if views:
+        conn.close()
+        conn = _open_views(path, timeout)
+        try:
+            if refused is not None and _number(conn) < VIEWS_VERSION:
+                raise refused
+        except sqlite3.Error:
+            conn.close()
+            raise
+    conn.row_factory = sqlite3.Row
+    return conn, views
 
 
 def process_key() -> str:
@@ -668,7 +733,16 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
 
     @staticmethod
     def _holds_obligation(conn: sqlite3.Connection, sid: str) -> bool:
-        """True when *sid* holds an open claim, drive or plan row in the owner's holdings."""
+        """True when *sid* holds an open claim, drive or plan row in the owner's holdings.
+
+        With the views: an open claim on a ticket or a step. Claims that cannot be read are
+        not "holds nothing": the error goes up and :meth:`commit` writes nothing.
+        """
+        if _number(conn) >= VIEWS_VERSION:
+            claim = conn.execute(
+                "SELECT 1 FROM core_claim_v1 WHERE session = ? AND ended IS NULL LIMIT 1", (sid,)
+            ).fetchone()
+            return claim is not None
         try:
             row = conn.execute(
                 "SELECT 1 FROM holdings WHERE session = ? AND COALESCE(ended, '') = '' "
@@ -832,19 +906,18 @@ def read_thread_ids(path: Path, session_ids: Iterable[str]) -> dict[str, str]:
     """Every id's ``ccc_sessions.thread_id`` in the shared file at *path* (tp#2372 F3b7).
 
     The thread reader's helper (:mod:`command_center.thread`): it opens the file READ-ONLY
-    (``mode=ro``), so a read writes nothing anywhere, unlike :class:`SharedStore`, which
-    creates ccc's private tables in ``state.db`` and is the write path. Ids without a row
-    are absent. A missing or unreadable file, or a store without the table, gives ``{}``
-    (one log line per call): the caller falls back to ``state.db``. Never raises
-    ``sqlite3.Error``.
+    (:func:`open_reader`), so a read writes nothing anywhere, unlike
+    :class:`SharedStore`, which creates ccc's private tables in ``state.db`` and is the
+    write path. Ids without a row are absent. A missing or unreadable file, or a store
+    without the table, gives ``{}`` (one log line per call): the caller falls back to
+    ``state.db``. Never raises ``sqlite3.Error``.
     """
     ids = list(dict.fromkeys(s for s in session_ids if s))
     if not ids or not path.is_file():
         return {}
     out: dict[str, str] = {}
     try:
-        uri = f"{path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=READ_BUSY_MS / 1000)
+        conn, _views = open_reader(path, READ_BUSY_MS / 1000)
     except sqlite3.Error as exc:
         log_line(f"read {path}: {type(exc).__name__}: {exc}")
         return {}

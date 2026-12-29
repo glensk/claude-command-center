@@ -29,7 +29,9 @@ where the lineage is unambiguous. Read :func:`audit` for the rules; in short:
 
 ``-T PATH`` reads a tp DB (``mode=ro``) and lists, per quarantined component, every open
 obligation (``holdings`` row with ``ended IS NULL``: claims, drives, plan-only and blocked
-plan rows) its sessions hold; ``tp_claims`` holds the claim rows.
+plan rows) its sessions hold; ``tp_claims`` holds the claim rows. A tp DB with the
+``core_*_v1`` views (``user_version`` ≥ 1000) has claims only: one entry per ticket, also
+when the session holds just a step of it.
 
 The default is a dry run over a read-only connection. ``-w/--write`` needs ``-F/--fingerprint``
 (the dry run's ``fingerprint``): it re-audits inside one ``BEGIN IMMEDIATE`` transaction and
@@ -61,7 +63,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import config, thread
+from . import config, shared_store, thread
 from .bridge_aims import connect_ro
 
 __all__ = [
@@ -327,18 +329,43 @@ def audit(conn: sqlite3.Connection) -> Audit:
     )
 
 
+def _claims(conn: sqlite3.Connection, ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """:func:`obligations` from ``core_claim_v1``: one ``claim`` entry per session and ticket.
+
+    ``name`` is ``7`` or, for a step, ``7/B4``: both belong to ticket 7, whose status counts.
+    """
+    out: dict[str, list[dict[str, Any]]] = {}
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        marks = ",".join("?" * len(batch))
+        for r in conn.execute(
+            "SELECT h.session, h.tp_id, t.status FROM (SELECT DISTINCT session, "
+            "CAST(name AS INTEGER) AS tp_id FROM core_claim_v1 "
+            f"WHERE ended IS NULL AND session IN ({marks})) h "
+            "LEFT JOIN core_ticket_v1 t ON t.id = h.tp_id ORDER BY h.tp_id, h.session",
+            batch,
+        ):
+            out.setdefault(str(r["session"]), []).append(
+                {"tp_id": int(r["tp_id"]), "kinds": ["claim"], "item_status": r["status"]}
+            )
+    return out
+
+
 def obligations(tp_db: Path, sessions: set[str]) -> dict[str, list[dict[str, Any]]]:
     """Every open ``holdings`` row of *sessions* in the tp DB at *tp_db* (``mode=ro``).
 
     ``session → [{tp_id, kinds, item_status}]``; ``kinds`` names what the row holds:
-    ``claim``, ``drive``, ``plan`` (a plan row, plan-only when no ``claim``).
+    ``claim``, ``drive``, ``plan`` (a plan row, plan-only when no ``claim``). With the views
+    see :func:`_claims`. A DB that cannot be read raises ``sqlite3.Error``.
     """
     out: dict[str, list[dict[str, Any]]] = {}
     if not sessions:
         return out
-    conn = connect_ro(tp_db)
+    conn, views = shared_store.open_reader(tp_db, 2)
     try:
         ids = sorted(sessions)
+        if views:
+            return _claims(conn, ids)
         for start in range(0, len(ids), 500):
             batch = ids[start : start + 500]
             marks = ",".join("?" * len(batch))
@@ -563,7 +590,7 @@ def add_parser(sub: Any) -> None:
         "-T",
         "--tp-db",
         metavar="PATH",
-        help="a tp DB to read (mode=ro): open obligations of quarantined sessions",
+        help="a tp DB to read (never written): open obligations of quarantined sessions",
     )
     p.add_argument("-d", "--db", metavar="PATH", help="the state.db to audit (default: ccc's)")
     p.add_argument(

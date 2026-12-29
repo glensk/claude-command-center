@@ -12,9 +12,12 @@ from __future__ import annotations
 
 # pylint: disable=redefined-outer-name  # pytest fixtures
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from viewstore import add_views
 
 from command_center import config, shared_store, thread
 from command_center.store import Store
@@ -174,8 +177,14 @@ def test_on_the_batched_facts_read_the_shared_ids(
         assert thread.thread_aims(store.conn, "b1")["thread_id"] == "B"
 
 
-def test_on_the_read_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("views", [False, True])
+def test_on_the_read_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, views: bool
+) -> None:
+    """A WAL file with views is opened read-write: the read must still change no byte."""
     shared = _shared_file(tmp_path / "shared.sqlite3", {"s1": ("T", 1)})
+    if views:
+        add_views(shared, {})
     before = shared.read_bytes()
     with Store(tmp_path / "ccc.db") as store:
         _chain(store, "root", "s1")
@@ -184,7 +193,29 @@ def test_on_the_read_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert store.thread_of("s1") == "T"
         assert _tables(store) == tables  # no ccc-private table created in state.db
     assert shared.read_bytes() == before
-    assert not list(tmp_path.glob("shared.sqlite3-*"))  # no journal or WAL left
+    left = sum(f.stat().st_size for f in tmp_path.glob("shared.sqlite3-wal"))
+    assert left == 0 and (views or not list(tmp_path.glob("shared.sqlite3-*")))
+
+
+@pytest.mark.parametrize("views", [False, True])
+def test_a_read_keeps_the_locks_of_an_open_store(tmp_path: Path, views: bool) -> None:
+    """A header read through a plain file handle dropped this process's POSIX locks."""
+    shared = _shared_file(tmp_path / "shared.sqlite3", {"s1": ("T", 1)})
+    if views:
+        add_views(shared, {})
+    conn = sqlite3.connect(shared)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("SELECT * FROM meta").fetchall()  # from here on it holds SQLite's shared lock
+    assert shared_store.read_thread_ids(shared, ["s1"]) == {"s1": "T"}
+    take = (
+        "import fcntl, sys; "
+        "fcntl.lockf(open(sys.argv[1], 'r+b'), fcntl.LOCK_EX | fcntl.LOCK_NB, 510, 0x40000002)"
+    )
+    other = [sys.executable, "-c", take, str(shared)]
+    kept = subprocess.run(other, check=False, stderr=subprocess.DEVNULL).returncode
+    conn.close()
+    assert kept == 1  # another process must not get SQLite's exclusive lock
+    assert subprocess.run(other, check=False).returncode == 0  # closed, it does
 
 
 @pytest.mark.parametrize("kind", ["missing", "no_table", "garbage"])

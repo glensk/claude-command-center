@@ -114,8 +114,9 @@ flags. Grouped by what they do:
   (`WHERE COALESCE(thread_id, '') = ''`; a root gets its own id, a recorded id is never
   overwritten, a re-run writes nothing). `-j` prints `{written, already, quarantined: [{root,
   reason, reasons, sessions, tp_claims, obligations}], summary, fingerprint}`; `-T` reads a
-  tp DB (`mode=ro`) for the open holdings (claims, drives, plan rows) of quarantined
-  sessions. `-o` writes the full report plus every `(session_id, thread_id)` written (the
+  tp DB (never written) for the open holdings (claims, drives, plan rows; from `user_version`
+  1000 on the open claims, one entry per ticket) of quarantined sessions; one it cannot read is
+  an error (exit 1). `-o` writes the full report plus every `(session_id, thread_id)` written (the
   undo list) as 0600 JSON. `-w` needs the dry run's `-F` fingerprint, re-audits inside one
   `BEGIN IMMEDIATE` transaction and refuses (exit 2, nothing written) when anything changed.
 - `ccc set-next` · `ccc set-blocked` · `ccc set-deadline` · `ccc set-donecheck` — the other job fields.
@@ -2718,6 +2719,12 @@ mismatch writes nothing and logs one line to `command-center/shared-store.log`. 
 writes wait up to 5 s for the lock, a beat not at all. Each committed write appends one
 `ccc_write` row (lock hold in ms) to the JSONL file `TP_TIMING_LOG` names (a separate
 file: a timing row adds no database write).
+
+**Two formats of the shared file** (tp#3876), chosen at every read by its `user_version`:
+below 1000 the owner's `holdings` table says what a session holds, from 1000 on the view
+`core_claim_v1`, and pure reads then open the file `mode=rw` with `query_only` (whether
+`mode=ro` works alone depends on SQLite's build). Claims that cannot be read are never
+"holds nothing": the publication is not written, the op stays pending and is retried.
 
 Measured 2026-11-21 12:12-16:50 UTC (tp#2372 FB11, `ccc_write` and `slow_tx` rows of
 `TP_TIMING_LOG`): beats ran 368 an hour on average, 414 at peak (1 800 from the statusline

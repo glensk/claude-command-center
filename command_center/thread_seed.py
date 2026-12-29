@@ -271,7 +271,7 @@ def seed(
         raise SeedError(f"no shared store at {store_path} (ccc never creates it)")
     state = connect_ro(state_db)
     try:
-        ro = connect_ro(store_path)
+        ro, _views = shared_store.open_reader(store_path, 2)
         try:
             plan = plan_seed(state, ro)
         finally:

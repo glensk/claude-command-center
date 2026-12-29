@@ -11,6 +11,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from viewstore import add_views
 
 from command_center import cli, thread, thread_backfill
 from command_center.bridge_aims import connect_ro
@@ -245,6 +246,23 @@ def test_cli_json_lists_quarantine_with_tp_obligations(
     }
     assert out.stat().st_mode & 0o777 == 0o600
     assert set(_threads(db).values()) == {None}  # the dry run wrote nothing
+
+
+def test_obligations_come_from_the_claims_of_a_db_with_views(
+    db: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A tp DB without ``holdings``: its open claims are listed; an unreadable one fails."""
+    _edge(db, "root", "s1")
+    _edge(db, "root", "s2")
+    tp = add_views(tmp_path / "tp.sqlite3", {7: "s1", 1000001: "s1", 8: "lone"})
+    held = [{"tp_id": 7, "kinds": ["claim"], "item_status": "open"}]
+    assert thread_backfill.obligations(tp, {"s1", "s2"}) == {"s1": held}
+    with sqlite3.connect(tp) as conn:
+        conn.execute("DROP VIEW core_claim_v1")
+    conn.close()
+    assert cli.main(["thread-backfill", "-n", "-j", "-d", str(db), "-T", str(tp)]) == 1
+    said = capsys.readouterr()
+    assert said.out == "" and "core_claim_v1" in said.err
 
 
 def test_cli_write_needs_the_fingerprint(db: Path, capsys: pytest.CaptureFixture[str]) -> None:
