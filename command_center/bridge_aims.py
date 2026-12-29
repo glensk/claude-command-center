@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import config, thread
+from . import config
 from .bridge_json import EXIT_OK, BridgeError, iso, run_json, usage
 
 __all__ = [
@@ -111,6 +111,10 @@ def user_aims(
     db_path: Path, *, days: int = DAYS_DEFAULT, sessions: list[str] | None = None
 ) -> dict[str, Any]:
     """The ``ccc user-aims`` data ``{sessions: [...], as_of}``. Raises :class:`BridgeError`."""
+    # Not at module level: every bridge command registers this one's parser, and only this
+    # function needs the models behind `thread`.
+    from . import thread  # pylint: disable=import-outside-toplevel
+
     if not 1 <= days <= DAYS_MAX:
         raise usage("usage", f"-d/--days must be 1..{DAYS_MAX} (got {days})")
     ids = list(dict.fromkeys(s.strip() for s in sessions if s.strip())) if sessions else None

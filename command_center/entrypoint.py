@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The ``ccc`` dispatcher: stdlib-only fast paths for ``aim`` and ``statusline``, else ``cli``.
+"""The ``ccc`` dispatcher: fast paths for ``aim``, ``statusline`` and bridge reads, else ``cli``.
 
 ``ccc aim`` and ``ccc statusline --session <sid> --capture-usage`` run on every status-line
 render of every live session. Importing :mod:`command_center.cli` (models, config, store,
@@ -43,6 +43,10 @@ read and rendered first; only then come the usage-cache write, the seat-full fil
 seat row judged after it (tp#2877 B7, as ``cli`` orders them), the role-mark sync, the
 shared-store beat and the single stdout write. No session id at all: the usage write only,
 no output.
+
+:data:`BRIDGE_COMMANDS` with ``-j`` run ``cli``'s own handlers from a parser of the bridge
+commands only. They fall through without ``-j`` and on help, an abbreviated option or any
+argv error, before stdin is read (:func:`command_center.bridge_cli.parse_direct`).
 
 The statusline is a named ``last_beat`` source (tp#2372 Design 7, :func:`_statusline_beat`):
 with ``shared_store_path`` unset it touches no shared file and imports nothing more. On, it
@@ -948,6 +952,20 @@ def _serve_statusline(argv: list[str]) -> int:
     return 0
 
 
+#: ``-j`` commands answered without ``cli``: the ones other programs start all the time.
+BRIDGE_COMMANDS = ("sessions", "inspect", "headless", "user-aims", "lineage")
+
+
+def _serve_bridge(argv: list[str]) -> int:
+    """Run a ``-j`` bridge command; raises :class:`_Unsupported` before it reads or prints."""
+    from . import bridge_cli
+
+    args = bridge_cli.parse_direct(hot_root_parser(), argv)
+    if args is None:
+        raise _Unsupported("the full parser answers")
+    return int(args.func(args))
+
+
 def _fastpath_disabled() -> bool:
     """``CCC_NO_FASTPATH=1``: every verb goes to ``cli`` (kill switch, rollback lever)."""
     return os.environ.get("CCC_NO_FASTPATH") == "1"
@@ -956,7 +974,11 @@ def _fastpath_disabled() -> bool:
 def main(argv: list[str] | None = None) -> int:
     """Console entry point of ``ccc`` (and ``python -m command_center``)."""
     args = sys.argv[1:] if argv is None else list(argv)
-    serve = {"aim": _serve_aim, "statusline": _serve_statusline}.get(args[0] if args else "")
+    serve = {
+        "aim": _serve_aim,
+        "statusline": _serve_statusline,
+        **dict.fromkeys(BRIDGE_COMMANDS, _serve_bridge),
+    }.get(args[0] if args else "")
     if serve is not None and not _fastpath_disabled():
         try:
             return brokenpipe.guard(lambda: serve(args))

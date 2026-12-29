@@ -82,7 +82,6 @@ from .bridge_target import (
     tab_for,
     tab_lock,
 )
-from .terminal import _one_line
 
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
@@ -129,6 +128,9 @@ def inspect_transcript(path: Path) -> cb.Inspection:
 
 def _alt_sha(text: str) -> str:
     """The sha of the one-line form the AppleScript rung types (``""`` when identical)."""
+    # Not at module level: `ccc inspect` reads transcripts through this module, never types.
+    from .terminal import _one_line  # pylint: disable=import-outside-toplevel
+
     flat = _one_line(text)
     return cb.text_sha(flat) if cb.normalise(flat) != cb.normalise(text) else ""
 

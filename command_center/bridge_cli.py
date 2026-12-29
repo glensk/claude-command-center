@@ -175,6 +175,40 @@ def dispatch(parser: argparse.ArgumentParser, argv: list[str]) -> int:
     return int(args.func(args))
 
 
+class _Declined(Exception):
+    """:func:`parse_direct` leaves this argv to the full parser."""
+
+
+def _decline(*_args: Any, **_kwargs: Any) -> NoReturn:
+    raise _Declined
+
+
+def parse_direct(root: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace | None:
+    """*argv* (a ``-j`` command line) parsed with the bridge commands alone, or ``None``.
+
+    *root* is an empty root parser (:func:`entrypoint.hot_root_parser`). ``None`` leaves the
+    answer to the full parser and :func:`dispatch`: no ``-j``, help, an abbreviated option,
+    any argv error. Nothing is printed or read here, so the caller can still go there.
+    """
+    if not _wants_json(argv):
+        return None
+    add_parsers(root.add_subparsers(dest="command"))
+    sub = _find_subparser(root, argv[0])
+    if sub is None:
+        return None
+    options = sub._option_string_actions  # pylint: disable=protected-access
+    if any(a.startswith("--") and a.partition("=")[0] not in options for a in argv[1:]):
+        return None
+    for parser in (root, sub):
+        parser.error = _decline  # type: ignore[method-assign]
+        parser.print_help = _decline  # type: ignore[method-assign]
+    try:
+        args, extra = root.parse_known_args(argv)
+    except _Declined:
+        return None
+    return None if extra else args
+
+
 def _find_subparser(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser | None:
     for action in parser._actions:  # pylint: disable=protected-access
         if isinstance(action, argparse._SubParsersAction):  # pylint: disable=protected-access
