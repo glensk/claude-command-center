@@ -229,6 +229,10 @@ class LiveSession:
     # True when this id was found live in more than one account registry (D9): the
     # adapter leaves ``config_dir`` blank and callers refuse resume/focus until one exits.
     conflict: bool = False
+    # True when the registry does not settle ``kind`` and ``raw_status`` by itself: one of the
+    # two is not in the file (the default above stands in), or several running processes have
+    # this id. ``ccc sessions`` then asks the CLI (``claude_agents.roster_needed``).
+    doubtful: bool = False
 
 
 @dataclass

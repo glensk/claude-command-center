@@ -181,11 +181,14 @@ def _resolve_registry_group(entries: list[LiveSession]) -> LiveSession:
 
     The choice itself is :func:`livestatus.resolve_registry_group` (shared with the lean
     status line); this applies it: warn on a conflict, flag the row, blank its account.
+    Several live entries, in one account or two, make the row ``doubtful``.
     """
     index, conflict = livestatus.resolve_registry_group(
         [(e.alive, e.updated_at, e.config_dir) for e in entries]
     )
     chosen = entries[index]
+    if sum(e.alive for e in entries) > 1:
+        chosen.doubtful = True
     if conflict is not None:
         # accounts ⇄ adapters cycle keeps this import local
         from .. import accounts  # pylint: disable=import-outside-toplevel

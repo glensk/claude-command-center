@@ -22,7 +22,9 @@ the CLI's view mapped to §6 (:mod:`command_center.adapters.claude_agents`), wit
 transcript shows no open turn (``livestatus.effective_status``, tp#1790 — an idle staff
 session holding its doorbell),
 else ``busy`` (an open or unknown turn: fail closed). The CLI reports a registry ``shell``
-as ``busy``, so a CLI ``busy`` over a registry ``shell`` is read as ``shell``. The tab is
+as ``busy``, so a CLI ``busy`` over a registry ``shell`` is read as ``shell``. The CLI is
+asked only when a registry entry leaves a doubt (``claude_agents.roster_needed``); otherwise
+the registry's word is the status. The tab is
 ``validated`` only when the registry pid's controlling tty is the tab's tty (spike
 S-IDENT); a stored tab id that is missing or wrong is resolved by that tty
 (:func:`bridge_target.resolve_tab`). Headless ``claude -p`` runs (registry
@@ -418,7 +420,8 @@ def collect_sessions(  # pylint: disable=too-many-arguments,too-many-locals
     Live registry sessions (interactive and ``bg``, :func:`is_live`); the CLI's
     ``claude agents --json`` roster only supplies their status — a background job only the
     roster lists (no running worker, no registry entry) is not live and not listed
-    (tp#1857). The status prefers the CLI's view. Background sessions never get a
+    (tp#1857). The status prefers the CLI's view; the CLI is asked only when the registry
+    leaves a doubt (:func:`claude_agents.roster_needed`). Background sessions never get a
     tab (``iterm_session_id`` null, not validated). Every collaborator is injectable so
     tests never touch iTerm, ``ps``, ``claude`` or the real registries.
 
@@ -439,10 +442,10 @@ def collect_sessions(  # pylint: disable=too-many-arguments,too-many-locals
         and not str(live.entrypoint).startswith("sdk")
         and live.kind in claude_agents.SESSION_KINDS
     ]
-    agents = (agents_reader or claude_agents.list_account_agents)()
     by_sid: dict[str, AgentEntry] = {}
-    for roster in agents:
-        by_sid.setdefault(roster.session_id, roster)
+    if claude_agents.roster_needed(registry):
+        for roster in (agents_reader or claude_agents.list_account_agents)():
+            by_sid.setdefault(roster.session_id, roster)
     lives = registry
     order = {label: i for i, label in enumerate(config.claude_config_dirs())}
     label_of = account_label or accounts.account_label

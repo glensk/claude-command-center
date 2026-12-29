@@ -5156,9 +5156,13 @@ Lists the live interactive and background Claude Code sessions of every configur
 Live means what `ccc inspect` calls `live`: an alive registry entry (a running process). A
 background job that only `claude agents --json` still lists — no running worker, no pid,
 e.g. a stale `blocked` job — is not live and not listed (tp#1857); `claude agents --json`
-only supplies the status of listed sessions. Headless `claude -p` runs (registry
-`entrypoint` `sdk-cli`) are never listed. The listing asks `ps` only for the listed pids and
-iTerm for its tabs only while an iTerm2 process exists. `data.sessions[]`:
+only supplies the status of listed sessions. It is asked only when the registry leaves a doubt
+about one of them: a kind other than `interactive`, a status that is missing or not exactly
+`busy`, `shell`, `idle` or `waiting`, a missing kind, no single account, or several running
+processes with one id. Otherwise the registry's words are used and no `claude` process starts.
+Headless `claude -p` runs (registry `entrypoint` `sdk-cli`) are never listed. The listing asks
+`ps` only for the listed pids and iTerm for its tabs only while an iTerm2 process exists.
+`data.sessions[]`:
 
 | Field                  | Meaning                                                                                            |
 | :--------------------- | :------------------------------------------------------------------------------------------------- |
@@ -5171,7 +5175,7 @@ iTerm for its tabs only while an iTerm2 process exists. `data.sessions[]`:
 | `pid`                  | the claude process                                                                                 |
 | `kind`                 | `interactive` or `background` (background: listed and read, never messaged)                        |
 | `status` / `status_at` | `busy` / `idle` / `waiting` / `blocked` / `unknown` (a `shell` with no open turn = idle, else busy) |
-| `raw_status`           | the raw word `status` was mapped from (the CLI's view, else the registry's; null when none)        |
+| `raw_status`           | the raw word `status` was mapped from (the CLI's view if asked, else the registry's; null if none) |
 | `aim_short`            | the short AIM label                                                                                |
 | `done`                 | ccc's own DONE flag (`ccc mark-done`), `false` without a ccc row                                   |
 | `tab.iterm_session_id` | the iTerm session of the tab (null for a background job)                                           |

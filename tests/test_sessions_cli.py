@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+import os
 import shutil
 import subprocess
 from collections.abc import Iterator
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 
 from command_center import bridge_cli, bridge_inspect, bridge_target, cli, tab_titles
+from command_center.adapters import claude as claude_adapter
 from command_center.adapters import claude_agents
 from command_center.adapters.claude_agents import AgentEntry
 from command_center.models import LiveSession
@@ -197,8 +199,9 @@ def test_roster_only_background_job_is_not_listed(store: Store, state: str) -> N
         state=state,
         started_at=1_782_133_793_580,
     )
-    entries = _collect(store, [_live("a1", 11)], {}, [], [job])
-    assert [e["session_id"] for e in entries] == ["a1"]
+    lives = [_live("a1", 11), _live("b2", 22, kind="bg")]  # b2: the roster is asked
+    entries = _collect(store, lives, {}, [], [job])
+    assert [e["session_id"] for e in entries] == ["a1", "b2"]
     assert store.get("e38e3586-23f9") is None  # listing creates no ccc row for it either
 
 
@@ -281,9 +284,144 @@ def test_the_cli_view_wins_over_the_registry(store: Store) -> None:
     agent = AgentEntry(config_dir=PRIV, session_id="a1", kind="interactive", pid=11, status="busy")
     stale = AgentEntry(config_dir=WORK, session_id="a2", kind="interactive", status="busy")
     lives = [_live("a1", 11, raw_status="idle"), _live("a2", 12, raw_status="idle")]
+    lives.append(_live("b3", 13, kind="bg"))  # the roster is asked
     out = {e["session_id"]: e for e in _collect(store, lives, {}, [], [agent, stale])}
     assert out["a1"]["status"] == "busy"
     assert out["a2"]["status"] == "idle"  # another account's roster entry is not this one
+
+
+# --------------------------------------------------------------------------- roster on doubt
+_GONE = object()  # this key is not in the registry file
+
+
+def _count_roster(monkeypatch: pytest.MonkeyPatch, roster: list[AgentEntry]) -> list[int]:
+    """Let the listing's default roster reader answer *roster*; one item per question."""
+    asked: list[int] = []
+
+    def read() -> list[AgentEntry]:
+        asked.append(1)
+        return roster
+
+    monkeypatch.setattr(claude_agents, "list_account_agents", read)
+    return asked
+
+
+@pytest.mark.parametrize(
+    ("files", "asked"),
+    [
+        pytest.param([{"status": "idle"}], False, id="idle"),
+        pytest.param([{"status": "busy"}], False, id="busy"),
+        pytest.param([{"status": "shell"}], False, id="shell"),
+        pytest.param([{"status": "waiting"}], False, id="waiting"),
+        pytest.param([{"status": "compacting"}], True, id="new-word"),
+        pytest.param([{"status": "blocked"}], True, id="known-word-never-compared"),
+        pytest.param([{"status": "Waiting"}], True, id="other-spelling"),
+        pytest.param([{"status": ""}], True, id="empty-word"),
+        pytest.param([{"status": None}], True, id="null-word"),
+        pytest.param([{"status": ["idle"]}], True, id="word-is-no-text"),
+        pytest.param([{"status": _GONE}], True, id="missing-word"),
+        pytest.param([{"kind": "bg"}], True, id="background"),
+        pytest.param([{"kind": "fleet"}], True, id="fleet"),
+        pytest.param([{"kind": _GONE}], True, id="missing-kind"),
+        pytest.param([{}, {"home": "work"}], True, id="account-conflict"),
+        pytest.param([{}, {}], True, id="two-processes-one-account"),
+        pytest.param([{"kind": "daemon", "status": "new"}], False, id="kind-not-listed"),
+        pytest.param([{"pid": 0, "status": "new"}], False, id="not-alive"),
+        pytest.param([{"entrypoint": "sdk-cli", "status": "new"}], False, id="headless"),
+        pytest.param([{}, {"pid": 0, "home": "work"}], False, id="left-over-file"),
+    ],
+)
+def test_roster_is_asked_only_when_it_can_add_something(
+    store: Store,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: list[dict[str, Any]],
+    asked: bool,
+) -> None:
+    """A word, kind or owner the registry does not settle must never pass for its default.
+
+    Real registry files through the real adapter: the reader puts ``idle`` where a file has
+    no ``status``, which would hide a waiting session. An ordinary idle session is always
+    there too: one doubtful entry among settled ones is enough.
+    """
+    homes = {"private": tmp_path / "private", "work": tmp_path / "work"}
+    for home in homes.values():
+        (home / "sessions").mkdir(parents=True)
+    base = {"cwd": "/r", "kind": "interactive", "entrypoint": "cli", "status": "idle"}
+    entries = [{"sessionId": "plain"}, *({"sessionId": "x1", **extra} for extra in files)]
+    for n, extra in enumerate(entries):
+        doc = {**base, "pid": os.getpid(), "updatedAt": n, **extra}
+        folder = homes[doc.pop("home", "private")] / "sessions"
+        doc = {key: value for key, value in doc.items() if value is not _GONE}
+        (folder / f"{n}.json").write_text(json.dumps(doc), encoding="utf-8")
+    adapter = claude_adapter.ClaudeAdapter(homes["private"])
+    adapter.homes = homes
+    waits = AgentEntry(
+        config_dir=str(homes["private"]), session_id="x1", kind="interactive", status="waiting"
+    )
+    calls = _count_roster(monkeypatch, [waits])
+    rows = bridge_cli.collect_sessions(
+        adapter=adapter, store=store, panes_reader=lambda: [], ps_reader=lambda: {}
+    )
+    status = {row["session_id"]: row["status"] for row in rows}
+    assert status["plain"] == "idle"
+    assert len(calls) == int(asked)
+    if asked:
+        assert status["x1"] == "waiting"  # the doubtful session shows the CLI's answer
+
+
+@pytest.mark.parametrize(
+    ("raw", "turn", "cli_word", "status"),
+    [
+        ("idle", None, "idle", "idle"),
+        ("busy", None, "busy", "busy"),
+        ("waiting", None, "waiting", "waiting"),
+        ("shell", False, "busy", "idle"),  # the turn ended, a background shell lives on
+        ("shell", True, "busy", "busy"),
+    ],
+)
+def test_listing_without_roster_equals_listing_with_it(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+    turn: bool | None,
+    cli_word: str,
+    status: str,
+) -> None:
+    """Whole rows, not only the status: skipping the question must change no field."""
+    monkeypatch.setattr(claude_adapter, "transcript_turn_in_flight", lambda _path: turn)
+    adapter = FakeAdapter([_live("a1", 11, raw_status=raw)], {"a1": Path("/t.jsonl")})
+    agent = AgentEntry(
+        config_dir=PRIV, session_id="a1", kind="interactive", pid=11, status=cli_word
+    )
+    calls = _count_roster(monkeypatch, [agent])
+
+    def rows() -> list[dict[str, Any]]:
+        return bridge_cli.collect_sessions(
+            adapter=adapter,  # type: ignore[arg-type]
+            store=store,
+            panes_reader=lambda: [ItermPane("UA", "/dev/ttys001", "x")],
+            ps_reader=lambda: {11: PsRow(1, "ttys001")},
+        )
+
+    without = rows()
+    assert not calls
+    monkeypatch.setattr(claude_agents, "roster_needed", lambda _lives: True)
+    assert rows() == without and len(calls) == 1
+    assert [(e["status"], e["raw_status"]) for e in without] == [(status, raw)]
+
+
+def test_disagreeing_roster_still_wins_when_asked(store: Store) -> None:
+    """One doubtful entry brings the CLI's word for every session, the settled ones too."""
+    lives = [_live("new", 11, raw_status="paused"), _live("old", 12, raw_status="idle")]
+    roster = [
+        AgentEntry(config_dir=PRIV, session_id=sid, kind="interactive", status="waiting")
+        for sid in ("new", "old")
+    ]
+    out = {e["session_id"]: e for e in _collect(store, lives, {}, [], roster)}
+    assert {sid: e["status"] for sid, e in out.items()} == {"new": "waiting", "old": "waiting"}
+    out = {e["session_id"]: e for e in _collect(store, lives, {}, [], [])}
+    assert out["new"]["status"] == "unknown"  # no answer: the new word is never guessed at
 
 
 def test_status_tables_cover_claude_code_2_1_295() -> None:
@@ -629,7 +767,6 @@ def cli_env_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[Liv
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "claude"))
     lives = [_live("a1", 11)]
     from command_center import snapshot
-    from command_center.adapters import claude as claude_adapter
 
     monkeypatch.setattr(claude_adapter.ClaudeAdapter, "discover", lambda self: lives)
     monkeypatch.setattr(tab_titles, "iterm_running", lambda: False)

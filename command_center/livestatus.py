@@ -150,6 +150,7 @@ def parse_registry_entry(
         "status_updated_at": int(data.get("statusUpdatedAt", 0) or 0),
         "alive": alive(pid),
         "config_dir": home_str,
+        "doubtful": "kind" not in data or "status" not in data,
     }
 
 

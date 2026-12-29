@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..models import BUSY_RAW_STATUSES, effective_status
+from ..models import BUSY_RAW_STATUSES, LiveSession, effective_status
 
 _LOG = logging.getLogger(__name__)
 
@@ -51,6 +51,10 @@ REGISTRY_STATUS: dict[str, str] = {
     "waiting": "waiting",
     "blocked": "blocked",  # not written by 2.1.295; §6 refuses it, so keep it if it comes
 }
+#: Registry words the CLI's roster was compared with and never changed (:func:`roster_needed`).
+#: Not derived from :data:`REGISTRY_STATUS`: a word added there is asked about until it was
+#: compared too (``blocked`` never was, no Claude Code version seen so far writes it).
+SETTLED_REGISTRY_WORDS = frozenset({"busy", "shell", "idle", "waiting"})
 #: Background ``claude agents`` ``state`` → §6 status.
 BACKGROUND_STATE: dict[str, str] = {
     "working": "busy",
@@ -79,6 +83,25 @@ def background_status(state: str | None, raw: str | None = None) -> str:
     """The §6 status of a background session: its ``state``, else its registry status."""
     got = BACKGROUND_STATE.get(str(state or "").strip().lower())
     return got if got is not None else contract_status(raw)
+
+
+def roster_needed(lives: Iterable[LiveSession]) -> bool:
+    """Whether the CLI's roster can say more about *lives* than their registry entries do.
+
+    ``False`` only when every entry is ``interactive``, belongs to one account, states its
+    kind and status itself (:attr:`LiveSession.doubtful`) and has a word of
+    :data:`SETTLED_REGISTRY_WORDS`, spelled exactly so. Every doubt asks: asking costs a
+    ``claude`` start per account, a wrong word hides a session that waits for its user.
+    """
+    return any(
+        live.kind != "interactive"
+        or live.conflict
+        or not live.config_dir
+        or live.doubtful
+        or not isinstance(live.raw_status, str)
+        or live.raw_status not in SETTLED_REGISTRY_WORDS
+        for live in lives
+    )
 
 
 @dataclass(frozen=True)
