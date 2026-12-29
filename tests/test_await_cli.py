@@ -260,6 +260,9 @@ def test_a_second_arm_is_refused(env: dict[str, Any], capsys: Any) -> None:
         (("-z", "abc", "-u", "1d", "-m", "{event}", "-P", PURPOSE), "not a ticket number"),
         (("-r", "-z", "209"), "cannot be combined"),
         (("-l", "-C"), "cannot be combined"),
+        (("-o",), "-o needs -d"),
+        (("-o", "-r"), "-o needs -d"),
+        (("-o", "-d", "all"), "-o needs -d"),
     ],
 )
 def test_usage_refusals(
@@ -360,6 +363,47 @@ def test_disarm_and_all(env: dict[str, Any]) -> None:
     assert _run("-d", "all") == 0
     with Store() as store:
         assert store.active_await(SID) is None
+
+
+def test_disarm_only_unsent_takes_the_group_and_stamps_its_reason(
+    env: dict[str, Any], capsys: Any
+) -> None:
+    """A caller that lost the answer must recognise the unsent disarm in ``-l -j``."""
+    gid = _armed(env)
+    capsys.readouterr()
+    assert _run("-d", str(gid), "-o", "-s", "other-session", "-j") == 1
+    assert json.loads(capsys.readouterr().out) == {"disarmed": [], "not_active": [gid]}
+    assert _run("-d", str(gid), "-o", "-s", SID, "-j") == 0
+    assert json.loads(capsys.readouterr().out) == {"disarmed": [gid], "not_active": []}
+    assert _run("-l", "-s", SID, "-j") == 0
+    [row] = json.loads(capsys.readouterr().out)
+    assert (row["state"], row["blocked_reason"]) == ("disarmed", "disarmed unsent")
+    assert _run("-d", str(gid), "-o", "-s", SID, "-j") == 1  # already disarmed
+    plain = _armed(env)
+    capsys.readouterr()
+    assert _run("-d", str(plain), "-j") == 0  # without the flag: the old reason
+    with Store() as store:
+        group = store.get_await_group(plain)
+    assert group is not None and group.blocked_reason == "disarmed by user"
+
+
+def test_disarm_only_unsent_refuses_a_group_being_delivered(
+    env: dict[str, Any], capsys: Any
+) -> None:
+    """The plain ``-d`` takes a ``delivering`` group, whose text may already be typed."""
+    gid = _armed(env)
+    with Store() as store:
+        store.conn.execute(
+            "UPDATE await_groups SET state = 'delivering', delivery_token = 'first-x' WHERE id = ?",
+            (gid,),
+        )
+        store.conn.commit()
+        before = store.get_await_group(gid)
+    capsys.readouterr()
+    assert _run("-d", str(gid), "-o", "-j") == 1  # -s defaults to the calling session
+    assert json.loads(capsys.readouterr().out) == {"disarmed": [], "not_active": [gid]}
+    with Store() as store:
+        assert store.get_await_group(gid) == before
 
 
 def test_retry_needs_a_blocked_group(env: dict[str, Any]) -> None:

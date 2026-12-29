@@ -309,6 +309,20 @@ _RESERVED_SQL = (
     "AND t.state IN ('prepared', 'opened', 'deferred', 'authorized'))"
 )
 
+#: Prefix of the delivery token :meth:`AwaitStoreMixin.fire_group` issues, and only it.
+#: ``-R`` and a handoff rebind issue plain (hex) tokens, as did every build before the
+#: prefix, so those groups never count as unsent.
+FIRST_DELIVERY_PREFIX = "first-"
+
+# Provably NOTHING was sent: the group never fired, or it is ``fired`` under its first
+# delivery token with no attempt counted. After a possible send a group gets back to
+# ``fired`` only through ``revert_delivery`` (counts an attempt), ``-R`` or a rebind (plain
+# token). ``release_delivery`` keeps both, but runs only before anything is typed or started.
+_UNSENT_SQL = (
+    f"(state IN {_POLLING_SQL} OR (state = 'fired' AND delivery_attempts = 0 "
+    f"AND delivery_token GLOB '{FIRST_DELIVERY_PREFIX}*'))"
+)
+
 
 # ---------------------------------------------------------------------- handoff reservation
 # These run INSIDE the caller's transaction (``transfer_store`` holds it, so the
@@ -840,9 +854,10 @@ class AwaitStoreMixin:  # pylint: disable=too-many-public-methods  # one per tra
         Proceeds only while the group is still polling (``armed``/``grace``) and the
         source still holds *lease_token*; then the group becomes ``fired`` with the event
         and a fresh delivery token, the winner ``done`` (its watermark advanced) and every
-        sibling ``disarmed``. Returns the delivery token, or ``None`` for a loser.
+        sibling ``disarmed``. Returns the delivery token, or ``None`` for a loser. The token
+        carries :data:`FIRST_DELIVERY_PREFIX`; no other transition may issue one that does.
         """
-        token = new_token()
+        token = FIRST_DELIVERY_PREFIX + new_token()
         with self._immediate():
             grp = self.conn.execute(
                 "SELECT state FROM await_groups WHERE id = ?", (group_id,)
@@ -1059,14 +1074,28 @@ class AwaitStoreMixin:  # pylint: disable=too-many-public-methods  # one per tra
             )
         return state
 
-    def disarm_group(self, group_id: int, now: int, *, reason: str = "") -> bool:
+    def disarm_group(
+        self, group_id: int, now: int, *, reason: str = "", unsent_of: str | None = None
+    ) -> bool:
         """Disarm one active group and its sources. A ``delivering`` group is disarmed
-        too: ``fire-await``'s token claim then fails and nothing resumes."""
+        too: ``fire-await``'s token claim then fails and nothing resumes.
+
+        *unsent_of* (a session id) disarms only a group that still belongs to that session,
+        is not reserved by a pending handoff and of which provably nothing was sent
+        (:data:`_UNSENT_SQL`). The checks and the change are ONE update, so a deliverer
+        either claimed the group before (refused here, ``False``, nothing changed) or finds
+        it disarmed and loses its ``fired → delivering`` CAS.
+        """
+        guard = ""
+        params: tuple[Any, ...] = (reason, now, group_id)
+        if unsent_of is not None:
+            guard = f" AND session_id = ? AND NOT {_RESERVED_SQL} AND {_UNSENT_SQL}"
+            params += (unsent_of,)
         with self._immediate():
             cur = self.conn.execute(
                 "UPDATE await_groups SET state = 'disarmed', blocked_reason = ?, "
-                f"updated_at = ? WHERE id = ? AND state IN {_ACTIVE_SQL}",
-                (reason, now, group_id),
+                f"updated_at = ? WHERE id = ? AND state IN {_ACTIVE_SQL}{guard}",
+                params,
             )
             if cur.rowcount != 1:
                 return False

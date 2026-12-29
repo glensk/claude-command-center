@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from awaitstub import seeded_store as _store
 
 from command_center import store as store_mod
 from command_center.await_store import (
+    FIRST_DELIVERY_PREFIX,
     GRACE_SEC,
     AwaitBusy,
     AwaitConflict,
@@ -467,6 +469,214 @@ def test_disarming_a_delivering_group_defeats_the_claim(tmp_path: Path) -> None:
     assert store.mark_delivering(gid, token, NOW)
     assert store.disarm_group(gid, NOW)
     assert not store.mark_delivered(gid, token, NOW)
+
+
+# --------------------------------------------------------------------------- disarm if unsent
+def _dump(store: Store) -> list[tuple[object, ...]]:
+    """Every column of every group and source row."""
+    return [
+        tuple(row)
+        for table in ("await_groups", "await_sources")
+        for row in store.conn.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+    ]
+
+
+def _in_grace(store: Store) -> int:
+    gid = _arm(store)
+    assert store.advance_deadlines(NOW + 3600) == []
+    assert _group(store, gid).state == "grace"
+    return gid
+
+
+def _released(store: Store) -> int:
+    gid, token = _fired(store)
+    assert store.mark_delivering(gid, token, NOW) and store.release_delivery(gid, token, NOW)
+    return gid
+
+
+def _handoff_failed(store: Store) -> int:
+    gid = _fired(store)[0]
+    _transfer(store)
+    assert store.transition_transfer("t1", "failed", NOW * 1000 + 5, failure="x")
+    return gid
+
+
+@pytest.mark.parametrize("build", [_arm, _in_grace, _released, _handoff_failed])
+def test_disarm_unsent_takes_a_group_nothing_was_sent_of(
+    tmp_path: Path, build: Callable[[Store], int]
+) -> None:
+    """``released`` = a cold hold handed the claim back before anything was typed."""
+    store = _store(tmp_path)
+    gid = build(store)
+    assert store.disarm_group(gid, NOW, reason="r", unsent_of="s1")
+    group = _group(store, gid)
+    assert (group.state, group.blocked_reason) == ("disarmed", "r")
+    assert "armed" not in {s.state for s in store.await_sources_of(gid)}
+
+
+def _delivering(store: Store) -> int:
+    gid, token = _fired(store)
+    assert store.mark_delivering(gid, token, NOW)
+    return gid
+
+
+def _delivered(store: Store) -> int:
+    gid = _delivering(store)
+    assert store.mark_delivered(gid, _group(store, gid).delivery_token, NOW)
+    return gid
+
+
+def _reverted(store: Store, max_attempts: int = 3) -> int:
+    gid = _delivering(store)
+    token = _group(store, gid).delivery_token
+    state = store.revert_delivery(gid, token, NOW, max_attempts=max_attempts, reason="x")
+    assert state == ("blocked" if max_attempts == 1 else "fired")
+    return gid
+
+
+def _exec_failed(store: Store) -> int:
+    gid = _delivered(store)
+    token = _group(store, gid).delivery_token
+    assert store.revert_delivery(gid, token, NOW, max_attempts=3, reason="x") == "fired"
+    return gid
+
+
+def _partial_paste(store: Store) -> int:
+    return _reverted(store, max_attempts=1)
+
+
+def _partial_paste_retried(store: Store) -> int:
+    gid = _partial_paste(store)
+    assert store.retry_group(gid, NOW) == "fired"
+    assert _group(store, gid).delivery_attempts == 0  # only the token tells
+    return gid
+
+
+def _fired_by_an_older_build(store: Store) -> int:
+    gid, token = _fired(store)
+    plain = token.removeprefix(FIRST_DELIVERY_PREFIX)
+    assert plain != token
+    store.conn.execute("UPDATE await_groups SET delivery_token = ? WHERE id = ?", (plain, gid))
+    store.conn.commit()
+    return gid
+
+
+def _expired(store: Store) -> int:
+    gid = _arm(store)
+    assert [g.id for g in store.advance_deadlines(NOW + 3600 + GRACE_SEC)] == [gid]
+    return gid
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _delivering,
+        _delivered,
+        _partial_paste,
+        _partial_paste_retried,
+        _reverted,
+        _exec_failed,
+        _fired_by_an_older_build,
+        _expired,
+    ],
+)
+def test_disarm_unsent_refuses_every_state_that_may_have_been_sent(
+    tmp_path: Path, build: Callable[[Store], int]
+) -> None:
+    """Taken back after a possible send, the event would reach the session twice."""
+    store = _store(tmp_path)
+    gid = build(store)
+    before = _dump(store)
+    assert not store.disarm_group(gid, NOW + 5, reason="r", unsent_of="s1")
+    assert _dump(store) == before
+
+
+def test_disarm_unsent_against_a_poller_that_loaded_the_row_before(tmp_path: Path) -> None:
+    """Whoever commits first wins: a taken-back event is never sent, a claimed one never
+    taken back. The poller and the caller hold their own connections."""
+    with _store(tmp_path) as poller, Store(tmp_path / "state.db") as caller:
+        gid, token = _fired(poller)
+        [loaded] = poller.await_groups_in("fired")
+        assert caller.disarm_group(gid, NOW, unsent_of="s1")
+        assert not poller.mark_delivering(loaded.id, loaded.delivery_token, NOW)
+        assert not poller.revert_delivery(gid, token, NOW, max_attempts=3, reason="x")
+        assert not poller.release_delivery(gid, token, NOW) and not poller.retry_group(gid, NOW)
+        # The other order, on the next group.
+        gid, token = _fired(poller)
+        assert _group(caller, gid).state == "fired"  # what the caller read
+        assert poller.mark_delivering(gid, token, NOW)
+        assert not caller.disarm_group(gid, NOW, unsent_of="s1")
+        assert poller.mark_delivered(gid, token, NOW)
+
+
+def test_disarm_unsent_beats_a_probe_in_flight(tmp_path: Path) -> None:
+    """A probe that answers after the disarm must not fire the group again."""
+    store = _store(tmp_path)
+    gid = _arm(store)
+    [(src, _)] = store.lease_due_sources(NOW + 120)
+    assert store.disarm_group(gid, NOW, unsent_of="s1")
+    token = store.fire_group(
+        gid,
+        src.id,
+        src.lease_token,
+        event_id="e",
+        payload="{}",
+        remote_epoch=1,
+        watermark="w",
+        now=NOW,
+    )
+    assert token is None and _group(store, gid).state == "disarmed"
+
+
+def test_two_connections_race_a_disarm_unsent_against_the_claim(tmp_path: Path) -> None:
+    with _store(tmp_path) as setup:
+        gid, token = _fired(setup)
+    barrier = threading.Barrier(2)
+    wins: dict[str, bool] = {}
+
+    def _race(name: str, act: Callable[[Store], bool]) -> None:
+        with Store(tmp_path / "state.db") as store:
+            barrier.wait(timeout=10)
+            wins[name] = act(store)
+
+    threads = [
+        threading.Thread(target=_race, args=args)
+        for args in (
+            ("disarmed", lambda s: s.disarm_group(gid, NOW, unsent_of="s1")),
+            ("delivering", lambda s: s.mark_delivering(gid, token, NOW)),
+        )
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert sorted(wins.values()) == [False, True]
+    with Store(tmp_path / "state.db") as store:
+        assert wins[_group(store, gid).state]
+
+
+@pytest.mark.parametrize("fired", [False, True])
+def test_disarm_unsent_across_a_handoff(tmp_path: Path, fired: bool) -> None:
+    """The handoff falls between the caller's read and its disarm: the group is refused
+    while reserved, and after the move for the old session; a moved ``fired`` one also for
+    the new session (its token is plain)."""
+    store = _store(tmp_path)
+    gid = _fired(store)[0] if fired else _arm(store)
+    assert _group(store, gid).session_id == "s1"  # what the caller read
+    _transfer(store)
+    for state in ("prepared", "opened", "deferred", "authorized"):
+        store.conn.execute("UPDATE transfers SET state = ?", (state,))
+        store.conn.commit()
+        before = _dump(store)
+        assert not store.disarm_group(gid, NOW + 5, unsent_of="s1"), state
+        assert _dump(store) == before
+    store.conn.execute("UPDATE transfers SET state = 'prepared'")
+    store.conn.commit()
+    assert store.accept_transfer("t1", NOW * 1000 + 9)
+    before = _dump(store)
+    assert not store.disarm_group(gid, NOW + 5, unsent_of="s1")
+    assert _dump(store) == before
+    assert store.disarm_group(gid, NOW + 5, unsent_of=NEW) is not fired
 
 
 def test_advance_deadlines(tmp_path: Path) -> None:

@@ -806,6 +806,10 @@ Invariants:
   live-session registry delivers NOTHING that pass (a live session misread as closed
   would be resumed twice). A pending attached prompt (`fire_at > 0`) makes delivery
   WAIT — it is never overwritten.
+- **Disarm if unsent** (`-d GROUP -o`, `Store.disarm_group(unsent_of=SID)`): one UPDATE takes
+  only SID's own, unreserved group that is `armed`, `grace`, or `fired` with no attempt and
+  the token prefix only `fire_group` issues (`_UNSENT_SQL`); a new path back to `fired` after a
+  possible send must count an attempt or issue a plain token.
 - **Cold gate** (`cold_gate.ask`, `cold_gate_script`): before the claim, inside the paste's
   claim before its CAS, and in `fire-await` right before `mark_delivered`. Anything but
   exit 0 holds: the group stays `fired`, `delivery_attempts` untouched

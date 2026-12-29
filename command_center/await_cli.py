@@ -50,6 +50,9 @@ MIN_PURPOSE_CHARS = 20
 MAX_PURPOSE_CHARS = 400
 MAX_ITEM_CHARS = 200
 EXIT_MISSING_DEP = 3
+#: ``blocked_reason`` of a group that ``-d GROUP -o`` disarmed. Callers read it back from
+#: ``-l -j`` when they lost the answer, so the text is a contract.
+UNSENT_DISARM_REASON = "disarmed unsent"
 
 
 class AwaitError(Exception):
@@ -94,6 +97,7 @@ def add_parser(sub: Any, func: Any) -> argparse.ArgumentParser:
             "      -P 'Continue the migration in a fresh session once the nightly run passes.'\n"
             "  ccc await -l            # this session's groups (-A: every session)\n"
             "  ccc await -d 7          # disarm group 7 (-d all: this session's)\n"
+            "  ccc await -d 7 -o       # the same, but only while nothing of it was sent\n"
             "  ccc await -R 7          # retry a blocked group\n"
             "  ccc await -r            # one evaluation pass now (the poller's job)\n"
         ),
@@ -201,6 +205,16 @@ def add_parser(sub: Any, func: Any) -> argparse.ArgumentParser:
     verbs.add_argument("-R", "--retry", type=int, metavar="GROUP", help="retry a blocked group")
     verbs.add_argument("-r", "--run", action="store_true", help="one evaluation pass now")
     p.add_argument("-A", "--all", action="store_true", help="-l / -d all: every session")
+    p.add_argument(
+        "-o",
+        "--only-unsent",
+        action="store_true",
+        help=(
+            "with -d GROUP: disarm only while provably nothing of it was sent and it still "
+            "belongs to the session (-s, default: the calling one) with no handoff pending; "
+            "anything else is left as it is, listed in not_active, exit 1"
+        ),
+    )
     p.set_defaults(func=func)
     return p
 
@@ -639,6 +653,29 @@ def _disarm(args: argparse.Namespace) -> int:
     return 0 if done or args.disarm == "all" else 1
 
 
+def _disarm_unsent(args: argparse.Namespace) -> int:
+    """``-d GROUP -o``: the same payload and exit codes as ``-d GROUP``, but only the
+    compare-and-set of ``Store.disarm_group(unsent_of=…)`` may take the group."""
+    from .store import Store
+
+    try:
+        gid = int(args.disarm or "")
+    except ValueError as exc:
+        raise AwaitError("-o needs -d with one group id", EXIT_USAGE) from exc
+    sid = _target_session_id(args)
+    with Store() as store:
+        done = store.disarm_group(gid, int(time.time()), reason=UNSENT_DISARM_REASON, unsent_of=sid)
+    _emit(
+        args,
+        {"disarmed": [gid] if done else [], "not_active": [] if done else [gid]},
+        f"disarmed group(s) {gid}; nothing of it was sent"
+        if done
+        else f"group {gid} left as it is: not active, not of session {sid[:8]}, "
+        "in a pending handoff, or not provably unsent",
+    )
+    return 0 if done else 1
+
+
 def _retry(args: argparse.Namespace) -> int:
     from .store import Store
 
@@ -732,7 +769,9 @@ def cmd_await(args: argparse.Namespace, *, runner: Any = None) -> int:
         print("error: -l, -d, -R and -r cannot be combined with arming", file=sys.stderr)
         return EXIT_USAGE
     action: Callable[[], int]
-    if args.run:
+    if args.only_unsent:  # first: with any other verb it is a usage error, never ignored
+        action = functools.partial(_disarm_unsent, args)
+    elif args.run:
         action = functools.partial(_run, args, runner)
     elif args.list:
         action = functools.partial(_list, args)
