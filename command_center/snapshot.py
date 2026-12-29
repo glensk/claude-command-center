@@ -65,7 +65,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -432,6 +432,38 @@ def read_ps(timeout: float = PS_TIMEOUT_SEC) -> dict[int, PsRow]:
     except (OSError, subprocess.SubprocessError):
         return PsFailed()
     return parse_ps(result.stdout) if result.returncode == 0 else PsFailed()
+
+
+def read_ps_pids(pids: Iterable[int], timeout: float = PS_TIMEOUT_SEC) -> dict[int, PsRow]:
+    """:func:`read_ps` for *pids* only: same columns, parser, budget and failure answers.
+
+    For a caller that looks up just these pids; their parents are NOT in the table, so an
+    ancestry walk needs :func:`read_ps`. ``ps -p`` exits 1 when a pid is gone but still
+    prints the others: that output counts. Without a pid to ask for, ``ps`` never runs.
+    """
+    wanted = sorted({pid for pid in pids if pid > 0})
+    if not wanted:
+        return {}
+    try:
+        result = subprocess.run(
+            [
+                "ps",
+                "-o",
+                "pid=,ppid=,tty=,stat=,command=",
+                "-p",
+                ",".join(str(pid) for pid in wanted),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return PsTimedOut()
+    except (OSError, subprocess.SubprocessError):
+        return PsFailed()
+    rows = parse_ps(result.stdout) if result.returncode in (0, 1) else {}
+    return rows or PsFailed()
 
 
 def parse_lsof_cwds(text: str) -> dict[int, str]:

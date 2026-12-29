@@ -90,6 +90,27 @@ def parse_panes(raw: str) -> list[ItermPane]:
     return panes
 
 
+def iterm_running(timeout: float = READ_TIMEOUT_SEC) -> bool:
+    """False only when ``pgrep`` says for sure that no iTerm2 process exists.
+
+    Exit 1 without any output is "none"; every other outcome (a match, an error, a timeout,
+    no ``pgrep``) is True, so the caller asks iTerm itself. ``-a`` matters: by default
+    macOS's ``pgrep`` leaves out its own ancestors, which hides iTerm from a ``ccc`` that
+    runs in an iTerm tab.
+    """
+    try:
+        result = subprocess.run(
+            ["pgrep", "-a", "-x", "iTerm2"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return True
+    return result.returncode != 1 or bool(result.stdout.strip() or result.stderr.strip())
+
+
 def read_panes(timeout: float = READ_TIMEOUT_SEC) -> list[ItermPane] | None:
     """Every iTerm session's ``(uuid, tty, name)``, or ``None`` when iTerm cannot be read.
 

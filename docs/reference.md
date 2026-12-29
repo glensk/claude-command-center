@@ -5148,7 +5148,8 @@ Live means what `ccc inspect` calls `live`: an alive registry entry (a running p
 background job that only `claude agents --json` still lists — no running worker, no pid,
 e.g. a stale `blocked` job — is not live and not listed (tp#1857); `claude agents --json`
 only supplies the status of listed sessions. Headless `claude -p` runs (registry
-`entrypoint` `sdk-cli`) are never listed. `data.sessions[]`:
+`entrypoint` `sdk-cli`) are never listed. The listing asks `ps` only for the listed pids and
+iTerm for its tabs only while an iTerm2 process exists. `data.sessions[]`:
 
 | Field                  | Meaning                                                                                            |
 | :--------------------- | :------------------------------------------------------------------------------------------------- |

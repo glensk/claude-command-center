@@ -5,6 +5,8 @@ from __future__ import annotations
 import functools
 import json
 import math
+import shutil
+import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,12 +14,12 @@ from typing import Any
 
 import pytest
 
-from command_center import bridge_cli, bridge_inspect, bridge_target, cli
+from command_center import bridge_cli, bridge_inspect, bridge_target, cli, tab_titles
 from command_center.adapters import claude_agents
 from command_center.adapters.claude_agents import AgentEntry
 from command_center.models import LiveSession
 from command_center.store import Store
-from command_center.tab_titles import ItermPane
+from command_center.tab_titles import ItermPane, read_panes
 
 PRIV = "/home/u/.claude"
 WORK = "/home/u/.claude-work"
@@ -359,6 +361,158 @@ def test_account_conflict_is_flagged(store: Store) -> None:
     assert entry["account_conflict"] is True and entry["account"] is None
 
 
+# --------------------------------------------------------------------------- terminal checks
+class _Programs:
+    """``subprocess.run`` for the listing's own programs: *answers* by program name.
+
+    An answer is ``(exit code, stdout, stderr)`` or an exception to raise.
+    """
+
+    def __init__(self, answers: dict[str, tuple[int, str, str] | Exception]) -> None:
+        self.answers = answers
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        self.calls.append(argv)
+        answer = self.answers[argv[0]]
+        if isinstance(answer, Exception):
+            raise answer
+        return subprocess.CompletedProcess(argv, *answer)
+
+    def of(self, program: str) -> list[list[str]]:
+        return [argv for argv in self.calls if argv[0] == program]
+
+
+def _listed(
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    lives: list[LiveSession],
+    answers: dict[str, tuple[int, str, str] | Exception],
+) -> tuple[list[dict[str, Any]], _Programs]:
+    """The listing through its real ``ps`` / iTerm readers over the faked programs."""
+    programs = _Programs(answers)
+    monkeypatch.setattr(subprocess, "run", programs)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(tab_titles, "read_panes", read_panes)  # conftest stubs it
+    entries = bridge_cli.collect_sessions(
+        adapter=FakeAdapter(lives),  # type: ignore[arg-type]
+        store=store,
+        account_label=lambda cd: cd,
+        agents_reader=lambda: [],
+    )
+    return entries, programs
+
+
+_NO_ITERM = (1, "", "")
+_TIMEOUT = subprocess.TimeoutExpired("x", 1.0)
+
+
+def _pane(uuid: str, tty: str) -> str:
+    return f"{uuid}\x1f{tty}\x1ftitle\x1e"
+
+
+@pytest.mark.parametrize(
+    ("ps", "validated", "timed_out"),
+    [
+        ((0, "11 1 ttys001 S+ claude\n22 1 ttys002 S+ claude\n", ""), ["a1", "b2"], False),
+        ((1, "22 1 ttys002 S+ claude\n", ""), ["b2"], False),  # pid 11 ended meanwhile
+        ((1, "", ""), [], False),  # all gone
+        ((2, "22 1 ttys002 S+ claude\n", ""), [], False),  # a real failure
+        (_TIMEOUT, [], True),
+        (OSError("no ps"), [], False),
+    ],
+)
+def test_ps_asks_only_the_registry_pids(
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    ps: tuple[int, str, str] | Exception,
+    validated: list[str],
+    timed_out: bool,
+) -> None:
+    """One ended pid must not cost the other sessions their tab (``ps -p`` exits 1)."""
+    from command_center import snapshot
+
+    panes = _pane("UA", "/dev/ttys001") + _pane("UB", "/dev/ttys002")
+    lives = [_live("b2", 22), _live("a1", 11), _live("c3", 0)]
+    answers = {"ps": ps, "pgrep": (0, "5\n", ""), "osascript": (0, panes, "")}
+    entries, programs = _listed(store, monkeypatch, lives, answers)
+    assert [e["session_id"] for e in entries] == ["a1", "b2", "c3"]
+    assert [e["session_id"] for e in entries if e["tab"]["validated"]] == validated
+    assert [argv[-2:] for argv in programs.of("ps")] == [["-p", "11,22"]]
+    table = snapshot.read_ps_pids([22, 11])
+    assert snapshot.ps_failed(table) is not bool(validated)
+    assert snapshot.ps_timed_out(table) is timed_out
+
+
+@pytest.mark.parametrize(
+    ("pgrep", "asked"),
+    [
+        (_NO_ITERM, False),
+        ((0, "5\n", ""), True),
+        ((3, "", "pgrep: Cannot get process list"), True),
+        ((1, "", "sysmon request failed"), True),
+        (_TIMEOUT, True),
+        (FileNotFoundError("pgrep"), True),
+    ],
+)
+def test_no_osascript_without_iterm(
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    pgrep: tuple[int, str, str] | Exception,
+    asked: bool,
+) -> None:
+    """Only a sure "no iTerm" skips the question; ``-a`` finds the iTerm ccc runs in."""
+    store.ensure("a1", cwd="/r")
+    store.update_fields("a1", iterm_session_id="w0t0p0:UA")
+    answers = {
+        "ps": (0, "11 1 ttys001 S+ claude\n", ""),
+        "pgrep": pgrep,
+        "osascript": (0, _pane("UA", "/dev/ttys001"), ""),
+    }
+    entries, programs = _listed(store, monkeypatch, [_live("a1", 11)], answers)
+    assert _only(entries)["tab"] == {"iterm_session_id": "w0t0p0:UA", "validated": asked}
+    assert len(programs.of("osascript")) == int(asked)
+    assert programs.of("pgrep") == [["pgrep", "-a", "-x", "iTerm2"]]
+
+
+def test_tty_capabilities_with_the_short_table(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Ghostty / Terminal.app session keeps its capabilities without its parents' rows."""
+    from command_center import snapshot
+
+    rows = {
+        "own": (11, "ghostty", "11 900 ttys001 S+ claude --resume x"),
+        "reused": (12, "ghostty", "12 900 ttys002 S+ vim notes"),
+        "moved": (13, "terminal", "13 900 ttys009 S+ claude"),
+        "notty": (14, "ghostty", "14 900 ?? S claude"),
+        "term": (15, "terminal", "15 900 ttys005 S+ claude"),
+        "tmux": (16, "tmux", "16 900 ttys006 S+ claude"),
+    }
+    lives = [_live(sid, pid) for sid, (pid, _backend, _line) in rows.items()]
+    for sid, (pid, backend, _line) in rows.items():
+        store.ensure(sid, cwd="/r")
+        store.update_fields(
+            sid, term_backend=backend, term_pid=pid, term_tty=f"/dev/ttys{pid - 10:03d}"
+        )
+    lines = "".join(f"{line}\n" for _pid, _backend, line in rows.values())
+    parent = "900 1 ?? Ss /Applications/Ghostty.app/Contents/MacOS/ghostty\n"
+    full = bridge_cli.collect_sessions(
+        adapter=FakeAdapter(lives),  # type: ignore[arg-type]
+        store=store,
+        panes_reader=lambda: None,
+        ps_reader=lambda: snapshot.parse_ps(lines + parent),
+        account_label=lambda cd: cd,
+        agents_reader=lambda: [],
+    )
+    entries, _programs = _listed(
+        store, monkeypatch, lives, {"ps": (0, lines, ""), "pgrep": _NO_ITERM}
+    )
+    assert entries == full  # the whole-machine table gives the same rows
+    assert {e["session_id"] for e in entries if e["attached"]} == {"own", "term"}
+    assert {e["session_id"] for e in entries if e["can_close"]} == {"own", "term"}
+
+
 # --------------------------------------------------------------------------- subagents key
 _AGENT = {
     "id": "ag1",
@@ -474,12 +628,12 @@ def test_tab_lookup_prefers_the_live_pid_row(store: Store, monkeypatch: pytest.M
 def cli_env_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[LiveSession]:
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "claude"))
     lives = [_live("a1", 11)]
-    from command_center import tab_titles, terminal
+    from command_center import snapshot
     from command_center.adapters import claude as claude_adapter
 
     monkeypatch.setattr(claude_adapter.ClaudeAdapter, "discover", lambda self: lives)
-    monkeypatch.setattr(tab_titles, "read_panes", lambda: [])
-    monkeypatch.setattr(terminal, "ps_table", lambda: {})
+    monkeypatch.setattr(tab_titles, "iterm_running", lambda: False)
+    monkeypatch.setattr(snapshot, "read_ps_pids", lambda _pids: {})
     return lives
 
 

@@ -389,7 +389,7 @@ def collect_sessions(  # pylint: disable=too-many-arguments,too-many-locals
     ``(session_id, transcript path)`` targets to running subagents; a session it returns
     gets ``agents``, the others no key. Any error in it leaves every session without one.
     """
-    from . import accounts, config, tab_titles, terminal
+    from . import accounts, config
     from .adapters import claude_agents
     from .adapters.claude import ClaudeAdapter as _Adapter
     from .store import Store as _Store
@@ -409,8 +409,7 @@ def collect_sessions(  # pylint: disable=too-many-arguments,too-many-locals
     lives = registry
     order = {label: i for i, label in enumerate(config.claude_config_dirs())}
     label_of = account_label or accounts.account_label
-    ps = (ps_reader or terminal.ps_table)() if registry else {}
-    panes = (panes_reader or tab_titles.read_panes)() if registry else None
+    ps, panes = bridge_target.listing_view(registry, ps_reader, panes_reader)
     out: list[dict[str, Any]] = []
     draft_read = bool(getattr(config.load_config(), "bridge_draft_read", False))
     channel = bridge_target.channel_probe()

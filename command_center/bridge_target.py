@@ -479,6 +479,27 @@ def resolve_tab(
     return (stored or None), False
 
 
+def listing_view(
+    lives: list[LiveSession],
+    ps_reader: Callable[[], dict[int, Any]] | None = None,
+    panes_reader: Callable[[], list[ItermPane] | None] | None = None,
+) -> tuple[dict[int, Any], list[ItermPane] | None]:
+    """The ``ps`` rows of *lives*' own pids and iTerm's panes; an injected reader wins.
+
+    ``ccc sessions`` looks up nothing but those pids (tty, ``claude`` command), so ``ps`` is
+    not asked for the other processes: the table holds NO parents. Without an iTerm process
+    there are no panes to ask for.
+    """
+    from . import snapshot, tab_titles
+
+    if not lives:
+        return {}, None
+    ps = ps_reader() if ps_reader else snapshot.read_ps_pids(live.pid for live in lives)
+    if panes_reader is not None:
+        return ps, panes_reader()
+    return ps, tab_titles.read_panes() if tab_titles.iterm_running() else None
+
+
 def ps_unreadable(session_id: str, why: str = "ps timed out") -> BridgeError:
     """The refusal for a ``ps`` table that could not be read IN TIME (tp#1868).
 
