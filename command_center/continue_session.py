@@ -2341,6 +2341,14 @@ def _drive(  # pylint: disable=too-many-locals,too-many-arguments,too-many-retur
             f"{current.source_session} is handed off"
         )
         return 0
+    if getattr(args, "outside", False):  # tp#3892: this caller is not the source either
+        tab = "stays open" if current.capped else "closes once it is idle"
+        print(
+            f"finalized: session {current.target_session} accepted transfer "
+            f"{transfer.transfer_id}; the source session {current.source_session} is handed "
+            f"off and its tab {tab}."
+        )
+        return 0
     print(
         f"finalized: session {current.target_session} accepted transfer "
         f"{transfer.transfer_id}; this session is handed off and closes after this turn. "

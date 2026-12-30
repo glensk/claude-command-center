@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +14,12 @@ from continuestub import (
     _Adapter,
     _archived,
     _claim_or_accept,
+    _Clock,
     _handoff_text,
     _Harness,
     _model_file,
     _only_transfer,
+    _outside,
     _transfers,
     _World,
 )
@@ -639,6 +642,35 @@ def test_start_refuses_from_another_shell(
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
     assert cli.main(["continue-session", "start", "-A", "private", "-f", "x", "-s", SID]) == 1
     assert capsys.readouterr().err
+
+
+@pytest.mark.parametrize("outside", [True, False])
+def test_outside_finalized_text_names_source_and_successor(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    outside: bool,
+) -> None:
+    """Regression: ``start -X`` told its caller, another shell, that ITS session was handed
+    off and must stop. The text inside the source stays byte-identical."""
+    if outside:
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+        monkeypatch.setattr(continue_session, "_sleep", _Clock(harness, grow_until=0).sleep)
+        monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+        assert cli.main(_outside("-s", SID)) == 0
+    else:
+        assert harness.start() == 0
+    line = capsys.readouterr().out.splitlines()[-1]
+    transfer = _only_transfer()
+    tid, target = transfer.transfer_id, transfer.target_session
+    tail = (
+        f"the source session {SID} is handed off and its tab closes once it is idle."
+        if outside
+        else "this session is handed off and closes after this turn. Make no further tool calls."
+    )
+    assert line == f"finalized: session {target} accepted transfer {tid}; {tail}"
+    # the relay hook that runs `start -X` reads the transfer id with this pattern
+    assert re.findall(r"\btransfer (t[0-9a-f]{12})\b", line) == [tid]
 
 
 def test_start_refuses_while_work_is_in_flight(
