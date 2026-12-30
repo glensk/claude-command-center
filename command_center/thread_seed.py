@@ -21,6 +21,9 @@ tables (:mod:`command_center.shared_store`): ``ccc_threads`` and ``ccc_sessions`
   member that handed off, ``ended_at`` = its successor's ``handed_off_at`` with
   ``end_reason = 'handed_off'``; the current member's lifecycle stays the hooks' business.
 
+A store with the owner's views is refused: only its own program writes it, and a session it
+lacks comes back with its next start or handover.
+
 Idempotent: the plan is read first and a run with nothing to insert opens no write
 transaction, so a second run writes nothing. The write re-plans inside one guarded
 ``BEGIN IMMEDIATE`` (component, maintenance, epoch). ``-S/--store`` names the shared file
@@ -271,8 +274,13 @@ def seed(
         raise SeedError(f"no shared store at {store_path} (ccc never creates it)")
     state = connect_ro(state_db)
     try:
-        ro, _views = shared_store.open_reader(store_path, 2)
+        ro, views = shared_store.open_reader(store_path, 2)
         try:
+            if views:
+                raise SeedError(
+                    "this store is written by its own program only; a session it lacks "
+                    "comes back with its next start or handover"
+                )
             plan = plan_seed(state, ro)
         finally:
             ro.close()

@@ -13,6 +13,7 @@ from __future__ import annotations
 # pylint: disable=redefined-outer-name  # pytest fixtures
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -101,6 +102,7 @@ def test_the_throttle_and_guards_are_the_hook_beats() -> None:
     assert entrypoint.SHARED_BACKEND_KEY == shared_store.BACKEND_KEY
     assert entrypoint.SHARED_MAINTENANCE == shared_store.MAINTENANCE
     assert entrypoint.SHARED_EPOCH_KEY == shared_store.EPOCH_KEY
+    assert entrypoint.SHARED_VIEWS_VERSION == shared_store.VIEWS_VERSION
     assert f"CREATE TABLE IF NOT EXISTS {entrypoint.SHARED_PINS_TABLE} (" in (
         shared_store.PRIVATE_SCHEMA
     )
@@ -209,6 +211,41 @@ def test_nothing_pinned_yet_writes_nothing(
     _config(home, shared)
     assert _serve(capsys)[0] == 0
     assert _beat(shared) == 1
+
+
+@pytest.mark.parametrize("when", ["before", "number", "file"])
+def test_a_file_with_views_gets_no_beat_even_if_it_came_meanwhile(
+    home: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+) -> None:
+    """Only the owner's program writes it; the statusline may sleep between look and lock."""
+    shared = _shared_file(tmp_path, last_beat=1)
+    _config(home, shared)
+    old = tmp_path / "old.sqlite3"
+
+    asked: list[object] = []
+
+    def switch(*args: object) -> str:
+        asked.extend(args)
+        if when == "file":
+            shutil.copy(shared, tmp_path / "new.sqlite3")
+            shared.rename(old)
+            (tmp_path / "new.sqlite3").rename(shared)
+        conn = sqlite3.connect(shared)
+        conn.execute("PRAGMA user_version = 1000")
+        conn.close()
+        return "1"
+
+    if when == "before":
+        switch()
+    monkeypatch.setattr(entrypoint, "_pinned_epoch", switch)
+    assert _serve(capsys)[0] == 0
+    assert bool(asked) is (when != "before")
+    assert _beat(shared) == 1 and (when != "file" or _beat(old) == 1)
+    assert not (tmp_path / "timing.jsonl").exists()
 
 
 def test_no_row_or_no_file_writes_nothing(

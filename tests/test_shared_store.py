@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from viewstore import add_views
 
 from command_center import cli, config, hooks, install, shared_lifecycle, shared_store
 from command_center.models import Status
@@ -331,36 +330,6 @@ def test_reparenting_is_refused_when_the_stray_root_holds_an_obligation(shared: 
         assert s.op(res.op.op_id).state == "failed"  # type: ignore[union-attr]
     assert _current(shared, src) == 0  # the source stays current
     assert _member(shared, new)[:2] == (new, 0)
-
-
-@pytest.mark.parametrize(
-    ("claims", "damage", "outcome", "state"),
-    [
-        ({7: "src"}, "", "accepted", "accepted"),
-        ({7: "src", 8: "new"}, "", "quarantined", "failed"),
-        ({7: "src", 1000001: "new"}, "", "quarantined", "failed"),
-        ({7: "src"}, "DROP VIEW core_claim_v1", None, "reserved"),
-    ],
-)
-def test_reparenting_asks_the_claims_of_a_store_with_views(
-    shared: Path, claims: dict[int, str], damage: str, outcome: str | None, state: str
-) -> None:
-    """Without a ``holdings`` table every target held nothing: its claims were merged away."""
-    add_views(shared, claims)
-    with _open(shared) as s:
-        s.start_root("src", 1)
-        s.start_root("new", 1)
-        res = s.reserve("src", "new", "continue", 2)
-        assert res is not None and res.op is not None
-        if damage:
-            s.conn.execute(damage)
-        assert s.commit(res.op.op_id, 3) == outcome
-        assert s.op(res.op.op_id).state == state  # type: ignore[union-attr]
-    moved = outcome == "accepted"
-    held = _q(shared, "SELECT ticket, session FROM claim WHERE ended IS NULL")
-    assert dict(held) == ({7: "new"} if moved else claims)
-    assert _current(shared, "src") == int(moved)
-    assert _member(shared, "new")[:2] == (("src", 1) if moved else ("new", 0))
 
 
 def test_a_fork_sibling_loses_the_reservation_and_learns_the_winner(shared: Path) -> None:

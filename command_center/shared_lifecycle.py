@@ -28,6 +28,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
     _direct_run(__file__)
 
+# pylint: disable=wrong-import-position  # the direct-run shim comes first
 import sqlite3
 from typing import TYPE_CHECKING
 
@@ -89,18 +90,7 @@ def _session_start(
             shared.start_root(sid, now, cwd=cwd)  # self-heal a start ccc missed
         return
     if source == "clear":
-        prev = shared.take_clear(sid, proc, shared_store.tab_key(), now)
-        if prev and not known:
-            res = shared.reserve(prev, sid, "clear", now)
-            if res is not None and res.status == "reserved" and res.op is not None:
-                if shared.commit(res.op.op_id, now, cwd=cwd) == "accepted":
-                    shared.end(prev, now, "handed_off")
-                    shared.map_incarnation(sid, proc, 0, now)
-                    return
-            shared_store.log_line(f"clear {prev} -> {sid}: no join ({res})")
-        if shared.session_row(sid) is None:
-            shared.start_root(sid, now, cwd=cwd)
-            shared.map_incarnation(sid, proc, 0, now)
+        shared.join_clear(sid, proc, shared_store.tab_key(), now, cwd=cwd)
         return
     if source == "resume" and known:
         shared.resume(sid, now, proc)
@@ -132,8 +122,21 @@ def session_end(store: Store, sid: str, reason: object, *, done: bool) -> None:
         shared_store.log_line(f"session-end {sid}: {type(exc).__name__}: {exc}")
 
 
+def user_prompt(store: Store, sid: str, cwd: str = "") -> None:
+    """UserPromptSubmit: the throttled beat; with the owner's program a ``/clear`` join that
+    the session's start could not finish."""
+    try:
+        shared = _open(store, busy_ms=shared_store.BEAT_BUSY_MS)
+        if shared is None:
+            return
+        with shared:
+            shared.prompt(sid, shared_store.process_key(), shared_store.now_ms(), cwd=cwd)
+    except (sqlite3.Error, OSError):
+        pass  # advisory: never fails a hook
+
+
 def beat(store: Store, sid: str) -> None:
-    """Stop / UserPromptSubmit / PostToolUse / statusline: the throttled ``last_beat``."""
+    """Stop / PostToolUse: the throttled ``last_beat`` (nothing with the owner's program)."""
     try:
         shared = _open(store, busy_ms=shared_store.BEAT_BUSY_MS)
         if shared is None:

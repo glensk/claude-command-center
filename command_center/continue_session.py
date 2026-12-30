@@ -4914,7 +4914,7 @@ def _shared_commit(store: Store, transfer: Any) -> _Publication:
         with shared:
             now = now_ms()
             shared.mark_committing(tid, now)
-            outcome = shared.commit(tid, now, cwd=transfer.cwd)
+            outcome = shared.commit(tid, now, cwd=transfer.cwd, end_source=True)
             if outcome is None:
                 return _Publication("unavailable")
             if outcome in _PUBLISHED:
@@ -4966,7 +4966,7 @@ def _shared_heal_accepted(store: Store, transfer: Any) -> None:
                 return
             now = now_ms()
             shared.mark_committing(op.op_id, now)
-            if shared.commit(op.op_id, now, cwd=transfer.cwd) in _PUBLISHED:
+            if shared.commit(op.op_id, now, cwd=transfer.cwd, end_source=True) in _PUBLISHED:
                 shared.transfer_end(op, now)
     except (sqlite3.Error, OSError) as exc:
         _shared_log(f"heal {transfer.transfer_id}: {type(exc).__name__}: {exc}")
@@ -5065,9 +5065,12 @@ def _old(at: int | None, now: int, grace_ms: int) -> bool:
 
 
 def _commit_op(shared: Any, op: Any, now: int, cwd: str = "") -> str | None:
-    """Finish a pending op's steps 2-3; the outcome word (``None`` = not written)."""
+    """Finish a pending op's steps 2-3; the outcome word (``None`` = not written).
+
+    A relay's source goes on; that of ``continue`` and ``clear`` ends with it."""
+    ends = op.join_kind in (CONTINUE_JOIN, "clear")
     shared.mark_committing(op.op_id, now)
-    outcome: str | None = shared.commit(op.op_id, now, cwd=cwd)
+    outcome: str | None = shared.commit(op.op_id, now, cwd=cwd, end_source=ends)
     return outcome
 
 
@@ -5125,7 +5128,7 @@ def _recover_clear(shared: Any, op: Any, now: int, grace_ms: int) -> str | None:
         return None
     outcome = _commit_op(shared, op, now)
     if outcome in _PUBLISHED:
-        shared.end(op.source_session, now, "handed_off")
+        shared.transfer_end(op, now)
     elif shared.session_row(op.target_session) is None:
         shared.start_root(op.target_session, now)
     return f"op {op.op_id}: /clear join {outcome}"

@@ -606,15 +606,21 @@ def _shared_on() -> bool:
         return False
 
 
-def _shared_beat(sid: str) -> None:
-    """The throttled ``last_beat`` (Design 7); nothing at all with the store off."""
+def _shared_beat(sid: str, *, prompt_cwd: str | None = None) -> None:
+    """The throttled ``last_beat`` (Design 7); nothing at all with the store off.
+
+    *prompt_cwd* (UserPromptSubmit) also lets a ``/clear`` join left over be finished.
+    """
     if not _shared_on():
         return
     try:
         from . import shared_lifecycle  # lazy: only with the shared store on
 
         with Store() as store:
-            shared_lifecycle.beat(store, sid)
+            if prompt_cwd is None:
+                shared_lifecycle.beat(store, sid)
+            else:
+                shared_lifecycle.user_prompt(store, sid, prompt_cwd)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         pass  # advisory: a beat never fails a hook
 
@@ -799,7 +805,7 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
     ):
         _block_prompt(_HANDED_OFF_REASON.format(target8=target[:8]))
         return 0
-    _shared_beat(sid)
+    _shared_beat(sid, prompt_cwd=str(payload.get("cwd") or ""))
     cfg = config.load_config()
     if cfg.switch_intercept and switch_intercept.intercept(sid, str(payload.get("prompt") or "")):
         return 0

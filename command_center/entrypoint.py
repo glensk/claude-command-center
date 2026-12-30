@@ -53,7 +53,8 @@ with ``shared_store_path`` unset it touches no shared file and imports nothing m
 reads the session's stored beat without a lock and writes nothing while that beat is
 younger than 60 s, the hook beat's throttle; a stale beat is one guarded update (the guards
 of :mod:`.shared_store`, restated stdlib-only) with a 0 s busy timeout, skipped when another
-connection holds the write lock. A beat never changes the output or the exit status.
+connection holds the write lock. A shared file with the owner's views gets no beat at all.
+A beat never changes the output or the exit status.
 
 Each output is computed whole (:func:`command_center.bars.aim_line`,
 :func:`command_center.slrender.statusline_text`, shared with ``cli``) before the single
@@ -78,6 +79,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
+# pylint: disable=too-many-lines  # one module serves every fast path, nothing else is loaded
 import io
 import os
 import sqlite3
@@ -359,6 +361,8 @@ SHARED_BACKEND_KEY = "backend"
 SHARED_MAINTENANCE = "maintenance"
 SHARED_EPOCH_KEY = "holder_authority_epoch"
 SHARED_PINS_TABLE = "shared_store_pins"
+#: From this ``user_version`` on only the owner's program writes the file, and nobody beats.
+SHARED_VIEWS_VERSION = 1000
 
 
 class SessionView:  # pylint: disable=too-many-instance-attributes,too-few-public-methods  # a row
@@ -673,9 +677,28 @@ def _beat_guard_ok(con: sqlite3.Connection, pinned: str) -> bool:
     )
 
 
-def _beat_write(con: sqlite3.Connection, sid: str, now_ms: int, pinned: str) -> float | None:
+def _file_id(path: str) -> tuple[int, int]:
+    """Which file *path* names now (``shared_store.file_id``)."""
+    found = os.stat(path)
+    return (found.st_dev, found.st_ino)
+
+
+def _takes_beats(con: sqlite3.Connection) -> bool:
+    """False for a file with the owner's views; its connection then closes without a write."""
+    if int(con.execute("PRAGMA user_version").fetchone()[0]) < SHARED_VIEWS_VERSION:
+        return True
+    if sys.version_info >= (3, 12):
+        con.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    return False
+
+
+def _beat_write(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    con: sqlite3.Connection, sid: str, now_ms: int, pinned: str, path: str, opened: tuple[int, int]
+) -> float | None:
     """The guarded one-row beat update; the write-lock hold in ms, ``None`` if nothing written.
 
+    Under the lock it asks again whether the file still takes beats and *path* still names
+    the file that was *opened*: this process may have slept while another took its place.
     ``BEGIN IMMEDIATE`` with a 0 s busy timeout raises at once when another connection
     holds the write lock (the caller skips the beat).
     """
@@ -684,8 +707,11 @@ def _beat_write(con: sqlite3.Connection, sid: str, now_ms: int, pinned: str) -> 
     con.execute("BEGIN IMMEDIATE")
     started = time.perf_counter()
     try:
-        written = _beat_guard_ok(con, pinned) and (
-            con.execute(
+        written = (
+            _takes_beats(con)
+            and _file_id(path) == opened
+            and _beat_guard_ok(con, pinned)
+            and con.execute(
                 "UPDATE ccc_sessions SET last_beat = ? WHERE session_id = ? "
                 "AND COALESCE(last_beat, 0) < ?",
                 (now_ms, sid, now_ms - BEAT_INTERVAL_MS),
@@ -721,18 +747,18 @@ def _statusline_beat(app_home: str, shared_path: str, sid: str, now_ms: int | No
         if not os.path.isfile(shared_path):
             return False
         now = int(time.time() * 1000) if now_ms is None else now_ms
+        opened = _file_id(shared_path)
         con = sqlite3.connect(shared_path, timeout=0, isolation_level=None)
         try:
             con.execute("PRAGMA busy_timeout = 0")
-            row = con.execute(
-                "SELECT last_beat FROM ccc_sessions WHERE session_id = ?", (sid,)
-            ).fetchone()
+            stored = "SELECT last_beat FROM ccc_sessions WHERE session_id = ?"
+            row = con.execute(stored, (sid,)).fetchone() if _takes_beats(con) else None
             if row is None or int(row[0] or 0) >= now - BEAT_INTERVAL_MS:
                 return False
             pinned = _pinned_epoch(app_home)
             if pinned is None:
                 return False
-            hold = _beat_write(con, sid, now, pinned)
+            hold = _beat_write(con, sid, now, pinned, shared_path, opened)
         finally:
             con.close()
         if hold is None:

@@ -28,7 +28,10 @@ ccc-private bookkeeping (the pinned epoch, the process → incarnation map, a pe
 The owner's file comes in two formats, told apart by its ``user_version`` alone: below
 :data:`VIEWS_VERSION` the owner's ``holdings`` table says what a session holds; from it on
 the view ``core_claim_v1`` does (tp#3876), and readers use :func:`open_reader`. The three
-``ccc_*`` tables and the ``meta`` keys are the same in both.
+``ccc_*`` tables and the ``meta`` keys are the same in both, but from it on only the owner's
+program writes them: :func:`open_shared` then returns the ``ProgramStore`` of
+:mod:`command_center.shared_program`, same methods and same outcome words. A process may
+sleep over the change of the file, so every direct write asks again under its own lock.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 # pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
+# pylint: disable=too-many-lines  # one table family: its readers, guards and direct writes
 import json
 import os
 import sqlite3
@@ -169,17 +173,82 @@ def _number(conn: sqlite3.Connection) -> int:
     return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
+def caller_name() -> str:
+    """This process in the owner's timing log: ``TP_CALLER``, else ``ccc`` and its verb.
+
+    Only the plain words of the command are named (``ccc hook session-start``), never a
+    value of the command line.
+    """
+    said = os.environ.get("TP_CALLER", "").strip()
+    if said:
+        return said[:120]
+    words = sys.argv[1:3] if sys.argv[1:2] == ["hook"] else sys.argv[1:2]
+    plain = [w for w in words if len(w) <= 30 and w.replace("-", "").isalpha()]
+    return " ".join(["ccc", *plain])
+
+
+class StoreConnection(sqlite3.Connection):
+    """A connection that, marked as :attr:`reading`, leaves one line in ``TP_TIMING_LOG``.
+
+    The owner's rule for whoever reads a file with views: its field names, the time from
+    open to close, in one append. Below :data:`VIEWS_VERSION` nothing is marked.
+    """
+
+    reading = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._began = (time.perf_counter(), time.thread_time())
+        super().__init__(*args, **kwargs)
+
+    def close(self) -> None:
+        """Close, then write the line (once; a fault there is no fault of the reader)."""
+        super().close()
+        raw = os.environ.get(TIMING_LOG_ENV, "").strip()
+        if not self.reading or not raw:
+            return
+        self.reading = False
+        began, ended = self._began, (time.perf_counter(), time.thread_time())
+        ms, cpu = (round((now - then) * 1000, 1) for now, then in zip(ended, began, strict=True))
+        row = {
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "verb": "reading",
+            "form": "reading",
+            "ms": ms,
+            "cpu_ms": cpu,
+            "path": "ccc",
+            "caller": caller_name(),
+        }
+        try:
+            row["load1"] = round(os.getloadavg()[0], 1)
+            log = os.open(os.path.expanduser(raw), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(log, (json.dumps(row) + "\n").encode("utf-8", "replace"))
+            finally:
+                os.close(log)
+        except OSError:
+            pass
+
+
+def mark_reader(conn: sqlite3.Connection) -> None:
+    """Make *conn* a reader of a file with views: no write, no checkpoint when it closes."""
+    if sys.version_info >= (3, 12):
+        conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    conn.execute("PRAGMA query_only = ON")
+    if isinstance(conn, StoreConnection):
+        conn.reading = True
+
+
 def _open_views(path: Path, timeout: float) -> sqlite3.Connection:
     """``mode=rw`` with ``query_only``: the owner's rule for readers of a file with views.
 
     Closing does no checkpoint (Python 3.12+): that is the owner's job. Never creates the
     file.
     """
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=timeout)
+    conn = sqlite3.connect(
+        f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=timeout, factory=StoreConnection
+    )
     try:
-        if sys.version_info >= (3, 12):
-            conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-        conn.execute("PRAGMA query_only = ON")
+        mark_reader(conn)
     except sqlite3.Error:
         conn.close()
         raise
@@ -193,9 +262,20 @@ def open_reader(path: Path, timeout: float) -> tuple[sqlite3.Connection, bool]:
     when ``mode=ro`` cannot open the file (a WAL file nobody else has open: it depends on
     SQLite's build). SQLite itself is asked for the number, never the file's header: closing
     a plain file handle drops every POSIX lock this process holds on the database, and with
-    them the protection of a :class:`SharedStore` open in the same process. Raises
-    ``sqlite3.Error`` for a file that cannot be read.
+    them the protection of a :class:`SharedStore` open in the same process. The number is
+    that of the connection returned: the file may be another one after the first look, then
+    the choice is made once more. Raises ``sqlite3.Error`` for a file that cannot be read.
     """
+    for _attempt in range(3):
+        found = _open_by_number(path, timeout)
+        if found is not None:
+            found[0].row_factory = sqlite3.Row
+            return found
+    raise sqlite3.OperationalError("the shared store changes its format while it is opened")
+
+
+def _open_by_number(path: Path, timeout: float) -> tuple[sqlite3.Connection, bool] | None:
+    """One try of :func:`open_reader`; ``None`` when the file lost its views meanwhile."""
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
     refused: sqlite3.OperationalError | None = None
     try:
@@ -208,17 +288,29 @@ def open_reader(path: Path, timeout: float) -> tuple[sqlite3.Connection, bool]:
     except sqlite3.Error:
         conn.close()
         raise
-    if views:
+    if not views:
+        return conn, False
+    conn.close()
+    conn = _open_views(path, timeout)
+    try:
+        if _number(conn) >= VIEWS_VERSION:
+            return conn, True
+        if refused is not None:
+            raise refused
+    except sqlite3.Error:
         conn.close()
-        conn = _open_views(path, timeout)
-        try:
-            if refused is not None and _number(conn) < VIEWS_VERSION:
-                raise refused
-        except sqlite3.Error:
-            conn.close()
-            raise
-    conn.row_factory = sqlite3.Row
-    return conn, views
+        raise
+    conn.close()
+    return None
+
+
+def file_id(path: Path) -> tuple[int, int]:
+    """Which file *path* names now (``stat`` alone: it drops no lock); ``(0, 0)`` = none."""
+    try:
+        found = path.stat()
+    except OSError:
+        return (0, 0)
+    return (found.st_dev, found.st_ino)
 
 
 def process_key() -> str:
@@ -263,7 +355,8 @@ class Succession:  # pylint: disable=too-many-instance-attributes
         return self.state in PENDING_STATES
 
 
-def _succession(row: sqlite3.Row | None) -> Succession | None:
+def succession(row: sqlite3.Row | dict[str, Any] | None) -> Succession | None:
+    """The succession of a table row, or of the same columns in an answer of the owner."""
     if row is None:
         return None
     return Succession(
@@ -303,8 +396,16 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
         self.path = path
         self.private = private
         ensure_private(private)
+        self._file = file_id(path)
         # isolation_level None: the transactions below are explicit (BEGIN IMMEDIATE).
-        self.conn = sqlite3.connect(str(path), timeout=busy_ms / 1000, isolation_level=None)
+        # mode=rw: a file that is gone since the caller looked is an error, never made anew.
+        self.conn: sqlite3.Connection = sqlite3.connect(
+            f"{path.resolve().as_uri()}?mode=rw",
+            uri=True,
+            timeout=busy_ms / 1000,
+            isolation_level=None,
+            factory=StoreConnection,
+        )
         self.conn.row_factory = sqlite3.Row
         self.conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
         self.conn.execute("PRAGMA foreign_keys = ON")
@@ -359,6 +460,17 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
             return f"no {EPOCH_KEY}"
         return None
 
+    def _still_mine(self) -> None:
+        """Refuse unless the file under the lock is one ccc itself writes.
+
+        A process may have slept while the owner put a file with views in its place: then
+        this connection holds either that file or the old one, which nobody reads any more.
+        """
+        if _number(self.conn) >= VIEWS_VERSION:
+            raise Refused("the store has views now: only its own program writes it")
+        if file_id(self.path) != self._file:
+            raise Refused("another file is in the place of the store since it was opened")
+
     def _guard(self, expect: str | None = None) -> str:
         """Refuse unless component, maintenance flag and epoch allow a write; the epoch.
 
@@ -390,6 +502,7 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
         self.conn.execute("BEGIN IMMEDIATE")
         started = time.perf_counter()
         try:
+            self._still_mine()
             epoch = self._guard(expect)
             yield self.conn
         except BaseException:
@@ -463,7 +576,7 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
 
     def op(self, op_id: str) -> Succession | None:
         """The succession of op id *op_id*."""
-        return _succession(
+        return succession(
             self.conn.execute(
                 "SELECT * FROM ccc_thread_successions WHERE op_id = ?", (op_id,)
             ).fetchone()
@@ -471,7 +584,7 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
 
     def pending_for_target(self, sid: str) -> Succession | None:
         """The unsettled succession whose target is *sid*, if any."""
-        return _succession(
+        return succession(
             self.conn.execute(
                 "SELECT * FROM ccc_thread_successions WHERE target_session = ? "
                 "AND state IN ('reserved', 'committing') ORDER BY created_at LIMIT 1",
@@ -485,7 +598,7 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
             "SELECT * FROM ccc_thread_successions "
             "WHERE state IN ('reserved', 'committing') ORDER BY created_at"
         ).fetchall()
-        return [s for s in map(_succession, rows) if s is not None]
+        return [s for s in map(succession, rows) if s is not None]
 
     # -- lifecycle writes -------------------------------------------------------------
 
@@ -670,7 +783,7 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
             tid, gen = str(src["thread_id"]), int(src["generation"])
             current = int(self.thread_row(tid)["current_generation"])  # type: ignore[index]
             if current != gen:
-                winner = _succession(
+                winner = succession(
                     conn.execute(
                         "SELECT * FROM ccc_thread_successions WHERE thread_id = ? AND "
                         "source_generation = ? AND state = 'accepted'",
@@ -686,7 +799,7 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
                     (op, tid, gen, source, target, join_kind, int(inherit_close), now),
                 )
             except sqlite3.IntegrityError:
-                winner = _succession(
+                winner = succession(
                     conn.execute(
                         "SELECT * FROM ccc_thread_successions WHERE thread_id = ? AND "
                         "source_generation = ? AND state IN ('reserved', 'committing')",
@@ -733,16 +846,7 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
 
     @staticmethod
     def _holds_obligation(conn: sqlite3.Connection, sid: str) -> bool:
-        """True when *sid* holds an open claim, drive or plan row in the owner's holdings.
-
-        With the views: an open claim on a ticket or a step. Claims that cannot be read are
-        not "holds nothing": the error goes up and :meth:`commit` writes nothing.
-        """
-        if _number(conn) >= VIEWS_VERSION:
-            claim = conn.execute(
-                "SELECT 1 FROM core_claim_v1 WHERE session = ? AND ended IS NULL LIMIT 1", (sid,)
-            ).fetchone()
-            return claim is not None
+        """True when *sid* holds an open claim, drive or plan row in the owner's holdings."""
         try:
             row = conn.execute(
                 "SELECT 1 FROM holdings WHERE session = ? AND COALESCE(ended, '') = '' "
@@ -754,15 +858,19 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
             return False  # no holdings table (a bare fixture): nothing can be held
         return row is not None
 
-    def commit(self, op_id: str, now: int, *, cwd: str = "") -> str | None:
+    def commit(
+        self, op_id: str, now: int, *, cwd: str = "", end_source: bool = False
+    ) -> str | None:
         """Step 3: publish the successor; the outcome word (``None`` = not written).
 
         ``accepted`` (this call published it), ``already`` (accepted before: a replay is a
         no-op and never reactivates the target), ``cancelled`` / ``failed`` (settled
         otherwise), ``lost`` (the generation CAS lost; the op is marked failed),
         ``quarantined`` (the target's stray root holds an obligation; the op fails),
-        ``missing`` (no such op).
+        ``missing`` (no such op). *end_source* says that :meth:`transfer_end` follows; the
+        owner's program does both in one transaction, here the caller's next call does it.
         """
+        del end_source
         outcome: dict[str, str] = {}
 
         def fn(conn: sqlite3.Connection) -> str:
@@ -873,6 +981,32 @@ class SharedStore:  # pylint: disable=too-many-public-methods  # one table famil
             return str(prev)
         return None
 
+    def join_clear(  # pylint: disable=too-many-arguments
+        self, sid: str, proc: str, tab: str, now: int, *, cwd: str = ""
+    ) -> None:
+        """SessionStart(source=clear): *sid* joins the thread of the session it follows.
+
+        Without a mark, or when the join fails, it starts a thread of its own.
+        """
+        known = self.session_row(sid) is not None
+        prev = self.take_clear(sid, proc, tab, now)
+        if prev and not known:
+            res = self.reserve(prev, sid, "clear", now)
+            if res is not None and res.status == "reserved" and res.op is not None:
+                if self.commit(res.op.op_id, now, cwd=cwd) == "accepted":
+                    self.end(prev, now, "handed_off")
+                    self.map_incarnation(sid, proc, 0, now)
+                    return
+            log_line(f"clear {prev} -> {sid}: no join ({res})")
+        if self.session_row(sid) is None:
+            self.start_root(sid, now, cwd=cwd)
+            self.map_incarnation(sid, proc, 0, now)
+
+    def prompt(self, sid: str, proc: str, now: int, *, cwd: str = "") -> None:
+        """UserPromptSubmit: the throttled beat."""
+        del proc, cwd
+        self.beat(sid, now)
+
 
 class _Abort(Exception):
     """Roll the commit transaction back (the outcome is recorded by the caller)."""
@@ -887,7 +1021,8 @@ def open_shared(
 ) -> SharedStore | None:
     """The shared store, or ``None`` when it is off, missing or unopenable (logged).
 
-    *path* overrides the configured key (``thread-seed -S``). ccc never creates the file.
+    *path* overrides the configured key. ccc never creates the file. From
+    :data:`VIEWS_VERSION` on the store's writes go through the owner's program.
     """
     target = path if path is not None else configured_path(cfg)
     if target is None:
@@ -895,9 +1030,18 @@ def open_shared(
     if not target.is_file():
         log_line(f"open: no shared store at {target}; nothing written")
         return None
+    store: SharedStore | None = None
     try:
-        return SharedStore(target, busy_ms=busy_ms, private=private)
+        store = SharedStore(target, busy_ms=busy_ms, private=private)
+        if _number(store.conn) < VIEWS_VERSION:
+            return store
+        # pylint: disable-next=import-outside-toplevel,cyclic-import  # its base class is here
+        from .shared_program import ProgramStore
+
+        return ProgramStore(store)
     except sqlite3.Error as exc:
+        if store is not None:
+            store.close()
         log_line(f"open {target}: {type(exc).__name__}: {exc}")
         return None
 

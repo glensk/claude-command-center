@@ -2723,8 +2723,30 @@ file: a timing row adds no database write).
 **Two formats of the shared file** (tp#3876), chosen at every read by its `user_version`:
 below 1000 the owner's `holdings` table says what a session holds, from 1000 on the view
 `core_claim_v1`, and pure reads then open the file `mode=rw` with `query_only` (whether
-`mode=ro` works alone depends on SQLite's build). Claims that cannot be read are never
-"holds nothing": the publication is not written, the op stays pending and is retried.
+`mode=ro` works alone depends on SQLite's build). Such a read leaves one line in
+`TP_TIMING_LOG` (`"verb": "reading"`, time from open to close).
+
+**From 1000 on only the owner's program writes the file**
+([`shared_program.py`](../command_center/shared_program.py)): each write above is one call
+of `~/.local/lib/tp-core/bin/tp session …` (`TP_PROGRAM` names another one) with
+`TP_DB_PATH` set to `shared_store_path`; ccc's connections to it cannot write. A program
+that is missing is an error (one log line, nothing written), never a way back to ccc's own
+SQL. Exit 0 is an answer, also `lost` and `quarantined`; 75 is tried once more. No hook
+and no status line sends a beat: the owner looks at the processes itself. The pinned epoch,
+the incarnations and the `/clear` marks stay in `state.db`:
+
+- an accept is one call: it takes the op from `reserved` to `accepted`. `committing` is
+  written only when that call got no answer, for the reconciler to finish;
+- a `/clear` is one call (reserve, accept, end the source); its mark goes only after a
+  definite answer, and the next UserPromptSubmit hook finishes one that is left;
+- a SessionEnd whose process has no noted incarnation is sent only for incarnation 0, so
+  the lost note of a resume never ends a session that a later process goes on with;
+- `ccc thread-seed` refuses: a session the file lacks comes back with its next start or
+  handover.
+
+Below 1000 ccc writes itself, as described above. Each of these writes, the status line's
+beat too, asks for the number and the identity of the file again under its own lock: a
+process may have slept while the owner put another file in its place, then it writes nothing.
 
 Measured 2026-11-21 12:12-16:50 UTC (tp#2372 FB11, `ccc_write` and `slow_tx` rows of
 `TP_TIMING_LOG`): beats ran 368 an hour on average, 414 at peak (1 800 from the statusline
