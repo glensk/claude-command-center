@@ -484,8 +484,9 @@ def test_quota_report_piped_is_never_clipped(
 # ── seat_full: the published seat-full verdict (tp#2877 B3) ──────────────────
 #
 # Relays, staff starts and hand starts read ONE judgement: the relay pick's "source full"
-# rule on `relay_switch_weekly_pct` / `relay_switch_windows`. A stale reading is never
-# full (fail open), an observed hold is, and `best_claude_account` skips a full seat.
+# rule on `relay_switch_weekly_pct` / `relay_switch_windows`. A figure at/over
+# the line is full until its window ends, an observed hold is, and
+# `best_claude_account` skips a full seat.
 
 _TWO_SEATS = {"private": Path("/x"), "work": Path("/y")}
 
@@ -527,13 +528,13 @@ def test_row_seat_full_at_threshold_fresh(monkeypatch: pytest.MonkeyPatch) -> No
     assert "seat_full_reason" not in snap
 
 
-def test_row_not_seat_full_when_stale(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A reading older than the pick's freshness bound proves nothing: never full."""
+def test_row_seat_full_when_stale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An old figure at the line stays full: use never falls before the window ends."""
     old = NOW - quota.PICK_FRESH_SEC - 60
     _seat_snaps(monkeypatch, {"private": usage.Usage(old, _win(5.0), _win(99.0, 86400))})
     row = quota._claude_quota("private", NOW, {})
     assert row.state == quota.AVAILABLE
-    assert row.seat_full is False
+    assert row.seat_full is True
 
 
 def test_row_seat_full_when_blocked_by_hold(monkeypatch: pytest.MonkeyPatch) -> None:

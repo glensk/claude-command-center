@@ -2977,9 +2977,10 @@ reboot-park entry refused for a burst is final (`refused`): never retried or sal
 account instead of the target. After the drain (`-D`) `start` refreshes every Claude
 account's usage once and runs the relay pick of `ccc quota -n <base>`
 (`quota.pick_account`): the successor stays on the base unless the base is proven full (an
-observed block, or a fresh reading at or over `relay_switch_weekly_pct`, default 98, on
-`relay_switch_windows`, default `seven_day`) AND another account is proven to have room; a
-stale, missing or unreadable reading, or both accounts full, stays on the base. It prints
+observed block, or a figure at or over `relay_switch_weekly_pct`, default 98, on a
+`relay_switch_windows` window, default `seven_day`, that has not ended) AND another account is
+proven to have room; a stale reading below the threshold, a missing or unreadable
+one, or both accounts full, stays on the base. It prints
 `account: <base> → <picked> (<reason>)` and stores the pick (base, account, decision,
 reason, time) in the transfer's `account_pick` column; a re-run of the same `start` while
 that transfer is `prepared` / `opened` reuses the stored pick (the line then ends in
@@ -4395,13 +4396,17 @@ filenames); malformed entries are skipped.
 - **Routing a NEW job (`job_account`).** When a job is created **without** an explicit
   account (no `-A`, no account select), the `job_account` config key decides which
   account it bills to: `""` (default) ⇒ the default account (today's behaviour); a
-  configured label ⇒ that account (a hard pin); `"auto"` ⇒ the account with the highest
+  configured label ⇒ that account (a pin); `"auto"` ⇒ the account with the highest
   **required burn rate** `(100 − used%) ÷ hours-to-reset` over its plain 7-day window
   (`seven_day`). Routing to the max saturates the allowance
   that resets *soonest* first and self-balances as it fills (the leader's remaining%
   falls until the other overtakes); a snapshot older than 6h, or an account ≥ 90% used
   while another is usable, is skipped so a routed job never trusts stale data or dies on
-  the hard cap. The stamp is evaluated once, at **creation** (visible/editable in the TUI
+  the hard cap. Whatever the policy, an account that is proven full (`seat_full`, see "The
+  seat-full verdict"), also a pinned or the default one, is passed over when another account
+  that is not in `claude_accounts_disabled` is proven to have room: under `"auto"` the one of
+  those with the highest burn rate, else the first in config order; without one the policy's
+  account stands. The stamp is evaluated once, at **creation** (visible/editable in the TUI
   and the job file's account select), never re-routed on edit. `ccc job-account` prints
   each account's used%, reset, urgency, and the account the policy currently resolves to;
   `ccc job-account -p/--pick` prints only the picked label — the machine-readable form a
@@ -4460,8 +4465,10 @@ output and `-j` are never clipped.
 
 `ccc quota -n LABEL` (a label or that account's config dir) is the ONE account rule every
 successor launcher shares: the successor **stays** on its predecessor's account and
-switches only when the source is proven full — a reading younger than 15 min at or over
-the threshold on a live **gate window**, or an observed block (`ccc quota -m`) — AND another
+switches only when the source is proven full — a figure at or over the threshold on a
+**gate window** that has not ended, whatever the figure's age (use only grows within a
+window; if the stored end is damaged, only while younger than 15 min), or an
+observed block (`ccc quota -m`) — AND another
 configured account is `available` with a reading younger than 15 min below the threshold on
 every live gate window (a window past its reset is not live). The gate is configurable:
 
@@ -4471,8 +4478,8 @@ relay_switch_windows = ["seven_day"]  # gate windows: "seven_day" and/or "five_h
 ```
 
 By default only the weekly window counts, so a full five-hour window never moves a relay
-(an invalid value makes the pick exit 2, naming the key). Stale, missing, malformed or
-unknown evidence, or both accounts full, means stay.
+(an invalid value makes the pick exit 2, naming the key). A stale figure below the
+threshold, missing, malformed or unknown evidence, or both accounts full, means stay.
 
 A label in `claude_accounts_disabled` never hosts a successor: it is never a switch
 target, `-A` naming it exits 2, and a disabled base is left for the first enabled account
@@ -4483,11 +4490,12 @@ applies the same rule and re-decides a stored pick that names a disabled account
 fail-open fallback leaves a disabled base for the first enabled account. Each pick
 refreshes every Claude account ONCE first (skipped for `-A` and for a frozen pick).
 Output: `successor account: <label> (<decision>: <why>)`, or with `-j` the document
-`version` (3), `base`, `account`,
+`version` (4), `base`, `account`,
 `decision` (`stay`/`switch`/`override`), `reason`, `full`, `threshold_pct`, `windows`,
 `fresh_within_s`, `decided_at`, `frozen`, `disabled` (sorted labels) and per-account `evidence` (state, reading age,
 windows, `live_max_pct` over every live window, `gate_max_pct` over the live gate windows —
-the figure the rule reads). `-F FILE` freezes that document (0600, create-only; a concurrent
+the figure room is read from — and `proof_max_pct` over those of them that can prove the
+account full). `-F FILE` freezes that document (0600, create-only; a concurrent
 first pick reads the winner's), so a retried launch reuses the decision and never
 re-measures; a frozen file of an older `version` is re-decided and replaced, one for a
 different base or `-A` exits 2. Exit 0 = decided, 1 = decided but the chosen account is
@@ -4500,9 +4508,10 @@ starts, and `ccc quota` publishes the judgement so no consumer re-derives it (ad
 schema still v2). Every Claude row of `ccc quota -j` (and of `-p claude:<x> -j`) carries
 `seat_full` (always present on a Claude row, `true` or `false`) and `seat_full_pct` (the
 threshold applied). A row is `seat_full` exactly when the pick above would call it a full
-source: an observed cooldown or hold block, or a reading younger than 15 min at or over
-`relay_switch_weekly_pct` on a live `relay_switch_windows` window. A stale or missing
-reading is never full. The payload's top level carries `seat_full_pct` and
+source: an observed cooldown or hold block, or a figure at or over
+`relay_switch_weekly_pct` on a `relay_switch_windows` window that has not ended, whatever
+the figure's age. A missing reading, or one whose window has ended, is never full.
+The payload's top level carries `seat_full_pct` and
 `seat_full_windows`. An invalid config value fails **open** here: every row's `seat_full`
 is `false`, the row's `reason` and the top-level `seat_full_reason` name the key, and the
 top-level `seat_full_pct` / `seat_full_windows` are `null` / `[]`.

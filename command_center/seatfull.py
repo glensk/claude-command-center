@@ -9,8 +9,9 @@ the cooldown store (no network) and keeps ``<app_home>/seat-full.json`` current:
      "at": <epoch>}
 
 ``full`` is the relay pick's own "source full" rule (``quota._source_full`` over
-``quota._pick_evidence``): an observed cooldown/hold block, or a reading younger than
-:data:`FRESH_SEC` at/over the threshold on a live gate window. ``room`` is
+``quota._pick_evidence``): an observed cooldown/hold block, or a figure at/over the
+threshold on a gate window that has not ended, whatever its age (one whose stored end is
+damaged counts only while younger than :data:`FRESH_SEC`). ``room`` is
 ``quota._has_room``: available, fresh, every live gate window below the threshold. ``pct``
 is the highest live gate window (``null`` when there is none). The threshold and windows
 are ccc's ``relay_switch_weekly_pct`` / ``relay_switch_windows``; an invalid value fails
@@ -46,8 +47,12 @@ VERSION = 1
 FILE_NAME = "seat-full.json"
 #: A full verdict is re-stamped at least this often (the Stop hook trusts 15 min).
 REFRESH_SEC = 5 * 60
-#: ``quota.PICK_FRESH_SEC``: a reading older than this proves neither full nor room.
+#: ``quota.PICK_FRESH_SEC``: a reading older than this proves no room.
 FRESH_SEC = 15 * 60
+#: ``quota._WINDOW_LENGTH_SEC`` / ``quota._WINDOW_END_SLACK_SEC``: a stored end further
+#: after the capture than this is damaged and counts as unknown.
+WINDOW_LENGTH_SEC = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
+WINDOW_END_SLACK_SEC = 3600
 #: ``quota._SESSION_STALE_AFTER_SEC`` / ``quota._WEEK_STALE_AFTER_SEC`` per window.
 STALE_AFTER_SEC = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
 #: ``config.RELAY_SWITCH_WINDOW_NAMES``.
@@ -135,7 +140,11 @@ def judge_account(  # pylint: disable=too-many-arguments,too-many-locals
         blocked_observed = False
         exhausted = any(w[0] >= EXHAUSTED_PCT for w in live.values())
         state_ok = bool(live) and not exhausted
-    full = blocked_observed or (fresh and pct is not None and pct >= threshold)
+    full = blocked_observed or any(
+        live[name][0] >= threshold
+        and (fresh or live[name][1] <= captured + WINDOW_LENGTH_SEC[name] + WINDOW_END_SLACK_SEC)
+        for _pct_used, name in gated
+    )
     room = state_ok and fresh and pct is not None and pct < threshold
     return {
         "full": bool(full),

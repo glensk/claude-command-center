@@ -544,10 +544,11 @@ class ProviderQuota:  # pylint: disable=too-many-instance-attributes  # flat rep
     pre_eligibility: dict[str, Any] = field(default_factory=dict)
     # Claude rows only (tp#2877 B3): THE seat-full judgement every relay, staff start and
     # hand start reads — the relay pick's own "source full" rule (an observed cooldown/hold
-    # block, or a reading younger than ``PICK_FRESH_SEC`` at/over ``relay_switch_weekly_pct``
-    # on a live ``relay_switch_windows`` window). ``seat_full_pct`` is the threshold applied
-    # (``None`` when the config is invalid: then ``seat_full`` is False, fail open, and the
-    # row's ``reason`` says why). ``None`` on every other kind (dropped from the JSON).
+    # block, or a figure at/over ``relay_switch_weekly_pct`` on a ``relay_switch_windows``
+    # window that has not ended, whatever the figure's age). ``seat_full_pct`` is the
+    # threshold applied (``None`` when the config is invalid: then ``seat_full`` is False,
+    # fail open, and the row's ``reason`` says why). ``None`` on every other kind (dropped
+    # from the JSON).
     seat_full: bool | None = None
     seat_full_pct: float | None = None
 
@@ -3086,22 +3087,29 @@ def _rehydrate(raw: dict[str, Any]) -> ProviderQuota:
 #
 # The ONE implementation of the account rule every successor launcher shares (the staff
 # relay, the staff start, the ccc relay hook): a successor STAYS on its predecessor's
-# account and switches only when the source is PROVEN full — a fresh reading at/over the
+# account and switches only when the source is PROVEN full — a figure at/over the
 # configured threshold (``relay_switch_weekly_pct``, default 98) on one of the configured
-# gate windows (``relay_switch_windows``, default the weekly ``seven_day`` only), or an
+# gate windows (``relay_switch_windows``, default the weekly ``seven_day`` only) that has
+# not ended (use only grows within a window, so the figure's age does not matter), or an
 # observed block (cooldown/hold) — while another account is PROVEN to have room:
 # available, with a fresh reading below the threshold on every live gate window. A
 # window outside the gate (by default the five-hour one) never triggers a switch.
-# Anything unproven (stale, missing, malformed, unknown) or both sides full → stay,
-# because a wrong switch costs the successor its cache and a flap costs a relay. The
-# decision and its evidence can be frozen in a file, so a retried launch never re-decides.
+# Anything unproven (a stale figure below the threshold, missing, malformed, unknown)
+# or both sides full → stay, because a wrong switch costs the successor its cache
+# and a flap costs a relay. The decision and its evidence can be frozen in a file, so a
+# retried launch never re-decides.
 
-#: A reading older than this is stale for a pick (the pick refreshes once first).
+#: A reading older than this proves no room (the pick refreshes once first).
 PICK_FRESH_SEC = 15 * 60
 #: Version of the pick document (and of a frozen pick file). 2 (tp#2149): the gate is
 #: the configured windows/threshold (``gate_max_pct``); an older frozen file is re-decided.
 #: 3 (tp#2558): a ``claude_accounts_disabled`` label is never picked (doc key ``disabled``).
-PICK_VERSION = 3
+#: 4: a figure at/over the threshold proves the account full until its window ends.
+PICK_VERSION = 4
+#: How long after the capture each window can end at the latest. A stored end beyond this
+#: (plus :data:`_WINDOW_END_SLACK_SEC`) is damaged: then the end counts as unknown.
+_WINDOW_LENGTH_SEC = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
+_WINDOW_END_SLACK_SEC = 3600
 STAY, SWITCH, OVERRIDE = "stay", "switch", "override"
 
 
@@ -3131,13 +3139,14 @@ def _pick_evidence(row: ProviderQuota, now: int, gate: Iterable[str]) -> dict[st
     """What the pick knew about one account: state, reading age and its live windows.
 
     ``live_max_pct`` is the highest live window of any kind (information only);
-    ``gate_max_pct`` the highest live window among the *gate* windows — the one figure
-    the switch rule reads.
+    ``gate_max_pct`` the highest live window among the *gate* windows — the figure proven
+    room is read from; ``proof_max_pct`` the highest of those that can prove the account
+    full: any age while the window's end is known, else only a fresh one.
     """
     reading_at = max((w.evidence_at for w in row.windows.values()), default=0)
     fresh = bool(reading_at) and not row.malformed and now - reading_at <= PICK_FRESH_SEC
     live = {name: w for name, w in row.windows.items() if not w.stale}
-    gated = set(gate)
+    gated = {name: w for name, w in live.items() if name in set(gate)}
     return {
         "state": row.state,
         "reason": row.reason,
@@ -3150,21 +3159,31 @@ def _pick_evidence(row: ProviderQuota, now: int, gate: Iterable[str]) -> dict[st
             for name, w in row.windows.items()
         },
         "live_max_pct": max((w.used_pct for w in live.values()), default=None),
-        "gate_max_pct": max(
-            (w.used_pct for name, w in live.items() if name in gated), default=None
+        "gate_max_pct": max((w.used_pct for w in gated.values()), default=None),
+        "proof_max_pct": max(
+            (w.used_pct for w in gated.values() if fresh or (_end_known(w) and not row.malformed)),
+            default=None,
         ),
     }
 
 
-def _source_full(ev: dict[str, Any], threshold: float) -> bool:
-    """True when the evidence PROVES the account full: observed block, or fresh ≥ *threshold*.
+def _end_known(win: WindowState) -> bool:
+    """True when *win*'s stored end is one its window can have (see :data:`_WINDOW_LENGTH_SEC`)."""
+    length = _WINDOW_LENGTH_SEC.get(win.name)
+    return length is not None and win.resets_at <= win.evidence_at + length + _WINDOW_END_SLACK_SEC
 
-    "Fresh" is a reading inside :data:`PICK_FRESH_SEC`; only the live gate windows count.
+
+def _source_full(ev: dict[str, Any], threshold: float) -> bool:
+    """True when the evidence PROVES the account full: observed block, or a figure ≥ *threshold*.
+
+    Only gate windows that have not ended count. Use only grows within a window, so the
+    figure holds until the window ends, whatever its age; with no usable end it holds for
+    :data:`PICK_FRESH_SEC`.
     """
     if ev["state"] == BLOCKED and ev["source"] in ("cooldown", "hold"):
         return True
-    top = ev["gate_max_pct"]
-    return bool(ev["fresh"]) and top is not None and top >= threshold
+    top = ev["proof_max_pct"]
+    return top is not None and top >= threshold
 
 
 def _has_room(ev: dict[str, Any], threshold: float) -> bool:
@@ -3308,6 +3327,23 @@ def claude_rows(labels: Iterable[str], now: int) -> dict[str, ProviderQuota]:
     """The Claude quota row of each label, cache only (no Codex/Copilot work)."""
     cooldowns = read_cooldowns(now)
     return {label: _claude_quota(label, now, cooldowns) for label in labels}
+
+
+def judge_accounts(labels: Iterable[str], now: int) -> dict[str, tuple[bool, bool]]:
+    """``{label: (full, room)}`` by the pick's own rule, cache only; never raises.
+
+    An invalid threshold config judges nothing: no account is full and none has room.
+    """
+    threshold, windows, _error = seat_full_policy()
+    if threshold is None:
+        return {label: (False, False) for label in labels}
+    evidence = {
+        label: _pick_evidence(row, now, windows) for label, row in claude_rows(labels, now).items()
+    }
+    return {
+        label: (_source_full(ev, threshold), _has_room(ev, threshold))
+        for label, ev in evidence.items()
+    }
 
 
 def read_frozen_pick(path: Path) -> dict[str, Any] | None:

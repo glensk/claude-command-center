@@ -68,7 +68,7 @@ def test_policy_empty_picks_default_account(
 def test_policy_explicit_label_pins_that_account(
     accounts_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A configured label is a hard pin to that account's dir."""
+    """A configured label is a pin to that account's dir."""
     _patch_policy(monkeypatch, "work")
     assert routing.pick_job_account(now=1000) == ("work", str(accounts_env["work"]))
 

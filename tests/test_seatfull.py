@@ -22,6 +22,8 @@ def test_constants_equal_their_sources() -> None:
         "five_hour": quota._SESSION_STALE_AFTER_SEC,
         "seven_day": quota._WEEK_STALE_AFTER_SEC,
     }
+    assert seatfull.WINDOW_LENGTH_SEC == quota._WINDOW_LENGTH_SEC
+    assert seatfull.WINDOW_END_SLACK_SEC == quota._WINDOW_END_SLACK_SEC
     assert seatfull.WINDOW_NAMES == tuple(config.RELAY_SWITCH_WINDOW_NAMES)
     assert seatfull.COOLDOWNS_NAME == quota._COOLDOWNS_NAME
     assert seatfull.EXHAUSTED_PCT == quota._EXHAUSTED_PCT

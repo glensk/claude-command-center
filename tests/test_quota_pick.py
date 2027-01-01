@@ -1,13 +1,13 @@
 """The relay successor's account pick (``ccc quota -n/--next-from``).
 
 The rule (Decision 1 of the lean-relay plan, tp#2149): a successor STAYS on its
-predecessor's account. It switches only when a FRESH source reading of a gate window
+predecessor's account. It switches only when the source's figure of a gate window not ended
 (``relay_switch_windows``, default the weekly ``seven_day`` only) is at/over the threshold
 (``relay_switch_weekly_pct``, default 98 %) or the source is observed blocked, AND the other
 account is available with a fresh reading below the threshold on every live gate window.
-A five-hour window never triggers a switch by default. Stale, missing or unknown evidence —
-or both accounts full — means stay. The decision and its evidence are frozen, so a retry
-never changes account.
+A five-hour window never triggers a switch by default. Missing or unknown evidence, a stale
+alternative or both accounts full means stay. The decision and its evidence are frozen, so a
+retry never changes account.
 
 Every failure here is silent and expensive: a successor opened on a full account burns a
 request and a relay; one that flaps between accounts on stale numbers loses its cache.
@@ -227,16 +227,20 @@ def test_quota_pick_switches_off_a_blocked_source(
     assert out["evidence"]["work"]["state"] == quota.BLOCKED
 
 
-# ── stale and unknown evidence → stay ────────────────────────────────────────────
+# ── a source with a damaged end, a stale or unknown alternative → stay ───────────
 
 
-def test_quota_pick_stale_source_stays(meter: _Usage, capsys: pytest.CaptureFixture[str]) -> None:
-    meter.set("work", 99.0, 99.0, age=quota.PICK_FRESH_SEC + 1)
+def test_quota_pick_damaged_end_counts_only_while_fresh(
+    meter: _Usage, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An end no window can have (milliseconds) never pins an account as full for a week."""
     meter.set("private", 5.0, 5.0)
-    code, out = _pick(capsys)
-    assert (out["account"], out["decision"]) == ("work", "stay")
+    for age, expected in ((60, "private"), (quota.PICK_FRESH_SEC + 1, "work")):
+        damaged = usage.Window(used_percentage=99.0, resets_at=(NOW + 86400) * 1000)
+        meter.snaps["work"] = usage.Usage(NOW - age, None, damaged)
+        code, out = _pick(capsys)
+        assert (code, out["account"]) == (0, expected)
     assert "stale" in out["reason"]
-    assert code == 0  # stale evidence proves nothing: not reported as full
 
 
 def test_quota_pick_stale_alternative_stays_and_exits_1_with_valid_json(
@@ -366,12 +370,13 @@ def test_quota_pick_frozen_record_of_another_base_exits_2(
     assert "frozen" in capsys.readouterr().err
 
 
-def test_quota_pick_version_1_frozen_record_is_re_decided(
-    meter: _Usage, capsys: pytest.CaptureFixture[str], tmp_path: Path
+@pytest.mark.parametrize("version", [1, 3])
+def test_quota_pick_older_frozen_record_is_re_decided(
+    meter: _Usage, capsys: pytest.CaptureFixture[str], tmp_path: Path, version: int
 ) -> None:
-    """A pick frozen under the old 97 %-any-window rule is replaced by a fresh decision."""
+    """A pick frozen under an older rule is replaced by a fresh decision."""
     record = tmp_path / "account-pick.json"
-    old = {"version": 1, "base": "work", "account": "private", "decision": "switch"}
+    old = {"version": version, "base": "work", "account": "private", "decision": "switch"}
     record.write_text(json.dumps(old), encoding="utf-8")
     assert quota.read_frozen_pick(record) is None
     meter.set("work", 99.0, 50.0)  # full only under the old rule
@@ -495,7 +500,7 @@ def test_quota_pick_disabled_seat_none_enabled_stays_on_base(
 def test_quota_pick_disabled_seat_v2_frozen_record_is_re_decided(
     meter: _Usage, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """A v2 pick (decided without the disabled rule) is re-decided under v3."""
+    """A v2 pick (decided without the disabled rule) is re-decided."""
     _configure('claude_accounts_disabled = ["private"]')
     record = tmp_path / "account-pick.json"
     old = {"version": 2, "base": "work", "account": "private", "decision": "switch"}
@@ -506,7 +511,7 @@ def test_quota_pick_disabled_seat_v2_frozen_record_is_re_decided(
     code, out = _pick(capsys, freeze=str(record))
     assert code == 1
     assert (out["account"], out["frozen"]) == ("work", False)
-    assert json.loads(record.read_text(encoding="utf-8"))["version"] == 3
+    assert json.loads(record.read_text(encoding="utf-8"))["version"] == quota.PICK_VERSION
 
 
 @pytest.mark.parametrize(

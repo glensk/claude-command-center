@@ -336,7 +336,7 @@ DEFAULTS: dict[str, object] = {
     "codex_model_refusal_ttl_h": 24,
     # RELAY ACCOUNT SWITCH (tp#2149): a relay successor (``ccc quota -n``) stays on its
     # predecessor's Claude account and switches only when that account is PROVEN at/over
-    # ``relay_switch_weekly_pct`` on one of ``relay_switch_windows`` (fresh reading) or
+    # ``relay_switch_weekly_pct`` on one of ``relay_switch_windows`` (until it ends) or
     # observed blocked, AND another account is available and fresh below the same
     # threshold on those windows. Default: the weekly window at 98 %, so a full five-hour
     # window never moves a relay. Percent 1..100; windows a non-empty subset of
