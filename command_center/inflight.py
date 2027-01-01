@@ -347,7 +347,7 @@ def staff_doorbell(agent: str) -> Callable[[str], bool]:
     return disposable
 
 
-# ``[path/]tp[.py] wake-wait WORDS [2>&1]``: a closed grammar (tp#2557), see
+# ``[path/]tp[.py] wake-wait|wake wait WORDS [2>&1]``: a closed grammar (tp#2557), see
 # :func:`wake_wait_session`.
 _WAKE_WAIT_PROG_RE = re.compile(r"(?:\S*/)?tp(?:\.py)?")
 _WAKE_WAIT_TRAILER_RE = re.compile(r"\s2>&1$")
@@ -374,9 +374,10 @@ def wake_wait_session(command: str) -> str | None:
     """The session a ``tp wake-wait`` doorbell command waits for, else ``None``.
 
     A CLOSED grammar (fail closed): the whole stripped command is ``[path/]tp[.py]
-    wake-wait`` followed only by ``-S X`` / ``-SX`` / ``--session X`` / ``--session=X``
-    (the last one wins), ``-t N`` / ``-tN`` / ``--timeout N`` / ``--timeout=N`` (*N*
-    digits), ``-j`` / ``--json`` and a trailing ``2>&1``. Any other word (argparse
+    wake-wait``, or ``wake wait`` in the new spelling, followed only by ``-S X`` / ``-SX``
+    / ``--session X`` / ``--session=X`` (the last one wins), ``-t N`` / ``-tN`` /
+    ``--timeout N`` / ``--timeout=N`` (*N* digits; ``--seconds`` is the same flag),
+    ``-j`` / ``--json`` and a trailing ``2>&1``. Any other word (argparse
     abbreviations, combined short flags), a leading assignment or ``cd … &&``, any of
     ``; & | $ ` < > ( )`` or a newline outside that trailer, a ``shlex`` error or no
     session is ``None``.
@@ -384,9 +385,11 @@ def wake_wait_session(command: str) -> str | None:
     words = _plain_words(command)
     if len(words) < 2 or not _WAKE_WAIT_PROG_RE.fullmatch(words[0]):
         return None
-    if words[1] != "wake-wait":
-        return None
-    return _wake_wait_args(words[2:])
+    if words[1] == "wake-wait":
+        return _wake_wait_args(words[2:])
+    if words[1:3] == ["wake", "wait"]:
+        return _wake_wait_args(words[3:])
+    return None
 
 
 def _wake_wait_value(value: str | None, digits: bool) -> str | None:
@@ -408,14 +411,14 @@ def _wake_wait_args(words: list[str]) -> str | None:
         if word in ("-j", "--json"):
             index += 1
             continue
-        if word in ("-S", "--session", "-t", "--timeout"):
-            value = _wake_wait_value(nxt, digits=word in ("-t", "--timeout"))
+        if word in ("-S", "--session", "-t", "--timeout", "--seconds"):
+            value = _wake_wait_value(nxt, digits=word not in ("-S", "--session"))
             index += 2
         elif word.startswith("--session="):
             value = _wake_wait_value(word.split("=", 1)[1], digits=False)
             word = "--session"
             index += 1
-        elif word.startswith("--timeout="):
+        elif word.startswith(("--timeout=", "--seconds=")):
             value = _wake_wait_value(word.split("=", 1)[1], digits=True)
             index += 1
         elif word.startswith("-S") and len(word) > 2:

@@ -2964,8 +2964,8 @@ handoff (the doorbell exits without claiming once the session is superseded) and
 wake the source claimed after the transfer's prepare time, and the successor arms its own
 waiter. Nothing is signalled, and the waiter appears in neither the shell facts nor the
 keep-warm facts (no `restart:` line). Limits: only the literal full own id in a closed grammar
-(`[path/]tp[.py] wake-wait` with `-S/--session`, `-t/--timeout` digits, `-j/--json`, a trailing
-`2>&1`) counts; a `$CLAUDE_CODE_SESSION_ID` form, a short id, another session's id, a pipe, a
+(`[path/]tp[.py] wake-wait`, or `tp wake wait` in the new spelling, with `-S/--session`,
+`-t/--timeout/--seconds` digits, `-j/--json`, a trailing `2>&1`) counts; a `$CLAUDE_CODE_SESSION_ID` form, a short id, another session's id, a pipe, a
 chain or any other word still vetoes. `switch-account` and `close -A` keep their predicates. Because the whole `start`
 call (drain, the providers run one after another, the accept wait, launch and finalize) has
 to fit one Bash tool call, `start` lowers `-w` to `min(-w, 540 − D − Σ handoff_facts

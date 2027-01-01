@@ -363,6 +363,11 @@ _WW_OTHER = "ffffffff-9999-8888-7777-666655554444"
         f"~/bin/tp.py wake-wait -S {_WW_SID} 2>&1",
         f"  tp wake-wait -S {_WW_SID} -t 5 -j 2>&1  ",
         f"tp wake-wait -S {_WW_OTHER} -S {_WW_SID}",  # the last one wins
+        # the new spelling, whose long time flag is --seconds
+        f"tp wake wait -S {_WW_SID}",
+        f"/usr/local/bin/tp wake wait -t 28000 -S {_WW_SID}",
+        f"tp wake wait --session={_WW_SID} --seconds 600 --json 2>&1",
+        f"tp wake wait --seconds=600 -S {_WW_SID}",
     ],
 )
 def test_wake_wait_session_accepts_the_closed_grammar(command: str) -> None:
@@ -389,6 +394,10 @@ def test_wake_wait_session_accepts_the_closed_grammar(command: str) -> None:
         f"echo tp wake-wait -S {_WW_SID}",
         f"tp wake-wait -S {_WW_SID} -t soon",
         f"tp status -S {_WW_SID}",
+        "tp wake wait",
+        f"tp wake -S {_WW_SID}",
+        f"tp wake take -S {_WW_SID}",
+        f"tp wake wait -S {_WW_SID} && make slow",
         "",
     ],
 )
