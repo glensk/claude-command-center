@@ -120,24 +120,32 @@ _GUARDED = (
 def test_a_guarded_line_is_ccc_s_own_by_the_call_at_its_end(
     _claude_home: Path, program: str, owned: bool
 ) -> None:
-    """Counted as foreign it stays beside a new entry, and every edit asks ccc twice."""
+    """A rerun put the plain line back over a guarded one; foreign, it would be doubled."""
     install.install_hooks()
     plain = _load(_claude_home)
     guarded = json.loads(json.dumps(plain))
     lines = []
-    for event, arg in (("PreToolUse", "pre-tool-use"), ("PostToolUse", "post-tool-use")):
+    for event, index, arg in (
+        ("PreToolUse", 0, "pre-tool-use"),
+        ("PostToolUse", 0, "post-tool-use"),
+        ("Stop", 1, "release-locks"),  # the plain `stop` has to stay before it
+    ):
         lines.append(_GUARDED.format(arg=arg, program=program))
-        guarded["hooks"][event][0]["hooks"][0]["command"] = lines[-1]
+        guarded["hooks"][event][index]["hooks"][0]["command"] = lines[-1]
     path = _claude_home / "settings.json"
 
     path.write_text(json.dumps(guarded), encoding="utf-8")
     assert (install.installed_hook_wiring(guarded) == Counter(hookspec.HOOK_SPEC)) is owned
-    assert install.install_hooks() == 0
-    assert (_load(_claude_home) == plain) is owned  # replaced, not doubled
+    for _run in range(2):
+        assert install.install_hooks() == 0
+        assert (_load(_claude_home) == guarded) is owned  # kept, nothing beside it
+    assert len(install.hook_commands(_load(_claude_home))) == len(hookspec.HOOK_SPEC) + (
+        0 if owned else len(lines)
+    )
 
-    path.write_text(json.dumps(guarded), encoding="utf-8")
-    install.install_hooks(uninstall=True)
-    assert install.hook_commands(_load(_claude_home)) == ([] if owned else lines)
+    for _run in range(2):
+        install.install_hooks(uninstall=True)
+        assert install.hook_commands(_load(_claude_home)) == ([] if owned else lines)
 
 
 # ------------------------------ hooks: uninstall ------------------------------ #

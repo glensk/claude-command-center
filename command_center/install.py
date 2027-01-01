@@ -7,7 +7,8 @@ Two installers share this module:
   <event>``). It is **idempotent** (a ccc-owned entry is recognised by its command
   invoking the ``ccc`` binary with ``hook <known-event>``; a rerun replaces ccc's own
   entries in place and never duplicates or touches foreign hooks) and reversible
-  (``uninstall`` strips only ccc-owned entries). Because foreign entries are preserved,
+  (``uninstall`` strips only ccc-owned entries). A line that does something first and
+  ends with that call for its own event is left as it is. Because foreign entries are preserved,
   it **refuses** to install next to a foreign hook that spawns ``ccc hook`` itself (a
   forwarder script) — that would run every one of ccc's hooks twice per event.
 * :func:`install_statusline` sets ccc's status-line command, or — when a foreign
@@ -489,11 +490,32 @@ def installed_hook_wiring(settings: dict) -> Counter[tuple[str, str | None, str]
     return counts
 
 
-def _strip_ccc_hooks(settings: dict) -> None:
-    """Remove every ccc-owned hook entry, dropping now-empty groups / events."""
+def _guarded_hook_arg(command: str) -> str | None:
+    """The hook-arg of a line that does something first and ENDS with ``…ccc hook <event>``.
+
+    ``None`` for the plain three words, for a line ending in anything else, and for one
+    whose ending sits behind a ``#``.
+    """
+    words = command.split()
+    if len(words) <= 3 or any(word.startswith("#") for word in words[:-2]):
+        return None
+    binref, verb, arg = words[-3:]
+    if verb != "hook" or arg not in _HOOK_EVENTS or Path(binref).name != "ccc":
+        return None
+    return arg
+
+
+def _strip_ccc_hooks(settings: dict, *, keep_guarded: bool) -> set[tuple[str, str | None, str]]:
+    """Remove ccc-owned hook entries and the groups this empties; return the kept slots.
+
+    With *keep_guarded*, a guarded line (:func:`_guarded_hook_arg`) wired where
+    :data:`HOOK_SPEC` has its event stays, one per slot. An emptied event keeps its
+    (empty) list, so that a refill does not move its key.
+    """
+    kept_slots: set[tuple[str, str | None, str]] = set()
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
-        return
+        return kept_slots
     for event in list(hooks.keys()):
         groups = hooks[event]
         if not isinstance(groups, list):
@@ -504,39 +526,66 @@ def _strip_ccc_hooks(settings: dict) -> None:
                 new_groups.append(group)
                 continue
             entries = group["hooks"]
-            kept = [
-                e
-                for e in entries
-                if not (isinstance(e, dict) and _is_ccc_hook_command(str(e.get("command", ""))))
-            ]
+            kept = []
+            for entry in entries:
+                command = str(entry.get("command", "")) if isinstance(entry, dict) else ""
+                if not _is_ccc_hook_command(command):
+                    kept.append(entry)
+                    continue
+                arg = _guarded_hook_arg(command) if keep_guarded else None
+                slot = (event, group.get("matcher") or None, arg or "")
+                if slot in HOOK_SPEC and slot not in kept_slots:
+                    kept_slots.add(slot)
+                    kept.append(entry)
             if len(kept) == len(entries):
                 new_groups.append(group)  # untouched foreign group
             elif kept:
                 new_groups.append({**group, "hooks": kept})  # foreign hooks survive
             # else: group was ccc-only → drop it
-        if new_groups:
-            hooks[event] = new_groups
-        else:
-            del hooks[event]
+        hooks[event] = new_groups
+    return kept_slots
 
 
-def _insert_ccc_hooks(settings: dict, ccc: str) -> None:
-    """Append ccc's own hook groups (one per :data:`HOOK_SPEC` entry)."""
+def _insert_ccc_hooks(settings: dict, ccc: str, kept: set[tuple[str, str | None, str]]) -> None:
+    """Add ccc's own hook groups, one per :data:`HOOK_SPEC` entry not in *kept*.
+
+    A group goes last, but before a kept line that :data:`HOOK_SPEC` has after it.
+    """
     hooks = settings.setdefault("hooks", {})
     if not isinstance(hooks, dict):  # defensive: a malformed foreign value
         hooks = settings["hooks"] = {}
-    for event, matcher, arg in HOOK_SPEC:
+    for index, (event, matcher, arg) in enumerate(HOOK_SPEC):
+        if (event, matcher, arg) in kept:
+            continue
         entry = {"type": "command", "command": f"{ccc} hook {arg}"}
         group = {"matcher": matcher, "hooks": [entry]} if matcher else {"hooks": [entry]}
-        hooks.setdefault(event, []).append(group)
+        groups = hooks.setdefault(event, [])
+        later = {a for e, _m, a in HOOK_SPEC[index + 1 :] if e == event}
+        position = next(
+            (n for n, g in enumerate(groups) if _group_hook_args(g) & later), len(groups)
+        )
+        groups.insert(position, group)
+
+
+def _group_hook_args(group: object) -> set[str]:
+    """The ccc hook-args wired in one settings *group*."""
+    entries = group.get("hooks") if isinstance(group, dict) else None
+    if not isinstance(entries, list):
+        return set()
+    args = (_ccc_hook_arg(str(e.get("command", ""))) for e in entries if isinstance(e, dict))
+    return {arg for arg in args if arg}
 
 
 def build_hooks_settings(settings: dict, ccc: str, *, uninstall: bool) -> dict:
     """Return a copy of *settings* with ccc's hooks re-installed (or stripped)."""
     result = copy.deepcopy(settings)
-    _strip_ccc_hooks(result)
+    kept = _strip_ccc_hooks(result, keep_guarded=not uninstall)
     if not uninstall:
-        _insert_ccc_hooks(result, ccc)
+        _insert_ccc_hooks(result, ccc, kept)
+    hooks = result.get("hooks")
+    if isinstance(hooks, dict):
+        for event in [event for event, groups in hooks.items() if groups == []]:
+            del hooks[event]
     return result
 
 

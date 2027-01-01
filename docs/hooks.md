@@ -15,6 +15,11 @@ in place, never touches foreign hooks, backs up `settings.json` before writing, 
 symlink-safely (through a stow symlink to its real target). `-n/--dry-run` prints a unified
 diff; `-u/--uninstall` removes only ccc-owned entries.
 
+One kind of ccc entry is left as it is: a line that does something first and **ends** with
+exactly `…/ccc hook <event>` for the event it is wired on (say, a faster program asked
+first, with ccc as the fallback). `install-hooks` adds no plain entry beside it;
+`-u/--uninstall` removes it like any other ccc entry.
+
 ccc's entries must be the **only path to `ccc hook`**. A hand-wired forwarder script that
 also calls `ccc hook <event>` is foreign to the installer — which preserves foreign hooks by
 contract — so it survives every install and every event it is wired on then runs ccc

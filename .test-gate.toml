@@ -1,0 +1,31 @@
+# Commit test gate, read by `test-gate.py` (schema: `test-gate.py -h`).
+#
+# The one gate: some rules of ccc are followed by a second program too, and
+# tests/core_rules.toml holds a fingerprint of each. A change to a file that holds one
+# runs the comparison before it lands. Bypass once: TEST_GATE_SKIP=1.
+
+version = 1
+
+# The gate runs in a snapshot of the candidate tree; `-m pytest` puts that tree first on
+# sys.path, so it wins over the checkout an editable install points to.
+[python]
+candidates = [".venv/bin/python", "python3"]
+imports = ["pytest", "textual", "websockets", "yaml"]
+hint = "uv sync --all-extras"
+
+[[gate]]
+name = "core-rules"
+paths = [
+    "command_center/accounts.py",
+    "command_center/config.py",
+    "command_center/hooks.py",
+    "command_center/repo_resolver.py",
+    "command_center/store.py",
+    "command_center/termopen.py",
+    "command_center/usagecache.py",
+    "tests/core_rules.toml",
+    "tests/test_core_rules.py",
+    ".test-gate.toml",
+]
+run = ["${PYTHON}", "-m", "pytest", "tests/test_core_rules.py", "-q"]
+timeout_s = 120
