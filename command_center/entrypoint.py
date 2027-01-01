@@ -86,7 +86,7 @@ import sqlite3
 import sys
 from typing import TYPE_CHECKING, Any
 
-from . import __version__, brokenpipe
+from . import __version__, brokenpipe, callcount
 
 if TYPE_CHECKING:
     import argparse
@@ -1000,6 +1000,15 @@ def _fastpath_disabled() -> bool:
 def main(argv: list[str] | None = None) -> int:
     """Console entry point of ``ccc`` (and ``python -m command_center``)."""
     args = sys.argv[1:] if argv is None else list(argv)
+    call = callcount.start(args, _app_home)
+    try:
+        return _run(args)
+    finally:
+        callcount.finish(call)
+
+
+def _run(args: list[str]) -> int:
+    """Answer *args* from a fast path, else from the full ``cli``."""
     serve = {
         "aim": _serve_aim,
         "statusline": _serve_statusline,

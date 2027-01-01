@@ -5713,10 +5713,37 @@ residual risk.
 | `empty_message` / `message_too_long` / `control_characters` / `stdin_required` / `invalid_json` / `invalid_answers` / `invalid_decision_id` / `unknown_field` / `usage` | all                   | usage errors (exit 2)                                                   |
 | `internal`                                                                                                                                                              | all                   | unexpected exception (exit 3)                                           |
 
+## The call count
+
+Every start of `ccc` adds one line to `~/.claude/command-center/calls/<YYYY-MM-DD>.jsonl`: which
+commands run how often, who starts them and what they cost. The file stays on this machine and
+holds names only, never the value of an option, a path or a prompt; a word `ccc` does not know
+is written as `?`. Files older than 14 days are removed. `CCC_NO_COUNT=1` switches the count off
+for the processes that see it. A count never fails a call.
+
+| Key | Meaning |
+| --- | --- |
+| `t` | start, epoch seconds |
+| `v`, `e` | command (empty: bare `ccc`) and its second word, such as the hook event |
+| `o` | names of the options; `-sVALUE` and `-jq` count as their first letter |
+| `k`, `by` | kind of caller (`hook`, `agent`, `launchd`, `shell`, `program`) and its program name |
+| `ms`, `cpu`, `sub` | duration after the start of Python, processor time, that of its children (ms) |
+
+Commands that stay open or become another program (the TUI, `start-job`, `resume`,
+`continue-session start`, …) are written at their start, without the three times. A call killed
+by a signal leaves no line. Starts and processor seconds per command and caller:
+
+```bash
+jq -rs 'group_by([.v, .e, .o, .k, .by])[]
+  | [length, (map((.cpu // 0) + (.sub // 0)) | add / 1000), .[0].v, .[0].e, (.[0].o | join(" ")),
+     .[0].k, .[0].by] | @tsv' ~/.claude/command-center/calls/*.jsonl | sort -rn
+```
+
 ## Layout
 
 ```text
 command_center/
+  callcount.py     one line per start of ccc: names, caller, cost; never a value
   config.py        paths + user tunables (~/.claude/command-center/config.toml)
   models.py        dataclasses, Status enum, pure formatters
   store.py         SQLite store (WAL) — single source of truth
