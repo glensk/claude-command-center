@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from command_center import install
+from command_center import hookspec, install
 
 
 @pytest.fixture(autouse=True)
@@ -40,8 +40,6 @@ def test_install_hooks_fresh_creates_all_events(_claude_home: Path) -> None:
     # Spec-driven on purpose: a hook event added to HOOK_SPEC but not installed (or an
     # event installed under a name `ccc hook` does not accept) is the failure mode this
     # guards — the rate-limit failover's StopFailure hook was exactly that shape.
-    from command_center import hookspec
-
     for event, _matcher, arg in hookspec.HOOK_SPEC:
         assert event in settings["hooks"], f"{event} is in HOOK_SPEC but was not installed"
         commands = [
@@ -106,6 +104,40 @@ def test_install_hooks_rerun_after_ccc_path_change_replaces_not_duplicates(
     stops = _stop_commands(settings)
     # Exactly the two ccc Stop entries, now with the new path — no stale /opt/ccc left.
     assert stops == ["/new/ccc hook stop", "/new/ccc hook release-locks"]
+
+
+#: A settings line that asks another program first and ends with the call of ccc's own hook.
+_GUARDED = (
+    'r="$HOME"/.local/lib/other/bin/ccc; [ -f "$r" ] && [ -s "$r" ] && [ -x "$r" ] && '
+    '[ ! -e "$HOME"/.local/state/other/off ] && {{ "$r" hook {arg}; c=$?; '
+    "[ $c -lt 126 ] && exit $c; }}; exec {program} hook {arg}"
+)
+
+
+@pytest.mark.parametrize(
+    ("program", "owned"), [('"$HOME"/.local/bin/ccc', True), ("/my/other", False)]
+)
+def test_a_guarded_line_is_ccc_s_own_by_the_call_at_its_end(
+    _claude_home: Path, program: str, owned: bool
+) -> None:
+    """Counted as foreign it stays beside a new entry, and every edit asks ccc twice."""
+    install.install_hooks()
+    plain = _load(_claude_home)
+    guarded = json.loads(json.dumps(plain))
+    lines = []
+    for event, arg in (("PreToolUse", "pre-tool-use"), ("PostToolUse", "post-tool-use")):
+        lines.append(_GUARDED.format(arg=arg, program=program))
+        guarded["hooks"][event][0]["hooks"][0]["command"] = lines[-1]
+    path = _claude_home / "settings.json"
+
+    path.write_text(json.dumps(guarded), encoding="utf-8")
+    assert (install.installed_hook_wiring(guarded) == Counter(hookspec.HOOK_SPEC)) is owned
+    assert install.install_hooks() == 0
+    assert (_load(_claude_home) == plain) is owned  # replaced, not doubled
+
+    path.write_text(json.dumps(guarded), encoding="utf-8")
+    install.install_hooks(uninstall=True)
+    assert install.hook_commands(_load(_claude_home)) == ([] if owned else lines)
 
 
 # ------------------------------ hooks: uninstall ------------------------------ #

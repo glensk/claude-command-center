@@ -1,0 +1,48 @@
+# What a second program has carried over from ccc (see test_core_rules.py).
+# print: the fingerprint here. commit: the one of that program which holds the same rule.
+
+# module.name in command_center/; helpers and constants that hold a part of the rule too
+[functions]
+"hooks.dispatch" = { print = "dcf4493c1941aead", commit = "df39a8f" }
+"hooks._is_headless" = { print = "e0b60e01711c1b89", commit = "df39a8f" }
+"hooks._session_id" = { print = "bdcfcd440c1f104d", commit = "df39a8f" }
+"hooks._lock_path" = { print = "5967378c714cfc92", commit = "df39a8f" }
+"hooks._LOCK_TOOLS" = { print = "bed3862787042ce2", commit = "df39a8f" }
+"hooks.handle_pre_tool_use" = { print = "964bde53b3aa4225", commit = "df39a8f" }
+"hooks.handle_post_tool_use" = { print = "cb0a1c5b367bf53d", commit = "df39a8f" }
+"hooks._post_tool_edit" = { print = "7a5eeb37bd271bdb", commit = "df39a8f" }
+"hooks._shared_beat" = { print = "b9fe79a5764307b3", commit = "df39a8f" }
+"hooks.ensure_current_session" = { print = "f53612746820fab1", commit = "df39a8f" }
+"hooks.stamp_terminal_identity" = { print = "b28b84e59ab69393", commit = "df39a8f" }
+"store.Store.acquire_file_lock" = { print = "f1503868b2c598a2", commit = "df39a8f" }
+"store.Store.waiters_on_my_locks" = { print = "ca78abcd6e46b671", commit = "df39a8f" }
+"store.lock_identity" = { print = "76ce1d0e0bf376dd", commit = "df39a8f" }
+"repo_resolver.lookup" = { print = "1eefc8837eb35eb2", commit = "df39a8f" }
+"repo_resolver._lookup" = { print = "c21a3c826fbd56f4", commit = "df39a8f" }
+"repo_resolver._tail" = { print = "533acb32c4c3bb31", commit = "df39a8f" }
+"repo_resolver._real" = { print = "d7f6bebe4c5966e3", commit = "df39a8f" }
+"repo_resolver.module_path" = { print = "0e4a72853ccc059d", commit = "df39a8f" }
+"repo_resolver._load" = { print = "af314f41fa0f3d02", commit = "df39a8f" }
+"repo_resolver._registry" = { print = "536c4ba7ba1ef424", commit = "df39a8f" }
+"repo_resolver.API_VERSION" = { print = "441ca775eeee3a5c", commit = "df39a8f" }
+"accounts.env_config_dir" = { print = "a2bc00cb08cf5ef6", commit = "df39a8f" }
+"accounts.default_config_dir" = { print = "33d38369d33aeaf4", commit = "df39a8f" }
+"accounts._resolve" = { print = "8c1e4728e70cb656", commit = "df39a8f" }
+"termopen.valid_request_id" = { print = "517e85c892859791", commit = "df39a8f" }
+"termopen._REQUEST_ID_RE" = { print = "8f5f514c82cd6578", commit = "df39a8f" }
+"usagecache.claude_home" = { print = "116d922d8e0a1a55", commit = "df39a8f" }
+"config.ccc_home" = { print = "c838020b143c7d0a", commit = "df39a8f" }
+"config.app_home" = { print = "b900ec9ddcbf489c", commit = "df39a8f" }
+"config.config_path" = { print = "385c467ff508b39f", commit = "df39a8f" }
+"config.db_path" = { print = "c6dab7e24e6d1112", commit = "df39a8f" }
+
+# the two tables, how the store is opened, the lock settings with their defaults
+[store]
+"file_locks" = { print = "e7e84d7d8d242bf7", commit = "df39a8f" }
+"file_lock_waiters" = { print = "06127b565b2ed8f6", commit = "df39a8f" }
+"connection" = { print = "0f319ab2aeb78c8e", commit = "df39a8f" }
+"settings" = { print = "d0ef07cd02faf373", commit = "df39a8f" }
+
+# installed files whose rules ccc uses; skipped where they are missing
+[files]
+"~/.local/lib/coderoot/coderoot.py" = { print = "a512ae4747213f67", commit = "df39a8f" }
