@@ -105,7 +105,7 @@ from datetime import UTC, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
-from . import job_outcome, tp_database
+from . import job_outcome, partlock, tp_database
 from . import reboot_headless as rh
 from . import reboot_park as rp
 from . import reboot_resume as rr
@@ -1075,6 +1075,19 @@ def run(args: argparse.Namespace, deps: TickDeps | None = None) -> int:
 
         return iterm_diagnose.run(args)
     deps = deps or TickDeps()
+    if args.dry_run:  # only looks: it must never make the real tick stand back
+        return _tick_and_tell(args, deps)
+    with partlock.hold(partlock.RESTART_WINDOW) as held:
+        if held:
+            return _tick_and_tell(args, deps)
+    note = partlock.busy_note(partlock.RESTART_WINDOW)
+    job_outcome.report("noop", note)
+    print(json.dumps({"action": "busy", "result": note, "rc": 0}) if args.json else note)
+    return 0
+
+
+def _tick_and_tell(args: argparse.Namespace, deps: TickDeps) -> int:
+    """One tick, its log line, its outcome and its printed answer."""
     rc, record = tick(deps, force=args.force, dry_run=args.dry_run)
     record["rc"] = rc
     if not args.dry_run:

@@ -9,7 +9,7 @@ ccc mark-done
 ```
 
 Then confirm in one short line that the session is marked done. It will show as ✓ in
-`ccc` / `ccc ls` and is exempt from the idle reaper's stale-goal alerts.
+`ccc` / `ccc ls` and is exempt from the idle reaper's deadline alerts.
 
 (To reopen a session marked done by mistake: `ccc mark-done --undo`.)
 

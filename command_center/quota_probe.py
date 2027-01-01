@@ -17,7 +17,8 @@ things surround that request:
   ``ai logs`` shows the hourly spend like any other call.
 * **An hourly LaunchAgent runs it** (:func:`command_center.launchd.quota_probe_plist`),
   and the free row says when the next run is due (``next probe in N min``) — only while
-  that agent's plist is installed; a row with no scheduler behind it promises nothing.
+  that agent's plist is installed or ccc-core's clock has started the probe; a row with no
+  scheduler behind it promises nothing.
 """
 
 from __future__ import annotations
@@ -31,15 +32,17 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
 
     _direct_run(__file__)
 
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
 import json
 import os
 import plistlib
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from . import codex_ledger, config, launchd, usage
+from . import codex_ledger, config, launchd, partlock, usage
 
 #: The ledger ``purpose`` of one probe.
 PURPOSE = "probe-opencode-free"
@@ -50,6 +53,8 @@ TOOL = "opencode-free"
 _ZEN_PREFIX = "opencode/"
 #: ``ai ladders -j`` reads one TOML file; anything slower than this is a hung ai.py.
 _AI_TIMEOUT_SEC = 20
+#: How often ccc-core's clock starts the probe (its record does not say so).
+CLOCK_INTERVAL_SEC = 3600
 
 
 @dataclass
@@ -162,7 +167,7 @@ def _ledger_row(outcome: ProbeOutcome) -> dict[str, Any]:
     return row
 
 
-def run(now: int | None = None) -> ProbeOutcome:
+def _probe(now: int | None) -> ProbeOutcome:
     """Probe once: resolve the target, ask it, store the verdict, write the ledger row.
 
     An inconclusive probe updates NOTHING in the usage cache (a slow network must not
@@ -186,6 +191,12 @@ def run(now: int | None = None) -> ProbeOutcome:
     return outcome
 
 
+def run(now: int | None = None) -> ProbeOutcome | None:
+    """One probe (:func:`_probe`) under its lock; ``None``: another one runs, nothing done."""
+    with partlock.hold(partlock.QUOTA_TEST) as held:
+        return _probe(now) if held else None
+
+
 def installed_interval() -> int:
     """The installed probe agent's ``StartInterval`` in seconds; 0 when it is not installed
     (or its plist is unreadable — a schedule we cannot read is not one we can promise)."""
@@ -196,6 +207,20 @@ def installed_interval() -> int:
         return 0
     interval = data.get("StartInterval") if isinstance(data, dict) else None
     return interval if isinstance(interval, int) and interval > 0 else 0
+
+
+def clock_start() -> int:
+    """Epoch second in which ccc-core's clock last started the probe; 0 when it never did
+    (no record, an unreadable one, or one without a plain number in ``started``)."""
+    record = Path.home() / ".local/state/ccc-core/tick/quota-test.json"
+    try:
+        data = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    started = data.get("started") if isinstance(data, dict) else None
+    if isinstance(started, bool) or not isinstance(started, (int, float)):
+        return 0
+    return max(0, int(started))
 
 
 def last_probe_at(rows: list[dict[str, Any]]) -> int:
@@ -212,11 +237,13 @@ def next_probe_at(last_verdict_at: int = 0) -> int:
     """When the hourly agent runs next: the last probe + the installed interval.
 
     *last_verdict_at* is the usage cache's own probe stamp, for a probe older than the
-    ledger. 0 = no agent installed or no probe ever — the row then says nothing.
+    ledger. Without an installed agent: the clock's last start of the probe + an hour
+    (:func:`clock_start`). 0 = no schedule or no probe ever — the row then says nothing.
     """
     interval = installed_interval()
     if not interval:
-        return 0
+        started = clock_start()
+        return started + CLOCK_INTERVAL_SEC if started else 0
     last = max(last_probe_at(codex_ledger.read_runs()), last_verdict_at)
     return last + interval if last else 0
 

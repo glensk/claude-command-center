@@ -97,14 +97,10 @@ def test_alert_reason_deadline() -> None:
     assert _alert_reason(Session("s", deadline="2026-12-31"), cfg, today) is None
 
 
-def test_alert_reason_stale() -> None:
-    cfg = config.Config(stale_days=7)
-    today = date.today()
-    old = Session("s", last_response_at=now_ms() - 8 * DAY_MS)
-    reason = _alert_reason(old, cfg, today)
-    assert reason is not None and "parked" in reason
-    recent = Session("s", last_response_at=now_ms() - 1 * DAY_MS)
-    assert _alert_reason(recent, cfg, today) is None
+def test_a_long_parked_goal_is_no_alert() -> None:
+    """Regression: every parked session raised a notice each day, over a thousand a week."""
+    old = Session("s", last_response_at=now_ms() - 80 * DAY_MS)
+    assert _alert_reason(old, config.Config(stale_days=7), date.today()) is None
 
 
 def test_plist_content() -> None:

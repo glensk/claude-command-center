@@ -82,7 +82,7 @@ DEFAULTS: dict[str, object] = {
     # paths) so effort never depends on settings.json's effortLevel (unset there = high).
     # One of low|medium|high|xhigh; "" omits the flag (settings.json decides again).
     "launch_effort": "xhigh",
-    "stale_days": 7,  # alert when a goal is parked this long with done unmet
+    "stale_days": 7,  # no effect; kept so that a config.toml which carries it stays valid
     "deadline_warn_days": 2,  # amber badge / alert this many days before a deadline
     # The ONE route for every headless LLM call ccc makes (AIM score/met, summaries,
     # drift, sub-goal derive/grade, short-aim). The command receives the full prompt on

@@ -694,6 +694,10 @@ def run_outcome(report: Any, active: int) -> tuple[str, str]:
     A group or source newly blocked is ``error`` (a delivery or a probe failed for good);
     a fire, delivery, launch, expiry, disarm or release is ``acted``; else ``noop``.
     """
+    from . import partlock
+
+    if report.busy:
+        return "noop", partlock.busy_note(partlock.AWAIT)
     fired = len(report.fired)
     if report.blocked_groups or report.blocked_sources:
         return "error", (

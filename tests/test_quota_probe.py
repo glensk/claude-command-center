@@ -125,7 +125,7 @@ def test_a_served_probe_writes_one_ledger_row_and_the_verdict(
     asked = _stub_probe(monkeypatch, (True, "hallo"))
     outcome = quota_probe.run(NOW)
     assert asked == [config.load_config().opencode_free_model]
-    assert outcome.ok is True and outcome.recorded
+    assert outcome is not None and outcome.ok is True and outcome.recorded
     (row,) = codex_ledger.read_runs()
     assert row["provider"] == "opencode" and row["seat"] == "free" and row["id"] == "opencode:free"
     assert row["purpose"] == "probe-opencode-free"
@@ -244,6 +244,23 @@ def test_no_agent_no_promise(monkeypatch: pytest.MonkeyPatch) -> None:
     _probe_row_at(NOW - 600)
     assert "next_probe_at" not in _free_row(NOW)
     assert quota_probe.next_probe_note(0, NOW) == ""
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (f'{{"started": {NOW - 600}, "ended": null}}', NOW + 3000),
+        ('{"started": "soon"}', 0),
+        ("half a rec", 0),
+    ],
+)
+def test_without_the_agent_the_clock_names_the_next_probe(record: str, expected: int) -> None:
+    """Regression: the row lost its next probe once the clock had replaced the agent."""
+    path = Path.home() / ".local/state/ccc-core/tick/quota-test.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(record, encoding="utf-8")
+    _probe_row_at(NOW - 60)  # a probe by hand does not move the clock
+    assert quota_probe.next_probe_at() == expected
 
 
 def test_installed_agent_schedules_from_the_last_probe(

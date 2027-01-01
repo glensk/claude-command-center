@@ -22,7 +22,7 @@ Design invariants (do not regress):
   (history + score + detached short-aim/score spawn); registration through
   :meth:`Store.create_draft`.
 * **Flock singleton.** ``app_home()/future_sync.lock`` serialises concurrent runs
-  (the launchd WatchPaths trigger, the daemon backstop, detached spawns).
+  (the launchd WatchPaths trigger, detached spawns, a run by hand).
 """
 
 from __future__ import annotations
@@ -1507,7 +1507,7 @@ class _Context:  # pylint: disable=too-many-instance-attributes  # one per-run b
 
 def pad_on(cfg: config.Config) -> bool:
     """Whether the capture pad is served: ``future_pad_enabled``, or the job files (which
-    always included the pad). The watcher/daemon/doctor gates read the same formula."""
+    always included the pad). The watcher/doctor gates read the same formula."""
     return bool(cfg.future_files or cfg.future_pad_enabled)
 
 

@@ -1492,7 +1492,7 @@ Define with `ccc tag add @name type`.
 
 [b]The daemon[/b] a launchd background agent (runs every few minutes) that auto-closes
 idle sessions, runs done-checks, regenerates summaries / next-steps, derives & ticks
-sub-goals, and fires deadline / stale alerts. Toggle it here in Settings (s), or from
+sub-goals, and fires deadline alerts. Toggle it here in Settings (s), or from
 the shell: `ccc daemon --install` / `--uninstall` (one pass now: `ccc daemon`). Check it
 with `launchctl list | grep claude-command-center`; logs in ~/.claude/command-center/."""
 

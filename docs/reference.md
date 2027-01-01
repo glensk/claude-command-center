@@ -176,7 +176,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 **Install & housekeeping**
 
 - `ccc install-hooks` · `ccc install-statusline` · `ccc install-commands` · `ccc install-shell` — the individual installers `ccc init` runs. `install-hooks` and `install-statusline` refuse (exit 1) before any write — no settings backup, no `statusline-chain.sh`, no settings write — when `settings.json` resolves into the Nix store or is not writable; preview with `--dry-run` and make the change in the file's declaration.
-- `ccc daemon [--install|--uninstall|--status|--dry-run]` — the background housekeeper (launchd on macOS, systemd `--user` on Linux).
+- `ccc daemon [--install|--uninstall|--status|--dry-run|-O STEP[,STEP]]` — the background housekeeper (launchd on macOS, systemd `--user` on Linux).
 - `ccc resume-halted [--watch|--dry-run]` — auto-resume rate-limit-halted sessions once the limit resets.
 - `ccc switch-on-limit` (`-s/--session`, `-c/--cwd`, `-t/--transcript`, `-D/--dry-run`) — the rate-limit FAILOVER for one halted session: move it to an account that still has quota instead of waiting for the reset. Spawned by the `StopFailure` hook the instant a turn dies on a limit, and called by the daemon as a backstop. `-D` prints the decision and changes nothing. Exit 0 = a switch was dispatched, 1 = nothing to do (the reason is printed and appended to `events.log`).
 - `ccc continue-session state|template|drain|start|launch|abort|accept|status|collect|facts|lean-check` — hand a session's work to a NEW Claude Code session (its own session id, never `--resume`) from a handoff document; the cheap alternative to the same-session `switch-account` (`/…-cache-write-hit`), whose first turn re-writes the whole conversation into the other organization's prompt cache. `state [-s SID] [-j]` (read-only: AIM, unchecked sub-goals, cwd, account, observed model, `no_codex`, the in-flight inventory, lineage), `template` (the handoff template: the model writes only its three model sections), `collect [-s SID] [-j|-m] [-S] [-p capture|finalize] [-F]` (the code facts a handoff carries: `-m` previews and writes nothing, `-S` captures the in-flight work BEFORE the drain), `drain [-t SEC]` (blocks until the in-flight detector is clear, exit 1 on timeout), `start -A LABEL [-P/--pick] (-f FILE | -C/--capped | -F/--facts-only) [-I/--await-idle] [-X/--outside -s SID [-B/--allow-burst]] [-D/--drain SEC] [-s] [-O] [-E] [-w SEC] [-n] [-j]` (`-P` makes `-A` the base account and picks the successor's account by the relay rule of `ccc quota -n`; `-D` first waits ≤ 60 s for the in-flight detector to clear, else exit 1 with no transfer; `-w` is clamped so the call fits one 600 s Bash call; collect and freeze the facts, compose them with the model part, validate, launch the successor, wait for `accept`, finalize; `-j` prints JSON on a dry run `-n` only, a real start prints plain lines), `start … -L/--later -K/--key KEY [-F | -f FILE [-G/--source-gone]]` (store the validated handoff as a DEFERRED transfer and launch nothing; `-K` makes a retry idempotent, `-F` stores a facts-only salvage for a busy or gone source, `-G` prepares a handoff whose source is gone), `launch <transfer> [-w SEC] [-V iterm\|ghostty] [-I] [-y] [-n] [-j]` (launch an `authorized` deferred transfer as a NEW session; anything else refused; `-y`: you start it yourself; exit 75 = still waits for you), `accept <transfer> [-j]` (in the successor: runs `handoff_hooks`, then accepts), `status [<transfer>|-s SID] [-j|-l]` (state, snapshot, recovery step; `-l` prints the line that starts a stored handoff), `facts <transfer|sid> [-j] [-k KEY]` (read-only: the frozen facts snapshot a handoff was composed from, the place every size cut points to). `lean-check [-s SID] [-j] [-r SEC]` (read-only: may the relay hook hand over by code, `start --facts-only --await-idle` without a model-written turn? `ready` only with an AIM, a next step while the session answered within `-r` seconds (default 3600) or a `collect -S` capture that young, a valid required `handoff_facts` provider and an unconsumed relaunch record with a readable capsule per running subagent; one-line JSON `{"version": 1, "session_id", "ready", "missing": ["aim"|"next_action"|"facts_providers"|"capsule:<agent>"|"session"], "aim", "next_action": "next_step"|"capture"|"", "providers": [names], "agents": [{"id", "capsule"}]}`; exit 0 ready, 1 not; writes nothing, not even the stale-counter reset `state` does). Full story: "Hand a session to a new one" below. Shipped as `/cwork-to-cpriv`, `/cpriv-to-cwork`, `/cwork-continue-in-new-session` and `/cpriv-continue-in-new-session`.
@@ -2511,6 +2511,7 @@ ccc lock-release [file|--all]  # force-release without committing (escape hatch)
 ```commands
 ccc daemon --dry-run -v            # preview: what would be reaped/summarized/alerted
 ccc daemon                         # one pass: delivery sweep, reap idle, done-check, summaries, alerts
+ccc daemon -O figures,tabs         # only these steps of a pass
 ccc daemon --install               # load the launchd agents (daemon every 5 min, await poller, hourly quota probe, future-sync watcher, tab-title watcher)
 ccc daemon --uninstall             # remove them
 ccc daemon --print <prefix>.ccc-future-sync     # print one agent's plist; writes and loads nothing
@@ -2540,6 +2541,33 @@ aim), and *dead-launched* jobs (a `start-job` that never had a turn: parked,
 `prompt_count == 0`, no transcript, despite an inherited aim) — never a row that is
 live, done, or kept. Transcripts persist — resume any reaped session by id.
 Tunables live in `~/.claude/command-center/config.toml`.
+
+#### One at a time, and single steps
+
+Four recurring parts hold a lock while they work, a file in `~/.claude/command-center/`
+taken with `flock`: `ccc daemon` (`housekeeper.lock`), the `ccc await` pass (`await.lock`,
+also when the daemon runs it), `ccc update-window` (`restart-window.lock`) and `ccc quota -P`
+(`quota-test.lock`). A second run does not wait: it does nothing, says so in one line and
+exits 0. The lock ends with the process that holds it, also after a kill. The dry runs of
+`ccc await -r` and `ccc update-window` only look and take no lock; `ccc daemon --dry-run`
+takes it, since it reconciles the rows.
+
+`ccc daemon -O STEP[,STEP]` runs only the named steps of a pass, always in this order:
+
+| Step         | What it does                                                                     |
+| :----------- | :------------------------------------------------------------------------------- |
+| `deliveries` | the delivery sweep (below)                                                       |
+| `sessions`   | reconcile the rows with the live sessions, prune, reap, done-checks, AIM scores and labels, versions, summaries, sub-goals, deadline alerts, panel-server restart |
+| `limits`     | move a halted session to another account, start the `resume-halted` watcher      |
+| `handovers`  | the `continue-session` repair sweep                                              |
+| `figures`    | refresh the usage figures, remove orphaned usage temp files                      |
+| `prompts`    | start due parked prompts, deliver attached ones, run the `ccc await` pass        |
+| `inputs`     | match the input ledger                                                           |
+| `tabs`       | release the marks of closed tabs, sync tab titles                                |
+
+Only `sessions` reconciles: the other steps take the rows as they are. `prompts` judges a
+full account by the figures on file, so name `figures` with it when they may be old. All
+steps together are the whole pass.
 
 #### The delivery sweep (every pass)
 
@@ -4674,7 +4702,9 @@ LLM ladder registry; `AI_BIN` is written into the agent's environment when ccc f
 missing, fails or names no such rung — one model, one request, no fallback routing. Every
 probe, an inconclusive one included, appends one run-ledger row (`provider: opencode`,
 `seat: free`, `purpose: probe-opencode-free`), and while the agent's plist is installed the
-free row carries `next_probe_at` and prints `next probe in N min`.
+free row carries `next_probe_at` and prints `next probe in N min`. Without that plist the time
+comes from the last start that ccc-core's clock recorded, plus an hour
+(`~/.local/state/ccc-core/tick/quota-test.json`, `started` in epoch seconds).
 
 These rows are **visibility only**: no rung in `ai.py`'s ladder, no `_ORACLE_IDS` entry, no
 TUI usage card.

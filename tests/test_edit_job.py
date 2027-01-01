@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from futurestub import FutureEnv, future_env
 
-from command_center import cli, daemon, futuresync, systemdunit
+from command_center import cli, futuresync, systemdunit
 from command_center.future_files import serialize
 from command_center.models import AIM_SET_BY_USER
 from command_center.store import Store
@@ -283,10 +283,10 @@ def test_pad_refused_launch_leaves_error_on_pad(env: Env, monkeypatch: pytest.Mo
     assert len(report.registered) == 1 and not list(env.future_dir.rglob("*.md"))
 
 
-def test_pad_daemon_gate_and_systemd_watcher_keep_trigger(env: Env) -> None:
+def test_pad_alone_keeps_the_watcher_and_the_sync(env: Env) -> None:
     env.cfg.future_pad_enabled = True
     assert systemdunit._vault_features_on(env.cfg)
-    daemon._sync_future_files(env.store, env.cfg)
+    futuresync.run_sync(env.store, env.cfg)
     assert env.pad.exists()  # the pad half ran (self-healed the missing pad)
 
 

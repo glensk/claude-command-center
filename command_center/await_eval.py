@@ -19,8 +19,11 @@ behaviour. A pass:
    :data:`CHANNEL_HEALTH_EVERY_SEC`) — measured here because this is the process that types;
 7. runs the deliveries (:mod:`command_center.await_delivery`).
 
+One pass at a time (:mod:`.partlock`): while another one runs, a pass does nothing and its
+report is ``busy``.
+
 A dry run (``daemon --dry-run``, ``await -r -n``) runs no probe and no delivery; it
-reports what WOULD be probed.
+reports what WOULD be probed, and takes no lock.
 """
 
 from __future__ import annotations
@@ -42,7 +45,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING
 
-from . import await_probes
+from . import await_probes, partlock
 from .await_prompt import build_payload
 from .await_store import POLLING_GROUP_STATES, AwaitGroup, AwaitSource
 from .checks import run_structured, sanitize_error
@@ -64,6 +67,7 @@ class PassReport:  # pylint: disable=too-many-instance-attributes  # a flat tall
     """What one pass did (group / source ids)."""
 
     idle: bool = False
+    busy: bool = False  # another pass holds the lock: this one did nothing
     probed: list[int] = dataclasses.field(default_factory=list)
     fired: list[int] = dataclasses.field(default_factory=list)
     not_fired: list[int] = dataclasses.field(default_factory=list)
@@ -335,37 +339,41 @@ def run_pass(  # pylint: disable=too-many-arguments
     now = int(time.time()) if now is None else now
     if dry_run:
         return _dry_run(store, now, report)
-    notifier = notifier or _null_notifier
-    _lifecycle(store, now, report, notifier)
-    for group in store.advance_deadlines(now):
-        report.expired.append(group.id)
-        notify_group(
-            store,
-            group.id,
-            f"await group {group.id} expired: nothing arrived before its deadline; "
-            "the session was not resumed",
-            now,
-            notifier,
-        )
-    leased = store.lease_due_sources(now, limit=MAX_SOURCES_PER_PASS)
-    if leased:
-        _run_probes(
-            store,
-            leased,
-            now,
-            report,
-            notifier,
-            runner=runner,
-            deadline_sec=deadline_sec,
-            clock=clock,
-        )
-    if deliver:
-        report.channels = record_channel_health(store, now, channel_probe) or {}
-        if delivery is None:
-            if not store.await_groups_in("fired", "delivering"):
-                return report  # nothing to deliver or reclaim: skip the delivery imports
-            from . import await_delivery  # pylint: disable=import-outside-toplevel
+    with partlock.hold(partlock.AWAIT) as held:
+        if not held:
+            report.busy = True
+            return report
+        notifier = notifier or _null_notifier
+        _lifecycle(store, now, report, notifier)
+        for group in store.advance_deadlines(now):
+            report.expired.append(group.id)
+            notify_group(
+                store,
+                group.id,
+                f"await group {group.id} expired: nothing arrived before its deadline; "
+                "the session was not resumed",
+                now,
+                notifier,
+            )
+        leased = store.lease_due_sources(now, limit=MAX_SOURCES_PER_PASS)
+        if leased:
+            _run_probes(
+                store,
+                leased,
+                now,
+                report,
+                notifier,
+                runner=runner,
+                deadline_sec=deadline_sec,
+                clock=clock,
+            )
+        if deliver:
+            report.channels = record_channel_health(store, now, channel_probe) or {}
+            if delivery is None:
+                if not store.await_groups_in("fired", "delivering"):
+                    return report  # nothing to deliver or reclaim: skip the delivery imports
+                from . import await_delivery  # pylint: disable=import-outside-toplevel
 
-            delivery = await_delivery.deliver_pending
-        delivery(store, now=now, report=report, notifier=notifier)
-    return report
+                delivery = await_delivery.deliver_pending
+            delivery(store, now=now, report=report, notifier=notifier)
+        return report

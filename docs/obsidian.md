@@ -17,7 +17,7 @@ outside `CLAUDE_HOME`.
 The pad's path is the `future_pad` config key (default
 `~/obsidian/01-llm/ccc-tasks/new-prompt.md`). It is served when `future_pad_enabled` is
 on (or the legacy `future_files` switch is); both default to `false`. While it is
-served, the future-job sync (`ccc sync-future`, run by the daemon and the vault watcher)
+served, the future-job sync (`ccc sync-future`, run by the vault watcher, not by `ccc daemon`)
 reads the pad on every pass:
 
 1. Write the AIM (and, optionally, a prompt, repo, job type, start date or deadline) into

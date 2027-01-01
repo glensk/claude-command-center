@@ -5988,13 +5988,18 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
         return 0
 
     if args.probe:
-        from . import job_outcome, quota_probe
+        from . import job_outcome, partlock, quota_probe
 
         # The target is the ladder registry's first opencode-free rung (`ai ladders -j`),
         # config.toml's `opencode_free_model` only without ai.py; every probe is a ledger
         # row. An inconclusive probe leaves the usage cache alone: overwriting a real
         # verdict with "we could not tell" would turn a slow network into a blocked rung.
         probed = quota_probe.run(now)
+        if probed is None:
+            note = partlock.busy_note(partlock.QUOTA_TEST)
+            job_outcome.report("noop", note)
+            print(f"quota: {note}")
+            return 0
         ok, detail = probed.ok, probed.detail
         job_outcome.report(*probed.job_outcome())
         print(f"quota: probing opencode/{probed.model} (target from {probed.source})")
@@ -7322,9 +7327,27 @@ def cmd_statusline(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     return 0
 
 
+def _daemon_steps(text: str) -> tuple[str, ...]:
+    """``-O`` as the named steps, in the pass's order; an unknown or missing name is refused
+    (it must never turn into a whole pass)."""
+    from . import daemon
+
+    named = {part.strip() for part in text.split(",")}
+    if unknown := sorted(named - set(daemon.STEPS)):
+        raise argparse.ArgumentTypeError(
+            f"unknown step {unknown[0]!r}; known: {', '.join(daemon.STEPS)}"
+        )
+    return tuple(step for step in daemon.STEPS if step in named)
+
+
 def cmd_daemon(args: argparse.Namespace) -> int:
     from . import daemon, service
 
+    only = getattr(args, "only", None)
+    other_modes = (args.loop, args.install, args.uninstall, args.status, args.print_label)
+    if only and any(other_modes):
+        print("daemon: -O/--only runs one pass; it goes with no other mode", file=sys.stderr)
+        return 2
     if getattr(args, "print_label", None):
         from . import launchd
 
@@ -7339,7 +7362,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         interval = args.interval or config.load_config().daemon_interval_sec
         daemon.run_loop(interval)
         return 0
-    from . import job_outcome
+    from . import job_outcome, partlock
 
     try:
         report = daemon.run_once(
@@ -7348,12 +7371,16 @@ def cmd_daemon(args: argparse.Namespace) -> int:
             do_summary=not args.no_summary,
             do_progress=not args.no_progress,
             do_alerts=not args.no_alerts,
+            steps=only or daemon.STEPS,
         )
     except Exception as exc:
         job_outcome.report("error", f"pass failed: {type(exc).__name__}: {exc}")
         raise
     if not args.dry_run:  # a preview changed nothing: no outcome to report
         job_outcome.report(*report.outcome())
+    if report.busy:
+        print(f"ccc daemon: {partlock.busy_note(partlock.HOUSEKEEPER)}")
+        return 0
     prefix = "[dry-run] " if args.dry_run else ""
     print(
         f"{prefix}reaped={len(report.reaped)} done={len(report.done)} "
@@ -8039,12 +8066,13 @@ def _add_daemon(sub: Any) -> None:
             "The daemon is the command center's background housekeeper. One pass "
             "reaps idle interactive sessions (SIGTERM; transcript kept — resume by id), "
             "runs done-check commands, regenerates summaries / next-steps, auto-derives "
-            "and ticks sub-goals, and fires deadline / stale alerts. Run it periodically "
+            "and ticks sub-goals, and fires deadline alerts. Run it periodically "
             "via a launchd agent (installed below), or one-shot / --loop by hand."
         ),
         epilog=(
             "control:\n"
             "  ccc daemon                  run one pass right now\n"
+            "  ccc daemon -O figures,tabs  run only these steps of a pass\n"
             "  ccc daemon --dry-run -v     preview what a pass would do\n"
             "  ccc daemon --loop           run continuously in this terminal\n"
             "  ccc daemon --install        install + start the service (launchd/systemd)\n"
@@ -8063,6 +8091,14 @@ def _add_daemon(sub: Any) -> None:
     )
     p_daemon.add_argument("--once", action="store_true", help="run a single pass (the default)")
     p_daemon.add_argument("--loop", action="store_true", help="run continuously")
+    p_daemon.add_argument(
+        "-O",
+        "--only",
+        metavar="STEP[,STEP]",
+        type=_daemon_steps,
+        help="run only these steps of one pass: deliveries, sessions, limits, handovers, "
+        "figures, prompts, inputs, tabs",
+    )
     p_daemon.add_argument("--interval", type=int, help="seconds between passes in --loop")
     p_daemon.add_argument("--dry-run", action="store_true", help="show actions without doing them")
     p_daemon.add_argument("--no-reap", action="store_true", help="skip auto-closing idle sessions")
@@ -8070,7 +8106,7 @@ def _add_daemon(sub: Any) -> None:
     p_daemon.add_argument(
         "--no-progress", action="store_true", help="skip auto-derive/auto-check of sub-goals"
     )
-    p_daemon.add_argument("--no-alerts", action="store_true", help="skip deadline/stale alerts")
+    p_daemon.add_argument("--no-alerts", action="store_true", help="skip deadline alerts")
     p_daemon.add_argument("-v", "--verbose", action="store_true", help="list affected session ids")
     p_daemon.add_argument(
         "--install",

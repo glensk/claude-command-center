@@ -10,7 +10,10 @@ Designed for launchd ``StartInterval`` (run ``ccc daemon`` every few minutes);
 2. reap interactive sessions idle past the timeout (SIGTERM, keep the tab),
 3. run done-check commands and flip finished sessions to done,
 4. regenerate summary + next-step for stale sessions (best-effort LLM),
-5. fire deadline / stale-goal alerts (throttled to once per day per session).
+5. fire deadline alerts (throttled to once per day per session).
+
+One pass at a time (:mod:`.partlock`). ``ccc daemon -O STEP[,STEP]`` runs only the named
+:data:`STEPS` of the pass.
 
 Reaping is deliberately conservative: only ``interactive``, only ``idle`` (never
 busy/waiting), never ``keep``/``done``, and never while a child process (a
@@ -39,13 +42,13 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import cold_gate, config
+from . import cold_gate, config, partlock
 from .adapters.claude import ClaudeAdapter
 from .core import (
     headless_leak_ids,
@@ -60,11 +63,29 @@ from .store import Store
 if TYPE_CHECKING:
     from .bridge_target import PasteResult
 
+#: The steps of one pass, in the order in which the pass takes them (``ccc daemon -O``).
+#: ``sessions`` is everything that belongs to no other step: it alone reconciles the rows
+#: with the live registry. ``prompts`` also runs the ``ccc await`` pass, ``limits`` also
+#: starts the watcher for halted sessions.
+STEPS = (
+    "deliveries",
+    "sessions",
+    "limits",
+    "handovers",
+    "figures",
+    "prompts",
+    "inputs",
+    "tabs",
+)
+#: The steps that judge a session by the live registry.
+_LIVE_STEPS = ("sessions", "limits", "handovers", "prompts", "tabs")
+
 
 @dataclass
 class DaemonReport:  # pylint: disable=too-many-instance-attributes  # pure per-pass tally
     """What a single daemon pass did (also used for --dry-run preview)."""
 
+    busy: bool = False  # another pass holds the lock: this one did nothing
     reaped: list[str] = field(default_factory=list)
     done: list[str] = field(default_factory=list)
     summarized: list[str] = field(default_factory=list)
@@ -138,6 +159,8 @@ class DaemonReport:  # pylint: disable=too-many-instance-attributes  # pure per-
         bookkeeping never count), led by the due jobs it launched; a handoff sweep failure
         is ``error`` (the pass still exits 0).
         """
+        if self.busy:
+            return "noop", partlock.busy_note(partlock.HOUSEKEEPER)
         if self.handoff_errors:
             first = self.handoff_errors[0]
             return "error", f"handoff sweep: {len(self.handoff_errors)} error(s), first {first}"
@@ -252,15 +275,43 @@ def _save_alert_state(state: dict[str, str]) -> None:
         pass
 
 
-def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear pass, one step per concern
+def run_once(
     *,
     dry_run: bool = False,
     do_reap: bool = True,
     do_summary: bool = True,
     do_progress: bool = True,
     do_alerts: bool = True,
+    steps: Collection[str] = STEPS,
 ) -> DaemonReport:
-    """Execute one housekeeping pass and return what it did."""
+    """Execute one housekeeping pass (or only its *steps*) and return what it did.
+
+    Holds the housekeeper's lock; while another pass holds it, nothing happens and the
+    report is ``busy``. A dry run takes it too, since it reconciles the rows.
+    """
+    with partlock.hold(partlock.HOUSEKEEPER) as held:
+        if not held:
+            return DaemonReport(busy=True)
+        return _pass(
+            steps,
+            dry_run=dry_run,
+            do_reap=do_reap,
+            do_summary=do_summary,
+            do_progress=do_progress,
+            do_alerts=do_alerts,
+        )
+
+
+def _pass(  # pylint: disable=too-many-locals,too-many-statements  # linear pass, one step per concern
+    steps: Collection[str],
+    *,
+    dry_run: bool,
+    do_reap: bool,
+    do_summary: bool,
+    do_progress: bool,
+    do_alerts: bool,
+) -> DaemonReport:
+    """The pass itself, under the lock (see :func:`run_once`)."""
     cfg = config.load_config()
     adapter = ClaudeAdapter()
     report = DaemonReport()
@@ -268,7 +319,7 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
     # FIRST, before the store opens: `reconcile` below can raise, and anything placed
     # after it would then never run again. Reclaiming orphaned usage temps is
     # independent of the store, so it must not sit behind a fallible step.
-    if not dry_run:
+    if "figures" in steps and not dry_run:
         from . import usage  # pylint: disable=import-outside-toplevel  # module convention
 
         report.temps_swept = usage.sweep_stale_temps()
@@ -278,10 +329,15 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
         # `reconcile`, which can raise: anything behind it would then never run. Nothing
         # holds a transaction yet (the engine's commit refuses an open one); each session
         # and the candidate query are isolated; skipped on dry-run.
-        _sweep_deliveries(store, report, dry_run)
+        if "deliveries" in steps:
+            _sweep_deliveries(store, report, dry_run)
 
-        reconciled = reconcile_pass(store, adapter)
-        live = {ls.session_id: ls for ls in adapter.discover()}
+        reconciled = reconcile_pass(store, adapter) if "sessions" in steps else None
+        live = (
+            {ls.session_id: ls for ls in adapter.discover()}
+            if any(step in steps for step in _LIVE_STEPS)
+            else {}
+        )
         now = now_ms()
 
         # Rate-limit failover BACKSTOP — deliberately the first thing after reconcile and
@@ -292,20 +348,14 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
         # the summary/usage steps, which are fallible and slow: a launchd StartInterval is a
         # cadence, not a deadline, and a raise upstream would silently drop the recovery for
         # that whole pass (Codex O12).
-        if cfg.auto_switch_on_limit and not dry_run:
+        if "limits" in steps and cfg.auto_switch_on_limit and not dry_run:
             _run_limit_switch(store, adapter, live, report)
-
-        # Mirror each FUTURE job (draft) to its Obsidian markdown file and import file edits
-        # back (in-process backstop for the launchd WatchPaths trigger). Placed after
-        # reconcile, before the self-heal backfills; skipped on dry-run (it writes files).
-        if not dry_run:
-            _sync_future_files(store, cfg)
 
         # Self-heal: delete leftover rows from headless `claude -p` runs (e.g.
         # ai.py commit-message generation that leaked a row stamped with the
         # launching session's AIM, or contentless junk a pre-fix ccc reconciled
         # in). Conservative — never a row that is live, done, or kept.
-        if cfg.prune_headless:
+        if reconciled is not None and cfg.prune_headless:
             victims = spare_background_agents(
                 store.prunable_sessions(
                     protect_ids=live.keys(),
@@ -319,9 +369,10 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
 
         # continue-session handoff repair sweep: every pass, independent of `do_reap`,
         # judged against this pass's registry snapshot; before reaping can park a source.
-        _run_handoff_finalize(store, live, report, dry_run)
+        if "handovers" in steps:
+            _run_handoff_finalize(store, live, report, dry_run)
 
-        if do_reap and cfg.reap:
+        if "sessions" in steps and do_reap and cfg.reap:
             for session in store.list_sessions(where="s.done = 0 AND s.keep = 0"):
                 live_session = live.get(session.session_id)
                 if live_session is None or not live_session.alive:
@@ -351,120 +402,112 @@ def run_once(  # pylint: disable=too-many-locals,too-many-statements  # linear p
                         session.session_id, status=Status.PARKED.value, auto_closed=True
                     )
 
-        for session in store.list_sessions(where="s.done = 0 AND s.done_check_cmd != ''"):
-            if dry_run or session.done or not session.done_check_cmd:
-                continue
-            if _run_check(session.done_check_cmd, session.cwd):
-                report.done.append(session.session_id)
-                if not dry_run:
-                    store.update_fields(
-                        session.session_id, done=True, status=Status.DONE.value, done_at=now_ms()
-                    )
-                    notify("✅ Session done", _label(session), cfg.notify if do_alerts else [])
+        if "sessions" in steps:
+            for session in store.list_sessions(where="s.done = 0 AND s.done_check_cmd != ''"):
+                if dry_run or session.done or not session.done_check_cmd:
+                    continue
+                if _run_check(session.done_check_cmd, session.cwd):
+                    report.done.append(session.session_id)
+                    if not dry_run:
+                        store.update_fields(
+                            session.session_id,
+                            done=True,
+                            status=Status.DONE.value,
+                            done_at=now_ms(),
+                        )
+                        notify("✅ Session done", _label(session), cfg.notify if do_alerts else [])
 
-        # Self-heal: score any AIM that slipped in unscored (aim_score < 0), so the
-        # "vague → sharpen" machinery and the /aim chip always have a number. New
-        # AIMs are scored at their source now; this backfills legacy/edge rows.
-        if cfg.aim_score:
-            _backfill_aim_scores(store, cfg, report, dry_run)
+            # Self-heal: score any AIM that slipped in unscored (aim_score < 0), so the
+            # "vague → sharpen" machinery and the /aim chip always have a number. New
+            # AIMs are scored at their source now; this backfills legacy/edge rows.
+            if cfg.aim_score:
+                _backfill_aim_scores(store, cfg, report, dry_run)
 
-        # Self-heal: generate a short-AIM label for any AIM session still missing one
-        # (legacy rows from before the feature, or a set-aim whose detached codex run died).
-        _backfill_short_aims(store, cfg, report, dry_run)
+            # Self-heal: generate a short-AIM label for any AIM session still missing one
+            # (legacy rows from before the feature, or a set-aim whose detached codex run died).
+            _backfill_short_aims(store, cfg, report, dry_run)
 
-        # Self-heal: fill the Claude Code version for parked/legacy rows. reconcile stamps
-        # every live session each pass; this reads the transcript once for the rest.
-        _backfill_versions(store, adapter, dry_run)
+            # Self-heal: fill the Claude Code version for parked/legacy rows. reconcile stamps
+            # every live session each pass; this reads the transcript once for the rest.
+            _backfill_versions(store, adapter, dry_run)
 
-        # Keep the GitHub Copilot usage card warm (throttled gh billing API call; the
-        # throttle tightens while any job is actively working — see _refresh_copilot_usage).
-        _refresh_copilot_usage(store, cfg, report, dry_run)
+        if "figures" in steps:
+            # Keep the GitHub Copilot usage card warm (throttled gh billing API call; the
+            # throttle tightens while any job is actively working — see _refresh_copilot_usage).
+            _refresh_copilot_usage(store, cfg, report, dry_run)
 
-        # Keep each Claude account's usage card in step with `claude`'s own /usage via the
-        # OAuth usage endpoint (throttled per account).
-        _refresh_claude_usage(store, cfg, report, dry_run)
+            # Keep each Claude account's usage card in step with `claude`'s own /usage via the
+            # OAuth usage endpoint (throttled per account).
+            _refresh_claude_usage(store, cfg, report, dry_run)
 
-        # Same for each configured CODEX_HOME's live ChatGPT usage endpoint, so the Codex
-        # cards do not go stale between Codex turns (throttled per home).
-        _refresh_codex_usage(store, cfg, report, dry_run)
+            # Same for each configured CODEX_HOME's live ChatGPT usage endpoint, so the Codex
+            # cards do not go stale between Codex turns (throttled per home).
+            _refresh_codex_usage(store, cfg, report, dry_run)
 
-        # And the Antigravity account's own weekly meter, so `ccc quota` can rank the
-        # `agy` rung without every consumer paying for a CLI spawn of its own.
-        _refresh_agy_usage(store, cfg, report, dry_run)
+            # And the Antigravity account's own weekly meter, so `ccc quota` can rank the
+            # `agy` rung without every consumer paying for a CLI spawn of its own.
+            _refresh_agy_usage(store, cfg, report, dry_run)
 
-        # Dispatch armed parked-prompt jobs whose fire time has passed (see park.py).
-        _fire_reset_jobs(store, cfg, report, dry_run)
+        if "prompts" in steps:
+            # Dispatch armed parked-prompt jobs whose fire time has passed (see park.py).
+            _fire_reset_jobs(store, cfg, report, dry_run)
 
-        # Deliver parked prompts ATTACHED to existing sessions (fire_at on a
-        # non-draft row): typed into the live tab behind the paste guard (held while
-        # its input box holds a draft), or a resume tab when the session is not alive.
-        _deliver_attached_prompts(store, cfg, report, dry_run, live)
+            # Deliver parked prompts ATTACHED to existing sessions (fire_at on a
+            # non-draft row): typed into the live tab behind the paste guard (held while
+            # its input box holds a draft), or a resume tab when the session is not alive.
+            _deliver_attached_prompts(store, cfg, report, dry_run, live)
 
-        # `ccc await` BACKSTOP: the same evaluation pass the 60 s poller runs, so a
-        # missing poller degrades to this cadence instead of to never. Isolated: an await
-        # failure must not cost the rest of the housekeeping pass.
-        _run_await_backstop(store, report, dry_run)
+            # `ccc await` BACKSTOP: the same evaluation pass the 60 s poller runs, so a
+            # missing poller degrades to this cadence instead of to never. Isolated: an await
+            # failure must not cost the rest of the housekeeping pass.
+            _run_await_backstop(store, report, dry_run)
 
-        # Input ledger (tp#2170): match `pending` rows to their transcript lines, expire
-        # rows unmatched for 6 h. Isolated like the backstop; dry run reports only.
-        _advance_inputs(store, report, dry_run)
+        if "inputs" in steps:
+            # Input ledger (tp#2170): match `pending` rows to their transcript lines, expire
+            # rows unmatched for 6 h. Isolated like the backstop; dry run reports only.
+            _advance_inputs(store, report, dry_run)
 
-        # Auto-resume session-limit-halted sessions: spawn the watcher when work exists.
-        _spawn_resume_watcher(cfg, report, dry_run)
+        if "limits" in steps:
+            # Auto-resume session-limit-halted sessions: spawn the watcher when work exists.
+            _spawn_resume_watcher(cfg, report, dry_run)
 
-        # Self-heal the optional resident panel server after an edit to the editable install.
-        _restart_stale_panel_server(report, dry_run)
+        if "sessions" in steps:
+            # Self-heal the optional resident panel server after an edit to the editable install.
+            _restart_stale_panel_server(report, dry_run)
 
-        if do_summary and cfg.summarize:
-            _regenerate_summaries(store, adapter, cfg, report, dry_run)
+            if do_summary and cfg.summarize:
+                _regenerate_summaries(store, adapter, cfg, report, dry_run)
 
-        if do_progress and cfg.autoprogress:
-            _run_autoprogress(store, adapter, report, dry_run)
+            if do_progress and cfg.autoprogress:
+                _run_autoprogress(store, adapter, report, dry_run)
 
-        # Fallback "is the AIM fulfilled?" self-assessment for eligible sessions whose Stop-hook
-        # spawn was missed (the hook is the primary, per-turn trigger). Bounded per pass.
-        if do_progress and cfg.assess_aim_on_turn:
-            _run_assess_aim(store, adapter, cfg, report, dry_run)
+            # Fallback "is the AIM fulfilled?" self-assessment for eligible sessions whose Stop-hook
+            # spawn was missed (the hook is the primary, per-turn trigger). Bounded per pass.
+            if do_progress and cfg.assess_aim_on_turn:
+                _run_assess_aim(store, adapter, cfg, report, dry_run)
 
-        if do_alerts:
-            _run_alerts(store, cfg, report, dry_run)
+            if do_alerts:
+                _run_alerts(store, cfg, report, dry_run)
 
-        # Converge every live tab's iTerm title onto its badge (marker-preserving), so a
-        # symbol assigned mid-session — which the `cd`-driven zsh hook can't reach while a
-        # CLI holds the foreground — still reaches the tab. Side-effect only (no report
-        # noise every pass); skipped on dry-run since it assigns badges + sets titles.
-        # tp#1697 B14: work a router SKIPPED waits on the pending queue; this loop is its tick.
-        _drain_llm_pending(store, cfg, live, dry_run)
+            # tp#1697 B14: work a router SKIPPED waits on the pending queue; this loop is its tick.
+            _drain_llm_pending(store, cfg, live, dry_run)
 
-        # tp#1990: release the tab binding + badge of rows whose iTerm tab is gone and whose
-        # process is proven dead, BEFORE the title sync so freed palette slots are not
-        # re-stolen. Its own isolated step, not gated by `sync_tab_titles`; dry-run reports.
-        _run_tab_release(store, live, report, dry_run)
+        if "tabs" in steps:
+            # tp#1990: release the tab binding + badge of rows whose iTerm tab is gone and whose
+            # process is proven dead, BEFORE the title sync so freed palette slots are not
+            # re-stolen. Its own isolated step, not gated by `sync_tab_titles`; dry-run reports.
+            _run_tab_release(store, live, report, dry_run)
 
-        if cfg.sync_tab_titles and not dry_run:
-            from . import tabsymbol
+            # Converge every live tab's iTerm title onto its badge (marker-preserving), so a
+            # symbol assigned mid-session — which the `cd`-driven zsh hook can't reach while a
+            # CLI holds the foreground — still reaches the tab. Side-effect only (no report
+            # noise every pass); skipped on dry-run since it assigns badges + sets titles.
+            if cfg.sync_tab_titles and not dry_run:
+                from . import tabsymbol
 
-            tabsymbol.sync_live(store)
+                tabsymbol.sync_live(store)
 
     return report
-
-
-def _sync_future_files(store: Store, cfg: config.Config) -> None:
-    """Reconcile FUTURE-job draft rows with their Obsidian files, in-process (best-effort).
-
-    A backstop for the launchd WatchPaths trigger: even with no file-system event each pass
-    converges the store and the vault. A sync failure (a bad file, a disk error) must never
-    break the housekeeping pass, so it is caught and logged.
-    """
-    from . import futuresync
-
-    if not futuresync.pad_on(cfg):  # future_files or future_pad_enabled (the pad alone too)
-        return
-
-    try:
-        futuresync.run_sync(store, cfg)
-    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        print(f"daemon: future-file sync failed: {exc}", file=sys.stderr)
 
 
 def _backfill_aim_scores(
@@ -973,6 +1016,8 @@ def _run_await_backstop(store: Store, report: DaemonReport, dry_run: bool) -> No
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         print(f"ccc daemon: await pass failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return
+    if result.busy:
+        print(f"ccc daemon: await pass: {partlock.busy_note(partlock.AWAIT)}")
     report.awaited.extend(result.fired)
 
 
@@ -1287,7 +1332,7 @@ def _run_alerts(store: Store, cfg: config.Config, report: DaemonReport, dry_run:
     changed = False
 
     for session in store.list_sessions(where="s.done = 0 AND s.draft = 0"):
-        if session.done or session.draft:  # a not-yet-started future job can't be stale/overdue
+        if session.done or session.draft:  # a not-yet-started future job can't be overdue
             continue
         reason = _alert_reason(session, cfg, today)
         if reason is None:
@@ -1310,10 +1355,6 @@ def _alert_reason(session: Session, cfg: config.Config, today: date) -> str | No
         badge, severity = deadline_badge(session.deadline, cfg.deadline_warn_days, today)
         if severity in ("red", "amber"):
             return badge
-    if session.last_response_at:
-        parked_days = (now_ms() - session.last_response_at) / 86_400_000
-        if parked_days >= cfg.stale_days:
-            return f"parked {int(parked_days)}d, goal unmet"
     return None
 
 
