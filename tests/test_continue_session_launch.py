@@ -551,7 +551,7 @@ def test_outside_start_against_a_gui_source_is_tab_only(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
-    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "")
     _source_terminal(monkeypatch)
     _ghostty_relay(monkeypatch)
     calls = _recorded_launches(monkeypatch, harness, ["ghostty"])
@@ -846,7 +846,7 @@ def test_relay_burst_operator_override_from_outside(
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
     clock = _Clock(harness, grow_until=0)
     monkeypatch.setattr(continue_session, "_sleep", clock.sleep)
-    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "")
     _seed_relay_burst(3)
     capsys.readouterr()
     assert cli.main(_outside("-s", SID, "-B", "-n")) == 0

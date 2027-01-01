@@ -415,6 +415,10 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   timers (`inflight.own_wake_wait`, closed grammar; tp supersedes it and re-pends its wakes at
   handoff, the successor re-arms its own): nothing is signalled, it is in no shell or
   keep-warm fact, and a `$VAR`, short or other-session id still vetoes.
+  `start -X` alone (`Source.outside`) also lets a shell of a provably ended subagent pass
+  (`ended_agents.ended_agent_shells`, tp#3937): `_inventory` adds its pid to *ignore*, so the
+  veto and the listing skip the same process. Every doubt must keep the veto, and the shell is
+  always named (`KIND_ORPHAN`: stderr note + facts warning), never signalled.
 - **The successor is NEW**: a draft with a fresh UUID launched through `start-job`
   (`--session-id`), never `--resume`; `-n` writes nothing (not even the trust flag).
 - **A planned-break transfer proves the person is away, three times** (tp#3656,

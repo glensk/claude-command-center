@@ -24,6 +24,8 @@ stopped) but never block. A caller may name more disposable Bash commands throug
 *disposable_shell* predicate (default ``None``: nothing else is disposable):
 ``ccc close -A`` passes :func:`staff_doorbell` (tp#1790) and ``ccc continue-session``
 passes :func:`own_wake_wait`, the session's own ``tp wake-wait`` doorbell (tp#2557).
+``start -X`` alone also passes *ended_agents*: a shell that a provably ended subagent left
+behind (:mod:`ended_agents`) is listed as :data:`KIND_ORPHAN` and does not block.
 Stdlib-only at import time:
 ``cli`` imports this module on every invocation, hot paths included.
 """
@@ -58,6 +60,7 @@ KIND_SUBAGENT = "subagent"
 KIND_SHELL = "shell"
 KIND_KEEPWARM = "keepwarm"
 KIND_UNKNOWN = "unknown"
+KIND_ORPHAN = "orphan"  # a shell of an ended subagent: listed, never a veto (``start -X``)
 
 # The SubagentStart/SubagentStop counter only covers the short window between a subagent's
 # start and its launch record reaching the transcript. A subagent killed with TaskStop never
@@ -159,6 +162,22 @@ class Inventory:
             f"{item.id} {item_detail(item.to_dict())}"
             for item in self.items
             if item.kind == KIND_UNKNOWN and item.pid > 0
+        ]
+
+    def orphans(self) -> list[str]:
+        """``pid:N shell of ended subagent X: <command>`` for each :data:`KIND_ORPHAN`."""
+        return [
+            f"{item.id} {item_detail(item.to_dict())}"
+            for item in self.items
+            if item.kind == KIND_ORPHAN
+        ]
+
+    def still_running(self) -> list[str]:
+        """Each item that counts as work, as ``<kind> <id> (<what it is>)``."""
+        return [
+            f"{item.kind} {item.id} ({item_detail(item.to_dict()) or 'no description'})"
+            for item in self.items
+            if item.kind not in (KIND_KEEPWARM, KIND_ORPHAN)
         ]
 
     def to_dict(self) -> dict[str, Any]:
@@ -538,7 +557,7 @@ def item_detail(item: dict[str, Any]) -> str:
     An unknown process (an untracked shell, a child claude) also names its command, via
     :func:`brief_command`, so a blocked session need not run ``ps`` to see it (tp#2187).
     """
-    if item.get("kind") == KIND_UNKNOWN and item.get("command"):
+    if item.get("kind") in (KIND_UNKNOWN, KIND_ORPHAN) and item.get("command"):
         return f"{item.get('description') or 'process'}: {brief_command(str(item['command']))}"
     return str(item.get("description") or item.get("command") or item.get("agent_type") or "")
 
@@ -720,6 +739,51 @@ def _process_items(live_pid: int, ignore: frozenset[int], known: list[Item]) -> 
     return unknown
 
 
+def _set_orphans_apart(live_pid: int, transcript: Path, items: list[Item]) -> frozenset[int]:
+    """Turn *items*' untracked shells of ended subagents into :data:`KIND_ORPHAN`; their pids.
+
+    A shell with a ``claude`` process below it stays a veto: that may be work of its own.
+    """
+    # pylint: disable=protected-access  # the adapter's cached ``ps`` scan is the one source
+    from .adapters import claude as claude_adapter
+    from .ended_agents import ended_agent_shells
+
+    children = claude_adapter._children_map()
+    argv = {pid: command for kids in children.values() for pid, command in kids}
+    untracked = {
+        item.pid: item
+        for item in items
+        if item.kind == KIND_UNKNOWN
+        and item.pid > 0
+        and claude_adapter._BG_SHELL_SIGNATURE in argv.get(item.pid, "")
+        and not claude_adapter._is_claude_program(argv[item.pid])
+        and not _claude_below(item.pid, children)
+    }
+    if live_pid <= 0 or not untracked:
+        return frozenset()
+    found = ended_agent_shells(transcript, {pid: argv[pid] for pid in untracked})
+    for pid, shell in found.items():
+        item = untracked[pid]
+        item.kind, item.command, item.transcript = KIND_ORPHAN, shell.command, shell.transcript
+        item.description = f"shell of ended subagent {shell.agent_id}"
+    return frozenset(found)
+
+
+def _claude_below(pid: int, children: dict[int, list[tuple[int, str]]]) -> bool:
+    """Whether a ``claude`` program runs anywhere below *pid*."""
+    from .adapters.claude import _is_claude_program
+
+    seen, stack = {pid}, [pid]
+    while stack:
+        for child, command in children.get(stack.pop(), []):
+            if _is_claude_program(command):
+                return True
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return False
+
+
 def inventory(  # pylint: disable=too-many-arguments
     adapter: ClaudeAdapter,
     live_pid: int,
@@ -730,10 +794,13 @@ def inventory(  # pylint: disable=too-many-arguments
     subagent_started_at: int | None = None,
     now_ms: int | None = None,
     disposable_shell: Callable[[str], bool] | None = None,
+    ended_agents: bool = False,
 ) -> Inventory:
     """Classify every in-flight item of a session; reasons are :func:`background_work`'s.
 
-    *disposable_shell* is the close-only exemption (:func:`background_work`). The whole
+    *disposable_shell* is the close-only exemption (:func:`background_work`).
+    *ended_agents* (``continue-session start -X`` only) lists a shell left behind by a
+    provably ended subagent as :data:`KIND_ORPHAN`, which is no reason (tp#3937). The whole
     classification is one veto ``ps`` pass (``adapters.claude.veto_ps_reads``, tp#2172 C9).
     """
     from .adapters.claude import veto_ps_reads
@@ -748,6 +815,7 @@ def inventory(  # pylint: disable=too-many-arguments
             subagent_started_at=subagent_started_at,
             now_ms=now_ms,
             disposable_shell=disposable_shell,
+            ended_agents=ended_agents,
         )
 
 
@@ -761,10 +829,13 @@ def _inventory(  # pylint: disable=too-many-arguments
     subagent_started_at: int | None,
     now_ms: int | None,
     disposable_shell: Callable[[str], bool] | None,
+    ended_agents: bool,
 ) -> Inventory:
     """:func:`inventory`'s body, run inside one veto ``ps`` pass."""
     items = _transcript_items(transcript, disposable_shell) if transcript is not None else []
     items += _process_items(live_pid, ignore, items)
+    if ended_agents and transcript is not None:  # both process signals skip the same pids
+        ignore |= _set_orphans_apart(live_pid, transcript, items)
     fresh, stale = counter_split(transcript, active_subagents, subagent_started_at, now_ms)
     if fresh > 0:
         items.append(
@@ -799,6 +870,7 @@ def drain(  # pylint: disable=too-many-arguments
     subagent_started_at: Callable[[], int | None] | None = None,
     on_stale_counter: Callable[[int], None] | None = None,
     disposable_shell: Callable[[str], bool] | None = None,
+    ended_agents: bool = False,
 ) -> tuple[bool, Inventory]:
     """Poll :func:`inventory` until clear (``True``) or *timeout* seconds pass (``False``).
 
@@ -808,7 +880,7 @@ def drain(  # pylint: disable=too-many-arguments
     The returned inventory's ``seen_running`` holds what the last poll with a readable
     process table saw running (a poll whose ``ps`` failed and saw nothing keeps it).
     *disposable_shell* goes to every poll (:func:`inventory`; ``continue-session`` passes
-    :func:`own_wake_wait`).
+    :func:`own_wake_wait`), and so does *ended_agents*.
     """
     deadline = time.monotonic() + max(0.0, timeout)
     seen: list[str] = []
@@ -823,6 +895,7 @@ def drain(  # pylint: disable=too-many-arguments
             active_subagents=count,
             subagent_started_at=started,
             disposable_shell=disposable_shell,
+            ended_agents=ended_agents,
         )
         if inv.stale_counter and on_stale_counter is not None:
             on_stale_counter(inv.stale_counter)

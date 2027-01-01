@@ -84,7 +84,7 @@ def test_an_outside_relay_of_a_fable_source_stays_on_fable(
     _source_model("fable-5.2")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
     monkeypatch.setattr(continue_session, "_sleep", _Clock(harness, grow_until=0).sleep)
-    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "")
     assert cli.main(_outside("-s", SID)) == 0
     [target] = harness.launches
     with Store() as store:
@@ -128,7 +128,7 @@ def test_an_outside_relay_of_an_unknown_source_model_keeps_it(
     _source_model("claude-brand-new-9")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
     monkeypatch.setattr(continue_session, "_sleep", _Clock(harness, grow_until=0).sleep)
-    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "")
     assert cli.main(_outside("-s", SID)) == 0
     assert "notice: source model" not in capsys.readouterr().err
     [target] = harness.launches
@@ -307,7 +307,7 @@ def test_an_outside_relay_keeps_the_transcript_model(
     _model_transcript(harness, "claude-haiku-5-5")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
     monkeypatch.setattr(continue_session, "_sleep", _Clock(harness, grow_until=0).sleep)
-    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "")
     assert cli.main(_outside("-s", SID)) == 0
     [target] = harness.launches
     with Store() as store:

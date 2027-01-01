@@ -656,7 +656,7 @@ def test_outside_finalized_text_names_source_and_successor(
     if outside:
         monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
         monkeypatch.setattr(continue_session, "_sleep", _Clock(harness, grow_until=0).sleep)
-        monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+        monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "")
         assert cli.main(_outside("-s", SID)) == 0
     else:
         assert harness.start() == 0

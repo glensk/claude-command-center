@@ -1043,6 +1043,12 @@ def transcript_facts(
                 f"{len(loose)} untracked process(es) (shells/children not started by this "
                 "session's own Bash calls, e.g. a running subagent's) are not listed"
             )
+    warnings += [
+        f"left running and not counted as work, its agent has ended: {i['id']} "
+        + inflight.item_detail(i)
+        for i in inflight_items
+        if i["kind"] == inflight.KIND_ORPHAN
+    ]
     for agent_id, recorded in agent_rows:
         info = _spec_for(
             agent_id, src.transcript, records, recorded, notes, session_id=src.session_id

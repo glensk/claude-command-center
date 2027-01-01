@@ -60,6 +60,8 @@ DRAIN_POLL_SEC = 3.0  # the adapter caches the process table for 3 s
 IDLE_WAIT_SEC = 120  # D12: how long ``start --await-idle`` waits for a provable idle
 IDLE_POLL_SEC = 2
 IDLE_STABLE_SEC = 10  # the transcript must stay unchanged this long
+NAMED_RUNNING_MAX = 5  # how many running agents / shells the not-idle refusal names
+NO_TRANSCRIPT = "its transcript is missing"
 
 
 @dataclass
@@ -72,6 +74,7 @@ class Source:  # pylint: disable=too-many-instance-attributes
     label: str = ""
     pid: int = 0
     inside: bool = False  # this process runs inside the session (its Bash tool)
+    outside: bool = False  # ``start -X``: another shell hands the session off
     transcript: Path | None = None
     ignore: frozenset[int] = field(default_factory=frozenset)
     model: str = ""
@@ -132,6 +135,7 @@ def resolve_source(
         label=accounts.account_label(config_dir) if config_dir else "",
         pid=live.pid if live else 0,
         inside=inside,
+        outside=outside,
         transcript=transcript,
         ignore=ignore,
         model=model,
@@ -202,6 +206,7 @@ def peek_inventory(adapter: ClaudeAdapter, store: Store, src: Source) -> Invento
         active_subagents=store.active_subagents(src.session_id),
         subagent_started_at=store.subagent_started_at(src.session_id),
         disposable_shell=inflight.own_wake_wait(src.session_id),
+        ended_agents=src.outside,
     )
 
 
@@ -344,6 +349,7 @@ def _drain_source(
         subagent_started_at=lambda: store.subagent_started_at(src.session_id),
         on_stale_counter=lambda n: _clear_stale_counter(store, src.session_id, n),
         disposable_shell=inflight.own_wake_wait(src.session_id),
+        ended_agents=src.outside,
     )
 
 
@@ -778,6 +784,8 @@ def _preflight(  # pylint: disable=too-many-arguments
     if src.inside and src.pid not in src.ignore:  # tp#2172 C8: a failed ps hid the chain
         src.ignore = _own_ancestry()
     inv = inventory(adapter, store, src)
+    for orphan in inv.orphans():
+        print(f"note: not counted as work, its agent has ended: {orphan}", file=sys.stderr)
     if inv.clear:
         return target
     if inv.ps_unknown_only and ps_unknown_ok is not None and ps_unknown_ok():
@@ -2618,35 +2626,74 @@ def _transcript_stamp(path: Path | None) -> tuple[int, int] | None:
     return (stat.st_mtime_ns, stat.st_size) if stat is not None else None
 
 
-def _idle_now(adapter: ClaudeAdapter, src: Source) -> bool:
-    """The registry reads the session idle AND its transcript holds no open turn."""
+def _idle_block(adapter: ClaudeAdapter, src: Source) -> str:
+    """Why *src* is not idle right now (``""`` = it is): the registry must read idle AND the
+    transcript must hold no open turn."""
     from .adapters.claude_agents import contract_status
-    from .bridge_send import inspect_transcript
+    from .bridge_send import BridgeError, inspect_transcript
 
     live = next((e for e in adapter.discover() if e.session_id == src.session_id and e.alive), None)
+    if live is None:
+        return "the session is not live in Claude's registry"
     # ``shell`` passes here only provisionally: it is idle only with no open turn
     # (tp#1662), which the transcript check below enforces.
-    if live is None or contract_status(live.raw_status, False) != "idle":
-        return False
+    if contract_status(live.raw_status, False) != "idle":
+        return f"its registry status is {live.raw_status or 'unknown'!r}, not idle"
     if src.transcript is None or not src.transcript.is_file():
-        return False
-    return inspect_transcript(src.transcript).turn_active is False
+        return NO_TRANSCRIPT
+    try:
+        active = inspect_transcript(src.transcript).turn_active
+    except BridgeError as exc:
+        return f"its transcript cannot be read ({exc})"
+    if active is False:
+        return ""
+    return (
+        "a turn is open in its transcript"
+        if active
+        else "its transcript does not show whether a turn is open"
+    )
 
 
-def _await_idle(adapter: ClaudeAdapter, src: Source) -> bool:
-    """D12: wait (≤ IDLE_WAIT_SEC, poll IDLE_POLL_SEC) for idle + a transcript still for 10 s."""
+def _await_idle(adapter: ClaudeAdapter, src: Source) -> str:
+    """D12: wait (≤ IDLE_WAIT_SEC, poll IDLE_POLL_SEC) for idle + a transcript still for 10 s.
+
+    ``""`` once it is; else what the last poll found missing."""
+    print(
+        f"waiting up to {IDLE_WAIT_SEC}s for session {src.session_id} to be idle: registry "
+        f"status idle, no open turn, transcript unchanged for {IDLE_STABLE_SEC}s",
+        file=sys.stderr,
+        flush=True,
+    )
     need = -(-IDLE_STABLE_SEC // IDLE_POLL_SEC)
     stable = 0
     last: tuple[int, int] | None = None
+    moved, block = False, ""
     for _ in range(IDLE_WAIT_SEC // IDLE_POLL_SEC):
         stamp = _transcript_stamp(src.transcript)
-        still = stamp is not None and stamp == last and _idle_now(adapter, src)
-        stable = stable + 1 if still else 0
+        moved = stamp is not None and stamp != last
+        block = NO_TRANSCRIPT if stamp is None else ("" if moved else _idle_block(adapter, src))
+        stable = 0 if moved or block else stable + 1
         last = stamp
         if stable >= need:
-            return True
+            return ""
         _sleep(IDLE_POLL_SEC)
-    return False
+    if moved:
+        block = _idle_block(adapter, src)
+        return "; ".join(part for part in (block, "its transcript is still being written") if part)
+    return block or (
+        f"it was idle for only {stable * IDLE_POLL_SEC}s of the {IDLE_STABLE_SEC}s a start needs"
+    )
+
+
+def _not_idle_text(adapter: ClaudeAdapter, store: Store, src: Source, why: str) -> str:
+    """The refusal of a session that did not turn idle: *why*, and what still runs in it."""
+    running = peek_inventory(adapter, store, src).still_running()
+    more = len(running) - NAMED_RUNNING_MAX
+    named = ", ".join(running[:NAMED_RUNNING_MAX]) + (f" and {more} more" if more > 0 else "")
+    return (
+        f"session {src.session_id} is not provably idle — no transfer started: after "
+        f"{IDLE_WAIT_SEC}s {why}" + (f"; still running: {named}" if named else "")
+    )
 
 
 def _clamp_wait(args: argparse.Namespace) -> None:
@@ -3021,11 +3068,9 @@ def _cmd_start(  # pylint: disable=too-many-return-statements,too-many-branches,
             return _fail(
                 args, src.session_id, f"{src.session_id} is not a live session in Claude's registry"
             )
-        if (args.await_idle or outside) and not _await_idle(adapter, src):
-            print(
-                f"error: session {src.session_id} is not provably idle — no transfer started",
-                file=sys.stderr,
-            )
+        not_idle = _await_idle(adapter, src) if args.await_idle or outside else ""
+        if not_idle:
+            print(f"error: {_not_idle_text(adapter, store, src, not_idle)}", file=sys.stderr)
             return 1
         _clamp_wait(args)
         active = store.active_transfer(src.session_id)

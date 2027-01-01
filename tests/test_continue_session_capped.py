@@ -236,12 +236,81 @@ def test_await_idle_with_a_busy_session_exits_without_a_transfer(
         assert store.transfers_of(SID) == []
 
 
+_ENDED_TURN = (
+    '{"type": "user", "message": {"role": "user", "content": "hi"}}\n'
+    '{"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", '
+    '"content": [{"type": "text", "text": "done"}]}}\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("raw", "text", "grow", "why"),
+    [
+        ("busy", _ENDED_TURN, 0, "its registry status is 'busy', not idle"),
+        ("idle", _ENDED_TURN.splitlines()[0] + "\n", 0, "a turn is open in its transcript"),
+        ("idle", None, 0, "its transcript is missing"),
+        ("idle", "{broken\n{}\n", 0, "its transcript cannot be read (transcript does not parse"),
+        ("idle", _ENDED_TURN, 10**6, "its transcript is still being written"),
+        ("idle", _ENDED_TURN, 58, "it was idle for only 2s of the 10s a start needs"),
+        ("", _ENDED_TURN, 0, "the session is not live in Claude's registry"),
+    ],
+    ids=["status", "turn", "missing", "unparsable", "written", "too-short", "gone"],
+)
+def test_not_idle_refusal_says_what_it_waited_for_and_what_failed(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw: str,
+    text: str | None,
+    grow: int,
+    why: str,
+) -> None:
+    """The refusal came after two silent minutes and named no reason."""
+    from command_center.models import LiveSession
+
+    clock = _Clock(harness, grow_until=grow)
+    if text is None:
+        clock.transcript.unlink()
+    else:
+        clock.transcript.write_text(text, encoding="utf-8")
+    live = LiveSession(pid=4242, session_id=SID, cwd="/repo", alive=True, config_dir="/cfg/work")
+    live.raw_status = raw
+    monkeypatch.setattr(
+        harness.adapter, "discover", lambda: [live] if raw or not clock.slept else []
+    )
+    monkeypatch.setattr(continue_session, "_sleep", clock.sleep)
+    assert cli.main(_outside("-s", SID)) == 1
+    waiting, refusal = capsys.readouterr().err.splitlines()
+    assert waiting.startswith(f"waiting up to 120s for session {SID} to be idle")
+    assert f"session {SID} is not provably idle — no transfer started: after 120s {why}" in refusal
+    assert harness.launches == []
+
+
+def test_not_idle_refusal_names_the_running_work(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A busy session's agents and shells are named by their description, five at most."""
+    from inflightstub import _c6_bash
+
+    clock = _Clock(harness, grow_until=0)
+    lines = [
+        line for n in range(7) for line in _c6_bash(f"b{n}", "make", f"Build {n}", background=True)
+    ]
+    clock.transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(continue_session, "_sleep", clock.sleep)
+    monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "busy")
+    assert cli.main(_outside("-s", SID)) == 1
+    err = capsys.readouterr().err
+    assert "; still running: shell b0 (Build 0), " in err
+    assert err.rstrip().endswith("shell b4 (Build 4) and 2 more")
+
+
 def test_await_idle_proceeds_once_the_transcript_is_still(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = _Clock(harness, grow_until=3)
     monkeypatch.setattr(continue_session, "_sleep", clock.sleep)
-    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "")
     argv = ["continue-session", "start", "--facts-only", "--await-idle", "-A", "private", "-s", SID]
     assert cli.main(argv) == 0
     still = continue_session.IDLE_STABLE_SEC // continue_session.IDLE_POLL_SEC
@@ -267,7 +336,7 @@ def test_outside_with_x_opens_the_transfer_of_an_idle_live_source(
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "someone-else")
     clock = _Clock(harness, grow_until=0)
     monkeypatch.setattr(continue_session, "_sleep", clock.sleep)
-    monkeypatch.setattr(continue_session, "_idle_now", lambda *_a: True)
+    monkeypatch.setattr(continue_session, "_idle_block", lambda *_a: "")
     assert cli.main(_outside("-s", SID)) == 0
     assert clock.slept >= continue_session.IDLE_STABLE_SEC // continue_session.IDLE_POLL_SEC
     assert len(harness.launches) == 1

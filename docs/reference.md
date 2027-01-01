@@ -3050,7 +3050,11 @@ model-written part`; Decisions = the recorded tracker decisions plus a pointer t
 predecessor transcript; First steps = the fixed accept / claims / restart list). `-I/
 --await-idle` first waits up to 120 s (2 s polls) until the session reads idle AND its
 transcript is unchanged for 10 s; no provable idle → exit 1, no transfer. The in-flight
-preflight still applies.
+preflight still applies. One stderr line says what it waits for and how long; the refusal
+(`… is not provably idle — no transfer started: after 120s <why>`) names what the last poll
+found: the registry status as written, an open turn, a missing or unparsable transcript, one
+still being written, too short an idle time, or a session that is no longer live. It then lists
+up to five agents and shells that still run.
 
 **From another shell: `-X/--outside`** (tp#1722). `start` normally refuses unless it runs
 inside the source session (its own Bash tool). `ccc continue-session start -X -s <sid> -A
@@ -3060,7 +3064,13 @@ the environment), the source must be a live session in Claude's registry (pid 0 
 once, no idle wait), and `-X` implies `--await-idle`: the provable idle replaces the
 inside-the-session check. Account, cwd, pid and transcript resolve from the registry/store
 as for any outside caller; no process ancestry is ignored by the in-flight detector. Every
-other preflight check still applies. An automatic trigger (a relay hook that starts it after N ignored
+other preflight check still applies, with one exception (tp#3937, `ended_agents.py`): a
+background shell that a subagent of the session left behind does not block once that subagent
+has provably ended. Its command must be found in exactly one Bash call of the whole session, in
+that agent's transcript, and the session's last word about the agent must be a `completed`,
+`failed` or `killed` task notification with no message, resume or agent record after it; any
+doubt, an unreadable file or a `claude` process below the shell blocks as before. The shell is
+not signalled: a stderr note and a warning in the handoff name it. An automatic trigger (a relay hook that starts it after N ignored
 relay requests) lives outside ccc.
 
 **In this terminal: `-T/--this-terminal`.** A person running `start` (usually `-X`) from an
