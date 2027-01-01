@@ -64,7 +64,6 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         self.probe: dict[str, Any] = {"outcome": "ok", "ok": True}  # tp#3247 B10a
         self.probes = 0
         self.notices: list[str] = []
-        self.drill = False
 
     def deps(self) -> uw.TickDeps:
         return uw.TickDeps(
@@ -83,7 +82,6 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
             live_sessions=self._live,
             probe=self._probe,
             notify=self.notices.append,
-            drill_armed=lambda: self.drill,
             headless=rh.HeadlessDeps(
                 which=lambda name: f"/bin/{name}" if name in self.installed else None,
                 run=self._run,
@@ -108,7 +106,7 @@ class Fake:  # pylint: disable=too-many-instance-attributes  # one recorder per 
         for key in (" ".join(argv[1:4]), " ".join(argv[1:3])):
             if key in self.answers:
                 return self.answers[key]
-        if argv[1:] == ["dispatch", "hold", "-s", "-j"]:
+        if argv[1:] == ["hold", "-s", "-j"]:
             return 0, json.dumps({"hold": {}, "launches": []}), ""
         if argv[1:] == ["list", "-n", "-j"]:
             return 0, "[]", ""

@@ -239,8 +239,8 @@ def test_await_run_pass(
         ),
         (
             1,
-            {"action": "hold_refused", "result": "no park without the tp dispatch hold"},
-            "error hold_refused: no park without the tp dispatch hold",
+            {"action": "hold_refused", "result": "no park without the tp hold"},
+            "error hold_refused: no park without the tp hold",
         ),
         (
             0,

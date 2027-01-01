@@ -9,9 +9,7 @@ open ``ccc reboot-park`` manifests:
 
   - boot ids not comparable (:func:`reboot_park.compare_boots`: one unreadable, or an old
     ``kern.boottime`` value) → an error for it (exit 1), the manifest unchanged;
-  - boot id changed → ``ccc reboot-resume`` for it (post-reboot mode); once its hold is
-    released, the commands of a night drill generation's requeued fixture launches are
-    named, none is started (``update_window_drill.relaunch_fixtures``, tp#3247 B11x);
+  - boot id changed → ``ccc reboot-resume`` for it (post-reboot mode);
   - same boot, park finished (``phase = parked``) and the manifest's window is over →
     ``ccc reboot-resume`` for it (same-boot mode: the restart did not happen);
     still inside its window → rescans the registry (B5d): a session started after the
@@ -30,7 +28,7 @@ open ``ccc reboot-park`` manifests:
   ``"01:00-06:00"`` local time): the gate — ``AutomaticallyInstallMacOSUpdates = 1`` in
   ``/Library/Preferences/com.apple.SoftwareUpdate`` and a restart-required update pending
   (``softwareupdate --list --no-scan``, an ``Action: restart`` entry, timeout 120 s) — or
-  ``-F``. Open: ``tp dispatch hold -U <window end + 1 h> -r "macOS update window"``, then
+  ``-F``. Open: ``tp hold none -U <window end + 1 h> -r "macOS update window"``, then
   ``ccc reboot-park`` with the hold token. A park (``-F`` included) REQUIRES the hold: no
   ``tp`` or a refused hold = no park, action ``hold_refused`` (exit 1). The window, its end
   and the hold end are recorded in the new manifest (beside its deadline and token), so a
@@ -46,24 +44,21 @@ generation reports its final ledger readout — ``headless`` (``headless_ready``
 entries' ids and proven outcomes, the coverage failures; no token, prompt or capsule
 content) and ``headless_ready`` itself, at the top for a new park and on the manifest step
 otherwise. True only when every census entry is done by a proven outcome (checkpoint plus
-exit, normal completion, lease return) and nothing is uncovered; the night drill (B12a)
-gates the restart on it.
+exit, normal completion, lease return) and nothing is uncovered.
 
 * **No open manifest, outside the window** — no park (a late wake never parks). Within
   :data:`EVENING_LEAD` before the window opens, the **evening warning** (tp#3247 B10a): only
-  with the gate open (auto-install on and a restart pending, or a drill armed:
-  ``TickDeps.drill_armed``) the iTerm probe runs (:func:`probe_iterm`); an unresponsive
-  iTerm (any failure but ``app_absent``, a probe timeout included) sends at most one
-  notification per night (:data:`WARNING_TEXT`; the once-per-night marker
-  ``iterm-warning.json`` beside the log is written before the send).
+  with the gate open (auto-install on and a restart pending) the iTerm probe runs
+  (:func:`probe_iterm`); an unresponsive iTerm (any failure but ``app_absent``,
+  a probe timeout included) sends at most one notification per night (:data:`WARNING_TEXT`; the
+  once-per-night marker ``iterm-warning.json`` beside the log is written before the send).
 
 **The park mode** (tp#3247 B10a): inside the window, after the hold and before the park, the
 same probe decides the MODE, never whether the night runs. An unresponsive iTerm parks
 degraded: the new manifest records ``iterm_unresponsive`` (the probe's outcome, failing
 stage and error), :mod:`reboot_park` types nothing and sends no SIGTERM, while the Stop-hook
 claim, the headless checkpoints, the deadline salvage and the hold all stay; one
-notification (:data:`DEGRADED_TEXT`). ``app_absent`` parks normally. Only the night drill
-(B12a) turns an unresponsive probe into a shutdown veto.
+notification (:data:`DEGRADED_TEXT`). ``app_absent`` parks normally.
 
 Every real tick (not ``-n``), open manifest or not, then drains tp's reboot reservation
 release queue once, bounded (``reservation_cleanup`` in the log line; tp#3247 B5i).
@@ -119,7 +114,7 @@ from . import reboot_resume as rr
 LATE_GAP = timedelta(minutes=65)
 #: The hold outlasts the window by this much (a late park still finds it set).
 HOLD_GRACE = timedelta(hours=1)
-#: ``tp dispatch hold`` refuses an end more than 12 h ahead.
+#: A hold ends at most this far ahead.
 HOLD_MAX = timedelta(hours=12) - timedelta(minutes=1)
 HOLD_REASON = "macOS update window"
 #: Another process parks or resumes the generation right now: this tick only waits.
@@ -271,7 +266,7 @@ def _default_pending() -> tuple[bool | None, str]:
 
 
 def _default_hold(until: datetime, reason: str) -> tuple[str | None, str]:
-    """``tp dispatch hold -U UNTIL -r REASON -j`` → ``(token, detail)``; never raises."""
+    """``tp hold none -U UNTIL -r REASON -j`` →``(token, detail)``; never raises."""
     proc, error = rr.run_tp_hold("-U", until.isoformat(timespec="seconds"), "-r", reason)
     if proc is None:
         return None, error
@@ -413,44 +408,6 @@ def _default_notify(message: str) -> None:
     notify("ccc update-window", message, list(config.load_config().notify))
 
 
-#: The night drill's state dir under the ccc home and its arming record (tp#3247 B12a).
-DRILL_DIR = "update-window-drill"
-DRILL_ARMED = "armed.json"
-
-
-def drill_armed(path: Path, today: str) -> bool:
-    """The drill arming at *path* is live: not disarmed, its night (``date``) today or later."""
-    try:
-        armed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(armed, dict) or armed.get("disarmed_at"):
-        return False
-    return str(armed.get("date") or "") >= today
-
-
-def _default_drill_armed() -> bool:
-    """Is the night drill armed (``ccc update-window-drill -a``, tp#3247 B12a)?"""
-    from . import config  # pylint: disable=import-outside-toplevel
-
-    path = config.app_home() / DRILL_DIR / DRILL_ARMED
-    return drill_armed(path, datetime.now().astimezone().date().isoformat())
-
-
-def _default_drill_relaunch(generation: str) -> dict[str, Any] | None:
-    """tp#3247 B11x: the commands of the night drill's requeued fixture launches
-    (``None``: *generation* is no drill generation)."""
-    from . import update_window_drill  # pylint: disable=import-outside-toplevel,cyclic-import
-
-    return update_window_drill.relaunch_fixtures(update_window_drill.DrillDeps(), generation)
-
-
-def _default_drill_follow() -> dict[str, Any] | None:
-    from . import update_window_drill  # pylint: disable=import-outside-toplevel,cyclic-import
-
-    return update_window_drill.follow_fixtures(update_window_drill.DrillDeps())
-
-
 def _default_log_path() -> Path:
     from . import config
 
@@ -476,14 +433,9 @@ class TickDeps:  # pylint: disable=too-many-instance-attributes  # one seam per 
     root: Callable[[], Path] = rp._default_root  # pylint: disable=protected-access
     log_path: Callable[[], Path] = _default_log_path
     drain_reservations: Callable[[], dict[str, Any]] = _default_drain
-    #: tp#3247 B10a: the iTerm probe, the notification and the drill's arming.
+    #: tp#3247 B10a: the iTerm probe and the notification.
     probe: Callable[[], dict[str, Any]] = _default_probe
     notify: Callable[[str], None] = _default_notify
-    drill_armed: Callable[[], bool] = _default_drill_armed
-    #: tp#3247 B11x: the drill generation's requeued fixture launches, named after a restart
-    #: and read again by later ticks.
-    drill_relaunch: Callable[[str], dict[str, Any] | None] = _default_drill_relaunch
-    drill_follow: Callable[[], dict[str, Any] | None] = _default_drill_follow
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     tz: tzinfo | None = None  # None = the system's local zone
 
@@ -708,10 +660,7 @@ def _handle_open(  # pylint: disable=too-many-return-statements  # one per situa
         return step, 1
     if relation == rp.BOOT_OTHER:
         step["action"] = "resume_post_reboot"
-        rc = _resume(deps, path, step, dry_run)
-        if not dry_run:
-            _drill_relaunch(ctx, gen, step)
-        return step, rc
+        return step, _resume(deps, path, step, dry_run)
     if rp.resume_begun(data):
         step["action"] = "resume_same_boot"
         return step, _resume(deps, path, step, dry_run)
@@ -737,39 +686,6 @@ def _handle_open(  # pylint: disable=too-many-return-statements  # one per situa
         return step, rc
     step["action"] = "resume_same_boot"
     return step, _resume(deps, path, step, dry_run)
-
-
-def _drill_relaunch(ctx: _Ctx, gen: str, step: dict[str, Any]) -> None:
-    """tp#3247 B11x: after the changed-boot reconciliation released the hold of *gen*, the
-    night drill names the commands of its requeued fixture launches; it starts none. Never
-    on the same boot."""
-    results = step.get("result")
-    released = isinstance(results, list) and any(
-        isinstance(m, dict)
-        and m.get("generation") == gen
-        and isinstance(m.get("hold_release"), str)
-        and rr.release_terminal(m["hold_release"])
-        for m in results
-    )
-    if not released:
-        return
-    try:
-        out = ctx.deps.drill_relaunch(gen)
-    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        out = {"error": f"{type(exc).__name__}: {exc}"[:200]}
-    if out is not None:
-        step["drill_relaunch"] = out
-
-
-def _drill_follow(ctx: _Ctx) -> None:
-    """What became of the drill launches an earlier tick named: that tick finished their
-    manifest, so no reconciliation reads them again."""
-    try:
-        out = ctx.deps.drill_follow()
-    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        out = {"error": f"{type(exc).__name__}: {exc}"[:200]}
-    if out is not None:
-        ctx.record["drill_relaunch"] = out
 
 
 def _gate(deps: TickDeps, force: bool, record: dict[str, Any]) -> tuple[bool, str]:
@@ -816,7 +732,7 @@ def _hold_and_park(
         del record["hold_until"]
         fields = {**fields, rr.HOLD_NOTE: f"none taken: {detail}"}
     else:
-        record.update(action="hold_refused", result="no park without the tp dispatch hold")
+        record.update(action="hold_refused", result="no park without the tp hold")
         return 1
     record["action"] = "park"
     generation = rp.new_generation(deps.now())
@@ -912,13 +828,8 @@ def _write_marker(path: Path, night: str, at: str) -> None:
 
 
 def _warn_gate(deps: TickDeps) -> bool:
-    """The evening warning's gate: a drill armed, or auto-install on with a restart pending
-    (no coverage failure outside the window)."""
-    try:
-        if deps.drill_armed():
-            return True
-    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        pass
+    """The evening warning's gate: auto-install on with a restart pending (no coverage
+    failure outside the window)."""
     on, _ = deps.auto_install()
     if not on:
         return False
@@ -1005,8 +916,6 @@ def tick(
     opened = rr.open_manifests(deps.root())
     rc = _reconcile(ctx, opened) if opened else _no_manifest(ctx, force)
     if not dry_run:
-        if not opened:
-            _drill_follow(ctx)
         # tp#3247 B5i: the release queue drains on every real tick, open manifest or not
         try:
             record["reservation_cleanup"] = deps.drain_reservations()
@@ -1065,15 +974,6 @@ def append_log(path: Path, record: dict[str, Any]) -> None:
         stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
 
-def _drill_lines(record: dict[str, Any]) -> list[str]:
-    lines = []
-    for step in [record, *record.get("manifests", [])]:
-        for launch, entry in ((step.get("drill_relaunch") or {}).get("relaunch") or {}).items():
-            command = f": {entry['command']}" if entry.get("command") else ""
-            lines.append(f"  drill launch {launch}: {entry.get('verdict')}{command}")
-    return lines
-
-
 def _human(record: dict[str, Any]) -> str:
     head = "dry run — " if record.get("dry_run") else ""
     where = "in" if record.get("in_window") else "outside"
@@ -1097,7 +997,6 @@ def _human(record: dict[str, Any]) -> str:
         lines.append(f"  {m['generation']} [{m.get('phase')}] {m.get('action')}: {m.get('result')}")
         if m.get("not_ready"):
             lines.append(f"    not ready: {m['not_ready']}")
-    lines += _drill_lines(record)
     books = [record.get("headless")] + [m.get("headless") for m in record.get("manifests", [])]
     for book in books:
         if not book:

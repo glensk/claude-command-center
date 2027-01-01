@@ -434,7 +434,6 @@ def test_records_and_processes_the_session_list_cannot_show(tmp_path: Path) -> N
     [
         (lambda d: d.env.update(CLAUDECODE="1"), (), "this is a Claude session"),
         (lambda d: d.fake.manifest("old", created=NOW, reopen_idle=True), (), "already open"),
-        (lambda d: setattr(d.fake, "drill", True), (), "drill is armed"),
         (lambda d: setattr(d.fake, "token", None), (), "hold"),
         (
             lambda d: d.fake.__dict__.update(token=None, no_hold="refused: database is locked"),
@@ -553,7 +552,7 @@ def test_without_a_tp_database_it_prepares_and_goes_back_without_a_hold(
 ) -> None:
     """No tp call on the way (hold, census, reservation, release) may block such a Mac."""
     desk.fake.token, desk.fake.no_hold = None, tp_database.MISSING
-    desk.fake.answers["dispatch hold -s"] = NO_DATABASE
+    desk.fake.answers["hold -s"] = NO_DATABASE
     desk.machine.tp.absent = desk.resume.tp.absent = True
     assert desk.run() == 0
     out = capsys.readouterr().out

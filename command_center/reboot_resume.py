@@ -289,8 +289,11 @@ _UNDER_WAY = frozenset({"prepared", "opened", "accepted", "finalized"})
 _FATAL_LAUNCH = ("route drift", "launch: folder", "collision", "the stored first prompt")
 #: Manifest key of an attended park without a tp hold: why none was taken.
 HOLD_NOTE = "hold_note"
-#: tp's terminal hold-release refusals (``tp_dispatch_hold._released``): the hold is gone.
-_RELEASE_TERMINAL = ("no dispatcher hold", "wrong token", "stale token")
+#: tp's hold for the whole Mac: no repo has this name, so it stops no landing.
+HOLD_REPO = "none"
+#: tp's terminal hold-release refusal: this hold is gone, another one runs. (A hold that
+#: ended or expired before is no refusal: tp exits 0.)
+_RELEASE_TERMINAL = ("the hold has another token",)
 #: ``resume.hold_release`` of a hold whose release was given up; its last error follows.
 _GAVE_UP = "gave up: "
 
@@ -438,14 +441,14 @@ def _default_wait_again(transfer_id: str) -> str:
 
 
 def run_tp_hold(*args: str) -> tuple[subprocess.CompletedProcess[str] | None, str]:
-    """``tp dispatch hold <args> -j``: ``(process, "")``, or ``(None, why)`` when it did not
+    """``tp hold none <args> -j``: ``(process, "")``, or ``(None, why)`` when it did not
     run (never raises)."""
     exe = shutil.which("tp")
     if not exe:
         return None, "tp not found"
     try:
         proc = subprocess.run(  # noqa: S603  # fixed argv, no argument is a shell word
-            [exe, "dispatch", "hold", *args, "-j"],
+            [exe, "hold", HOLD_REPO, *args, "-j"],
             capture_output=True,
             text=True,
             timeout=60,
@@ -457,7 +460,7 @@ def run_tp_hold(*args: str) -> tuple[subprocess.CompletedProcess[str] | None, st
 
 
 def _default_release(token: str) -> str:
-    """``tp dispatch hold -x -t TOKEN``; ``"released"`` or why not (never raises)."""
+    """``tp hold none -x -t TOKEN``;``"released"`` or why not (never raises)."""
     proc, error = run_tp_hold("-x", "-t", token)
     if proc is None:
         return error
@@ -469,7 +472,7 @@ def _default_release(token: str) -> str:
 
 def release_terminal(result: str) -> bool:
     """Is *result* of :func:`_default_release` final? Released, or tp says the hold is gone
-    (none set, another token, already expired or released); anything else is transient."""
+    (another token); anything else is transient."""
     return result == "released" or (
         result.startswith("refused:") and any(m in result for m in _RELEASE_TERMINAL)
     )
@@ -1946,7 +1949,7 @@ def notification(data: dict[str, Any], mode: str, counts: dict[str, int]) -> str
     )
     released = str((data.get("resume") or {}).get("hold_release") or "")
     if released.startswith(_GAVE_UP):
-        text += f"; tp dispatcher hold NOT released: {released.removeprefix(_GAVE_UP)}"
+        text += f"; tp hold NOT released: {released.removeprefix(_GAVE_UP)}"
     live = [
         str(e.get("session_id"))[:8]
         for e in data.get("entries", [])

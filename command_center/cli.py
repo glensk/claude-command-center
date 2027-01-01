@@ -7572,13 +7572,6 @@ def cmd_update_window(args: argparse.Namespace) -> int:
     return update_window.run(args)
 
 
-def cmd_update_window_drill(args: argparse.Namespace) -> int:
-    """``ccc update-window-drill`` — see :mod:`command_center.update_window_drill`."""
-    from . import update_window_drill
-
-    return update_window_drill.run(args)
-
-
 def cmd_install_update_window(args: argparse.Namespace) -> int:
     """``ccc install-update-window`` — write (``-n`` print, ``-u`` remove) the tick agent."""
     from . import launchd
@@ -9964,7 +9957,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "-t",
         "--hold-token",
         metavar="TOKEN",
-        help="the tp dispatcher hold token to record in the manifest (for reboot-resume)",
+        help="the tp hold token to record in the manifest (for reboot-resume)",
     )
     p_rpark.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
     p_rpark.set_defaults(func=cmd_reboot_park)
@@ -10047,7 +10040,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
             "alive aborted. Never types a prompt. A waiting handoff is never aborted for "
             "its age: with no tab after 2 h it is only named. Any other entry unresolved "
             "2 h after the first attempt becomes an incident. When every entry is resolved "
-            "the tp dispatcher hold is released, the manifest marked done and one "
+            "the tp hold is released, the manifest marked done and one "
             "notification sent, with all start lines. `ccc continue-session status -l` "
             "prints the waiting lines again. A checkpointed worker without an owner is "
             "named with its command, not started. tp keeps a waiting session's items "
@@ -10078,7 +10071,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
             "`ccc install-update-window` writes). Inside the night window (`update_window` in "
             "ccc config, default 01:00-06:00 local) with no open reboot-park manifest: when "
             "macOS installs updates automatically and a restart-required update is pending "
-            "(or -F), take the tp dispatcher hold until the window end + 1 h and run "
+            "(or -F), take the tp hold until the window end + 1 h and run "
             "`ccc reboot-park` with its token. With an open manifest: after a restart run "
             "`ccc reboot-resume`; on the same boot once the window is over, its same-boot mode. "
             "Each run appends one JSON line to update-window.log."
@@ -10118,75 +10111,6 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         ),
     )
     p_uwin.set_defaults(func=cmd_update_window)
-
-    p_uwd = sub.add_parser(
-        "update-window-drill",
-        help="the night drill: record fixtures, preflight, arm a one-shot restart run",
-        description=(
-            "The update-window night drill (one mode per call). -F records the fixture specs\n"
-            "(the known idle session, the four fixture kinds and their seats, the two *-test\n"
-            "tp items); -P stages its own disposable fixtures and runs a fixture-scoped park\n"
-            "under a drill-only window with its own hold (never a non-fixture session, never a\n"
-            "shutdown); -a writes and loads the one-shot agent <prefix>.ccc-update-window-drill\n"
-            "for the next in-window -t time (refused on battery); -s shows the arming, the\n"
-            "specs and the last run; -u boots the agent out and removes it. -r is the agent's\n"
-            "firing: caffeinate -i -s, a one-shot claim (another boot, date, window or a second\n"
-            "firing does nothing), auto-install off, the iTerm probe, all-HID idle >= 1800 s,\n"
-            "the fixtures staged and proven (else inconclusive), `ccc update-window -F`, the\n"
-            "park outcome and headless_ready required, the probe and the HID idle again, then\n"
-            "sudo -n /sbin/shutdown -r now. A veto or a failed shutdown reconciles the\n"
-            "generation on the same boot (the hold's release), reported once.\n"
-            "The worker fixture is the cc-worker list -j row whose launch_id/launch_attempt\n"
-            "name its launch (a row without launch_id binds nothing: upgrade cc-worker). A\n"
-            "fixture ends by `tp launch cancel ID -j` (a ready or leased row; a running drive:\n"
-            "ended only on gone: true) or `cc-worker.py stop -l ID -n` (a running worker); a\n"
-            "cancelled drive whose attempt pid is still alive is residue."
-        ),
-        epilog=(
-            "examples:\n"
-            "  ccc update-window-drill -P -j            preflight (fixture-scoped, no shutdown)\n"
-            "  ccc update-window-drill -F -W 101 -D 102 record the fixture specs\n"
-            "  ccc update-window-drill -a -t 01:30      arm the next 01:30 in the window\n"
-            "  ccc update-window-drill -s -j            status\n"
-            "  ccc update-window-drill -u               disarm\n"
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    p_uwd.add_argument(
-        "-P", "--preflight", action="store_true", help="fixture-scoped dry run, no shutdown"
-    )
-    p_uwd.add_argument(
-        "-F", "--fixtures", action="store_true", help="record the fixture specs (starts nothing)"
-    )
-    p_uwd.add_argument("-a", "--arm", action="store_true", help="write and load the drill agent")
-    p_uwd.add_argument(
-        "-t", "--time", metavar="HH:MM", help="with -a: the firing time (default: window start)"
-    )
-    p_uwd.add_argument("-s", "--status", action="store_true", help="arming, specs, last run")
-    p_uwd.add_argument("-u", "--disarm", action="store_true", help="boot out and remove the agent")
-    p_uwd.add_argument("-r", "--run", action="store_true", help="the agent's firing (launchd)")
-    p_uwd.add_argument(
-        "-i", "--idle", metavar="UUID", help="with -F/-P: the known idle session (default: one)"
-    )
-    p_uwd.add_argument(
-        "-W", "--worker-item", type=int, metavar="N", help="with -F/-P: the worker's *-test item"
-    )
-    p_uwd.add_argument(
-        "-D",
-        "--drive-item",
-        type=int,
-        metavar="N",
-        help="with -F/-P: the drive child's *-test item",
-    )
-    p_uwd.add_argument(
-        "-S",
-        "--seat",
-        action="append",
-        metavar="KIND=LABEL",
-        help="with -F/-P: a fixture's seat (typed, stop_hook, worker, drive; repeatable)",
-    )
-    p_uwd.add_argument("-j", "--json", action="store_true", help="print the result as JSON")
-    p_uwd.set_defaults(func=cmd_update_window_drill)
 
     p_iuwin = sub.add_parser(
         "install-update-window",

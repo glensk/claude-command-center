@@ -156,7 +156,7 @@ Every `<id>` above accepts the **8-char id `ccc jobs` prints** (or any unique pr
 - `ccc rm` · `ccc prune` — drop a tracked row / delete leftovers (contentless, headless `claude -p`, and dead-launched jobs that never had a turn).
 - `ccc peek` (`--print`) · `ccc jump` — the macOS peek panel / the ccc↔session toggle.
 - `ccc snapshot` (`-l/--list`, `-n/--dry-run`) · `ccc restore-snapshot [name]` (`-n/--dry-run`, `-y/--yes`) — save the whole iTerm layout before a reboot, rebuild it afterwards (other launchers: the live Claude session list, reopened through the launcher without window geometry).
-- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc prepare-restart` (`-d/--deadline MIN`, `-w/--wait MIN`, `-o/--only SID`, `-s/--status`, `-u/--undo`, `-n/--dry-run`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) · `ccc update-window-drill` (`-P`, `-F`, `-a`, `-t HH:MM`, `-s`, `-u`, `-r`, `-i UUID`, `-W N`, `-D N`, `-S KIND=LABEL`, `-j`) — park every running interactive session before an automatic macOS update restart and show the line that starts each one again as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
+- `ccc update-window` (`-n/--dry-run`, `-F/--force`, `-j/--json`, `-D/--diagnose`, `-p/--pane UUID`, `-P/--plist`) · `ccc reboot-park` (`-n/--dry-run`, `-a/--all`, `-d/--deadline MIN`, `-o/--only SID`, `-g/--generation ID`, `-t/--hold-token TOKEN`, `-j/--json`) · `ccc prepare-restart` (`-d/--deadline MIN`, `-w/--wait MIN`, `-o/--only SID`, `-s/--status`, `-u/--undo`, `-n/--dry-run`, `-j/--json`) · `ccc reboot-resume` (`-n/--dry-run`, `-f/--force`, `-m/--manifest PATH`, `-j/--json`) · `ccc install-update-window` (`-n/--dry-run`, `-u/--uninstall`) — park every running interactive session before an automatic macOS update restart and show the line that starts each one again as a NEW session from its handoff afterwards (an idle one is left alone and stays cold); see "macOS update restart" below.
 - `ccc sessions` · `ccc inspect` · `ccc send` · `ccc answer` · `ccc close` · `ccc lineage` · `ccc user-aims` · `ccc delivery` · `ccc events` · `ccc sent` · `ccc name` (all `-j`) — the voice-bridge JSON CLI: list, read, message, answer and close live sessions, list a session's predecessors, every session's hand-set AIM and done flag, what ccc itself typed into a session; see "The voice-bridge JSON CLI" below.
 - `ccc draft-check -s SID [-j]` — is a live session's input box provably empty? Prints one state (`empty`, `text`, `typing` or `unknown`) with a short reason, never the text; read-only, also for a busy session. `unknown` = not provable: no draft read on this terminal, `bridge_draft_read` off on Ghostty, an ambiguous tab or any error. Exit 0 for every state, 2 for wrong usage.
 - `ccc input-ledger [-S | -A [-F] | -D] [-j]` — show, arm or disarm the input ledger's coverage watermark (the read side of `ccc sent`); see "The input ledger" below.
@@ -669,7 +669,7 @@ at the opening). `ccc install-update-window [-n] [-u]` writes its plist to
 
 | Situation | Action |
 | :-- | :-- |
-| no open manifest, inside the night window (`update_window`, default `"01:00-06:00"` local), gate true | take the tp dispatcher hold, then `ccc reboot-park` with its token |
+| no open manifest, inside the night window (`update_window`, default `"01:00-06:00"` local), gate true | take the tp hold, then `ccc reboot-park` with its token |
 | no open manifest, gate false or outside the window | nothing (a late wake never parks) |
 | open manifest, boot id changed | `ccc reboot-resume` (post-reboot mode) |
 | open manifest, boot ids not comparable (one unreadable, or an old `kern.boottime` value) | an error for that manifest (exit 1), nothing changed in it |
@@ -689,10 +689,10 @@ its `coverage_failures` (a failed gate probe, the headless ledger's open coverag
 carries, a local `tp drive -p` child — a **late wake** — no tick for over 65 min across the window opening — and a session
 found after the park deadline) and its `reservation_cleanup`.
 
-**Hold and token.** A park (`-F` included) REQUIRES the tp dispatcher hold `tp dispatch hold
--U <window end + 1 h> -r "macOS update window"`: no `tp` or a refused hold means no park and
-a `hold_refused` log line (exit 1). The hold stops tp from leasing or admitting any new
-launch while the machine is parked. Its token, the window, the window end and the hold end
+**Hold and token.** A park (`-F` included) REQUIRES the tp hold `tp hold none -U
+<window end + 1 h> -r "macOS update window"`: no `tp` or a refused hold means no park and a
+`hold_refused` log line (exit 1). `none` is no repo: the hold is the mark of one park at a
+time and stops no landing. Its token, the window, the window end and the hold end
 are recorded in the manifest beside the park deadline, so a continued run never extends
 them (the recorded window end wins over a changed config). A park that fails before its
 manifest is written releases the hold again; otherwise `ccc reboot-resume` releases it once
@@ -700,7 +700,7 @@ every entry is resolved (a transient error is retried by the next run; a hold th
 expired or was released is a terminal result).
 
 **Headless checkpoints (the headless park ledger).** Once the manifest is durable the tick
-takes a census — `tp dispatch hold -s -j` (every launch leased or running, with its attempt
+takes a census — `tp hold -s -j` (`launches`: every launch leased or running, with its attempt
 and pid), `cc-worker.py list -n -j` (every worker with cc-worker's own `reboot_candidate`)
 and the local process table — and asks each new entry once: `tp dispatch reboot-checkpoint
 -l <launch> -g <generation> -j` and `cc-worker.py reboot-checkpoint -w <worker> -g
@@ -729,7 +729,7 @@ polled a generation reports the final readout: `headless` (entries with ids and 
 the census, the coverage failures; no token, prompt or capsule content) and
 `headless_ready` — true only when every census entry is done by a proven outcome and
 nothing is uncovered (at the top of the record for a new park, on the manifest step
-otherwise). The night drill gates the restart on it.
+otherwise).
 
 **The manifest.** `ccc reboot-park [-n] [-a] [-d MIN] [-o SID] [-g ID] [-t TOKEN] [-j]` first takes
 a `ccc snapshot`, then writes `$CLAUDE_HOME/command-center/reboot-park/<generation>.json`
@@ -927,7 +927,7 @@ per-source lock, inherited by the tp child, serializes the writes.
 plain terminal tab: `ccc prepare-restart [-d MIN] [-w MIN] [-o SID] [-j]`, wait for
 `SAFE TO RESTART`, then restart the Mac yourself. It never starts an update, a restart or a
 logout; a pending macOS update is only named. It refuses inside a Claude session, with a park
-manifest already open, while the night drill is armed, or without the tp hold. It then takes
+manifest already open, or without the tp hold. It then takes
 the night's hold-and-park step with `reopen_idle`: a working session writes its handoff and
 is closed, and after the restart a tab shows the line that starts its successor; an idle one
 stays open and is reopened after the restart, without a prompt; headless work checkpoints. `-d` (default 20) is the time for the handoffs, `-w`
@@ -935,7 +935,7 @@ stays open and is reopened after the restart, without a prompt; headless work ch
 the hold lasts one hour longer. While it waits it names the sessions that wait for your answer
 and says what each other one waits for (the end of its turn, or the background work by name).
 On a Mac without any tp database (tp says so, the file it names does not exist and nothing beside
-it shows a lost one) there is no dispatcher to hold: preparing, `-u` and the reopening go on
+it shows a lost one) there is nothing to hold: preparing, `-u` and the reopening go on
 without a hold and without tp's reboot reservations, and the output and the manifest
 (`hold_note`) say so. Any other tp failure still refuses.
 
@@ -1013,8 +1013,8 @@ need launcher = "iterm"`, exit 2).
 **The stuck-iTerm guard** (no resident connection; the same probe, `iterm_diagnose.diagnose`
 without a pane, under a hard 45 s bound: no answer or a crash counts as unresponsive, every
 outcome but `ok` and `app_absent` too). *Evening warning*: a tick in the six hours before the
-window opens probes only with the gate open (auto-install on with a restart pending, or a
-drill armed) and, on an unresponsive iTerm, sends at most one notification per night (the
+window opens probes only with the gate open (auto-install on with a restart pending)
+and, on an unresponsive iTerm, sends at most one notification per night (the
 marker `iterm-warning.json` beside the log, written atomically before the send): "iTerm2 is
 not answering Apple events; tonight's park cannot type into its tabs. Park first (`ccc
 reboot-park`), then restart iTerm2 — restarting it now ends every session in its tabs
@@ -1023,55 +1023,7 @@ and before the park, the probe decides the mode, never whether the night runs. U
 = degraded: the manifest records `iterm_unresponsive` (outcome, failing stage, error), the
 park types nothing and sends no SIGTERM, while the Stop-hook claim, the headless
 checkpoints, the deadline salvage and the hold stay; one notification. `app_absent` parks
-normally. Only the night drill (B12a) turns an unresponsive probe into a shutdown veto.
-
-**The night drill** (`ccc update-window-drill`; `-P/--preflight`, `-F/--fixtures`,
-`-a/--arm`, `-t/--time HH:MM`, `-s/--status`, `-u/--disarm`, `-r/--run`, `-i/--idle UUID`,
-`-W/--worker-item N`, `-D/--drive-item N`, `-S/--seat KIND=LABEL`, `-j/--json`; state in
-`update-window-drill/` under the ccc home, log `update-window-drill.log`, JSON lines, `0600`).
-It proves the park on a real night. `-F` only records the fixture specs: the known idle
-session (`-i`, default one live session proven idle now), the kinds `typed`, `stop_hook`,
-`worker`, `drive` with their seats (`-S`, default the default account) and the two tp items
-of the headless fixtures (`-W`, `-D`; each item's repo must end in `-test`). `-a` writes and
-bootstraps the one-shot Aqua agent `<prefix>.ccc-update-window-drill` (a
-`StartCalendarInterval` pinned to month, day, hour and minute of the next in-window `-t`,
-default the window opening; no `RunAtLoad`), bound by `armed.json` to the boot id, the date
-and the window; refused on battery power (`pmset -g batt`), a warning when the lid is closed
-without an external display (`ioreg` clamshell state), no `pmset` change. An armed drill
-opens the evening warning's gate. `-u` boots the agent out and removes it. The firing (`-r`)
-holds `caffeinate -i -s` for its lifetime and takes a one-shot claim (`claims/<arm id>.json`,
-exclusive create): another boot, date, a time outside the window or a second firing does
-nothing. Vetoes, in order: auto-install not off, an unresponsive iTerm probe, all-HID idle
-under 1800 s. It then stages the fixtures and proves each state within 7 min — `typed`: a
-scratch session (`ccc new-job` + `ccc open-job`) with `sleep 3600` in the background (only
-typed delivery reaches it), `stop_hook`: a session in a foreground `sleep 300` turn (the Stop
-hook delivers), `worker`: `tp launch plan` of the worker item leased by one in-process sweep
-with the seat pinned (`TP_CLAUDE_ACCOUNT`) and a live dispatch-owned cc-worker worker on that
-seat, `drive`: a `-k work` launch of the drive item running on that seat. Each fixture gets a
-per-run nonce (`runs/<run>.json`) it can recover only through its handoff or checkpoint
-(never written to a file). An unproven fixture, or an idle session no longer idle, makes the
-run `inconclusive` (no park, no restart). Then `ccc update-window -F`, the generation's park
-outcome required (`parked`, every entry exited, closed, transferred, salvaged or idle-skipped),
-ticks of the open generation (each rescans) until `headless_ready` (at most 30 min; a session
-found after the deadline vetoes), the probe again and a fresh HID sample showing no input
-since the first, then `sudo -n /sbin/shutdown -r now`. A veto after the park or a failed
-shutdown runs `ccc reboot-resume -m` for that generation on the same boot (it releases the
-hold) and sends one notification. `-P` stages its own fixtures, takes its own hold, parks
-only the interactive fixtures (`only`) under a drill-only window override (now to deadline +
-15 min), scopes the headless ledger to the two headless fixtures (the manifest's
-`headless_only`), waits for both receipts, reconciles the generation on the same boot and
-never shuts down; it reports the typed fixture's clean close (`exited`/`pane_closed` after a
-park-claimed typed request) and both executor receipts (`checkpointed_exited`), exit 0 only
-with all three (2 = inconclusive).
-
-**After a drill's restart** the drill's two headless fixtures are only named, never started:
-once the hold is released, each requeued launch gets the verdict `named` with the command
-for you to type, pinned to its seat (`TP_CLAUDE_ACCOUNT=<seat> tp dispatch … <launch>`). It
-shows in the drill's `generations/<generation>.json` (`relaunch`), in the tick's JSON
-(`manifests[].drill_relaunch`, later ticks `drill_relaunch`) and in its text output (`drill
-launch <id>: named: <command>`), not in the notification. For 7 days later ticks read the
-launches again and record `admitted` or `ended`. The interactive fixtures get start lines
-like any parked session.
+normally.
 
 **Park without terminal proof.** A failed `ccc snapshot` is recorded (`snapshot_error`) and
 never moves an entry out of `pending`, so the Stop hook can still claim it. While it is set,

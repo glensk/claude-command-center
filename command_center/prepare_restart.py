@@ -5,8 +5,8 @@ The daytime counterpart of the update night: the user starts it in a plain shell
 its verdict and restarts the Mac himself. It never starts an update, a restart or a logout.
 
 * **Prepare** (no mode flag): refused inside a Claude session (it would wait for itself),
-  with a park manifest already open, while the night drill is armed, or without the tp hold
-  (a Mac without any tp database has no dispatcher to hold: it goes on, :data:`NO_HOLD`).
+  with a park manifest already open, or without the tp hold (a Mac without any tp database
+  has nothing to hold: it goes on, :data:`NO_HOLD`).
   Then the night's own hold-and-park step (:func:`update_window.attended_park`) with
   ``reopen_idle``: a working session writes its handoff and is closed, an idle one stays open
   and is reopened after the restart, headless work checkpoints. ``window_end`` (now +
@@ -67,11 +67,11 @@ if TYPE_CHECKING:
 SAFE = "SAFE TO RESTART"
 NOT_YET = "NOT YET"
 REHEARSAL = "REHEARSAL"
-#: The hold ends one hour after the wait and ``tp`` refuses one longer than 12 h.
+#: The hold ends one hour after the wait and lasts at most 12 h.
 WAIT_MAX_MIN = int((uw.HOLD_MAX - uw.HOLD_GRACE).total_seconds() // 60)
 HOLD_REASON = "ccc prepare-restart"
 #: Said once, instead of the hold, where tp has no database (:mod:`tp_database`).
-NO_HOLD = "No tp database on this Mac: no tp dispatcher to hold, going on without a hold."
+NO_HOLD = "No tp database on this Mac: nothing to hold, going on without a hold."
 HEADLESS_POLL_SEC = 15.0
 RECORD_RETRY_SEC = 0.3
 EXIT_INTERRUPTED = 130
@@ -547,8 +547,6 @@ def refusals(deps: PrepareDeps) -> list[str]:
         if not data.get(rp.REOPEN_IDLE):
             how = "bring it back first: `ccc reboot-resume`"
         found.append(f"a preparation is already open ({path.stem}): {how}")
-    if deps.tick.drill_armed():
-        found.append("the night drill is armed: `ccc update-window-drill -u` disarms it")
     return found
 
 

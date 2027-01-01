@@ -406,7 +406,7 @@ def test_a_hold_release_that_was_given_up_is_named(night: Machine) -> None:
     night.wall += rr.INCIDENT_AFTER
     uw._default_resume(path)
     (note,) = night.notes
-    assert "tp dispatcher hold NOT released: refused: database is locked" in note
+    assert "tp hold NOT released: refused: database is locked" in note
     assert _line("t-aaaa") in note and rp.load_manifest(path)["phase"] == "done"
 
 

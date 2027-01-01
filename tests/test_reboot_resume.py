@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -607,12 +608,12 @@ def test_an_unclaimed_launch_is_offered_not_launched_again(machine: Machine) -> 
 # --------------------------------------------------------------------------- #
 # Hold release, probe, CLI
 # --------------------------------------------------------------------------- #
-def test_already_expired_hold_is_a_terminal_release(machine: Machine) -> None:
+def test_a_hold_that_is_another_ones_by_now_is_a_terminal_release(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)])
-    machine.release_results = ["refused: stale token: the hold is already expired (07:00)"]
+    machine.release_results = ["refused: tp hold: none: the hold has another token"]
     rr.resume(machine.deps())
     data = _load(path)
-    assert data["phase"] == "done" and "expired" in data["resume"]["hold_release"]
+    assert data["phase"] == "done" and "another token" in data["resume"]["hold_release"]
     assert machine.released == ["tok-1"]
 
 
@@ -644,15 +645,27 @@ def test_transient_release_failure_is_retried_by_the_next_run(machine: Machine) 
     ("result", "final"),
     [
         ("released", True),
-        ("refused: no dispatcher hold is set", True),
-        ("refused: wrong token: it does not release the current hold", True),
-        ("refused: stale token: the hold is already released (x)", True),
+        ("refused: tp hold: none: the hold has another token", True),
         ("refused: database is locked", False),
         ("tp not found", False),
     ],
 )
 def test_release_terminal(result: str, final: bool) -> None:
     assert rr.release_terminal(result) is final
+
+
+def test_the_hold_of_a_park_names_no_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tp refuses a hold without a repo, so no park would start and no hold would end."""
+    seen: list[list[str]] = []
+
+    def run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(rr.shutil, "which", lambda _name: "/bin/tp")
+    monkeypatch.setattr(rr.subprocess, "run", run)
+    assert rr._default_release("h-1") == "released"
+    assert seen == [["/bin/tp", "hold", "none", "-x", "-t", "h-1", "-j"]]
 
 
 def test_iterm_not_ready_exits_without_touching_anything(machine: Machine) -> None:

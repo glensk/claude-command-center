@@ -1,6 +1,6 @@
 """Tests for the headless park ledger (tp#3247 B9b, ``command_center.reboot_headless``).
 
-The executors are faked at their CLI replies: ``tp dispatch hold -s -j``, ``tp dispatch
+The executors are faked at their CLI replies: ``tp hold -s -j``, ``tp dispatch
 reboot-checkpoint -l/-s``, ``tp launch show -j``, ``cc-worker.py list -n -j`` and
 ``cc-worker.py reboot-checkpoint -w/-s``, plus the process table and pid liveness.
 """
@@ -57,7 +57,7 @@ class Exec:  # pylint: disable=too-many-instance-attributes  # one reply per exe
         self.calls.append(argv)
         exe, args = argv[0].rsplit("/", 1)[-1], argv[1:]
         if exe == "tp":
-            if args[:3] == ["dispatch", "hold", "-s"]:
+            if args[:2] == ["hold", "-s"]:
                 if "launch" in self.census_fail:
                     return 1, "", "database is locked"
                 return self._reply(0, {"hold": {"active": True}, "launches": self.launches})

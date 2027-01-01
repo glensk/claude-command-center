@@ -21,7 +21,7 @@ from command_center import update_window as uw
 
 
 def test_headless_checkpoint_requests_are_recorded(fake: Fake) -> None:
-    fake.answers["dispatch hold"] = (
+    fake.answers["hold -s"] = (
         0,
         json.dumps(
             {
@@ -69,7 +69,7 @@ def test_headless_checkpoint_requests_are_recorded(fake: Fake) -> None:
 
 
 def test_headless_census_and_request_failures_are_coverage_failures(fake: Fake) -> None:
-    fake.answers["dispatch hold"] = (0, json.dumps({"hold": {}}), "")  # no launches list
+    fake.answers["hold -s"] = (0, json.dumps({"hold": {}}), "")  # no launches list
     fake.answers["list -n"] = (
         0,
         json.dumps([{"name": "w-a", "generation": 1, "reboot_candidate": "live"}]),
@@ -87,7 +87,7 @@ def test_headless_census_and_request_failures_are_coverage_failures(fake: Fake) 
 
 
 def _one_launch(fake: Fake, pid: int | None = 900) -> None:
-    fake.answers["dispatch hold"] = (
+    fake.answers["hold -s"] = (
         0,
         json.dumps({"launches": [{"id": 41, "state": "running", "attempt_id": "a1", "pid": pid}]}),
         "",
@@ -230,7 +230,7 @@ def test_an_empty_census_later_never_makes_it_ready(fake: Fake) -> None:
     _one_launch(fake)
     _, rec = uw.tick(fake.deps(), force=True)
     assert rec["headless_ready"] is False
-    del fake.answers["dispatch hold"]  # the launch vanished from the running list
+    del fake.answers["hold -s"]  # the launch vanished from the running list
     fake.now += timedelta(minutes=30)
     _, rec = uw.tick(fake.deps())
     step = rec["manifests"][0]
@@ -437,15 +437,6 @@ def test_b10a_evening_warning_only_with_the_gate_open(fake: Fake) -> None:
     assert "without a handoff" in uw.WARNING_TEXT
     assert json.loads(_marker(fake).read_text(encoding="utf-8"))["night"] == "2026-12-10"
     assert not fake.holds and not fake.parks  # a warning never parks
-
-
-def test_b10a_evening_warning_with_a_drill_armed(fake: Fake) -> None:
-    fake.now = _at(22, 30, day=9)
-    fake.probe = dict(STUCK)
-    fake.auto = (False, "AutomaticallyInstallMacOSUpdates = 0")
-    fake.drill = True
-    uw.tick(fake.deps())
-    assert fake.notices == [uw.WARNING_TEXT] and fake.pending_calls == 0
 
 
 def test_b10a_evening_warning_once_per_night(fake: Fake) -> None:

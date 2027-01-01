@@ -7,11 +7,12 @@ update-window`` keeps one ledger per park generation in the manifest (``headless
 updates it on every pass (:func:`checkpoint`: once the manifest is open, then polled while
 the interactive park runs and by every later tick of the open generation):
 
-* **census** — ``tp dispatch hold -s -j`` (its ``launches``: every launch leased or
-  running, with its attempt and pid), ``cc-worker.py list -n -j`` (every worker with
-  cc-worker's own ``reboot_candidate``, tp#3247 B9a) and the local process table (a plain
-  ``tp drive -p`` child bypasses the leased executor). A worker ``absent`` is skipped (an old
-  unleased row); ``unresolved`` (or a cc-worker without candidacy) is a coverage failure; a
+* **census** — ``tp hold -s -j`` (its ``launches``: every launch leased or running, with
+  its attempt and pid; a tp that starts nothing by itself lists none), ``cc-worker.py
+  list -n -j`` (every worker with cc-worker's own ``reboot_candidate``, tp#3247 B9a)
+  and the local process table (a plain ``tp drive -p`` child bypasses the leased
+  executor). A worker ``absent`` is skipped (an old unleased row);
+  ``unresolved`` (or a cc-worker without candidacy) is a coverage failure; a
   local drive child is an uncovered coverage failure (binding it to the checkpoint protocol
   is not this ledger's).
 * **entries** — reconciled by ``(launch, attempt)`` and ``(worker, generation)``: a new
@@ -46,9 +47,9 @@ coverage failure is open; ``entries``: ids, outcomes, no prompt, token or capsul
 ``coverage_failures``). An executor that is not installed is skipped (``absent``); so is tp's
 census on a Mac without any tp database (:mod:`tp_database`): no launch can exist there.
 
-A manifest with ``headless_only`` (``{"launches": [...], "workers": [...]}``, the night
-drill's preflight, tp#3247 B12a) scopes the ledger to those ids: no other launch or worker
-is asked, and no local drive child is counted.
+A manifest with ``headless_only`` (``{"launches": [...], "workers": [...]}``, a rehearsal
+of ``ccc prepare-restart``) scopes the ledger to those ids: no other launch or worker is
+asked, and no local drive child is counted.
 """
 
 from __future__ import annotations
@@ -177,7 +178,7 @@ def _int(value: Any) -> int | None:
 # Census
 # --------------------------------------------------------------------------- #
 def _launch_rows(doc: Any) -> list[dict[str, Any]] | None:
-    """The leased/running launches of ``tp dispatch hold -s -j`` (``None`` = no list)."""
+    """The leased/running launches of ``tp hold -s -j`` (``None`` = no list)."""
     rows = doc.get("launches") if isinstance(doc, dict) else None
     if not isinstance(rows, list):
         return None
@@ -255,7 +256,7 @@ def _census(deps: HeadlessDeps, book: dict[str, Any], failures: list[str]) -> _P
     census: dict[str, str] = {}
     got = _Pass(tp=deps.which(TP), cw=deps.which(CC_WORKER))
     plan: tuple[tuple[str, str | None, list[str], Callable[[Any], Any]], ...] = (
-        (KIND_LAUNCH, got.tp, ["dispatch", "hold", "-s", "-j"], _launch_rows),
+        (KIND_LAUNCH, got.tp, ["hold", "-s", "-j"], _launch_rows),
         (KIND_WORKER, got.cw, ["list", "-n", "-j"], _worker_rows),
     )
     for kind, exe, argv, parse in plan:
@@ -617,8 +618,8 @@ def readout(book: dict[str, Any], park: str, reads_ok: bool, failures: list[str]
 
 
 def _scope(got: _Pass, only: Any) -> None:
-    """A scoped ledger (the manifest's ``headless_only``, the night drill's preflight,
-    tp#3247 B12a): only the named launches and workers are entries; no local drive child.
+    """A scoped ledger (the manifest's ``headless_only``, a rehearsal): only the
+    named launches and workers are entries; no local drive child.
     Missing or ``null`` = every census row; any other shape fails closed (nothing)."""
     if only is None:
         return

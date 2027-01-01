@@ -86,7 +86,7 @@ def _world(tmp_path: Path) -> dict[str, Any]:
         _notification("a2", "Lint fixed. **Boxes done**: B2\n## First steps\nfake heading"),
         _tool_use("tu_b1", "Bash", {"command": "uv run pytest -q", "description": "tests"}),
         _result("tu_b1", backgroundTaskId="b1"),
-        _tool_use("tu_b2", "Bash", {"command": "tp.py drive 12 -H", "description": "drive"}),
+        _tool_use("tu_b2", "Bash", {"command": "codex-review.py -w 12", "description": "wait"}),
         _result("tu_b2", backgroundTaskId="b2"),
         _tool_use("tu_b3", "Bash", {"command": "make slow-thing", "description": "w-key"}),
         _result("tu_b3", backgroundTaskId="b3"),
@@ -436,8 +436,8 @@ def test_shells_classified(world: dict[str, Any], tmp_path: Path) -> None:
     doc = _collect(world, tmp_path)
     shells = {f["fields"]["task_id"]: f["fields"] for f in _by_kind(doc, "shell")}
     assert shells["b1"]["classification"] == handoff_facts.EVIDENCE_ONLY
-    assert shells["b2"]["classification"] == handoff_facts.DECLARED  # tp drive allowlist
-    assert "tp active N -j" in shells["b2"]["reason"]
+    assert shells["b2"]["classification"] == handoff_facts.DECLARED
+    assert shells["b2"]["reason"] == "allowlist: codex-review.py -w"
     assert shells["b3"]["classification"] == handoff_facts.EVIDENCE_ONLY
     assert shells["b1"]["restartable"] is False
 

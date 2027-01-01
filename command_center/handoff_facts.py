@@ -645,9 +645,9 @@ def classify_shell(command: str, keys: list[str], declared: dict[str, str]) -> t
     """``(classification, reason)`` for one pending shell (D15): never inferred.
 
     ``declared-restartable``: a ``cc-bg-keep`` consumer declaration under one of its
-    *keys* (tool_use id, task id, description), or the allowlist — ``codex-review.py -w``
-    and ``tp drive N …``. Everything else is ``evidence-only``: re-running a non-idempotent
-    command can corrupt state. A keep-warm timer (``cc-keepwarm.sh``) is never handed over
+    *keys* (tool_use id, task id, description), or the allowlist — ``codex-review.py -w``.
+    Everything else is ``evidence-only``: re-running a non-idempotent command can corrupt
+    state. A keep-warm timer (``cc-keepwarm.sh``) is never handed over
     (tp#1511): the successor's own keep-warm guard arms its own timer, so it is
     ``evidence-only`` and never gets a ``restart:`` line.
     """
@@ -657,12 +657,6 @@ def classify_shell(command: str, keys: list[str], declared: dict[str, str]) -> t
     toks = [Path(t).name if "/" in t else t for t in _tokens(command)]
     if "codex-review.py" in toks and "-w" in toks:
         return DECLARED, "allowlist: codex-review.py -w"
-    for idx, tok in enumerate(toks[:-1]):
-        if tok in ("tp", "tp.py") and toks[idx + 1] == "drive":
-            return (
-                DECLARED,
-                "allowlist: tp drive (restart only after `tp active N -j` shows no lock holder)",
-            )
     return EVIDENCE_ONLY, "no cc-bg-keep consumer declaration and not on the allowlist"
 
 
