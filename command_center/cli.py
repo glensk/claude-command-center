@@ -6036,7 +6036,7 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
         if live_cfg.agy_usage:
             usage.fetch_agy_usage(now)
 
-    snap = quota.snapshot(model=args.model, now=now)
+    snap = quota.answer(args, now)
 
     if args.provider:
         # Either spelling: the report prints `claude-work`, the JSON contract still says

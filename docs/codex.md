@@ -677,6 +677,28 @@ verdict-log rows in state `override` during that week. No row: `no data yet`. `-
 `{"weeks": N, "rows": [{seat, week_reset_at, last_used_percent, unused_percent,
 reading_at, hours_before_reset, overrides}], "message"?}`; exit 0.
 
+#### The seat rows on file — `codex-seats.json`
+
+`codex-in-claude seats` works out the Codex rows and their order with the code `ccc quota`
+answers with, and keeps them in `<app_home>/codex-seats.json` (0600), for a reader that does
+not want to start Python. It is the only writer and starts no Codex process. Beside the rows
+the file names everything they were made from: settings, logins, live figures, session files,
+run ledger and ccc's own code (device, inode, size, mtime and ctime of each), and the Codex
+entries of the cooldown store. The rows hold only while all of it is unchanged and
+`made_at <= now < good_until`; `good_until` is the first moment the clock alone changes an
+answer (a window resets, a figure goes stale, a rota week or the local day ends), five minutes
+at most. Ages and texts in the rows are as of `made_at`. The docstring of `codex_seats.py` is
+the full contract.
+
+When in doubt nothing is written: an input moved during the work, cannot be read or cannot be
+parsed. The command then says which kind, and exits 0.
+
+It runs by itself, in a process of its own at low priority, after each Codex run and after a
+`ccc quota` the kept rows could not have answered; one at a time. `CCC_NO_SEAT_ROWS=1`
+switches that off. `-j` prints the document, `-k` works only when the kept rows no longer
+hold, and `-c [-d N]` prints how many `ccc quota` questions of the last N days the kept rows
+could have answered, and why not the others.
+
 ### `codex-in-claude run` — the machine entry point
 
 ```commands

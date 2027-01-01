@@ -516,6 +516,7 @@ def _scrub_ambient_claude_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if _is_ambient_claude_env(key):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CCC_NO_SEAT_ROWS", "1")  # no test leaves a writer running behind it
 
 
 @pytest.fixture(autouse=True)

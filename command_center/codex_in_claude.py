@@ -2378,6 +2378,13 @@ def cmd_unused(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_seats(args: argparse.Namespace) -> int:
+    """``seats [-j|-c|-k]`` — work out the seat rows and keep them (:mod:`.codex_seats`)."""
+    from . import codex_seats  # pylint: disable=import-outside-toplevel
+
+    return codex_seats.command(args)
+
+
 def cmd_policy(args: argparse.Namespace) -> int:
     """``policy [fill|order] [-j]`` — show or set HOW the Codex seats are ranked.
 
@@ -8044,6 +8051,9 @@ def run_with_fallback(**kwargs: Any) -> RunResult:
         debate_round=debate_round,
         debate_tags=debate_tags,
     )
+    from . import codex_seats  # pylint: disable=import-outside-toplevel
+
+    codex_seats.start()
     return result
 
 
@@ -10053,6 +10063,33 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
     )
     p_policy.add_argument("-j", "--json", action="store_true", help="machine-readable: {policy}")
     p_policy.set_defaults(func=cmd_policy)
+
+    p_seats = sub.add_parser(
+        "seats",
+        help="work out the seat rows of `ccc quota` and keep them in codex-seats.json",
+        description=(
+            "The one writer of codex-seats.json: the Codex rows and their order as "
+            "`ccc quota -j` prints them, every file they were made from, and the moment "
+            "until which they hold (five minutes at most). Nothing is written when an "
+            "input changed meanwhile or could not be read. Starts no Codex process. "
+            "Runs by itself after each Codex run and after a `ccc quota` the kept rows "
+            "could not have answered; CCC_NO_SEAT_ROWS=1 switches that off."
+        ),
+    )
+    p_seats.add_argument("-j", "--json", action="store_true", help="print the rows (or the count)")
+    p_seats.add_argument(
+        "-k", "--keep", action="store_true", help="only when the kept rows no longer hold"
+    )
+    p_seats.add_argument(
+        "-c",
+        "--count",
+        action="store_true",
+        help="write nothing: the share of `ccc quota` questions the kept rows could have answered",
+    )
+    p_seats.add_argument(
+        "-d", "--days", type=int, default=1, help="with -c: the last N days (default 1)"
+    )
+    p_seats.set_defaults(func=cmd_seats)
 
     p_unused = sub.add_parser(
         "unused",

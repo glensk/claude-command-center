@@ -51,7 +51,10 @@ import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import argparse
 
 if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct.py
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -2775,6 +2778,71 @@ def _muse_count(tokens: int) -> str:
     return str(tokens)
 
 
+#: The keys every :func:`codex_report` has, in the order :func:`snapshot` prints them.
+_CODEX_REPORT_KEYS = (
+    "best_codex_account",
+    "codex_next_attempt",
+    "codex_seat_policy",
+    "codex_seat_order",
+)
+
+
+def codex_report(
+    now: int,
+    cooldowns: dict[str, dict],
+    *,
+    model: str = "",
+    summary: codex_ledger.SeatModelSummary | None = None,
+) -> tuple[list[ProviderQuota], dict[str, Any]]:
+    """The Codex half of :func:`snapshot`: ``(rows, its top-level Codex keys)``.
+
+    The one place the seats are judged and ranked for a report; :mod:`.codex_seats` keeps
+    the same answer on file. *summary* is the caller's single ledger pass.
+    """
+    homes = _canonical_codex_homes()
+    # ONE ledger pass per snapshot: the ``last_run`` stamps and the eligibility verdict.
+    summary = codex_ledger.seat_model_summary(now=now) if summary is None else summary
+    rows = _codex_quotas(now, cooldowns, model=model, summary=summary)
+    _attach_last_runs(rows, now, summary)
+    pin_label = _codex_pin_label(homes)
+    policy = config.codex_seat_policy()
+    order, unknown_labels = resolve_seat_order(config.codex_seat_order(), homes)
+    ranks = rank_codex_seats(rows, pin_label, order, policy=policy, now=now)
+    next_attempt = ranks[0].row.id if ranks else ""
+    report: dict[str, Any] = {
+        # The Codex seat the next attempt bills. ``best_codex_account`` is the v2 name
+        # kept for existing consumers; ``codex_next_attempt`` is the honest one — the
+        # runner hops on a run-time refusal, so this is a first try, not a verdict.
+        "best_codex_account": next_attempt,
+        "codex_next_attempt": next_attempt,
+        # How the ranking was produced — "fill" (weekly-reset-soonest first) or the
+        # strict "order". Consumers render it so a surprising next attempt is legible.
+        "codex_seat_policy": policy,
+        "codex_seat_order": _seat_order_rows(rows, order, ranks, pin_label, now),
+    }
+    if unknown_labels:
+        report["codex_seat_order_unknown"] = unknown_labels
+    # Rota entries ccc could not use. Reported in the payload AND once on stderr: an
+    # entry naming a configured seat has already BLOCKED it (fail closed), so the
+    # operator must be able to see why without reading the JSON.
+    rota_problems = rota_errors(homes)
+    if rota_problems:
+        report["codex_seat_rota_errors"] = [asdict(err) for err in rota_problems]
+        _warn_rota_errors(rota_problems)
+    # Only an ACTIVE pin is reported: a pin that governs nothing (an explicit order under
+    # the ``order`` policy, an unregistered path) advertised here would have every
+    # consumer render a lie. Under ``fill`` a registered pin DOES govern, so it appears
+    # even with an order configured — ``pin_active`` is the one authority (plan D3/D9).
+    from . import codex_in_claude  # local: display metadata only
+
+    if pin_label and codex_in_claude.pin_active():
+        report["codex_pin"] = {
+            "account": pin_label,
+            "until": str(codex_in_claude.load_config().get("codex_home_until") or ""),
+        }
+    return rows, report
+
+
 def snapshot(
     *, model: str = "", now: int | None = None, accounts: list[str] | None = None
 ) -> dict[str, Any]:
@@ -2796,17 +2864,7 @@ def snapshot(
     # Usable accounts first, then by descending urgency (spend what resets soonest).
     claude.sort(key=lambda q: (q.state != AVAILABLE, -(q.urgency or 0.0)))
 
-    homes = _canonical_codex_homes()
-    # ONE ledger pass per snapshot: the ``last_run`` stamps and the eligibility verdict.
-    ledger_summary = codex_ledger.seat_model_summary(now=now)
-    codex_rows = _codex_quotas(now, cooldowns, model=model, summary=ledger_summary)
-    _attach_last_runs(codex_rows, now, ledger_summary)
-    pin_label = _codex_pin_label(homes)
-    configured = config.codex_seat_order()
-    policy = config.codex_seat_policy()
-    order, unknown_labels = resolve_seat_order(configured, homes)
-    ranks = rank_codex_seats(codex_rows, pin_label, order, policy=policy, now=now)
-    next_attempt = ranks[0].row.id if ranks else ""
+    codex_rows, codex = codex_report(now, cooldowns, model=model)
 
     providers = [
         _copilot_quota(now, cooldowns),
@@ -2834,15 +2892,7 @@ def snapshot(
         # ``null``/``[]`` with ``seat_full_reason`` when the config is invalid (fail open).
         "seat_full_pct": full_policy[0],
         "seat_full_windows": list(full_policy[1]),
-        # The Codex seat the next attempt bills. ``best_codex_account`` is the v2 name
-        # kept for existing consumers; ``codex_next_attempt`` is the honest one — the
-        # runner hops on a run-time refusal, so this is a first try, not a verdict.
-        "best_codex_account": next_attempt,
-        "codex_next_attempt": next_attempt,
-        # How the ranking was produced — "fill" (weekly-reset-soonest first) or the
-        # strict "order". Consumers render it so a surprising next attempt is legible.
-        "codex_seat_policy": policy,
-        "codex_seat_order": _seat_order_rows(codex_rows, order, ranks, pin_label, now),
+        **{key: codex.pop(key) for key in _CODEX_REPORT_KEYS},
         # ADDITIVE (2026-09-21): where the run ledger lives, so a consumer that wants
         # the rows themselves (`ai logs`) reads the file ccc writes instead of guessing
         # its home. Each Codex provider row carries its own `last_run` summary. Two keys,
@@ -2855,15 +2905,8 @@ def snapshot(
     }
     if full_policy[2]:
         result["seat_full_reason"] = full_policy[2]
-    if unknown_labels:
-        result["codex_seat_order_unknown"] = unknown_labels
-    # Rota entries ccc could not use. Reported in the payload AND once on stderr: an
-    # entry naming a configured seat has already BLOCKED it (fail closed), so the
-    # operator must be able to see why without reading the JSON.
-    rota_problems = rota_errors(homes)
-    if rota_problems:
-        result["codex_seat_rota_errors"] = [asdict(err) for err in rota_problems]
-        _warn_rota_errors(rota_problems)
+    pin = codex.pop("codex_pin", None)
+    result.update(codex)  # the optional keys: unknown labels, unusable rota entries
     # ADDITIVE (v2 stays v2): the monthly API-credit grants from `claude_api_credits` —
     # amount and dates as configured, `balance_usd` always null (no API exposes it), plus
     # the `est_*` spend estimate when `claude_api_credit_spend` names a source (cache and
@@ -2872,18 +2915,20 @@ def snapshot(
     # verdict. Absent when nothing is configured.
     if credit_rows := _api_credit_rows(now, labels):
         result["api_credits"] = credit_rows
-    # Only an ACTIVE pin is reported: a pin that governs nothing (an explicit order under
-    # the ``order`` policy, an unregistered path) advertised here would have every
-    # consumer render a lie. Under ``fill`` a registered pin DOES govern, so it appears
-    # even with an order configured — ``pin_active`` is the one authority (plan D3/D9).
-    from . import codex_in_claude  # local: display metadata only
-
-    if pin_label and codex_in_claude.pin_active():
-        result["codex_pin"] = {
-            "account": pin_label,
-            "until": str(codex_in_claude.load_config().get("codex_home_until") or ""),
-        }
+    if pin is not None:
+        result["codex_pin"] = pin
     return result
+
+
+def answer(args: argparse.Namespace, now: int) -> dict[str, Any]:
+    """:func:`snapshot` for ``ccc quota``, which also has the seat rows on file renewed.
+
+    That happens once the answer is out, in a process of its own (:mod:`.codex_seats`).
+    """
+    from . import codex_seats  # pylint: disable=import-outside-toplevel  # cycle
+
+    codex_seats.after_answer(args)
+    return snapshot(model=args.model, now=now)
 
 
 def _api_credit_rows(now: int, labels: list[str]) -> list[dict[str, Any]]:
