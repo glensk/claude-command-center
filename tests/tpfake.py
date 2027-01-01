@@ -19,10 +19,10 @@ from command_center.reboot_reservations import Reservations
 
 #: tp's answer to every command on a Mac without a tp database (``(code, out, err)``).
 NO_DATABASE = (
-    1,
-    "",
-    "❌ tp: no tp database at /nonexistent/tp/tp.sqlite3: the one tp database lives on "
-    "another-mac, read it from here with `ssh another-mac tp …`\n",
+    3,
+    '{"schema_version":2,"ok":false,"error":{"kind":"io",'
+    '"text":"no store at /nonexistent/tp/tp.sqlite3"}}\n',
+    "tp handoff: no store at /nonexistent/tp/tp.sqlite3\n",
 )
 
 

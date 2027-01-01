@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -16,10 +17,11 @@ from command_center import update_window as uw
 
 
 def _refusal(db: Path) -> str:
-    return (
-        f"❌ tp: no tp database at {db}: the one tp database lives on another-mac, read it from "
-        "here with `ssh another-mac tp …` (there: restore a snapshot)\n"
-    )
+    return f"no store at {db}; the tickets live on the Mac another-mac"
+
+
+def _as_json(text: str) -> str:
+    return json.dumps({"ok": False, "error": {"kind": "io", "text": text}})
 
 
 def _no_folder(db: Path) -> None:
@@ -48,10 +50,12 @@ def _wal_left(db: Path) -> None:
         (_empty_file, {}, False),
         (_lost, {}, False),
         (_wal_left, {}, False),
-        (_no_folder, {"returncode": 2}, False),
+        (_no_folder, {"stdout": ""}, True),
+        (_no_folder, {"returncode": 1}, False),
         (_no_folder, {"stdout": "{}"}, False),
-        (_no_folder, {"stderr": "error: database is locked"}, False),
-        (_no_folder, {"stderr": "Traceback\n{line}"}, False),
+        (_no_folder, {"stdout": _as_json("the store is being switched")}, False),
+        (_no_folder, {"stderr": "tp hold: the store is being switched"}, False),
+        (_no_folder, {"stderr": "Traceback\ntp hold: {line}"}, False),
         (_no_folder, None, False),
     ],
 )
@@ -70,7 +74,12 @@ def test_the_hold_names_a_missing_database_only_when_it_was_never_there(
     def run(*_argv: str) -> tuple[subprocess.CompletedProcess[str] | None, str]:
         if answer is None:
             return None, "tp failed: TimeoutExpired"
-        given = {"returncode": 1, "stdout": "", "stderr": line, **answer}
+        given = {
+            "returncode": 3,
+            "stdout": _as_json(line),
+            "stderr": f"tp hold: {line}\n",
+            **answer,
+        }
         given["stderr"] = given["stderr"].replace("{line}", line)
         return subprocess.CompletedProcess(["tp"], **given), ""
 
