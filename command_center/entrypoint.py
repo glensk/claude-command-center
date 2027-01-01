@@ -44,6 +44,9 @@ seat row judged after it (tp#2877 B7, as ``cli`` orders them), the role-mark syn
 shared-store beat and the single stdout write. No session id at all: the usage write only,
 no output.
 
+Before all of that, a call on the list ``pass_on_list`` goes to another program
+(:mod:`command_center.passon`; no list, no change).
+
 :data:`BRIDGE_COMMANDS` with ``-j`` run ``cli``'s own handlers from a parser of the bridge
 commands only. They fall through without ``-j`` and on help, an abbreviated option or any
 argv error, before stdin is read (:func:`command_center.bridge_cli.parse_direct`).
@@ -997,8 +1000,28 @@ def _fastpath_disabled() -> bool:
     return os.environ.get("CCC_NO_FASTPATH") == "1"
 
 
+def _pass_on(args: list[str]) -> None:
+    """Become the program of ``pass_on_program`` for a listed call (:mod:`.passon`), else return.
+
+    Without the setting this costs one read of config.toml; no fault in here stops a call.
+    """
+    try:
+        if os.environ.get("CCC_NO_FORWARD") == "1":
+            return
+        with open(os.path.join(_app_home(), "config.toml"), encoding="utf-8") as handle:
+            text = handle.read()
+        if "pass_on_list" in text:
+            from . import passon
+
+            passon.run(args, text)
+    except Exception:  # pylint: disable=broad-exception-caught  # this ccc answers
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     """Console entry point of ``ccc`` (and ``python -m command_center``)."""
+    if argv is None:  # a call from inside another program must never replace that program
+        _pass_on(sys.argv[1:])
     args = sys.argv[1:] if argv is None else list(argv)
     call = callcount.start(args, _app_home)
     try:

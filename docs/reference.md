@@ -1969,6 +1969,10 @@ and a paste asks again right before it types. `ccc await -d` also disarms a held
 `hooks/cold-gate.py` in the Claude home. ccc ships no such script: **without one, all three
 kinds of delivery are held.** A script that only runs `exit 0` turns the check off.
 
+`cold_gate_start_line` replaces the command that a held delivery names for starting a cold
+session by hand; `{session}` stands for the session id. `""` (the default) names
+`ccc resume {session}`.
+
 **The prompt** is a fixed framing (the event is untrusted data from an outside party;
 re-check the source before acting) followed by your template with `{event}` =
 `{"source","sender","time","snippet","event_id"}` on one line — controls, bidi and
@@ -5748,10 +5752,45 @@ jq -rs 'group_by([.v, .e, .o, .k, .by])[]
      .[0].k, .[0].by] | @tsv' ~/.claude/command-center/calls/*.jsonl | sort -rn
 ```
 
+## Passing reading calls on
+
+Another program can answer single reading calls in place of `ccc`. Off by default; two keys in
+config.toml, both full paths (`~` is allowed):
+
+```toml
+pass_on_program = "~/bin/other-ccc"            # takes the same arguments as ccc
+pass_on_list = "~/.config/other-ccc/commands"  # one form per line
+```
+
+A form is a command and its options without values; lines with `#` are comments:
+
+```text
+lineage -j -s
+user-aims -j
+user-aims -j -s
+```
+
+- A call fits when it has exactly the options of one line, in any order and spelled the same
+  way: `-s` and `--session` are two forms, `-sID` and abbreviations never fit. Where `ccc` takes
+  an option repeatedly (`user-aims -s`), one line covers any number of them.
+- The program replaces the `ccc` process: same arguments, process number, output, exit code, and
+  an input nobody has read from. The call count leaves its line to the program.
+- `ccc` answers itself when a key or the list is empty, a file `off` lies in the folder of the
+  list, or the program is missing, damaged or not executable. A program that starts and is then
+  killed gives no answer.
+- The program gets `CCC_NO_FORWARD=1`, and a `ccc` that sees it passes nothing on. So it can
+  hand a call back by starting `ccc` again, before it has read input or printed anything.
+- Only what reads may be listed (`passon.READING`). A line with any other command or option (one
+  that picks an account, uses the network, writes, starts or hands over) is refused and passes
+  nothing on. `command_center/passon.py` prints what is passed on and what is refused (exit 1).
+
+To switch it off, valid from the next call: empty the list, or create the file `off` beside it.
+
 ## Layout
 
 ```text
 command_center/
+  passon.py        passes listed reading calls on to another program; off by default
   callcount.py     one line per start of ccc: names, caller, cost; never a value
   config.py        paths + user tunables (~/.claude/command-center/config.toml)
   models.py        dataclasses, Status enum, pure formatters

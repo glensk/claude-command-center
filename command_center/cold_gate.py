@@ -105,9 +105,10 @@ def held_text(answer: Answer, session_id: str) -> str:
     """Why a delivery to *session_id* is held and what ends the hold."""
     short = short_id(session_id).strip()
     if answer.code == COLD:
+        line = config.load_config().cold_gate_start_line.strip() or "ccc resume {session}"
         return (
             f"session {short} is cold and only you start it: type in its tab, or run "
-            f"`ccc resume {session_id}`"
+            f"`{line.replace('{session}', session_id)}`"
         )
     if answer.code == OFFLINE:
         return f"no network for session {short}; the next pass tries again"

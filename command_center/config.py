@@ -509,6 +509,13 @@ DEFAULTS: dict[str, object] = {
     # The script that says whether automation may start a session (cold_gate.py). "" =
     # hooks/cold-gate.py in the Claude home. Missing or failing: deliveries are HELD.
     "cold_gate_script": "",
+    # The command a held delivery names to start a cold session by hand; {session} is its id.
+    # "" = `ccc resume {session}`.
+    "cold_gate_start_line": "",
+    # Reading calls that another program answers (passon.py): its full path and that of the
+    # list with one form per line. "" or an empty list = ccc answers everything itself.
+    "pass_on_program": "",
+    "pass_on_list": "",
     "nag_every_n_turns": 1,  # remind to set an AIM every Nth prompt (1=every, 0=never)
     "nudge_unchecked_every_n_turns": 4,  # remind agent to tick finished sub-goals (0 = never)
     "file_lock_enabled": True,  # serialize same-file edits across sessions (PreToolUse lock)
@@ -1545,6 +1552,9 @@ class Config:
     resume_launch_timeout_sec: int = 900
     resume_continue_script: str = ""
     cold_gate_script: str = ""  # may automation start a session? ("" = default path)
+    cold_gate_start_line: str = ""  # start a cold session by hand ("" = ccc resume {session})
+    pass_on_program: str = ""  # answers the calls on the list ("" = off); see passon.py
+    pass_on_list: str = ""  # the list's path ("" = off)
     nag_every_n_turns: int = 1
     nudge_unchecked_every_n_turns: int = 4
     file_lock_enabled: bool = True

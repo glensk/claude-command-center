@@ -86,6 +86,16 @@ def test_default_script_is_missing_and_its_path_is_configurable(
     assert cold_gate.ask(SID).start
 
 
+def test_a_held_delivery_names_the_configured_start_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user sent to ``ccc resume`` although another command starts cold sessions."""
+    cold = cold_gate.Answer(cold_gate.COLD)
+    assert f"`ccc resume {SID}`" in cold_gate.held_text(cold, SID)
+    monkeypatch.setattr(
+        config, "load_config", lambda: config.Config(cold_gate_start_line="go on {session}")
+    )
+    assert cold_gate.held_text(cold, SID).endswith(f"`go on {SID}`")
+
+
 def test_a_gate_that_hangs_holds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Also: a ``.py`` script needs no execute bit."""
     script = tmp_path / "gate.py"

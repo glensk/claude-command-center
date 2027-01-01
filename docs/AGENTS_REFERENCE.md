@@ -215,6 +215,11 @@ The invariants that keep it under a few seconds:
   `CCC_NO_FASTPATH=1` sends every verb to `cli` (kill switch). Cost: ~290 M instructions
   per call (median of 5, 2026-11-07) vs ~815 M through `cli`.
   `tests/test_statusline_fast.py` pins byte parity with `cli` and the forbidden imports.
+- **`entrypoint.main` can pass a call on first** (`passon.py`, setting `pass_on_list`, docs/
+  reference.md § "Passing reading calls on"). Without the setting it costs one read of
+  config.toml and loads nothing. It only runs for the process's own command line (`argv` is
+  None), never for a call from Python. Add to `passon.READING` only what never picks an
+  account, uses the network, writes, starts or hands over.
 - **The machine-read bridge commands skip `cli` too.** With `-j`, `sessions`, `inspect`,
   `headless`, `user-aims` and `lineage` (`entrypoint.BRIDGE_COMMANDS`) run the handlers of
   `bridge_cli` from a parser that holds the bridge commands only, built by the same
