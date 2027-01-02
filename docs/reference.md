@@ -207,7 +207,7 @@ running, background work in flight, `ps` unreadable) hands the claimed arm
 back (`Store.restore_close`): bound to the arm's
 token and to the verified `pid:start` of that Claude process, with its ORIGINAL stamp, so
 the same process's next Stop retries with every check — within the 10-minute TTL, never
-extended. The notification then says "re-armed until HH:MM; it closes after your NEXT turn
+extended. A turn that ends while `close-now` is still at work leaves the arm with it. The notification then says "re-armed until HH:MM; it closes after your NEXT turn
 ends". With no tmux pane and no iTerm id, a session running under Ghostty has its tty bound
 to exactly ONE Ghostty terminal before the final identity check; after the process exits
 that terminal alone is closed (never its tab, so sibling splits survive), and the

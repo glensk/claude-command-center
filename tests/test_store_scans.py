@@ -362,7 +362,7 @@ def test_claim_after_turn_leaves_a_handed_off_rows_close_arm_alone(
     store.close()
 
 
-@pytest.mark.parametrize("held", ["in_flight", "stale_pending", "switch"])
+@pytest.mark.parametrize("held", ["stale_in_flight", "stale_pending", "switch"])
 def test_claim_after_turn_still_clears_a_plain_rows_close_arm(tmp_path: Path, held: str) -> None:
     """Without handed_off_to the clearing branches reset the whole close arm, as before."""
     store = _store(tmp_path)
@@ -370,8 +370,9 @@ def test_claim_after_turn_still_clears_a_plain_rows_close_arm(tmp_path: Path, he
     token = store.arm_close("s1", 1_000_000)
     store.conn.execute("UPDATE sessions SET close_bound = 'x' WHERE session_id = 's1'")
     store.conn.commit()
-    if held == "in_flight":
+    if held == "stale_in_flight":  # a claim within the TTL stays: its closer is at work
         assert store.claim_close("s1", token, _BOUND)
+        store.update_fields("s1", close_claimed_at=1_000_500)
     if held == "switch":
         store.update_fields("s1", switch_requested_at=5_000_000, switch_config_dir="/acct")
     store.claim_after_turn("s1", 5_000_000, _TTL)

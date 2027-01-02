@@ -7,8 +7,9 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from storestub import _store
+from storestub import _store, at_statement, impatient_store
 
+from command_center import changestamp
 from command_center.models import (
     AIM_SET_BY_LAUNCH,
     AIM_SET_BY_RELAY,
@@ -493,3 +494,65 @@ def test_retry_locked_wraps_only_store_methods() -> None:
         "transition_transfer",
         "wait_again",
     ]
+
+
+@pytest.mark.parametrize("first, second", [("one", "two"), ("two", "one")])
+@pytest.mark.parametrize("needle", ["UPDATE sessions SET aim", "INSERT INTO aim_history"])
+def test_an_aim_of_another_program_never_falls_into_set_aim(
+    tmp_path: Path, needle: str, first: str, second: str
+) -> None:
+    """``set_aim`` was several commits: a second writer between them left the row with one
+    AIM and the newest history row with the other (or a wrong ``aim_prev``)."""
+    came_between: list[bool] = []
+    with _store(tmp_path) as store, impatient_store(tmp_path) as other:
+        store.ensure("s1", cwd="/repo")
+
+        def intrude() -> None:
+            try:
+                came_between.append(other.set_aim("s1", second))
+            except sqlite3.OperationalError:
+                came_between.append(False)
+
+        at_statement(store, needle, intrude)
+        assert store.set_aim("s1", first)
+        if came_between == [False]:  # locked out: its turn comes after the whole AIM
+            assert other.set_aim("s1", second)
+        row = store.get("s1")
+        history = [rev.aim for rev in store.list_aim_history("s1")]
+        assert row is not None and len(history) == 2
+        assert [row.aim_prev, row.aim] == history
+
+
+@pytest.mark.parametrize("writer", ["set_aim", "set_first_aim"])
+def test_a_fault_between_row_and_history_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    """A writer that dies between the session row and the history row leaves neither, no
+    dropped sub-goal and no change stamp (each was a commit of its own)."""
+    with _store(tmp_path) as store, impatient_store(tmp_path) as reader:
+        store.ensure("s1", cwd="/repo")
+        store.set_aim("s1", "before")
+        store.set_subgoals("s1", ["derived"], source="auto")
+
+        def state() -> tuple[object, ...]:
+            row = reader.get("s1")
+            assert row is not None
+            return (
+                row.aim,
+                row.aim_prev,
+                [rev.aim for rev in reader.list_aim_history("s1")],
+                [goal.text for goal in reader.list_subgoals("s1")],
+                changestamp.read(changestamp.stamp_dir(store.path.parent)),
+            )
+
+        before = state()
+
+        def fault(*_args: object, **_kwargs: object) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        step = {"set_aim": "_insert_aim_history", "set_first_aim": "count_aim_history"}[writer]
+        monkeypatch.setattr(store, step, fault)
+        with pytest.raises(sqlite3.OperationalError):
+            getattr(store, writer)("s1", "after")
+        store.conn.commit()  # as the next write on this connection would
+        assert state() == before

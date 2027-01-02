@@ -29,7 +29,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1795,9 +1795,14 @@ class Store(  # pylint: disable=too-many-public-methods
 
     def update_fields(self, session_id: str, **fields: Any) -> None:
         """Update an explicit whitelist of columns on one session."""
+        if self._write_fields(session_id, fields):
+            self.conn.commit()
+
+    def _write_fields(self, session_id: str, fields: Mapping[str, Any]) -> bool:
+        """:meth:`update_fields` without the commit; ``False`` when no column is on the list."""
         cols = [c for c in fields if c in _SESSION_COLUMNS and c != "session_id"]
         if not cols:
-            return
+            return False
         values: list[Any] = []
         for col in cols:
             val = fields[col]
@@ -1807,7 +1812,32 @@ class Store(  # pylint: disable=too-many-public-methods
         self.conn.execute(
             f"UPDATE sessions SET {assignments}, updated_at = ? WHERE session_id = ?", values
         )
-        self.conn.commit()
+        return True
+
+    def mark_done(self, session_id: str, *, close: bool = False) -> int:
+        """Mark a session done, and with *close* arm its close-after-turn: ONE transaction.
+
+        Sets done, status DONE and ``done_at`` and ticks every remaining sub-goal; the
+        answer is how many it ticked. Another writer sees all of it or nothing, so no Stop
+        hook finds a session that is done but not yet armed."""
+        with self._immediate():
+            stamp = now_ms()
+            self._write_fields(
+                session_id, {"done": True, "status": Status.DONE.value, "done_at": stamp}
+            )
+            ticked = self._write_subgoals_checked(session_id)
+            if close:
+                self._write_close_arm(session_id, stamp)
+        return ticked
+
+    def mark_not_done(self, session_id: str) -> None:
+        """Reopen a done session and drop its close arm (:meth:`disarm_close`): ONE
+        transaction, so no Stop hook can claim the arm of a session already reopened."""
+        with self._immediate():
+            self._write_fields(
+                session_id, {"done": False, "status": Status.IDLE.value, "done_at": 0}
+            )
+            self._write_close_disarm(session_id)
 
     # ------------------------------------------------------------------ close-after-turn
     # The `mark-done --close` arm lives in three columns that ONLY these transitions write:
@@ -1823,13 +1853,18 @@ class Store(  # pylint: disable=too-many-public-methods
     # (:meth:`reclaim_stale_close`) from a live one's.
     def arm_close(self, session_id: str, now: int) -> str:
         """Arm a close-after-turn for *session_id*: stamp *now*, a fresh token, no binding."""
+        token = self._write_close_arm(session_id, now)
+        self.conn.commit()
+        return token
+
+    def _write_close_arm(self, session_id: str, now: int) -> str:
+        """:meth:`arm_close` without the commit."""
         token = uuid.uuid4().hex
         self.conn.execute(
             "UPDATE sessions SET close_requested_at = ?, close_token = ?, close_bound = '', "
             "close_claimed_at = 0, close_holder = '', updated_at = ? WHERE session_id = ?",
             (now, token, now_ms(), session_id),
         )
-        self.conn.commit()
         return token
 
     def ensure_close_armed(self, session_id: str, now: int) -> str:
@@ -1903,12 +1938,16 @@ class Store(  # pylint: disable=too-many-public-methods
 
     def disarm_close(self, session_id: str) -> None:
         """Drop any close arm — pending or in flight — so nothing can restore it either."""
+        self._write_close_disarm(session_id)
+        self.conn.commit()
+
+    def _write_close_disarm(self, session_id: str) -> None:
+        """:meth:`disarm_close` without the commit."""
         self.conn.execute(
             "UPDATE sessions SET close_requested_at = 0, close_token = '', close_bound = '', "
             "close_claimed_at = 0, close_holder = '', updated_at = ? WHERE session_id = ?",
             (now_ms(), session_id),
         )
-        self.conn.commit()
 
     def restore_close(  # pylint: disable=too-many-arguments
         self,
@@ -2077,8 +2116,10 @@ class Store(  # pylint: disable=too-many-public-methods
         claim returns the immutable launch snapshot (target, force, the row's ``no_codex``,
         cwd and the prompt the resumed session submits) and keeps ``switch_config_dir`` as
         the account the resumed session is EXPECTED to start under (consumed by
-        :meth:`pop_switch_expectation`); every other outcome clears all switch AND close
-        state. Stamps older than *ttl_ms* are cleared without being claimed, so a stale arm
+        :meth:`pop_switch_expectation`) and clears the close state. With nothing to claim
+        both are cleared, save a close under way: a token claimed within *ttl_ms* stays for
+        its closer (a second turn end must not lose the arm a refusal hands back). Stamps
+        older than *ttl_ms* are cleared without being claimed, so a stale arm
         can never fire in a later, unrelated turn. Exception: on a row with
         ``handed_off_to`` set the close arm is never cleared (a pending, in-flight or debt
         handoff token belongs to the daemon sweep, tp#1595); a fresh one is still claimed.
@@ -2091,7 +2132,7 @@ class Store(  # pylint: disable=too-many-public-methods
             row = self.conn.execute(
                 "SELECT close_requested_at, switch_requested_at, switch_config_dir, "
                 "switch_force, no_codex, cwd, switch_prompt, close_token, close_bound, "
-                "handed_off_to FROM sessions WHERE session_id = ?",
+                "handed_off_to, close_claimed_at FROM sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if row is None:
@@ -2138,6 +2179,11 @@ class Store(  # pylint: disable=too-many-public-methods
                     (now, session_id),
                 )
             else:
+                # A close under way (claimed within the TTL, its closer not finished) keeps
+                # its token: that closer may still restore or retire it. Once the claim is
+                # older than the TTL no restore can succeed, so then it goes too.
+                if row[7] and not close_at and int(row[10] or 0) > threshold:
+                    close_clear = ""
                 self.conn.execute(
                     f"UPDATE sessions SET {close_clear}"  # noqa: S608 - fixed column names
                     "switch_requested_at = 0, switch_config_dir = '', "
@@ -2755,10 +2801,14 @@ class Store(  # pylint: disable=too-many-public-methods
 
     def clear_auto_subgoals(self, session_id: str) -> None:
         """Delete only the auto-derived checklist (leave user-authored goals intact)."""
+        self._write_auto_subgoals_cleared(session_id)
+        self.conn.commit()
+
+    def _write_auto_subgoals_cleared(self, session_id: str) -> None:
+        """:meth:`clear_auto_subgoals` without the commit."""
         self.conn.execute(
             "DELETE FROM subgoals WHERE session_id = ? AND source = 'auto'", (session_id,)
         )
-        self.conn.commit()
 
     # ---- subgoal history + drift verdict --------------------------------
     def _record_subgoal_history(  # pylint: disable=too-many-arguments
@@ -2886,34 +2936,41 @@ class Store(  # pylint: disable=too-many-public-methods
         *set_by* stamps the new history row (``models.AIM_SET_BY_*``, tp#1566; default
         ``user``, and every production caller passes it explicitly, tp#1991; ``None`` leaves
         it NULL); a seeded pre-history original stays NULL.
+
+        Read, row, sub-goals and history are ONE transaction: another writer of the same
+        rows (a second program included) comes before or after it, never between, so the
+        newest history row is always the AIM the session holds.
         """
-        current = self.get(session_id)
-        old = current.aim if current else None
-        new = aim if (aim and aim.strip()) else None
-        if (new or None) == (old or None):
-            return False
-        self.update_fields(
-            session_id,
-            aim=new,
-            short_aim=None,
-            aim_score=score_aim_lexical(new) if new else -1,
-            aim_score_reason=None,
-            # A new AIM invalidates any prior "is it done?" verdict — clear it so a
-            # stale DONE can never linger against a changed goal (also closes the O2
-            # race: a detached assessor mid-flight is discarded on write).
-            aim_met=False,
-            aim_assessed_at=0,
-            aim_met_reason=None,
-            context_offset=0,
-            # Remember where we came from so the status line can show old ====> new this turn
-            # (only a real prior AIM — the initial set, old=None, shows no transition).
-            aim_prev=old,
-            aim_changed_at=now_ms() if old else 0,
-        )
-        self.clear_auto_subgoals(session_id)
-        if new is not None:
-            self._record_aim_history(session_id, old, current, new, set_by=set_by)
-        return True
+        with self._immediate():
+            current = self.get(session_id)
+            old = current.aim if current else None
+            new = aim if (aim and aim.strip()) else None
+            if (new or None) == (old or None):
+                return False
+            self._write_fields(
+                session_id,
+                {
+                    "aim": new,
+                    "short_aim": None,
+                    "aim_score": score_aim_lexical(new) if new else -1,
+                    "aim_score_reason": None,
+                    # A new AIM invalidates any prior "is it done?" verdict — clear it so a
+                    # stale DONE can never linger against a changed goal (also closes the O2
+                    # race: a detached assessor mid-flight is discarded on write).
+                    "aim_met": False,
+                    "aim_assessed_at": 0,
+                    "aim_met_reason": None,
+                    "context_offset": 0,
+                    # Remember where we came from so the status line can show old ====> new
+                    # this turn (only a real prior AIM: the initial set, old=None, shows none).
+                    "aim_prev": old,
+                    "aim_changed_at": now_ms() if old else 0,
+                },
+            )
+            self._write_auto_subgoals_cleared(session_id)
+            if new is not None:
+                self._record_aim_history(session_id, old, current, new, set_by=set_by)
+            return True
 
     def rewrite_aim_text(
         self, session_id: str, text: str, set_by: str | None = AIM_SET_BY_TOOL
@@ -2980,42 +3037,45 @@ class Store(  # pylint: disable=too-many-public-methods
         revision is ALSO the current one (a single recorded revision, or an AIM that
         predates history tracking) the session's live AIM is rewritten too, so the two
         can never disagree; the stale "is it done?" verdict is dropped in that case.
-        The rewritten row is stamped *set_by* (``aim_history.set_by``, tp#1566).
+        The rewritten row is stamped *set_by* (``aim_history.set_by``, tp#1566). ONE
+        transaction, as :meth:`set_aim`.
         """
         new = (aim or "").strip()
         if not new:
             return False
-        row = self.conn.execute(
-            "SELECT id, aim FROM aim_history WHERE session_id = ? ORDER BY created_at, id LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            # Pre-history session: the live AIM is the sole (unrecorded) revision — rewrite
-            # it in place, still as revision 1 (recording it here would invent a revision 2).
-            session = self.get(session_id)
-            if session is None or not (session.aim or "").strip():
-                return False  # nothing to adapt — there is no first AIM yet
-            if session.aim == new:
+        with self._immediate():
+            row = self.conn.execute(
+                "SELECT id, aim FROM aim_history WHERE session_id = ? "
+                "ORDER BY created_at, id LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                # Pre-history session: the live AIM is the sole (unrecorded) revision — rewrite
+                # it in place, still as revision 1 (recording it here would invent a revision 2).
+                session = self.get(session_id)
+                if session is None or not (session.aim or "").strip():
+                    return False  # nothing to adapt — there is no first AIM yet
+                if session.aim == new:
+                    return False
+                self._mirror_first_aim_onto_session(session_id, new)
+                return True
+            if row["aim"] == new:
                 return False
-            self._mirror_first_aim_onto_session(session_id, new)
+            self.conn.execute(
+                "UPDATE aim_history SET aim = ?, score = ?, short_aim = NULL, set_by = ? "
+                "WHERE id = ?",
+                (new, score_aim_lexical(new), set_by, row["id"]),
+            )
+            if self.count_aim_history(session_id) == 1:
+                self._mirror_first_aim_onto_session(session_id, new)
+            else:
+                # The CURRENT revision's short label is generated with the original AIM as its
+                # hint (short_aim._original_hint), so rewriting the original makes that label
+                # stale too — and the label IS what the narrow `/aim` column and the status line
+                # render. Drop it so the column falls back to the full current AIM until the cheap
+                # generator (spawned by the caller) backfills a label built on the new original.
+                self._write_short_aim(session_id, None)
             return True
-        if row["aim"] == new:
-            return False
-        self.conn.execute(
-            "UPDATE aim_history SET aim = ?, score = ?, short_aim = NULL, set_by = ? WHERE id = ?",
-            (new, score_aim_lexical(new), set_by, row["id"]),
-        )
-        self.conn.commit()
-        if self.count_aim_history(session_id) == 1:
-            self._mirror_first_aim_onto_session(session_id, new)
-        else:
-            # The CURRENT revision's short label is generated with the original AIM as its
-            # hint (short_aim._original_hint), so rewriting the original makes that label
-            # stale too — and the label IS what the narrow `/aim` column and the status line
-            # render. Drop it so the column falls back to the full current AIM until the
-            # cheap generator (spawned by the caller) backfills a label built on the new original.
-            self.set_short_aim(session_id, None)
-        return True
 
     def carry_first_aim(self, target_id: str, source_id: str) -> bool:
         """Prepend *source_id*'s FIRST recorded AIM to *target_id*'s history; True if added.
@@ -3105,17 +3165,19 @@ class Store(  # pylint: disable=too-many-public-methods
         return cur.rowcount > 0
 
     def _mirror_first_aim_onto_session(self, session_id: str, new: str) -> None:
-        """Copy a rewritten first AIM onto the session (it is also the current AIM)."""
-        self.update_fields(
+        """Copy a rewritten first AIM onto the session (it is also the current AIM); no commit."""
+        self._write_fields(
             session_id,
-            aim=new,
-            short_aim=None,  # the cheap label is stale → the generator backfills a fresh one
-            aim_score=score_aim_lexical(new),
-            aim_score_reason=None,
-            # Same reasoning as set_aim: never let a DONE verdict outlive the wording it judged.
-            aim_met=False,
-            aim_assessed_at=0,
-            aim_met_reason=None,
+            {
+                "aim": new,
+                "short_aim": None,  # the cheap label is stale → the generator backfills a fresh one
+                "aim_score": score_aim_lexical(new),
+                "aim_score_reason": None,
+                # Same reasoning as set_aim: never let a DONE verdict outlive the wording it judged.
+                "aim_met": False,
+                "aim_assessed_at": 0,
+                "aim_met_reason": None,
+            },
         )
 
     def set_aim_met(self, session_id: str, met: bool, reason: str | None, assessed_at: int) -> None:
@@ -3142,7 +3204,7 @@ class Store(  # pylint: disable=too-many-public-methods
         *,
         set_by: str | None,
     ) -> None:
-        """Append *new* to the AIM history (the full first→current progression).
+        """Append *new* to the AIM history (the full first→current progression); no commit.
 
         Seeds the pre-existing original once, so a session whose AIM predates this
         table still shows where it started rather than only its post-upgrade life.
@@ -3164,7 +3226,6 @@ class Store(  # pylint: disable=too-many-public-methods
                 session_id, old, current.aim_score, seeded_at, current.short_aim, set_by=None
             )
         self._insert_aim_history(session_id, new, score_aim_lexical(new), now_ms(), set_by=set_by)
-        self.conn.commit()
 
     def _insert_aim_history(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
@@ -3190,15 +3251,19 @@ class Store(  # pylint: disable=too-many-public-methods
         Mirroring onto the most recent ``aim_history`` row is what makes the short label
         appear per-revision in ``ccc aim-history``. A blank label clears back to ``NULL``.
         """
+        self._write_short_aim(session_id, short_aim)
+        self.conn.commit()
+
+    def _write_short_aim(self, session_id: str, short_aim: str | None) -> None:
+        """:meth:`set_short_aim` without the commit."""
         label = (short_aim or "").strip() or None
-        self.update_fields(session_id, short_aim=label)
+        self._write_fields(session_id, {"short_aim": label})
         self.conn.execute(
             "UPDATE aim_history SET short_aim = ? WHERE id = ("
             "  SELECT id FROM aim_history WHERE session_id = ? ORDER BY created_at DESC, id DESC "
             "  LIMIT 1)",
             (label, session_id),
         )
-        self.conn.commit()
 
     def set_first_short_aim(self, session_id: str, short_aim: str | None) -> None:
         """Store the cheap-model short label on the FIRST recorded AIM revision.
@@ -3588,6 +3653,12 @@ class Store(  # pylint: disable=too-many-public-methods
         manual progress-bar override is cleared for the same reason — a done session
         must never read e.g. 40%.
         """
+        ticked = self._write_subgoals_checked(session_id)
+        self.conn.commit()
+        return ticked
+
+    def _write_subgoals_checked(self, session_id: str) -> int:
+        """:meth:`check_all_subgoals` without the commit."""
         cur = self.conn.execute(
             "UPDATE subgoals SET checked = 1 WHERE session_id = ? AND checked = 0",
             (session_id,),
@@ -3595,7 +3666,6 @@ class Store(  # pylint: disable=too-many-public-methods
         self.conn.execute(
             "UPDATE sessions SET manual_progress = NULL WHERE session_id = ?", (session_id,)
         )
-        self.conn.commit()
         return cur.rowcount
 
     def set_subgoal_check(self, subgoal_id: int, command: str | None) -> None:

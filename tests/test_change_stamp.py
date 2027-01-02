@@ -91,7 +91,7 @@ def test_store_sites_bump_their_scope_once_per_publication(store: Store) -> None
     """Each displayed write bumps its scope, exactly once per commit that changed it."""
     sid = f"sid-{SID}"
     assert set(_site(store, lambda: store.ensure("sess-new", cwd="/x"))) == {"sid-sess-new"}
-    assert set(_site(store, lambda: store.set_aim(SID, "ship the stamp"))) == {sid}
+    assert _site(store, lambda: store.set_aim(SID, "ship the stamp")) == {sid: 1}
     assert set(_site(store, lambda: store.set_subgoals(SID, ["one", "two"]))) == {sid}
     first = store.list_subgoals(SID)[0].id
     assert _site(store, lambda: store.set_subgoal_checked(first, True)) == {sid: 1}
@@ -99,6 +99,8 @@ def test_store_sites_bump_their_scope_once_per_publication(store: Store) -> None
     assert _site(store, lambda: store.update_fields(SID, next_step="n")) == {sid: 1}
     assert _site(store, lambda: store.update_fields(SID, handed_off_to=OTHER)) == {sid: 1}
     assert set(_site(store, lambda: store.set_short_aim(SID, "stamp"))) == {sid}
+    assert _site(store, lambda: store.mark_done(SID, close=True)) == {sid: 1}
+    assert _site(store, lambda: store.mark_not_done(SID)) == {sid: 1}
     draft = "sess-draft"
     got = _site(store, lambda: store.create_draft(draft, "/x", "later", fire_at=NOW + 600))
     assert set(got) == {f"sid-{draft}", "all"}

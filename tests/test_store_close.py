@@ -494,3 +494,36 @@ def test_claim_and_withdraw_draft_refuse_a_non_draft(tmp_path: Path) -> None:
     assert store.withdraw_draft("nosuch") is False
     assert store.claim_draft("nosuch") is False
     store.close()
+
+
+@pytest.mark.parametrize("between", ["nothing", "undo", "newer arm", "run out"])
+def test_a_second_turn_end_keeps_a_close_under_way(tmp_path: Path, between: str) -> None:
+    """A turn end that claimed nothing wiped the token of a closer still at work, whose
+    restore then found none: the armed close was lost. Only an undo, a newer arm or the end
+    of its time may take it."""
+    with _store(tmp_path) as store:
+        store.ensure("s1")
+        token = store.arm_close("s1", 1_000_000)
+        claim = _claim_close(store, 1_000_500)
+        assert claim.token == token
+        newer = ""
+        if between == "undo":
+            store.disarm_close("s1")
+        elif between == "newer arm":
+            newer = store.arm_close("s1", 1_000_600)
+        later = 1_000_500 + (_TTL if between == "run out" else 500)
+        kind, _claim = store.claim_after_turn("s1", later, _TTL)
+        assert kind == ("close" if newer else "")
+        if newer:  # the newer close is under way now: one more turn end spares it as well
+            assert store.claim_after_turn("s1", later + 100, _TTL) == ("", None)
+        # The closer registers itself late, after the second turn end, and then refuses.
+        assert store.hold_close("s1", token, _HOLDER) == (between == "nothing")
+        restored = store.restore_close(
+            "s1", token, armed_at=1_000_000, bound=_BOUND, now=1_001_500, ttl_ms=_TTL
+        )
+        assert restored == (between == "nothing")
+        row = store.get("s1")
+        assert row is not None
+        assert row.close_token == {"nothing": token, "newer arm": newer}.get(between, "")
+        if restored:
+            assert _claim_close(store, 1_002_000) == dataclasses.replace(claim, bound=_BOUND)

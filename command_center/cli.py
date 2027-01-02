@@ -1276,18 +1276,19 @@ def cmd_subgoal_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def mark_session_done(store: Store, session_id: str) -> int:
+def mark_session_done(store: Store, session_id: str, *, close: bool = False) -> int:
     """Mark *session_id* done in *store*: the one done write of ``ccc mark-done``.
 
-    Sets done, status DONE and ``done_at``, ticks every remaining sub-goal and archives a
-    future-job draft's mirror file. Returns how many sub-goals it ticked. ``ccc close
-    --done`` (decide's ``d``) calls it too, so both mark a session done the same way.
+    Sets done, status DONE and ``done_at``, ticks every remaining sub-goal (*close*: and
+    arms the close after the turn) in one transaction (:meth:`Store.mark_done`), then
+    archives a future-job draft's mirror file. Returns how many sub-goals it ticked.
+    ``ccc close --done`` (decide's ``d``) calls it too, so both mark a session done the
+    same way.
     """
     session = store.get(session_id)
-    store.update_fields(session_id, done=True, status=Status.DONE.value, done_at=now_ms())
-    # Done is the human's authoritative verdict — reconcile the progress bar to
-    # 100% so it never reads "done but 2/5".
-    ticked = store.check_all_subgoals(session_id)
+    # Done is the human's authoritative verdict — the sub-goals are reconciled to
+    # 100% so the progress bar never reads "done but 2/5".
+    ticked = store.mark_done(session_id, close=close)
     # A future-job draft can't be "done"-graded: archive its mirror file and
     # drop it out of the FUTURE list (archived) instead of leaving a done draft.
     if session is not None and session.draft:
@@ -1313,26 +1314,23 @@ def cmd_mark_done(args: argparse.Namespace) -> int:
         store.ensure(session_id, cwd=os.getcwd())
         session = store.get(session_id)
         if not args.undo:
-            ticked = mark_session_done(store, session_id)
             # --close: arm a close-after-turn request the release-locks Stop hook claims +
             # fires (SIGTERM + pane/tab close); a transient refusal may re-arm it once more
             # for the next turn, within the original TTL (Store.restore_close). A
             # headless/SDK run has no real tab to close, so arming there is a no-op (stderr
             # note; still done).
-            if close:
-                if _close_arming_suppressed():
-                    print(
-                        "note: --close ignored under a headless/SDK entrypoint "
-                        "(CCC_INTERNAL / sdk) — nothing armed",
-                        file=sys.stderr,
-                    )
-                else:
-                    store.arm_close(session_id, now_ms())
+            suppressed = close and _close_arming_suppressed()
+            ticked = mark_session_done(store, session_id, close=close and not suppressed)
+            if suppressed:
+                print(
+                    "note: --close ignored under a headless/SDK entrypoint "
+                    "(CCC_INTERNAL / sdk) — nothing armed",
+                    file=sys.stderr,
+                )
         else:
-            store.update_fields(session_id, done=False, status=Status.IDLE.value, done_at=0)
             # Reopening disarms any pending close request so a resumed session never
             # self-closes on a stale arm (nor can an in-flight close-now restore one).
-            store.disarm_close(session_id)
+            store.mark_not_done(session_id)
             if (
                 session is not None
                 and session.draft

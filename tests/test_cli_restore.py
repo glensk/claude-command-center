@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 from pathlib import Path
 
 import pytest
 from clistub import _start_job_exec, _StopExec
+from storestub import at_statement, impatient_store
 
-from command_center import cli
+from command_center import cli, config
+from command_center.models import now_ms
 from command_center.store import Store
 
 
@@ -528,6 +531,51 @@ def test_mark_done_undo_clears_armed_close(tmp_path: Path, monkeypatch: pytest.M
     with Store() as store:
         got = store.get("s1")
     assert got is not None and got.done is False and got.close_requested_at == 0
+
+
+@pytest.mark.parametrize(
+    "flag, needle",
+    [("--close", "UPDATE sessions SET close_requested_at"), ("--undo", "close_token = ''")],
+)
+def test_no_turn_end_falls_into_mark_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str, needle: str
+) -> None:
+    """Done and its arm, undo and its disarm were two commits each. A turn end between the
+    two of an undo claimed the close of a session already reopened; one between the other
+    two saw a session done but not armed."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    monkeypatch.delenv("CCC_INTERNAL", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+    path = config.db_path()
+    with Store(path) as store:
+        store.ensure("s1", cwd="/repo")
+        if flag == "--undo":
+            store.update_fields("s1", done=True)
+            store.arm_close("s1", now_ms())
+    seen: list[tuple[bool, str]] = []
+
+    other = impatient_store(path.parent)
+
+    def turn_end() -> None:
+        row = other.get("s1")
+        try:
+            kind, _claim = other.claim_after_turn("s1", now_ms(), 600_000)
+        except sqlite3.OperationalError:
+            kind = "locked out"
+        seen.append((row is not None and row.done, kind))
+
+    def watched() -> Store:
+        store = Store(path)
+        at_statement(store, needle, turn_end)
+        return store
+
+    monkeypatch.setattr(cli, "Store", watched)
+    assert cli.main(["mark-done", "--session", "s1", flag]) == 0
+    assert seen == [(flag == "--undo", "locked out")]
+    with other:
+        row = other.get("s1")
+        assert row is not None
+        assert (row.done, bool(row.close_requested_at)) == ((flag == "--close"),) * 2
 
 
 def test_mark_done_close_and_undo_is_argparse_error(
