@@ -33,6 +33,7 @@ paths = [
     "command_center/config.py",
     "command_center/entrypoint.py",
     "command_center/hooks.py",
+    "command_center/lock_place.py",
     "command_center/livestatus.py",
     "command_center/models.py",
     "command_center/repo_resolver.py",

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 from argparse import Namespace
 from collections.abc import Iterator
 from pathlib import Path
@@ -225,6 +227,64 @@ def test_delete_erases_a_protected_lock(store: Store) -> None:
     assert store.acquire_file_lock("B", "/f.py", t + 1, {"B"}, TTL) is None  # freely acquirable
     assert store.delete_many(["B"]) == 1
     assert store.list_file_locks({"A", "B"}, TTL, t + 1) == []
+
+
+def _spellings(tmp_path: Path) -> dict[str, str]:
+    """Other names of ``src/File``, ``src/New`` and a file below a link to nowhere."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/File").write_text("", encoding="utf-8")
+    (tmp_path / "inner").symlink_to("src")
+    (tmp_path / "broken").symlink_to(tmp_path / "nowhere")
+    (tmp_path / "circle").symlink_to("circle")
+    names = {
+        "inner/File": "src/File",  # through a link
+        "inner/New": "src/New",  # not there yet
+        "broken/f": "nowhere/f",
+    }
+    if sys.platform == "darwin" and not os.pathconf(tmp_path, 11):  # case is ignored here
+        names |= {
+            "SRC/fILE": "src/File",
+            "src/nEW": "src/New",
+            "GONE/Dir/f": "gone/dir/F",
+            "circle/F": "circle/f",
+        }
+    return {str(tmp_path / one): str(tmp_path / other) for one, other in names.items()}
+
+
+def test_another_spelling_of_a_held_file_is_refused(  # pylint: disable=redefined-outer-name
+    store: Store, tmp_path: Path
+) -> None:
+    """Two sessions wrote one file: the second had named it through a link or in another case."""
+    for session in "AB":
+        store.ensure(session)
+    live = {"A", "B"}
+    pairs = _spellings(tmp_path)
+    for first, second in [*pairs.items(), *((b, a) for a, b in pairs.items())]:
+        assert store.acquire_file_lock("A", first, 1, live, TTL) is None
+        assert store.acquire_file_lock("B", second, 2, live, TTL) == "A", (first, second)
+        assert store.acquire_file_lock("A", second, 3, live, TTL) is None  # its own file
+        store.protect_locks("A", 50)
+        assert store.protection_deadline(second) == 50
+        assert store.release_file_lock("A", second)
+        assert store.acquire_file_lock("B", first, 4, live, TTL) is None, (first, second)
+        assert store.release_all_file_locks("B")
+        assert not store.list_file_locks(live, TTL, 5), (first, second)
+    # of two files on disk neither is the other
+    assert store.acquire_file_lock("A", str(tmp_path / "src/File"), 1, live, TTL) is None
+    assert store.acquire_file_lock("B", str(tmp_path / "src/File2"), 1, live, TTL) is None
+
+
+def test_a_reclaimed_file_is_reclaimed_under_every_name(  # pylint: disable=redefined-outer-name
+    store: Store, tmp_path: Path
+) -> None:
+    """A name left behind by a dead session that comes back would lock the new holder out of
+    the file it holds."""
+    for session in "AB":
+        store.ensure(session)
+    first, true = next(iter(_spellings(tmp_path).items()))
+    assert store.acquire_file_lock("A", first, 1, {"A"}, TTL) is None
+    assert store.acquire_file_lock("B", true, 2, {"B"}, TTL) is None  # A is dead
+    assert store.acquire_file_lock("B", first, 3, {"A", "B"}, TTL) is None  # A is back
 
 
 def test_stop_barrier_wait_sec_is_clamped_at_load(store: Store) -> None:

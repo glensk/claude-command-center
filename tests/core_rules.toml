@@ -15,7 +15,14 @@
 "hooks._shared_beat" = { print = "b9fe79a5764307b3", commit = "df39a8f" }
 "hooks.ensure_current_session" = { print = "f53612746820fab1", commit = "df39a8f" }
 "hooks.stamp_terminal_identity" = { print = "b28b84e59ab69393", commit = "df39a8f" }
-"store.Store.acquire_file_lock" = { print = "f1503868b2c598a2", commit = "df39a8f" }
+"store.Store.acquire_file_lock" = { print = "7d2f185d5cc0c185", commit = "1b12a73" }
+"store.Store._locks_at" = { print = "1fac7bcab163f2f4", commit = "1b12a73" }
+"store.lock_place" = { print = "5033efdeeee444a2", commit = "1b12a73" }
+"store._within" = { print = "78c6f0c9830e6177", commit = "1b12a73" }
+"lock_place.LockPlace" = { print = "66ab0968e8fe1f3c", commit = "1b12a73" }
+"lock_place.true_path" = { print = "768afcd5642a7be2", commit = "1b12a73" }
+"lock_place._as_on_disk" = { print = "51e28cd4217ffd86", commit = "1b12a73" }
+"lock_place._PC_CASE_SENSITIVE" = { print = "4a1fd0660fbb674d", commit = "1b12a73" }
 "store.Store.waiters_on_my_locks" = { print = "ca78abcd6e46b671", commit = "df39a8f" }
 "store.lock_identity" = { print = "76ce1d0e0bf376dd", commit = "df39a8f" }
 "repo_resolver.lookup" = { print = "1eefc8837eb35eb2", commit = "df39a8f" }

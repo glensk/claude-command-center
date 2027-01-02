@@ -51,6 +51,7 @@ from .bridge_store import (
     BRIDGE_SCHEMA,
     BridgeStoreMixin,
 )
+from .lock_place import LockPlace, true_path
 from .models import (
     AIM_SET_BY_RELAY,
     AIM_SET_BY_TOOL,
@@ -132,6 +133,22 @@ def lock_identity(file_path: str) -> tuple[str, str]:
     if ref is None or ref.rel is None:
         return ("", "")
     return (ref.repo_id, ref.rel)
+
+
+def lock_place(file_path: str) -> LockPlace:
+    """Every name of *file_path* that its lock is compared by (see :mod:`.lock_place`)."""
+    identity = lock_identity(file_path)
+    found, missing = true_path(file_path)
+    same = found == file_path
+    return LockPlace(
+        file_path, identity, found, identity if same else lock_identity(found), missing
+    )
+
+
+def _within(path: str, missing: str) -> tuple[str, str]:
+    """Where everything in the folder begins and ends that *path* without *missing* names."""
+    folder = path[: max(len(path) - len(missing), 0)]
+    return folder, f"{folder[:-1]}0" if folder.endswith("/") else "\U0010ffff"
 
 
 def _norm(text: str) -> str:
@@ -3416,16 +3433,17 @@ class Store(  # pylint: disable=too-many-public-methods
         checkout — and every row with that identity is compared, so the same file reached
         through its old and its new checkout path contends; taking it drops the other
         spelling's reclaimable row. Without a resolver the identity is empty and only
-        *file_path* is compared, as before.
+        the paths are compared.
+
+        **Other spellings:** the true place of the file (:mod:`.lock_place`: links followed,
+        the case of the disk) is compared as well, as a path and as an identity. A name that
+        is not the true one is held by two rows, its own and the true one, so a program that
+        compares names only still finds it under both.
         """
-        repo_key, repo_rel = lock_identity(file_path)
+        place = lock_place(file_path)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            rows = self.conn.execute(
-                "SELECT session_id, refreshed_at, protected_until FROM file_locks "
-                "WHERE file_path = ? OR (repo_key != '' AND repo_key = ? AND repo_rel = ?)",
-                (file_path, repo_key, repo_rel),
-            ).fetchall()
+            rows = self._locks_at(place)
             for row in rows:
                 if row["session_id"] == session_id:
                     continue
@@ -3440,13 +3458,16 @@ class Store(  # pylint: disable=too-many-public-methods
                         self.conn.commit()
                         return holder
                 # branch 3 (expired lease) falls through to the upsert.
-            if repo_key:  # the same file under another spelling: mine or reclaimable now
-                self.conn.execute(
-                    "DELETE FROM file_locks WHERE repo_key = ? AND repo_rel = ? AND file_path != ?",
-                    (repo_key, repo_rel, file_path),
-                )
+            mine = place.rows()
+            # the same file under another spelling: mine or reclaimable now
+            others = {row["file_path"] for row in rows} - {path for path, *_ in mine}
+            for holder in {str(row["session_id"]) for row in rows} - {session_id}:
+                others |= self._spellings_held(holder, place, now - ttl_ms)
+            self.conn.executemany(
+                "DELETE FROM file_locks WHERE file_path = ?", [(path,) for path in sorted(others)]
+            )
             # Free, mine, or reclaimable: upsert me as holder (keep acquired_at if already mine).
-            self.conn.execute(
+            self.conn.executemany(
                 "INSERT INTO file_locks (file_path, session_id, acquired_at, refreshed_at, "
                 "protected_until, repo_key, repo_rel) VALUES (?, ?, ?, ?, 0, ?, ?) "
                 "ON CONFLICT(file_path) DO UPDATE SET session_id = excluded.session_id, "
@@ -3454,7 +3475,7 @@ class Store(  # pylint: disable=too-many-public-methods
                 "repo_key = excluded.repo_key, repo_rel = excluded.repo_rel, acquired_at = CASE "
                 "WHEN file_locks.session_id = excluded.session_id "
                 "THEN file_locks.acquired_at ELSE excluded.acquired_at END",
-                (file_path, session_id, now, now, repo_key, repo_rel),
+                [(path, session_id, now, now, key, rel) for path, key, rel in mine],
             )
             self.conn.execute(
                 "DELETE FROM file_lock_waiters WHERE file_path = ? AND session_id = ?",
@@ -3466,14 +3487,57 @@ class Store(  # pylint: disable=too-many-public-methods
             self.conn.rollback()
             raise
 
+    def _locks_at(self, place: LockPlace) -> list[sqlite3.Row]:
+        """The rows that stand for the file at *place*, under whatever name."""
+        columns = "file_path, session_id, refreshed_at, protected_until"
+        rows = self.conn.execute(
+            f"SELECT {columns} FROM file_locks WHERE file_path IN (?, ?) "
+            "OR (repo_key = nullif(?, '') AND repo_rel = ?) "
+            "OR (repo_key = nullif(?, '') AND repo_rel = ?)",
+            (place.path, place.true_path, *place.identity, *place.true_identity),
+        ).fetchall()
+        if place.missing:  # not on disk, so nothing says which case is the right one
+            key, rel = place.true_identity
+            rows += self.conn.execute(
+                # two questions: joined by OR, SQLite would walk through the whole table
+                f"SELECT {columns} FROM file_locks WHERE file_path > ? AND file_path < ? "
+                f"AND file_path = ? COLLATE NOCASE UNION ALL SELECT {columns} FROM file_locks "
+                "WHERE repo_key = nullif(?, '') AND repo_rel >= ? AND repo_rel < ? "
+                "AND repo_rel = ? COLLATE NOCASE",
+                (
+                    *_within(place.true_path, place.missing),
+                    place.true_path,
+                    key,
+                    *_within(rel, place.missing),
+                    rel,
+                ),
+            ).fetchall()
+        return rows
+
+    def _spellings_held(self, session_id: str, place: LockPlace, since: int) -> set[str]:
+        """The names under which *session_id* holds the file at *place* and could still refuse
+        it: one of them alone, left behind, would lock the next holder out of its own file."""
+        rows = self.conn.execute(
+            "SELECT file_path FROM file_locks WHERE session_id = ? "
+            "AND (protected_until = 0 AND refreshed_at > ? OR protected_until > ?)",
+            (session_id, since, since),
+        ).fetchall()
+        return {
+            held.path
+            for held in (lock_place(row["file_path"]) for row in rows)
+            if held.same_file(place)
+        }
+
     def release_file_lock(self, session_id: str, file_path: str) -> bool:
-        """Drop *session_id*'s lock on *file_path* (under any spelling of its repo identity,
-        see :meth:`acquire_file_lock`); return whether a row was removed."""
-        repo_key, repo_rel = lock_identity(file_path)
-        cur = self.conn.execute(
-            "DELETE FROM file_locks WHERE session_id = ? AND (file_path = ? "
-            "OR (repo_key != '' AND repo_key = ? AND repo_rel = ?))",
-            (session_id, file_path, repo_key, repo_rel),
+        """Drop *session_id*'s lock on *file_path* (under any spelling, see
+        :meth:`acquire_file_lock`); return whether a row was removed."""
+        place = lock_place(file_path)
+        held = {r["file_path"] for r in self._locks_at(place) if r["session_id"] == session_id}
+        if held:
+            held |= self._spellings_held(session_id, place, 0)
+        cur = self.conn.executemany(
+            "DELETE FROM file_locks WHERE session_id = ? AND file_path = ?",
+            [(session_id, path) for path in sorted(held)],
         )
         self.conn.commit()
         return cur.rowcount > 0
@@ -3518,13 +3582,8 @@ class Store(  # pylint: disable=too-many-public-methods
         return, and only the denial path — which must tell the refused peer how long the
         wait is bounded by — pays for this second query.
         """
-        repo_key, repo_rel = lock_identity(file_path)
-        row = self.conn.execute(
-            "SELECT MAX(protected_until) AS protected_until FROM file_locks WHERE file_path = ? "
-            "OR (repo_key != '' AND repo_key = ? AND repo_rel = ?)",
-            (file_path, repo_key, repo_rel),
-        ).fetchone()
-        return int(row["protected_until"] or 0) if row is not None else 0
+        rows = self._locks_at(lock_place(file_path))
+        return max((int(row["protected_until"] or 0) for row in rows), default=0)
 
     def release_unprotected_file_locks(self, session_id: str, now: int) -> int:
         """Drop *session_id*'s locks except those still leased; return the number released.
