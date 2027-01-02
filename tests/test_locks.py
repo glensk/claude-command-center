@@ -265,8 +265,20 @@ def test_another_spelling_of_a_held_file_is_refused(  # pylint: disable=redefine
         assert store.acquire_file_lock("A", second, 3, live, TTL) is None  # its own file
         store.protect_locks("A", 50)
         assert store.protection_deadline(second) == 50
+        # the wait is found under every name, one row and one name for each session and file
+        store.add_waiter("B", second, 2)
+        row = "INSERT OR IGNORE INTO file_lock_waiters VALUES (?, 'B', 3)"
+        store.conn.execute(row, (second,))  # as a program that compares names only leaves it
+        store.conn.commit()
+        for again in (first, second):
+            assert store.acquire_file_lock("A", again, 3, live, TTL) is None
+            waiting = store.waiters_on_my_locks("A")
+            assert [w.session_id for w in waiting] == ["B"], (first, second)
+        assert not store.waiters_on_my_locks("B")
         assert store.release_file_lock("A", second)
         assert store.acquire_file_lock("B", first, 4, live, TTL) is None, (first, second)
+        waits = store.conn.execute("SELECT count(*) FROM file_lock_waiters").fetchone()
+        assert waits[0] == 0, (first, second)
         assert store.release_all_file_locks("B")
         assert not store.list_file_locks(live, TTL, 5), (first, second)
     # of two files on disk neither is the other

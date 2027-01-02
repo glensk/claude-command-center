@@ -3477,10 +3477,7 @@ class Store(  # pylint: disable=too-many-public-methods
                 "THEN file_locks.acquired_at ELSE excluded.acquired_at END",
                 [(path, session_id, now, now, key, rel) for path, key, rel in mine],
             )
-            self.conn.execute(
-                "DELETE FROM file_lock_waiters WHERE file_path = ? AND session_id = ?",
-                (file_path, session_id),
-            )
+            self._drop_waits(session_id, place)
             self.conn.commit()
             return None
         except sqlite3.Error:
@@ -3528,6 +3525,33 @@ class Store(  # pylint: disable=too-many-public-methods
             if held.same_file(place)
         }
 
+    def _held_at(self, place: LockPlace, session_id: str | None = None) -> str | None:
+        """The one name to call the locked file at *place* by, among the names it is held under
+        (by *session_id*, if given): the true path, if it is one of them. None: not held."""
+        held = {
+            str(row["file_path"])
+            for row in self._locks_at(place)
+            if session_id in (None, row["session_id"])
+        }
+        return next(
+            (p for p in (place.true_path, place.path) if p in held), min(held, default=None)
+        )
+
+    def _drop_waits(self, session_id: str, place: LockPlace) -> None:
+        """*session_id* waits no more for the file at *place*, by whatever name it did."""
+        rows = self.conn.execute(
+            "SELECT file_path FROM file_lock_waiters WHERE session_id = ?", (session_id,)
+        ).fetchall()
+        names = [str(row["file_path"]) for row in rows]  # nearly always none
+        self.conn.executemany(
+            "DELETE FROM file_lock_waiters WHERE file_path = ? AND session_id = ?",
+            [
+                (name, session_id)
+                for name in names
+                if name in (place.path, place.true_path) or lock_place(name).same_file(place)
+            ],
+        )
+
     def release_file_lock(self, session_id: str, file_path: str) -> bool:
         """Drop *session_id*'s lock on *file_path* (under any spelling, see
         :meth:`acquire_file_lock`); return whether a row was removed."""
@@ -3535,6 +3559,7 @@ class Store(  # pylint: disable=too-many-public-methods
         held = {r["file_path"] for r in self._locks_at(place) if r["session_id"] == session_id}
         if held:
             held |= self._spellings_held(session_id, place, 0)
+            self._drop_waits(session_id, place)  # a wait from before it had the file
         cur = self.conn.executemany(
             "DELETE FROM file_locks WHERE session_id = ? AND file_path = ?",
             [(session_id, path) for path in sorted(held)],
@@ -3674,23 +3699,43 @@ class Store(  # pylint: disable=too-many-public-methods
         return int(row[0] or 0) if row is not None else 0
 
     def add_waiter(self, session_id: str, file_path: str, now: int) -> None:
-        """Record that *session_id* is waiting to edit *file_path* (idempotent)."""
+        """Record that *session_id* is waiting to edit *file_path* (idempotent).
+
+        The row carries the name the file is locked under, not the one the waiter used: a
+        program that compares names only then still finds it beside the lock.
+        """
+        place = lock_place(file_path)
         self.conn.execute(
             "INSERT INTO file_lock_waiters (file_path, session_id, since) VALUES (?, ?, ?) "
             "ON CONFLICT(file_path, session_id) DO NOTHING",
-            (file_path, session_id, now),
+            (self._held_at(place) or place.true_path, session_id, now),
         )
         self.conn.commit()
 
     def waiters_on_my_locks(self, session_id: str) -> list[FileLockWaiter]:
-        """Sessions waiting on files *session_id* currently holds (drives the handoff nudge)."""
+        """Sessions waiting on files *session_id* currently holds (drives the handoff nudge).
+
+        Lock and wait are matched as two locks are (see :meth:`acquire_file_lock`), since the
+        holder may have named the file anew. Each file has one name in the result, and each
+        session stands there once per file.
+        """
         rows = self.conn.execute(
-            "SELECT w.file_path, w.session_id, w.since FROM file_lock_waiters w "
-            "JOIN file_locks l ON l.file_path = w.file_path "
-            "WHERE l.session_id = ? AND w.session_id != ? ORDER BY w.since",
-            (session_id, session_id),
+            "SELECT file_path, session_id, since FROM file_lock_waiters "
+            "WHERE session_id != ? ORDER BY since",
+            (session_id,),
         ).fetchall()
-        return [FileLockWaiter(r["file_path"], str(r["session_id"]), int(r["since"])) for r in rows]
+        files: list[tuple[LockPlace, str]] = []
+        found: dict[tuple[str, str], FileLockWaiter] = {}
+        for row in rows:
+            place = lock_place(row["file_path"])
+            name = self._held_at(place, session_id)
+            if name is None:
+                continue
+            name = next((known for other, known in files if other.same_file(place)), name)
+            files.append((place, name))
+            waiter = str(row["session_id"])
+            found.setdefault((name, waiter), FileLockWaiter(name, waiter, int(row["since"])))
+        return list(found.values())
 
     def list_file_locks(self, live_ids: set[str], ttl_ms: int, now: int) -> list[FileLock]:
         """Every lock that can still refuse an edit, with its lease deadline.

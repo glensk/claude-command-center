@@ -2481,7 +2481,9 @@ committed unit.
 - **One file, however it is named** — another case, a link inside the repo and a link from
   elsewhere all lead to the same lock: links are followed and the spelling on disk counts. For a
   file that does not exist (yet), case is ignored where the volume ignores it. A lock taken under
-  another name than the true one is listed by `ccc locks` under both.
+  another name than the true one is listed by `ccc locks` under both. A session that is refused
+  waits for the file, not for the name: the holder is asked to hand it over whichever names the
+  two used, and is told one name per file.
 - **Validity = liveness + TTL** — a lock counts only while its holder is a **live** session
   (`ccc` already discovers these) and is fresh (`file_lock_ttl_sec`, default 1800). A dead-holder
   or stale row is reclaimed automatically — no manual cleanup, no deadlock from a crashed session.

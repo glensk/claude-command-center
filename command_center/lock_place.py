@@ -54,10 +54,15 @@ class LockPlace:
         here, there = (
             (place.true_path, *place.true_identity)
             if not place.missing
-            else (place.true_path.lower(), place.true_identity[0], place.true_identity[1].lower())
+            else (_plain(place.true_path), place.true_identity[0], _plain(place.true_identity[1]))
             for place in (self, other)
         )
         return here[0] == there[0] or (here[1] != "" and here[1:] == there[1:])
+
+
+def _plain(name: str) -> str:
+    """Without the case of the letters a-z, the only ones SQLite's NOCASE compares so."""
+    return os.fsdecode(os.fsencode(name).lower())
 
 
 def true_path(path: str) -> tuple[str, str]:
