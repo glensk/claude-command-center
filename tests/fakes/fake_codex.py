@@ -34,7 +34,6 @@ Scenarios (see ``tests/test_codex_runner.py``):
 ``refuse_stderr_only``            no failure EVENT at all; 80 stderr lines whose last
                                   one carries the refusal (the fallback path)
 ``task_fail``                     a plain traceback; rc 1 and NOT the seat's fault
-``midrun_write``                  writes a file, emits a file_change item, THEN refuses
 ``hang`` / ``hang_with_grandchild`` / ``stall_with_grandchild``
                                   never finish; the grandchild variants leave a
                                   ``sleep`` in the SAME process group, which the
@@ -114,13 +113,6 @@ def _log(argv: list[str], stdin_text: str) -> None:
         handle.write(json.dumps(row) + "\n")
     index = len(Path(path).read_text(encoding="utf-8").splitlines())
     Path(f"{path}.stdin.{index}").write_text(stdin_text, encoding="utf-8")
-
-
-def _workspace(argv: list[str]) -> Path:
-    """The ``-C`` root codex was pointed at (the real binary chdirs there)."""
-    if "-C" in argv:
-        return Path(argv[argv.index("-C") + 1])
-    return Path.cwd()
 
 
 def _out_path(argv: list[str]) -> str:
@@ -352,18 +344,6 @@ def main() -> int:  # pylint: disable=too-many-branches,too-many-return-statemen
             "Traceback (most recent call last):\n  ValueError: the task itself failed",
             file=sys.stderr,
         )
-        return 1
-
-    if scenario == "midrun_write":
-        print(
-            json.dumps(
-                {"type": "thread.started", "thread_id": "01a06cfb-0000-7000-8000-000000000003"}
-            )
-        )
-        (_workspace(argv) / "touched.txt").write_text("codex was here\n", encoding="utf-8")
-        print(json.dumps({"type": "item.completed", "item": {"id": "i0", "type": "file_change"}}))
-        message = "Your workspace is out of credits. Add credits to continue."
-        print(json.dumps({"type": "turn.failed", "error": {"message": message}}))
         return 1
 
     if scenario == "leader_exits_leaving_grandchild":

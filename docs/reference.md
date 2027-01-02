@@ -1098,7 +1098,7 @@ cleared — the flag is only ever added.
 
 The flag round-trips through the job file (`no_codex: true` in the frontmatter, emitted only when
 set so existing files stay byte-identical) and is shown as a `[no-codex]` tag in `ccc jobs`.
-It is **refused together with `-j codex` / `-j codex-write`** — that job type *is* Codex work, so
+It is **refused together with `-j codex`** — that job type *is* Codex work, so
 banning Codex would make it unrunnable. The refusal fires at the domain boundary
 (`ccc new-job` exits 2; `Store.create_draft` raises; the job-file import writes a sync-error
 callout) **and** again at launch, where `ccc start-job` refuses a row that somehow carries both,
@@ -2044,7 +2044,7 @@ Apple event).
 
 Hand the **implementation** of a task to OpenAI Codex and have Claude only *oversee* it — so
 the heavy generation runs on the Codex (ChatGPT) subscription, **not on Anthropic tokens**.
-From a Claude Code session: `/codex-implement-task-and-claude-review [--write] [--no-takeover] [model] <task>`.
+From a Claude Code session: `/codex-implement-task-and-claude-review [--no-takeover] [model] <task>`.
 It runs a bounded loop: (optional read-only **scout** → plan) → Codex implements + self-checks →
 Claude verifies by running the project's checks → on failure gives concrete feedback → Codex
 revises; if Codex still fails after round 3, Claude announces it and takes over (unless
@@ -2056,10 +2056,10 @@ command saves. Claude supplies only intent + acceptance criteria; Codex (running
 reads the code itself. Each Codex round runs in the **background** and the harness re-invokes
 Claude the instant it finishes — no fixed wait, no polling.
 
-- **Default (patch)** keeps Codex read-only: it returns a `git apply`-able diff that Claude
-  applies and verifies — your global Codex read-only lockout is untouched.
-- **`--write`** lets Codex edit files directly (`workspace-write`, that call only) and run the
-  tests itself; Claude reviews the resulting git diff.
+- Codex runs read-only: it returns a `git apply`-able diff that Claude applies and verifies —
+  your global Codex read-only lockout is untouched.
+- Codex never edits files. A writing mode (`--write`) existed and was removed: the flag is
+  refused with exit 2, and so is resuming a session that was started with it.
 
 The Codex **model + reasoning effort** for both this command and `/codex-debate` are governed by
 one script, **`codex-in-claude.py`** (on `PATH`; it's this repo's folder, added to `PATH` in
@@ -2076,7 +2076,7 @@ codex-in-claude.py get-model astra                     # the slug a name means (
 ```
 
 `delegate` runs are **supervised**: `codex exec` lives in its own process group (killed whole
-on timeout, stall, or parent death — never an orphan editing the workspace), the wall timeout
+on timeout, stall, or parent death — never an orphan), the wall timeout
 scales with effort (low 600s … xhigh 2700s; `-t 0` = no wall, the recommended mode when a task
 just takes as long as it takes), and a progress watchdog (`-i`, default 900s without a
 progress line — codex's own error/reconnect output does NOT count; see
@@ -2084,7 +2084,7 @@ progress line — codex's own error/reconnect output does NOT count; see
 heartbeats a tiny JSON and reports its codex session as `### SESSION`:
 
 ```commands
-codex-in-claude.py delegate -t 0 --write -C <repo> "task…"   # unbounded, stall-guarded
+codex-in-claude.py delegate -t 0 -C <repo> "task…"           # unbounded, stall-guarded
 codex-in-claude.py runs                                # one line per in-flight run (cheap check)
 codex-in-claude.py delegate -R <session> -f "fix X"    # resume that session's context (round 2+)
 codex-in-claude.py delegate -P notes/map.md "task…"    # curated repo map (-M = no map)
@@ -2110,7 +2110,7 @@ records and prunes them past the retention window (`cc-heartbeat.py gc` does the
 The prompt is auto-prefixed with the repo's `repo_scope_short.md` (else a git top-level
 summary) so codex starts oriented, and it is told its time budget explicitly.
 
-The same selector powers **future jobs**: a `new-job -j codex` / `-j codex-write` draft (or the
+The same selector powers **future jobs**: a `new-job -j codex` draft (or the
 TUI "Run as" menu) launches straight into `/codex-implement-task-and-claude-review`, so a parked
 task gets done by Codex and verified by Claude when you start it.
 
@@ -2136,52 +2136,18 @@ command line.
 `[permissions.<name>]` table). The two must not be mixed: passing `-s`/`--sandbox` forces the
 LEGACY sandbox and silently **drops** the profile's deny rules — credential stores, the
 workspace's own `.env`/`*.pem`/`*.key`, the network block. ccc therefore emits
-`-c default_permissions="hardened-ro"` for a read round and `-c default_permissions="hardened-rw"`
-for a write round, and never emits `-s` at all.
+`-c default_permissions="hardened-ro"` for every round, and never emits `-s` at all.
 
-`hardened-rw` is **opt-in**: a write round runs only when the active `$CODEX_HOME/config.toml`
-really declares `[permissions.hardened-rw]`. Without it ccc refuses (exit 2,
-`no hardened-rw profile configured; refusing legacy workspace-write`) rather than falling back to
-a rule-free `workspace-write`. You only ADD the table — the file's own
-`default_permissions = "hardened-ro"` stays put, and ccc selects the write profile per
-invocation with `-c`, so an interactive `codex` is unaffected. The profile is the read-only one
-plus workspace write; keep its deny list identical to `hardened-ro`'s and change only `extends`,
-which must be `":workspace"` (`":workspace-write"` is **not** a built-in name and fails config
-load with `cannot extend unsupported built-in profile`):
-
-```toml
-[permissions.hardened-rw]
-description = "Workspace-write implementer; credential stores unreadable; sandbox network off"
-extends     = ":workspace"
-
-[permissions.hardened-rw.filesystem]
-glob_scan_max_depth = 3
-"~/.ssh"                   = "deny"
-"~/.aws"                   = "deny"
-"~/.gnupg"                 = "deny"
-"~/.kube"                  = "deny"
-"~/.netrc"                 = "deny"
-"~/.pgpass"                = "deny"
-"~/.docker"                = "deny"
-"~/.codex/auth.json"       = "deny"
-"~/.config/gcloud"         = "deny"
-"~/.config/sops"           = "deny"
-"~/.config/rclone"         = "deny"
-
-[permissions.hardened-rw.filesystem.":workspace_roots"]
-"**/.env"   = "deny"
-"**/.env.*" = "deny"
-"**/*.pem"  = "deny"
-"**/*.key"  = "deny"
-"**/*.sops" = "deny"
-```
+**No round may write.** `codex_launch.refuse_writing` is the one check: `delegate --write` ends
+with exit 2 before Codex starts, in every kind of folder and as a dry run too. Codex returns a
+patch, and the caller applies it.
 
 **The `-C` workspace root is always explicit and always validated.** `resolve_workdir`
 resolves it strictly (symlinks included) and then:
 
 | Case                                                | Result                                                           |
 | :-------------------------------------------------- | :---------------------------------------------------------------- |
-| `$HOME` itself, or any directory containing `$HOME` | **refused** (exit 2) — a write round there owns the account      |
+| `$HOME` itself, or any directory containing `$HOME` | **refused** (exit 2) — the whole account would be the root     |
 | a path that does not exist / is not a directory     | **refused** (exit 2)                                             |
 | **implicit** cwd (no `-C`) inside a git work tree   | accepted                                                         |
 | **implicit** cwd NOT in a git work tree             | **refused** (exit 2) — pass `-C` if that really is the workspace |
@@ -2193,12 +2159,11 @@ mistyped root fails loudly instead of being waved through.
 **The session journal.** Each successful launch appends one line to
 `$CODEX_HOME/ccc-sessions.jsonl` (mode `0600`):
 `{"ts", "session_id", "resolved_cwd", "permission_profile", "write"}`. `--resume <id|last>`
-resolves through it and is honoured **only** when the session was launched by ccc on this seat,
-its read/write mode matches the round being asked for, and its recorded root still passes
-`resolve_workdir` today — otherwise exit 2 with the reason. This matters because
-`codex exec resume` inherits the ORIGINAL session's permissions and working root while `--write`
-is recomputed from the new command line; without the journal a resume could quietly run a write
-round in a root the current policy rejects.
+resolves through it and is honoured **only** when the session was launched by ccc, was never
+started with write access, and its recorded root still passes `resolve_workdir` today —
+otherwise exit 2 with the reason. This matters because `codex exec resume` inherits the
+ORIGINAL session's permissions and working root, whatever the new command line says; `write` is
+`true` only on lines from the time when writing rounds existed.
 
 ccc's own small text calls do not enter the Codex runner directly. They all go through
 `llm_custom_command`; the external purpose ladder owns provider and model selection.

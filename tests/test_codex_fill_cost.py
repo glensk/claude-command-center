@@ -143,8 +143,7 @@ def test_both_parsers_take_the_new_routing_flags_together() -> None:
         12.0,
         True,
     )
-    # the default is "no explicit floor", so a read-only run keeps none and --write picks
-    # the learned one up
+    # the default is no floor
     assert parser.parse_args(["run", "hi"]).min_remaining is None
 
 

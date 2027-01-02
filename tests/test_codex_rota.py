@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import SeatFixture
-from runnerstub import _envelope, _run_ns
+from runnerstub import _envelope, _run_fallback, _run_ns
 
 from command_center import codex_in_claude as cic
 from command_center import codex_launch, config, quota
@@ -449,26 +449,11 @@ def test_a_journal_resume_bound_to_an_off_week_seat_is_refused(
     codex_launch.record_launch(
         "01a06cfb-5cd0-7cb0-836d-e053998a7c64",
         str(three_seats.workdir),
-        write=False,
         codex_home=three_seats.seats["private"],
     )
-    _record, home = codex_launch.resolve_resume_any(
-        "last", write=False, homes=cic.canonical_codex_homes()
-    )
+    _record, home = codex_launch.resolve_resume_any("last", homes=cic.canonical_codex_homes())
     assert home == three_seats.seats["private"]
-    result = cic.run_with_fallback(
-        prompt="hi",
-        build_cmd=lambda *_a: ["/bin/false"],
-        write=False,
-        workdir=str(three_seats.workdir),
-        total_timeout=60,
-        idle_timeout=0,
-        purpose="test",
-        model="gpt-5.6-sol",
-        effort="low",
-        heartbeat_meta={},
-        resume_home=home,
-    )
+    result = _run_fallback(three_seats, lambda *_a: ["/bin/false"], resume_home=home)
     assert three_seats.calls() == []
     assert result.error_kind == "all_seats_unavailable"
     assert [a.outcome for a in result.attempts] == ["skipped:rota"]

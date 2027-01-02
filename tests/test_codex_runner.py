@@ -307,53 +307,12 @@ def test_success_clears_observed_block_not_hold(three_seats: SeatFixture) -> Non
     assert stored["codex:de"]["kind"] == quota.KIND_HOLD  # the hold stands
 
 
-# ── write mode ────────────────────────────────────────────────────────────────────
-def test_write_mode_midrun_refusal_stops_and_journals(
-    three_seats: SeatFixture, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A refusal AFTER codex touched the worktree is terminal and reported for review."""
-    three_seats.reorder("de", "default", "private")  # only `de` declares hardened-rw
-    three_seats.measure()  # a write run refuses an UNMEASURED seat (plan D5)
-    three_seats.scenarios(de="midrun_write", default={"scenario": "ok", "reply": "team"})
-    subprocess.run(["git", "init", "-q"], cwd=three_seats.workdir, check=True)
-    args = _delegate_ns(three_seats, write=True, max_attempts=0)
-    assert cic.cmd_delegate(args) == cic.EX_CODEX_FAIL
-    out = capsys.readouterr().out
-    assert three_seats.call_homes() == ["de"]  # NOT retried on the team seat
-    assert "### SEAT-REFUSED-MIDRUN de" in out
-    assert (three_seats.workdir / "touched.txt").exists()
-    # The session is journalled under the seat that ran it, so --resume can re-attach.
-    assert codex_journal(three_seats.seats["de"])
-
-
 def codex_journal(home: Path) -> list[dict]:
     """The seat journal ccc writes for every persistent launch."""
     path = home / "ccc-sessions.jsonl"
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
-
-
-def test_write_mode_clean_refusal_hops(three_seats: SeatFixture) -> None:
-    """A refusal with an UNTOUCHED worktree is safe to retry on the next seat."""
-    subprocess.run(["git", "init", "-q"], cwd=three_seats.workdir, check=True)
-    three_seats.reorder("de", "default", "private")  # only `de` declares hardened-rw
-    three_seats.measure()  # a write run refuses an UNMEASURED seat (plan D5)
-    three_seats.scenarios(de="refuse_quota", default={"scenario": "ok", "reply": "team"})
-    # `default` has no hardened-rw profile either, so the write run is refused there —
-    # what matters is that the runner GOT there, i.e. it hopped off the clean refusal.
-    assert cic.cmd_delegate(_delegate_ns(three_seats, write=True)) == cic.EX_USAGE
-    assert three_seats.call_homes() == ["de"]
-    assert "codex:de" in quota.read_cooldowns()
-
-
-def test_write_refused_on_seat_without_rw_profile(three_seats: SeatFixture) -> None:
-    """No [permissions.hardened-rw] on the leading seat ⇒ exit 2, codex never runs."""
-    subprocess.run(["git", "init", "-q"], cwd=three_seats.workdir, check=True)
-    three_seats.measure()  # a write run refuses an UNMEASURED seat before the profile check
-    three_seats.scenarios()
-    assert cic.cmd_delegate(_delegate_ns(three_seats, write=True)) == cic.EX_USAGE
-    assert three_seats.calls() == []
 
 
 # ── resume ────────────────────────────────────────────────────────────────────────
@@ -363,7 +322,7 @@ def test_resume_binds_to_recording_home(
     """--resume runs on the seat whose journal holds the session — never seat 1."""
     session = "019ff5b3-7bea-7c80-ad5e-21cc5b7c64bd"
     codex_launch.record_launch(
-        session, str(three_seats.workdir), write=False, codex_home=three_seats.seats["de"]
+        session, str(three_seats.workdir), codex_home=three_seats.seats["de"]
     )
     three_seats.scenarios(
         private={"scenario": "ok", "reply": "WRONG SEAT"}, de={"scenario": "ok", "reply": "resumed"}
@@ -392,7 +351,7 @@ def test_resume_finds_the_selector_seat_missing_from_the_registry(
     registry = {k: v for k, v in three_seats.seats.items() if v != chosen}
     monkeypatch.setattr(cic, "canonical_codex_homes", lambda: dict(registry))
     session = "019ff5b3-7bea-7c80-ad5e-21cc5b7c64be"
-    codex_launch.record_launch(session, str(three_seats.workdir), write=False, codex_home=chosen)
+    codex_launch.record_launch(session, str(three_seats.workdir), codex_home=chosen)
     three_seats.scenarios(
         private={"scenario": "ok", "reply": "resumed"}, de={"scenario": "ok", "reply": "WRONG"}
     )
@@ -454,6 +413,20 @@ def test_argv_never_uses_legacy_sandbox_flag(three_seats: SeatFixture) -> None:
     assert cic.cmd_run(_run_ns(three_seats, json=False)) == cic.EX_OK
     for call in three_seats.calls():
         assert "-s" not in call["argv"] and "--sandbox" not in call["argv"]
+
+
+def test_no_seat_change_leads_to_a_writing_run(three_seats: SeatFixture) -> None:
+    """`de` still declares a write profile: no order of the seats and no hop may use it."""
+    for lead in ("de", "default", "private"):
+        three_seats.reorder(lead, *(label for label in three_seats.seats if label != lead))
+        assert cic.cmd_delegate(_delegate_ns(three_seats, write=True)) == cic.EX_USAGE
+    assert three_seats.calls() == []
+    three_seats.reorder("private", "de", "default")
+    three_seats.scenarios(private="refuse_quota", de={"scenario": "ok", "reply": "de"})
+    assert cic.cmd_delegate(_delegate_ns(three_seats)) == cic.EX_OK
+    assert three_seats.call_homes() == ["private", "de"]
+    for call in three_seats.calls():
+        assert 'default_permissions="hardened-ro"' in call["argv"]
 
 
 def test_argv_ephemeral_follows_the_usage_opt_in(

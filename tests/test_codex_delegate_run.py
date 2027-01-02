@@ -14,23 +14,11 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from runnerstub import _capture_exec
 
-from command_center import codex_launch
+from command_center import cli, codex_launch
 from command_center.models import job_launch_prefix
 from command_center.store import Store
-
-
-def _write_codex_config(home: Path, *, hardened_rw: bool) -> Path:
-    """Write a minimal ``$CODEX_HOME/config.toml``; *hardened_rw* adds the write profile."""
-    home.mkdir(parents=True, exist_ok=True)
-    text = (
-        'default_permissions = "hardened-ro"\n\n[permissions.hardened-ro]\nextends = ":read-only"\n'
-    )
-    if hardened_rw:
-        text += '\n[permissions.hardened-rw]\nextends = ":workspace"\n'
-    path = home / "config.toml"
-    path.write_text(text, encoding="utf-8")
-    return path
 
 
 # --------------------------- delegate run (no live codex) --------------------------- #
@@ -129,41 +117,8 @@ def test_delegate_parser_purpose_defaults_and_override(cic: ModuleType) -> None:
     assert parser.parse_args(["delegate", "--purpose", "review", "x"]).purpose == "review"
 
 
-def test_delegate_write_mode_uses_the_hardened_rw_profile(
-    cic: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A write round runs under [permissions.hardened-rw] — never legacy workspace-write."""
-    captured: dict[str, list[str]] = {}
-    _write_codex_config(tmp_path / "codex", hardened_rw=True)
-
-    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        captured["cmd"] = cmd
-        Path(cmd[cmd.index("-o") + 1]).write_text("done", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(cic, "_exec_codex", fake_run)
-    monkeypatch.setattr(cic, "_git_status", lambda _cwd: [])
-    assert cic.cmd_delegate(_ns(write=True)) == cic.EX_OK
-    assert 'default_permissions="hardened-rw"' in captured["cmd"]
-    assert "workspace-write" not in captured["cmd"]
-    assert "-s" not in captured["cmd"] and "--sandbox" not in captured["cmd"]
-
-
-def test_delegate_write_refuses_without_a_hardened_rw_profile(
-    cic: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """No [permissions.hardened-rw] in the active CODEX_HOME ⇒ exit 2, codex never runs."""
-    _write_codex_config(tmp_path / "codex", hardened_rw=False)
-
-    def boom(*_: object, **__: object) -> None:
-        raise AssertionError("codex must not launch without a write profile")
-
-    monkeypatch.setattr(cic, "_exec_codex", boom)
-    assert cic.cmd_delegate(_ns(write=True)) == cic.EX_USAGE
-
-
 def test_delegate_scout_is_readonly_plan(cic: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-    """--scout forces read-only (even with --write) and uses the PLAN contract, no diff."""
+    """--scout runs read-only and uses the PLAN contract, no diff."""
     captured: dict[str, list[str]] = {}
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -173,10 +128,8 @@ def test_delegate_scout_is_readonly_plan(cic: ModuleType, monkeypatch: pytest.Mo
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(cic, "_exec_codex", fake_run)
-    # scout wins over write → the read-only profile, and the prompt is the scout contract
-    assert cic.cmd_delegate(_ns(scout=True, write=True)) == cic.EX_OK
+    assert cic.cmd_delegate(_ns(scout=True)) == cic.EX_OK
     assert 'default_permissions="hardened-ro"' in captured["cmd"]
-    assert 'default_permissions="hardened-rw"' not in captured["cmd"]
     # The prompt travels on stdin (argv ends with "-"), never in argv.
     assert captured["cmd"][-1] == "-"
     prompt = captured["stdin"][0]
@@ -186,14 +139,7 @@ def test_delegate_scout_is_readonly_plan(cic: ModuleType, monkeypatch: pytest.Mo
 def test_delegate_effort(
     cic: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    captured: dict[str, list[str]] = {}
-
-    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        captured["cmd"] = cmd
-        Path(cmd[cmd.index("-o") + 1]).write_text("ok", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(cic, "_exec_codex", fake_run)
+    captured = _capture_exec(monkeypatch)
     # no -e flag -> the config-default effort (xhigh) resolves, so the -c override IS
     # passed and the first line reflects it (shown_effort comes from config, not catalog).
     assert cic.cmd_delegate(_ns()) == cic.EX_OK
@@ -255,7 +201,7 @@ def test_effective_timeout_scales_with_effort(cic: ModuleType) -> None:
 
 def test_prompt_unlimited_wall_note(cic: ModuleType) -> None:
     prompt = cic._build_delegate_prompt(
-        "do x", write=True, feedback=None, round_no=1, budget_minutes=None, idle_minutes=15
+        "do x", feedback=None, round_no=1, budget_minutes=None, idle_minutes=15
     )
     assert "no hard wall-clock limit" in prompt
     assert "~15 minutes with NO output" in prompt
@@ -263,7 +209,7 @@ def test_prompt_unlimited_wall_note(cic: ModuleType) -> None:
 
 def test_prompt_repo_map_injected(cic: ModuleType) -> None:
     prompt = cic._build_delegate_prompt(
-        "do x", write=True, feedback=None, round_no=1, repo_map="REPO MAP (test):\nbin/ (9 files)"
+        "do x", feedback=None, round_no=1, repo_map="REPO MAP (test):\nbin/ (9 files)"
     )
     assert "REPO MAP (test):" in prompt
     assert prompt.index("REPO MAP") < prompt.index("TASK:")
@@ -305,7 +251,7 @@ def test_delegate_resume_assembles_resume_cmd(
 
     monkeypatch.setattr(cic, "_exec_codex", fake_run)
     # Only a session THIS policy journalled may be resumed (same root, same mode).
-    codex_launch.record_launch(uuid, str(Path.cwd().resolve()), write=False)
+    codex_launch.record_launch(uuid, str(Path.cwd().resolve()))
     assert cic.cmd_delegate(_ns(resume=uuid)) == cic.EX_OK
     cmd = captured["cmd"]
     assert Path(cmd[0]).name == "codex" and cmd[1:4] == ["exec", "resume", uuid]
@@ -314,20 +260,17 @@ def test_delegate_resume_assembles_resume_cmd(
     assert "### SESSION" in out and uuid in out  # session id reported for the next round
 
 
-def test_delegate_resume_refuses_unknown_and_mode_mismatch(
-    cic: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_delegate_resume_refuses_an_unknown_session(
+    cic: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An unjournalled id, and a read session asked to resume in write mode, both refuse."""
+    """An unjournalled id is refused, Codex is not started."""
 
     def boom(*_: object, **__: object) -> None:
         raise AssertionError("codex must not launch on a refused resume")
 
     monkeypatch.setattr(cic, "_exec_codex", boom)
-    _write_codex_config(tmp_path / "codex", hardened_rw=True)
     unknown = "019ff5b3-7bea-7c80-ad5e-21cc5b7c64bd"
     assert cic.cmd_delegate(_ns(resume=unknown)) == cic.EX_USAGE
-    codex_launch.record_launch(unknown, str(Path.cwd().resolve()), write=False)
-    assert cic.cmd_delegate(_ns(resume=unknown, write=True)) == cic.EX_USAGE
 
 
 def test_delegate_runs_lists_live_and_cleans_dead(
@@ -379,40 +322,20 @@ def test_delegate_show_prompt_dry_run(
     assert "### DRY RUN" in out and "do the thing" in out and " exec " in out
 
 
-def test_delegate_show_prompt_without_a_seat_uses_the_effective_home(
-    cic: ModuleType,  # pylint: disable=redefined-outer-name  # the pytest fixture
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
+def test_delegate_show_prompt_without_a_seat(
+    cic: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """No eligible seat: the dry run reads the profile from the runner's effective home.
-
-    ``codex_launch`` is a leaf (tp#2527) whose own default is ``~/.codex``; the runner
-    passes its seat-routed home (here the pin) so the ``--write`` preview still finds the
-    write profile that only that home declares.
-    """
+    """No eligible seat: the dry run still shows the command and the prompt."""
 
     def boom(*_: object, **__: object) -> None:
         raise AssertionError("codex must not launch on --show-prompt")
 
-    fake_home = tmp_path / "home"
-    _write_codex_config(fake_home / ".codex", hardened_rw=False)  # ~/.codex: no rw profile
-    effective = tmp_path / "pinned-seat"
-    _write_codex_config(effective, hardened_rw=True)
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
     monkeypatch.setattr(cic, "codex_homes_in_order", lambda *_a, **_k: [])
-    monkeypatch.setattr(cic, "pinned_codex_home", lambda: effective)
     monkeypatch.setattr(cic, "_exec_codex", boom)
-    assert cic._effective_codex_home() == effective
-    args = _ns(show_prompt=True, write=True, cwd=str(repo), prompt="do the thing")
-    assert cic.cmd_delegate(args) == cic.EX_OK
+    assert cic.cmd_delegate(_ns(show_prompt=True, prompt="do the thing")) == cic.EX_OK
     out = capsys.readouterr().out
     assert "seat: (no eligible seat)" in out
-    assert "hardened-rw" in out and "do the thing" in out
+    assert "hardened-ro" in out and "do the thing" in out
 
 
 def test_delegate_pointer_hint_for_xhigh(
@@ -467,13 +390,13 @@ def test_exec_codex_writes_and_retains_final_heartbeat(cic: ModuleType, tmp_path
 
 def test_prompt_time_budget_note(cic: ModuleType) -> None:
     prompt = cic._build_delegate_prompt(
-        "do x", write=True, feedback=None, round_no=1, budget_minutes=45, idle_minutes=15
+        "do x", feedback=None, round_no=1, budget_minutes=45, idle_minutes=15
     )
     assert "TIME BUDGET: ~45 minutes" in prompt
     assert "~15 minutes with NO output" in prompt
     assert "open those FIRST" in prompt
     # no budget -> no note (back-compat for direct callers)
-    bare = cic._build_delegate_prompt("do x", write=True, feedback=None, round_no=1)
+    bare = cic._build_delegate_prompt("do x", feedback=None, round_no=1)
     assert "TIME BUDGET" not in bare
 
 
@@ -546,7 +469,7 @@ description: >-
 
 _INLINE_CMD = """---
 description: Delegate a task to Codex (Codex implements; Claude reviews) — saves tokens.
-argument-hint: "[--write] <task>"
+argument-hint: "[--no-takeover] <task>"
 ---
 
 body
@@ -657,7 +580,12 @@ def test_job_launch_prefix() -> None:
     """A codex job prefixes its launch prompt with the slash command (claude job = no prefix)."""
     assert job_launch_prefix("claude") == ""
     assert job_launch_prefix("codex") == "/codex-implement-task-and-claude-review "
-    assert job_launch_prefix("codex-write") == "/codex-implement-task-and-claude-review --write "
+    # an old writing job starts in patch mode, and no new one can be made
+    assert job_launch_prefix("codex-write") == job_launch_prefix("codex")
+    for command in (["new-job", "-a", "x"], ["edit-job", "j1"]):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args([*command, "-j", "codex-write"])
+        assert cli.build_parser().parse_args([*command, "-j", "codex"]).job_type == "codex"
 
 
 def test_create_draft_job_type_roundtrip_and_coercion(tmp_path: Path) -> None:

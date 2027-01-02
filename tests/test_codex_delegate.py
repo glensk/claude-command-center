@@ -594,10 +594,10 @@ def test_headroom_surfaces_reserve_source_in_json_and_human_output(
 
 # --------------------------- delegate prompt contract --------------------------- #
 def test_patch_contract_demands_diff(cic: ModuleType) -> None:
-    prompt = cic._build_delegate_prompt("add x", write=False, feedback=None, round_no=1)
+    prompt = cic._build_delegate_prompt("add x", feedback=None, round_no=1)
     assert "READ-ONLY" in prompt and "### DIFF" in prompt and "add x" in prompt
 
 
 def test_write_contract_allows_edits(cic: ModuleType) -> None:
-    prompt = cic._build_delegate_prompt("add x", write=True, feedback="tests failed", round_no=2)
+    prompt = cic._build_delegate_prompt("add x", feedback="tests failed", round_no=2)
     assert "edit files" in prompt and "tests failed" in prompt and "REVISION (round 2)" in prompt

@@ -541,24 +541,24 @@ def _ten_round_rows() -> list[dict]:
     return [_week_cost_row(_HEADROOM_NOW - 50_000 + i * 60, "de", d) for i, d in enumerate(deltas)]
 
 
-def test_write_floor_unchanged_by_debate_reserve(
+def test_pooled_round_reserve_unchanged_by_debate_reserve(
     cic: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The write floor is the pooled one-round reserve, 1.1 x the per-attempt P95 —
+    """The pooled one-round reserve is 1.1 x the per-attempt P95 —
     closing the same rounds into debates (big debate sums) moves it not at all;
     bootstrap 10 % below ten rounds."""
     rows = _ten_round_rows()
     _write_costs(cic, tmp_path, monkeypatch, rows[:9])
-    assert cic.write_floor_percent() == 10.0
+    assert cic._round_reserve()[0] == 10.0
     _write_costs(cic, tmp_path, monkeypatch, rows)
-    assert cic.write_floor_percent() == pytest.approx(4.4)
+    assert cic._round_reserve()[0] == pytest.approx(4.4)
     for index, row in enumerate(rows):  # the same ten rounds as two closed debates
         row["debate_id"], row["debate_round"] = f"d{index // 5}", index % 5
     _write_costs(cic, tmp_path, monkeypatch, rows)
     _close("d0", [0, 1, 2, 3, 4], "de")
     _close("d1", [0, 1, 2, 3, 4], "de")
     assert sorted(cic.load_debate_history().debate_costs("de")) == [8.0, 16.0]
-    assert cic.write_floor_percent() == pytest.approx(4.4)
+    assert cic._round_reserve()[0] == pytest.approx(4.4)
 
 
 def test_headroom_reserve_formula_unchanged(

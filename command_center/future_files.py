@@ -501,7 +501,7 @@ def _controls_block(repo: str, repo_options: list[str], llm_values: tuple[str, .
     stale option list is harmless — validation is the source of truth.
     """
     status_opts = ", ".join(f"option({s})" for s in STATUSES)
-    jobtype_opts = ", ".join(f"option({j})" for j in models.JOB_TYPES)
+    jobtype_opts = ", ".join(f"option({j})" for j in models.NEW_JOB_TYPES)
     llm_opts = _llm_options(llm_values)
     seen: list[str] = []
     for opt in [repo, *repo_options]:

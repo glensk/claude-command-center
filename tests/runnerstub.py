@@ -9,10 +9,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import SeatFixture
@@ -95,6 +97,36 @@ def _delegate_ns(seats: SeatFixture, **kw: object) -> argparse.Namespace:
     }
     base.update(kw)
     return argparse.Namespace(**base)
+
+
+def _run_fallback(
+    seats: SeatFixture, build_cmd: Callable[..., list[str]], **kw: Any
+) -> cic.RunResult:
+    """``run_with_fallback`` itself, in the fixture's workdir; *kw* adds or replaces arguments."""
+    base: dict[str, Any] = {
+        "prompt": "hi",
+        "workdir": str(seats.workdir),
+        "total_timeout": 60,
+        "idle_timeout": 0,
+        "purpose": "test",
+        "model": _MODEL,
+        "effort": "low",
+        "heartbeat_meta": {},
+    }
+    return cic.run_with_fallback(build_cmd=build_cmd, **(base | kw))
+
+
+def _capture_exec(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
+    """Replace the start of Codex by a run that answers ``ok``; ``["cmd"]`` is its last argv."""
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        Path(cmd[cmd.index("-o") + 1]).write_text("ok", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(cic, "_exec_codex", fake_run)
+    return captured
 
 
 def _debate_run_args(

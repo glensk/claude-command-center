@@ -849,7 +849,7 @@ class Session:
     depends_on: str | None = None
     # How a future job launches: 'claude' (normal session), 'codex'
     # (/codex-implement-task-and-claude-review, Codex implements via patch, Claude verifies),
-    # 'codex-write' (Codex edits files directly).
+    # 'codex-write' (only on old jobs: starts exactly like 'codex').
     job_type: str = "claude"
     # Hard opt-out from every Codex integration for THIS session: when set, ccc exports
     # CCC_NO_CODEX=1 into the launch/resume env, so the session's own hooks never fire a
@@ -945,11 +945,13 @@ class Session:
 
 
 # Future-job launch types: how `ccc start-job` turns a draft's prompt into a launch command.
+# 'codex-write' (Codex edits the files itself) no longer exists as a mode: old jobs that
+# carry it stay readable and start like 'codex'; new ones are offered NEW_JOB_TYPES only.
 JOB_TYPES: tuple[str, ...] = ("claude", "codex", "codex-write")
+NEW_JOB_TYPES: tuple[str, ...] = ("claude", "codex")
 JOB_TYPE_LABELS: dict[str, str] = {
     "claude": "Claude Code (normal)",
     "codex": "Codex delegate (patch)",
-    "codex-write": "Codex delegate (write)",
 }
 CODEX_WORKFLOW_NAME = "codex-implement-task-and-claude-review"
 CODEX_WORKFLOW_JOB_TYPES = frozenset({"codex", "codex-write"})
@@ -983,10 +985,8 @@ def job_launch_prefix(job_type: str) -> str:
     A 'codex'/'codex-write' draft launches into ``/codex-implement-task-and-claude-review`` so
     Codex does the implementation and Claude only verifies (see that skill).
     """
-    if job_type == "codex":
-        return "/codex-implement-task-and-claude-review "
-    if job_type == "codex-write":
-        return "/codex-implement-task-and-claude-review --write "
+    if job_type in CODEX_WORKFLOW_JOB_TYPES:
+        return f"/{CODEX_WORKFLOW_NAME} "
     return ""
 
 

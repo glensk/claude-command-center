@@ -12,23 +12,22 @@ What it decides, in one place:
 
 * :func:`resolve_codex` — where the ``codex`` binary is (clear error if absent).
 * :func:`resolve_workdir` — the ``-C`` workspace root. Always absolute and
-  symlink-resolved; **refuses** ``$HOME`` itself and any ancestor of ``$HOME`` (a
-  write run rooted there could rewrite the whole account); accepts an IMPLICIT cwd
+  symlink-resolved; **refuses** ``$HOME`` itself and any ancestor of ``$HOME`` (the
+  whole account would be the workspace); accepts an IMPLICIT cwd
   (no ``-C``) only when it is inside a git work tree, and an EXPLICIT non-git dir
   only with ``skip_git_check`` set (so ``--skip-git-repo-check`` is passed exactly
   when it is actually needed, instead of unconditionally).
-* :func:`permission_args` — ``-c default_permissions="hardened-ro"`` for a read run,
-  ``…="hardened-rw"`` for a write run **only when that profile really exists** in the
-  active ``$CODEX_HOME/config.toml``. No profile ⇒ refuse, rather than fall back to
-  the legacy ``workspace-write`` sandbox that has no deny rules.
+* :func:`refuse_writing` — no run may edit files. Asking for it is refused, and so is
+  resuming a session that was started with write access; Codex returns a patch instead.
+* :func:`permission_args` — ``-c default_permissions="hardened-ro"``, for every run.
 * :func:`mcp_disable_args` — ``-c mcp_servers.<name>.enabled=false`` per configured
   server, for the internal calls that must not spin up MCP servers. (Codex's ``-c``
   deep-MERGES tables, so the tempting ``-c mcp_servers={}`` is a silent no-op —
   verified against codex-cli 0.150.1; each server has to be disabled by name.)
 * The **session journal** ``$CODEX_HOME/ccc-sessions.jsonl`` (mode 0600): one line per
   successful launch, so ``--resume <id|last>`` can re-validate the workspace root and
-  the read/write mode of the session it re-attaches to instead of blindly inheriting
-  whatever the old session ran under.
+  the access of the session it re-attaches to instead of blindly inheriting whatever
+  the old session ran under.
 
 Refusals raise :class:`CodexLaunchError` (the CLI maps it to exit 2);
 :class:`CodexMissing` is the "no ``codex`` on PATH" special case.
@@ -55,10 +54,11 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-# The two named permission profiles ccc launches under. Both are user config
-# (`$CODEX_HOME/config.toml`); see docs/reference.md for the exact tables.
+# The named permission profile every run is launched under. It is user config
+# (`$CODEX_HOME/config.toml`); see docs/reference.md for the exact table.
 READ_PROFILE = "hardened-ro"
-WRITE_PROFILE = "hardened-rw"
+# The profile of the removed writing runs: old journal lines still name it.
+_OLD_WRITE_PROFILE = "hardened-rw"
 
 # One JSON line per successful ccc-started codex session, inside the CODEX_HOME that
 # billed it (so a seat switch never resumes another seat's session).
@@ -73,6 +73,27 @@ class CodexLaunchError(RuntimeError):
 
 class CodexMissing(CodexLaunchError):
     """The ``codex`` CLI is not on ``PATH`` (its own exit code at the CLI boundary)."""
+
+
+def refuse_writing(write: bool, *, session_id: str = "") -> None:
+    """Raise when a run would have write access: the one check every launch passes.
+
+    *write* is what the caller asked for, or what the journalled session *session_id* was
+    started with: ``codex exec resume`` inherits the permissions of the old session, so
+    re-attaching to a writing one is refused whatever the new command line says.
+    """
+    if not write:
+        return
+    if session_id:
+        raise CodexLaunchError(
+            f"refusing --resume {session_id}: that session was started with write access, "
+            "which a resume inherits. Codex no longer edits files: start a fresh `delegate` "
+            "round (without --resume and --write) and apply the patch it returns."
+        )
+    raise CodexLaunchError(
+        "refusing a codex run with write access: Codex no longer edits files. Run `delegate` "
+        "without --write: it returns a patch (### DIFF) for the caller to check and apply."
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -99,14 +120,12 @@ class Workdir:
     """The validated ``-C`` workspace root for one codex run.
 
     ``path`` is absolute and symlink-resolved; ``skip_git_check`` says whether the run
-    needs ``--skip-git-repo-check`` (true only for an EXPLICIT non-git directory);
-    ``write`` records the mode it was validated for, which is what the resume guard
-    re-checks. Usable directly as a path (``os.fspath`` / ``str``).
+    needs ``--skip-git-repo-check`` (true only for an EXPLICIT non-git directory).
+    Usable directly as a path (``os.fspath`` / ``str``).
     """
 
     path: Path
     skip_git_check: bool
-    write: bool = False
 
     def __fspath__(self) -> str:
         return str(self.path)
@@ -131,7 +150,7 @@ def _is_git_worktree(path: Path) -> bool:
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
-def resolve_workdir(cwd_arg: str | None, *, write: bool) -> Workdir:
+def resolve_workdir(cwd_arg: str | None) -> Workdir:
     """Validate the workspace root for a codex run and return it as a :class:`Workdir`.
 
     *cwd_arg* is the caller's ``-C`` value (``None``/blank ⇒ the process cwd, an
@@ -140,8 +159,7 @@ def resolve_workdir(cwd_arg: str | None, *, write: bool) -> Workdir:
     1. resolve strictly (symlinks included) — a non-existent root is a refusal, never a
        silently-created one;
     2. refuse ``$HOME`` itself, and refuse any directory that CONTAINS ``$HOME`` — a
-       write run rooted there has the whole account as its workspace, and even a read
-       run would hand Codex an unbounded tree to walk;
+       run rooted there has the whole account as its workspace, an unbounded tree;
     3. an IMPLICIT root must be inside a git work tree (the "I forgot ``-C``" trap: the
        run would otherwise use whatever directory the caller happened to be in);
     4. an EXPLICIT non-git root is fine, but marks ``skip_git_check`` so the caller adds
@@ -149,37 +167,36 @@ def resolve_workdir(cwd_arg: str | None, *, write: bool) -> Workdir:
 
     Raises :class:`CodexLaunchError` (exit 2) on every refusal, with the reason.
     """
-    mode = "write" if write else "read-only"
     explicit = bool((cwd_arg or "").strip())
     raw = Path(cwd_arg or "").expanduser() if explicit else Path(os.getcwd())
     try:
         resolved = raw.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise CodexLaunchError(
-            f"refusing a {mode} codex run: workspace root {raw} does not resolve ({exc})"
+            f"refusing a codex run: workspace root {raw} does not resolve ({exc})"
         ) from exc
     if not resolved.is_dir():
         raise CodexLaunchError(
-            f"refusing a {mode} codex run: workspace root {resolved} is not a directory"
+            f"refusing a codex run: workspace root {resolved} is not a directory"
         )
     home = Path.home().resolve()
     if resolved == home:
         raise CodexLaunchError(
-            f"refusing a {mode} codex run rooted at $HOME ({home}) — point -C at the repo "
+            f"refusing a codex run rooted at $HOME ({home}) — point -C at the repo "
             "you actually want Codex to work in."
         )
     if home.is_relative_to(resolved):
         raise CodexLaunchError(
-            f"refusing a {mode} codex run rooted at {resolved}: it CONTAINS $HOME ({home}), "
+            f"refusing a codex run rooted at {resolved}: it CONTAINS $HOME ({home}), "
             "so the whole account would be the workspace. Point -C at a repo."
         )
     in_git = _is_git_worktree(resolved)
     if not in_git and not explicit:
         raise CodexLaunchError(
-            f"refusing a {mode} codex run: the implicit working directory {resolved} is not "
+            f"refusing a codex run: the implicit working directory {resolved} is not "
             "inside a git work tree. Pass -C <dir> explicitly if that is really the workspace."
         )
-    return Workdir(path=resolved, skip_git_check=not in_git, write=write)
+    return Workdir(path=resolved, skip_git_check=not in_git)
 
 
 # --------------------------------------------------------------------------- #
@@ -213,30 +230,13 @@ def _config_data(codex_home: Path | None = None) -> dict[str, object]:
         return {}
 
 
-def permission_profiles(codex_home: Path | None = None) -> set[str]:
-    """Names of the ``[permissions.<name>]`` tables declared in the active config."""
-    table = _config_data(codex_home).get("permissions")
-    if not isinstance(table, dict):
-        return set()
-    return {str(name) for name, body in table.items() if isinstance(body, dict)}
-
-
-def permission_args(write: bool, *, codex_home: Path | None = None) -> list[str]:
-    """The ``-c default_permissions=…`` argv for a read (or write) run.
+def permission_args() -> list[str]:
+    """The ``-c default_permissions=…`` argv: the read profile, for every run.
 
     Never ``-s``/``--sandbox``: that flag forces Codex's legacy sandbox and drops the
-    profile's deny rules. A write run is allowed ONLY when the active config really
-    declares ``[permissions.hardened-rw]`` — otherwise this refuses (exit 2) instead of
-    degrading to a rule-free ``workspace-write``.
+    profile's deny rules. There is no writing variant (:func:`refuse_writing`).
     """
-    if write and WRITE_PROFILE not in permission_profiles(codex_home):
-        path = config_toml_path(codex_home)
-        raise CodexLaunchError(
-            f"no {WRITE_PROFILE} profile configured; refusing legacy workspace-write. "
-            f"Add a [permissions.{WRITE_PROFILE}] table to {path} (see docs/reference.md "
-            "§ 'Codex permission profiles'), or run read-only."
-        )
-    return ["-c", f'default_permissions="{WRITE_PROFILE if write else READ_PROFILE}"']
+    return ["-c", f'default_permissions="{READ_PROFILE}"']
 
 
 def mcp_disable_args(codex_home: Path | None = None) -> list[str]:
@@ -263,7 +263,10 @@ def mcp_disable_args(codex_home: Path | None = None) -> list[str]:
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class LaunchRecord:
-    """One journalled codex launch (the unit ``--resume`` re-validates against)."""
+    """One journalled codex launch (the unit ``--resume`` re-validates against).
+
+    ``write`` is true only on old lines: writing runs no longer exist.
+    """
 
     ts: int
     session_id: str
@@ -281,7 +284,6 @@ def record_launch(
     session_id: str,
     workdir: Workdir | str | os.PathLike[str],
     *,
-    write: bool,
     codex_home: Path | None = None,
     now: int | None = None,
 ) -> LaunchRecord | None:
@@ -297,8 +299,8 @@ def record_launch(
         ts=int(time.time()) if now is None else int(now),
         session_id=session_id.strip(),
         resolved_cwd=str(os.fspath(workdir)),
-        permission_profile=WRITE_PROFILE if write else READ_PROFILE,
-        write=bool(write),
+        permission_profile=READ_PROFILE,
+        write=False,
     )
     path = journal_path(codex_home)
     line = json.dumps(
@@ -340,13 +342,14 @@ def read_journal(codex_home: Path | None = None) -> list[LaunchRecord]:
             continue
         if not isinstance(data, dict) or not data.get("session_id"):
             continue
+        profile = str(data.get("permission_profile") or "")
         records.append(
             LaunchRecord(
                 ts=int(data.get("ts") or 0),
                 session_id=str(data["session_id"]),
                 resolved_cwd=str(data.get("resolved_cwd") or ""),
-                permission_profile=str(data.get("permission_profile") or ""),
-                write=bool(data.get("write")),
+                permission_profile=profile,
+                write=bool(data.get("write")) or profile == _OLD_WRITE_PROFILE,
             )
         )
     return records
@@ -355,7 +358,6 @@ def read_journal(codex_home: Path | None = None) -> list[LaunchRecord]:
 def resolve_resume_any(
     ref: str,
     *,
-    write: bool,
     homes: dict[str, Path] | None = None,
     active: Path | None = None,
 ) -> tuple[LaunchRecord, Path]:
@@ -378,8 +380,9 @@ def resolve_resume_any(
     of *homes* already names it.
 
     ``last`` means the newest record across all searched homes, not the newest of
-    whichever home happens to be selected. Every other guard of :func:`resolve_resume`
-    still applies (ccc-journalled, same read/write mode, root still acceptable).
+    whichever home happens to be selected. Three conditions, all required: ccc launched
+    the session (it is journalled), no journal line says it was started with write access
+    (:func:`refuse_writing`), and its root still passes :func:`resolve_workdir` today.
     """
     wanted = (ref or "").strip()
     if not wanted:
@@ -399,60 +402,13 @@ def resolve_resume_any(
             "only codex sessions ccc launched can be resumed."
         )
     record, home = max(found, key=lambda pair: pair[0].ts)
-    if record.write != write:
-        had = "write" if record.write else "read-only"
-        want = "write" if write else "read-only"
-        raise CodexLaunchError(
-            f"refusing --resume {record.session_id}: it was launched {had}, but this round "
-            f"asks for {want}. `codex exec resume` inherits the original permissions — "
-            "start a fresh session for the other mode."
-        )
+    wrote = any(old.write for old, _ in found if old.session_id == record.session_id)
+    refuse_writing(wrote, session_id=record.session_id)
     try:
-        resolve_workdir(record.resolved_cwd, write=write)
+        resolve_workdir(record.resolved_cwd)
     except CodexLaunchError as exc:
         raise CodexLaunchError(
             f"refusing --resume {record.session_id}: its workspace root is no longer "
             f"acceptable — {exc}"
         ) from exc
     return record, home
-
-
-def resolve_resume(ref: str, *, write: bool, codex_home: Path | None = None) -> LaunchRecord:
-    """The journal record ``--resume`` *ref* names, or refuse with the reason.
-
-    ``codex exec resume`` inherits the OLD session's permissions and working root while
-    ``--write`` is recomputed from the NEW command line, so an unchecked resume can
-    quietly run a write round inside a root the current policy would reject. Three
-    conditions, all required: the session was launched by ccc (it is journalled under
-    the active ``CODEX_HOME``), its mode matches the requested one, and its workspace
-    root still passes :func:`resolve_workdir` today.
-    """
-    wanted = (ref or "").strip()
-    if not wanted:
-        raise CodexLaunchError("--resume needs a codex session id (or `last`)")
-    records = read_journal(codex_home)
-    if wanted == "last":
-        record = records[-1] if records else None
-    else:
-        record = next((r for r in reversed(records) if r.session_id == wanted), None)
-    if record is None:
-        raise CodexLaunchError(
-            f"refusing --resume {wanted}: no such session in {journal_path(codex_home)} — "
-            "only codex sessions ccc launched (on this seat) can be resumed."
-        )
-    if record.write != write:
-        had = "write" if record.write else "read-only"
-        want = "write" if write else "read-only"
-        raise CodexLaunchError(
-            f"refusing --resume {record.session_id}: it was launched {had}, but this round "
-            f"asks for {want}. `codex exec resume` inherits the original permissions — "
-            "start a fresh session for the other mode."
-        )
-    try:
-        resolve_workdir(record.resolved_cwd, write=write)
-    except CodexLaunchError as exc:
-        raise CodexLaunchError(
-            f"refusing --resume {record.session_id}: its workspace root is no longer "
-            f"acceptable — {exc}"
-        ) from exc
-    return record

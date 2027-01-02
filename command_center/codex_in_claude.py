@@ -55,7 +55,7 @@ Claude Code's slash-command help never drifts from the config.
   9 network-dead-or-machine-slept (killed after codex stopped making progress).
 
 Launch policy: every ``codex exec`` line is assembled by
-:mod:`command_center.codex_launch` — the named ``hardened-ro``/``hardened-rw`` permission
+:mod:`command_center.codex_launch` — the named ``hardened-ro`` permission
 profile (NEVER ``-s/--sandbox``, which forces the legacy sandbox and drops the profile's deny
 rules), a validated absolute ``-C`` root (``$HOME`` and its ancestors refused; an implicit cwd
 only inside a git work tree), and a 0600 session journal that ``--resume`` re-validates against.
@@ -65,7 +65,7 @@ Seat policy: every ``codex exec`` is STARTED by :func:`run_with_fallback`, which
 configured ChatGPT logins in ``codex_seat_order`` (see ``order``) and falls through at run
 time — a seat that refuses for quota/entitlement/auth reasons is blocked in ccc's cooldown
 store and the next one is tried, with the argv rebuilt for THAT home. A task failure, a
-timeout, a stall, and a write-mode refusal that already touched the worktree are terminal.
+timeout and a stall are terminal.
 Zero eligible seats start no process at all. Classification reads only the ``--json``
 ``error``/``turn.failed`` events (never item text, never the prompt), else the stderr tail.
 
@@ -668,8 +668,8 @@ def _exec_codex(  # pylint: disable=too-many-locals,too-many-branches,too-many-s
     - the child gets its own process group (``start_new_session``) and the whole
       group is SWEPT (SIGTERM, up to 2 s grace, SIGKILL) on wall timeout, idle stall,
       parent SIGTERM/SIGINT, normal completion, or any exception — a killed delegate
-      previously left ``codex exec`` (and its shell-tool children) running detached,
-      still editing the workspace in ``--write`` mode. The sweep runs even when the
+      previously left ``codex exec`` (and its shell-tool children) running detached.
+      The sweep runs even when the
       group LEADER has already exited: an early-exiting codex that forked a background
       child used to leave that grandchild alive, because the old guard returned as soon
       as ``proc.poll()`` was non-None. It costs nothing on the happy path — an empty
@@ -1029,10 +1029,8 @@ _LEGACY_DEBATE_GAP_SECONDS = 3 * 3600
 # the post-attempt fetch only runs while at least that much of the call budget is left.
 _REFRESH_BUDGET_SEC = 20.0
 _REFRESH_FETCH_TIMEOUT_SEC = 15.0
-# The write-mode floor when no learned round cost exists yet: a seat with less than a
-# tenth of a window left is not where a run that may EDIT files should start. The same
-# value is the bootstrap of the one-round reserve (:func:`_round_reserve`).
-_WRITE_FLOOR_BOOTSTRAP_PCT = 10.0
+# The one-round reserve (:func:`_round_reserve`) while no learned round cost exists yet.
+_ROUND_RESERVE_BOOTSTRAP_PCT = 10.0
 
 
 # --------------------------------------------------------------------------- #
@@ -2696,14 +2694,6 @@ _PATCH_CONTRACT = (
     "```\n"
 )
 
-_WRITE_CONTRACT = (
-    "You are Codex, implementing a task delegated by Claude Code. You MAY edit files in this "
-    "workspace. Implement the task fully, then RUN the project's tests/lint to verify your work "
-    "and fix until they pass. Do NOT commit or push. End with a SELF-CHECK section:\n"
-    "### SELF-CHECK\n"
-    "<files changed; commands you ran and their pass/fail results; any caveats or risks>\n"
-)
-
 _SCOUT_CONTRACT = (
     "You are Codex, SCOUTING a task for Claude Code before implementation. You are READ-ONLY: "
     "inspect the repo (read files, run read-only commands) and return a short PLAN. Do NOT write "
@@ -2725,7 +2715,6 @@ _DISCIPLINE = (
 def _build_delegate_prompt(
     task: str,
     *,
-    write: bool,
     feedback: str | None,
     round_no: int,
     scout: bool = False,
@@ -2734,7 +2723,7 @@ def _build_delegate_prompt(
     repo_map: str | None = None,
 ) -> str:
     """Compose the Codex prompt: contract + time budget + repo map + task (+ feedback)."""
-    header = _SCOUT_CONTRACT if scout else (_WRITE_CONTRACT if write else _PATCH_CONTRACT)
+    header = _SCOUT_CONTRACT if scout else _PATCH_CONTRACT
     parts = [header]
     idle_part = (
         f" The run IS killed after ~{idle_minutes} minutes with NO output at all."
@@ -2864,8 +2853,7 @@ class SeatCandidate:  # pylint: disable=too-many-instance-attributes  # flat sea
     The four ranking fields travel WITH the candidate because the runner needs them per
     attempt: ``probe`` says this seat is the one due read-only probe (the runner must
     win :func:`command_center.quota.claim_probe` before launching it — plan D7),
-    ``measured`` gates write runs (plan D5), and ``reason``/``cohort`` are what the
-    machine payloads render.
+    and ``measured``/``reason``/``cohort`` are what the machine payloads render.
     """
 
     label: str
@@ -4401,7 +4389,7 @@ RUN_EXIT_CODES_HELP = (
     "  0  ok                     2  usage / unknown -S seat\n"
     "  3  unknown model (also error.kind model_unavailable: the server does not serve it)\n"
     "  4  codex not installed    5  wall timeout / stall / no first model response\n"
-    "  6  codex_failed (any other task failure) / seat_refused_midrun\n"
+    "  6  codex_failed (any other task failure)\n"
     "  7  bad patch (delegate)   8  no eligible seat / -n budget spent / disabled\n"
     "     (also -S: seat_unavailable / seat_refused / seat_needs_login)\n"
     "  9  network dead / the machine slept\n"
@@ -4902,19 +4890,19 @@ def _round_reserve(
     1.10 x the nearest-rank P95 of one measured debate attempt's 7d delta — *seat*'s
     own once it has :data:`_DEBATE_PER_SEAT_MIN` of them (``learned-seat``), else pooled
     (``learned``) from :data:`_HEADROOM_MIN_SAMPLES` on; below that the bootstrap
-    :data:`_WRITE_FLOOR_BOOTSTRAP_PCT`. The mid-debate continue gate and the write floor.
+    :data:`_ROUND_RESERVE_BOOTSTRAP_PCT`. The mid-debate continue gate.
     """
     try:
         hist = _safe_debate_history() if history is None else history
         own = hist.round_costs(seat) if seat else []
         pooled = hist.round_costs()
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        return (_WRITE_FLOOR_BOOTSTRAP_PCT, "bootstrap")
+        return (_ROUND_RESERVE_BOOTSTRAP_PCT, "bootstrap")
     if len(own) >= _DEBATE_PER_SEAT_MIN:
         return (_DEBATE_RESERVE_MARGIN * _nearest_rank_p95(own), "learned-seat")
     if len(pooled) >= _HEADROOM_MIN_SAMPLES:
         return (_DEBATE_RESERVE_MARGIN * _nearest_rank_p95(pooled), "learned")
-    return (_WRITE_FLOOR_BOOTSTRAP_PCT, "bootstrap")
+    return (_ROUND_RESERVE_BOOTSTRAP_PCT, "bootstrap")
 
 
 def _debate_seat_entry(  # pylint: disable=too-many-arguments,too-many-locals
@@ -7241,8 +7229,7 @@ class RunAttempt:  # pylint: disable=too-many-instance-attributes  # flat attemp
     # "ok" | "refused:<kind>" | "failed" | "timeout" | "stalled" | "network" | "slept" |
     # "startup_timeout" | "skipped:rota" (somebody else's week — not waivable by -Q) |
     # "skipped:exhausted" | "skipped:needs_login" (the seat's login is dead — tp#1196) |
-    # "skipped:unmeasured" (write run, no weekly
-    # reading) | "skipped:below-floor" (-F/--min-remaining) | "skipped:reserve" /
+    # "skipped:below-floor" (-F/--min-remaining) | "skipped:reserve" /
     # "skipped:unknown" (-H/--headroom)
     outcome: str
     # What codex reported on its ``turn.completed`` event (0 when the run never got
@@ -7274,7 +7261,7 @@ class RunResult:  # pylint: disable=too-many-instance-attributes  # flat result 
     attempts: list[RunAttempt] = field(default_factory=list)
     # "" | disabled | all_seats_unavailable | attempts_exhausted | codex_failed |
     # model_capacity | model_unavailable | codex_usage | codex_crashed |
-    # timeout | stalled | network | slept | startup_timeout | seat_refused_midrun | no_codex
+    # timeout | stalled | network | slept | startup_timeout | no_codex
     # | automated_skipped (``AI_AUTOMATED=1``: refused before any seat, exit 75)
     # | seat_unknown / seat_unavailable / seat_refused (``run -S``: the one confined seat
     # is not registered / was not eligible / refused — never a hop to another seat)
@@ -7286,7 +7273,6 @@ class RunResult:  # pylint: disable=too-many-instance-attributes  # flat result 
     earliest_reset: int | None = None
     proc: subprocess.CompletedProcess[str] | None = None
     session_id: str = ""
-    changed_paths: list[str] = field(default_factory=list)
 
     @property
     def run_dir(self) -> str:
@@ -7295,24 +7281,6 @@ class RunResult:  # pylint: disable=too-many-instance-attributes  # flat result 
             if attempt.run_dir:
                 return attempt.run_dir
         return ""
-
-
-# Item types that prove codex only TALKED. Anything else in an `item.completed`
-# (a file change, a command execution, a patch) means it touched the world, so a
-# refusal mid-run must be reviewed rather than retried on another seat.
-_BENIGN_ITEM_TYPES = ("agent_message", "reasoning")
-
-
-def _events_show_side_effects(events: list[dict]) -> bool:
-    """True when the stream shows codex did something other than talk."""
-    for event in events:
-        if str(event.get("type") or "") != "item.completed":
-            continue
-        item = event.get("item")
-        itype = str(item.get("type") or "") if isinstance(item, dict) else ""
-        if itype not in _BENIGN_ITEM_TYPES:
-            return True
-    return False
 
 
 def _turn_usage(events: list[dict]) -> tuple[int, int]:
@@ -7414,18 +7382,11 @@ def seat_status_report(now: int | None = None) -> tuple[list[str], int | None]:
     return lines, (min(resets) if resets else None)
 
 
-def _changed_paths(before: list[str] | None, after: list[str] | None) -> list[str]:
-    """Worktree entries that appeared between two ``git status --porcelain`` reads."""
-    return sorted(set(after or []) - set(before or []))
-
-
 def _attempt_codex(  # pylint: disable=too-many-locals
     cand: SeatCandidate,
     *,
     prompt: str,
     build_cmd: BuildCmd,
-    write: bool,
-    workdir: codex_launch.Workdir | str,
     remaining: int,
     idle_timeout: int,
     purpose: str,
@@ -7440,14 +7401,13 @@ def _attempt_codex(  # pylint: disable=too-many-locals
     attempt_id: str = "",
     debate: tuple[str, int | None] = ("", None),
     debate_tags: dict[str, Any] | None = None,
-) -> tuple[subprocess.CompletedProcess[str], str, list[str] | None]:
-    """ONE supervised ``codex exec`` on *cand*: ``(proc, reply, worktree before)``.
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """ONE supervised ``codex exec`` on *cand*: ``(proc, reply)``.
 
     Everything seat-specific is rebuilt here, never reused from a previous attempt:
-    the permission profile and the MCP disable flags come from THIS home's
-    ``config.toml``, the ``-o`` file is fresh (a stale one would let a refused seat's
-    partial answer be read as the next seat's reply), and the env's ``CODEX_HOME``
-    is overridden explicitly.
+    the MCP disable flags come from THIS home's ``config.toml``, the ``-o`` file is
+    fresh (a stale one would let a refused seat's partial answer be read as the next
+    seat's reply), and the env's ``CODEX_HOME`` is overridden explicitly.
 
     Raises whatever :func:`_exec_codex` raises; the cost row is written either way.
 
@@ -7461,7 +7421,7 @@ def _attempt_codex(  # pylint: disable=too-many-locals
     The cost row carries *attempt_id* and *debate* (``(debate_id, debate_round)``,
     ``run -D``/``-R``) so a debate's rounds can be summed (tp#2672 B3).
     """
-    perm_args = codex_launch.permission_args(write, codex_home=cand.home)
+    perm_args = codex_launch.permission_args()
     mcp_args = codex_launch.mcp_disable_args(cand.home)
     handle, out_path = tempfile.mkstemp(prefix="ccc-codex-", suffix=".txt")
     os.close(handle)
@@ -7475,7 +7435,6 @@ def _attempt_codex(  # pylint: disable=too-many-locals
     # The shared-memory attestation (MEM_TOKEN + MEM_LAUNCHER=codex-in-claude); an
     # inherited MEM_TOKEN is kept, a failed mint adds nothing (mem_token.mem_env).
     env.update(mem_token.mem_env(mem_token.LAUNCHER_CODEX, env))
-    before = _git_status(workdir) if write else None
     cost_before = codex_cost_snapshot(cand.home)
     try:
         try:
@@ -7518,7 +7477,7 @@ def _attempt_codex(  # pylint: disable=too-many-locals
     finally:
         with contextlib.suppress(OSError):
             os.unlink(out_path)
-    return proc, reply, before
+    return proc, reply
 
 
 def ephemeral_default() -> bool:
@@ -7548,18 +7507,6 @@ def ephemeral_default() -> bool:
 def _usage_feedback_on() -> bool:
     """True when the live-usage opt-in (``codex_usage``) is configured."""
     return ephemeral_default()
-
-
-def write_floor_percent() -> float:
-    """The default ``--min-remaining`` for a WRITE run, as a percentage.
-
-    A write round that dies half-way through leaves a worktree to review
-    (``SEAT-REFUSED-MIDRUN``), so it must not START on a seat that is one round from
-    empty. Once ten debate samples exist the learned P95 cost of a single round (pooled
-    :func:`_round_reserve`) is the honest floor; before that, a flat tenth of the
-    window (plan D5).
-    """
-    return _round_reserve()[0]
 
 
 class _SeatVerdictMemo:
@@ -7852,7 +7799,6 @@ def _skip_reason(  # pylint: disable=too-many-return-statements  # one per skip 
     cand: SeatCandidate,
     *,
     ignore_quota: bool,
-    write: bool,
     min_remaining_pct: float,
     headroom: bool,
 ) -> str:
@@ -7861,7 +7807,7 @@ def _skip_reason(  # pylint: disable=too-many-return-statements  # one per skip 
     Every check reads ONE quota row (plan D5, debate O4), so the preflight cannot
     contradict the ranking that produced the candidate. Order matters: the seat ROTA
     first (a policy prohibition, not a quota fact), then proven-exhausted (the cheapest
-    and most certain), then the write-mode rules, then the optional headroom gate.
+    and most certain), then the floor, then the optional headroom gate.
 
     ``-Q``/``ignore_quota`` waives a QUOTA verdict — "try it even at 100 %, I accept the
     refusal". It deliberately does not waive a rota: the seat belongs to somebody else
@@ -7894,13 +7840,6 @@ def _skip_reason(  # pylint: disable=too-many-return-statements  # one per skip 
         if codex_login.is_needs_login(row.state, row.block_scope):
             return "skipped:needs_login"
         return "skipped:exhausted"
-    if write and min_remaining_pct > 0 and quota._measured_week(row) is None:  # noqa: SLF001
-        # A write run on a seat with no weekly reading may refuse mid-edit, and the
-        # review that costs is exactly what the runner exists to avoid (plan D5). The
-        # skip exists to make the floor checkable, so it goes with the floor: `-F 0`
-        # ("no floor, I accept the risk") waives both — otherwise a fresh install with
-        # no usage data anywhere could never start a write run at all.
-        return "skipped:unmeasured"
     if min_remaining_pct and _below_floor(row, min_remaining_pct):
         return "skipped:below-floor"
     if headroom:
@@ -8009,7 +7948,7 @@ def automated_refusal(**kwargs: Any) -> RunResult | None:
         model=str(kwargs.get("model") or ""),
         effort=str(kwargs.get("effort") or ""),
         prompt_chars=len(str(kwargs.get("prompt") or "")),
-        write=bool(kwargs.get("write", False)),
+        write=False,
         workdir=cwd,
         note=str(kwargs.get("note") or ""),
         caller=str(kwargs.get("caller") or ""),
@@ -8076,7 +8015,7 @@ def run_with_fallback(**kwargs: Any) -> RunResult:
         model=str(kwargs.get("model") or ""),
         effort=str(kwargs.get("effort") or ""),
         prompt_chars=len(str(kwargs.get("prompt") or "")),
-        write=bool(kwargs.get("write", False)),
+        write=False,
         workdir=os.fspath(workdir) if workdir else "",
         note=note,
         caller=caller,
@@ -8240,7 +8179,6 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
     *,
     prompt: str,
     build_cmd: BuildCmd,
-    write: bool,
     workdir: codex_launch.Workdir | str,
     total_timeout: int,
     idle_timeout: int,
@@ -8284,23 +8222,16 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
       with a ChatGPT account"): models are served per account, so the next seat may
       serve it (tp#1632). It records no cooldown block, and it is reported (exit 3) only
       when no later seat served the round.
-    * **In write mode a refusal that touched the worktree never hops** (``item.completed``
-      of a non-benign type, a changed ``git status``, or a status we could not read):
-      the caller must review a half-done edit, not get a second seat's attempt layered
-      on top of it.
     * **``resume_home`` binds to one seat.** ``codex exec resume`` re-attaches to a
       session that exists in exactly one ``CODEX_HOME``; hopping would resume nothing.
-      A resume therefore gets NO write floor and NO headroom filter either — there is no
+      A resume therefore gets NO floor and NO headroom filter either — there is no
       second seat to move to, so a filter could only turn a runnable resume into a
-      refusal. The documented trade-off is a possible ``SEAT-REFUSED-MIDRUN`` review
-      (plan D5).
-    * **Five skip reasons, all evaluated from the seat's QUOTA ROW** (plan D5, debate
+      refusal (plan D5).
+    * **Four skip reasons, all evaluated from the seat's QUOTA ROW** (plan D5, debate
       O4), before any process: ``skipped:rota`` (a ``codex_seat_rota`` says this week
       belongs to somebody else — a POLICY block ``-Q`` cannot waive),
       ``skipped:exhausted`` (the row is BLOCKED — a window at
-      100 %, a live refusal or a hold), ``skipped:unmeasured`` (a WRITE run with a floor
-      refuses a seat whose weekly window is unknown — the floor cannot be checked there;
-      ``min_remaining_pct == 0`` waives both), ``skipped:below-floor``
+      100 %, a live refusal or a hold), ``skipped:below-floor``
       (``min_remaining_pct``) and, in ``--headroom`` mode, ``skipped:reserve`` /
       ``skipped:unknown``. Using the row rather than a second rollout read is what stops
       an old rollout at 100 % from vetoing a seat whose newer live reading says 40 %.
@@ -8316,7 +8247,7 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
 
     Never raises for a seat problem — everything is reported through
     :attr:`RunResult.error_kind`. :class:`codex_launch.CodexLaunchError` (a launch this
-    policy refuses, e.g. ``--write`` on a seat with no ``hardened-rw`` profile) DOES
+    policy refuses, raised while *build_cmd* assembles the argv) DOES
     propagate: it is a configuration error the caller must show, not a seat to skip.
     """
     result = RunResult()
@@ -8328,12 +8259,11 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
     # out of the call's budget, never added on top of it (plan D5, debate O13).
     heartbeat_path = _runs_dir() / f"{os.getpid()}.json"
     started = time.monotonic()
-    # A resume binds to one seat, so promoting an unmeasured seat would be meaningless;
-    # a write run refuses to experiment at all (plan D5/D7).
-    probe_ok = resume_home is None and not write
-    # The (seat, model) refusal canary (tp#2672 B1) is offered to every READ-ONLY run —
-    # never a write run or a resume — independently of the unmeasured-seat probe.
-    canary_ok = resume_home is None and not write
+    # A resume binds to one seat, so promoting an unmeasured seat would be meaningless.
+    probe_ok = resume_home is None
+    # The (seat, model) refusal canary is offered to every run but a resume,
+    # independently of the unmeasured-seat probe.
+    canary_ok = resume_home is None
     if resume_home is not None:
         # Judged for the run's model (tp#2672 B2): a resume never bypasses a funding or
         # a fresh same-model refusal block, and never takes a refusal canary.
@@ -8364,7 +8294,6 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
         skip = _skip_reason(
             cand,
             ignore_quota=ignore_quota,
-            write=write and resume_home is None,
             min_remaining_pct=0.0 if resume_home is not None else min_remaining_pct,
             headroom=headroom and resume_home is None,
         )
@@ -8429,17 +8358,15 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
             model=model,
             effort=effort,
             cwd=os.fspath(workdir) if workdir else "",
-            write=write,
+            write=False,
         )
         attempt_started = time.monotonic()
         exec_done: list[float] = []
         try:
-            proc, reply, before = _attempt_codex(
+            proc, reply = _attempt_codex(
                 cand,
                 prompt=prompt,
                 build_cmd=build_cmd,
-                write=write,
-                workdir=workdir,
                 remaining=remaining,
                 idle_timeout=idle_timeout,
                 purpose=purpose,
@@ -8530,11 +8457,7 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
             result.seat = cand
             result.attempts.append(done.finish("ok"))
             if persistent and result.session_id:
-                codex_launch.record_launch(
-                    result.session_id, workdir, write=write, codex_home=cand.home
-                )
-            if write:
-                result.changed_paths = _changed_paths(before, _git_status(workdir))
+                codex_launch.record_launch(result.session_id, workdir, codex_home=cand.home)
             return result
 
         cause = failure_cause(proc.returncode, events, proc.stderr or "", proc.stdout or "")
@@ -8543,9 +8466,8 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
             # Non-zero exit the seat is not to blame for: report it, keep the seat.
             kind, _evidence = classify_task_failure(proc.returncode, events, proc.stderr or "")
             message = task_failure_message(kind, proc.returncode, cause, model)
-            if kind == "model_unavailable" and _model_refusal_may_hop(
-                seat, resume_home, write, before, workdir, events
-            ):
+            # Never under ``-S`` (one seat, never a hop) or a resume (bound to one home).
+            if kind == "model_unavailable" and not seat and resume_home is None:
                 # The model is served per ACCOUNT (a ChatGPT login refuses an API-only
                 # slug), so another seat may serve it (tp#1632). No cooldown block: the
                 # seat is fine for every other model.
@@ -8559,7 +8481,7 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
             result.seat, result.reply = cand, reply
             result.error_kind = kind
             result.error_message = message
-            # A model refusal that may not hop (``-S``, a resume, a touched worktree) is
+            # A model refusal that may not hop (``-S``, a resume) is
             # still the seat refusing THAT model: the ledger must say ``refused:model``,
             # or the (seat, model) eligibility verdict never sees it (tp#2672 B1).
             outcome = "refused:model" if kind == "model_unavailable" else "failed"
@@ -8580,27 +8502,6 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
                 ),
             )
         )
-        if write:
-            after = _git_status(workdir)
-            unknown = before is None or after is None
-            if _events_show_side_effects(events) or unknown or before != after:
-                if persistent and result.session_id:
-                    codex_launch.record_launch(
-                        result.session_id, workdir, write=write, codex_home=cand.home
-                    )
-                result.seat = cand
-                result.changed_paths = _changed_paths(before, after)
-                result.error_kind = "seat_refused_midrun"
-                result.error_message = (
-                    f"seat {cand.label} refused ({failure.kind}: {failure.detail}) AFTER it had "
-                    + (
-                        "started changing the workspace"
-                        if not unknown
-                        else "started work and the worktree state is unknown (git status failed)"
-                    )
-                    + f" — not retried on another seat; review the worktree. Cause: {cause}"
-                )
-                return result
         nxt = next(
             (
                 c.label
@@ -8622,29 +8523,6 @@ def _run_with_fallback(  # pylint: disable=too-many-branches,too-many-statements
         result.error_kind = "model_unavailable"
         return result
     return _seat_result(result, seat, model) if seat else _no_seat_result(result)
-
-
-def _model_refusal_may_hop(  # pylint: disable=too-many-positional-arguments
-    seat: str,
-    resume_home: Path | None,
-    write: bool,
-    before: list[str] | None,
-    workdir: codex_launch.Workdir | str,
-    events: list[dict],
-) -> bool:
-    """Whether a ``model_unavailable`` failure may move to the next seat (tp#1632).
-
-    Never under ``-S`` (one seat, never a hop) or a resume (bound to one home); in write
-    mode only when the worktree provably stayed untouched — the same guard a refusal gets.
-    """
-    if seat or resume_home is not None:
-        return False
-    if not write:
-        return True
-    after = _git_status(workdir)
-    return not (
-        _events_show_side_effects(events) or before is None or after is None or before != after
-    )
 
 
 # CodexStalledError.reason -> RunResult.error_kind
@@ -8798,7 +8676,6 @@ _KIND_EXIT = {
     "network": EX_NETWORK,
     "slept": EX_NETWORK,
     "codex_failed": EX_CODEX_FAIL,
-    "seat_refused_midrun": EX_CODEX_FAIL,
     "model_capacity": EX_MODEL_CAPACITY,
     "model_unavailable": EX_INVALID_MODEL,
     "codex_usage": EX_CODEX_USAGE,
@@ -8822,17 +8699,15 @@ def _idle_timeout_for(explicit: int | None, wall_timeout: int) -> int:
     return DEFAULT_IDLE_TIMEOUT  # an unlimited wall still guards stalls
 
 
-def _min_remaining_pct(args: argparse.Namespace, *, write: bool) -> float:
-    """Resolve ``-F/--min-remaining``: explicit value, else the write floor, else none.
+def _min_remaining_pct(args: argparse.Namespace) -> float:
+    """Resolve ``-F/--min-remaining``: the explicit value, else no floor.
 
-    A READ-ONLY run has no floor by default — the worst case is a refusal and a hop. A
-    WRITE run defaults to :func:`write_floor_percent`, because a seat that runs out
-    mid-edit costs a worktree review. ``-F 0`` disables it explicitly (plan D5).
+    The worst case without one is a refusal and a hop (plan D5).
     """
     raw = getattr(args, "min_remaining", None)
     if raw is not None:
         return max(0.0, float(raw))
-    return write_floor_percent() if write else 0.0
+    return 0.0
 
 
 def _wants_ignore_quota(args: argparse.Namespace) -> bool:
@@ -8848,7 +8723,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
     The seat is chosen (and re-chosen on a refusal) by :func:`run_with_fallback`; this
     function owns the delegate CONTRACT — the two guaranteed leading lines, the
     prompt's contract/budget/repo-map assembly, the concurrency slot, and the
-    ``### SESSION`` / ``### CODEX-WROTE`` trailers the skill parses.
+    ``### SESSION`` trailer the skill parses.
     """
     if not args.prompt.strip():
         print("ERROR: empty prompt.", file=sys.stderr)
@@ -8864,13 +8739,16 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
     # The guaranteed first line — captured/printed by us, never Claude preamble.
     print(f"model: {model} (effort {shown_effort})", flush=True)
 
-    write = args.write and not args.scout  # scouting is always read-only (plan, no edits)
+    try:
+        codex_launch.refuse_writing(args.write)
+    except codex_launch.CodexLaunchError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EX_USAGE
     refused = _enforced_refusal(
         prompt=args.prompt,
         purpose=getattr(args, "purpose", "delegate"),
         model=model,
         effort=shown_effort,
-        write=write,
         workdir=args.cwd or "",
     )
     if refused is not None:
@@ -8887,13 +8765,11 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
         if resume:
             resume_record, resume_home = codex_launch.resolve_resume_any(
                 str(resume),
-                write=write,
                 homes=canonical_codex_homes(),
                 active=_effective_codex_home(),
             )
         workdir = codex_launch.resolve_workdir(
-            resume_record.resolved_cwd if resume_record is not None else args.cwd,
-            write=write,
+            resume_record.resolved_cwd if resume_record is not None else args.cwd
         )
     except codex_launch.CodexMissing as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -8922,7 +8798,6 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
         )
     prompt = _build_delegate_prompt(
         args.prompt,
-        write=write,
         feedback=args.feedback,
         round_no=args.round,
         scout=args.scout,
@@ -8962,18 +8837,12 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
         seat = candidates[0] if candidates else None
         print("### DRY RUN (no codex launched)")
         print(_seat_line(seat, 0) if seat is not None else "seat: (no eligible seat)")
-        try:
-            preview = build_cmd(
-                seat or SeatCandidate("none", Path.home() / ".codex", "", ""),
-                "<OUTPUT>",
-                codex_launch.permission_args(
-                    write, codex_home=seat.home if seat else _effective_codex_home()
-                ),
-                [],
-            )
-        except codex_launch.CodexLaunchError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return EX_USAGE
+        preview = build_cmd(
+            seat or SeatCandidate("none", Path.home() / ".codex", "", ""),
+            "<OUTPUT>",
+            codex_launch.permission_args(),
+            [],
+        )
         print("command: " + " ".join(preview) + "   (prompt on stdin)")
         print("--- PROMPT ---")
         print(prompt)
@@ -8983,7 +8852,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
         "model": model,
         "effort": shown_effort,
         "repo": run_cwd,
-        "write": write,
+        "write": False,
     }
     try:
         # Take one concurrency slot around the WHOLE runner call (hops included); the
@@ -8992,7 +8861,6 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
             result = run_with_fallback(
                 prompt=prompt,
                 build_cmd=build_cmd,
-                write=write,
                 workdir=workdir,
                 total_timeout=wall_timeout,
                 idle_timeout=idle_timeout,
@@ -9005,7 +8873,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
                 persistent=True,
                 max_attempts=max(0, int(getattr(args, "max_attempts", 0) or 0)),
                 headroom=bool(getattr(args, "headroom", False)),
-                min_remaining_pct=_min_remaining_pct(args, write=write),
+                min_remaining_pct=_min_remaining_pct(args),
                 on_attempt=lambda cand, index: print(_seat_line(cand, index), flush=True),
             )
     except codex_launch.CodexLaunchError as exc:
@@ -9017,23 +8885,16 @@ def cmd_delegate(args: argparse.Namespace) -> int:  # pylint: disable=too-many-r
         if result.session_id:
             # The journal (CODEX_HOME/ccc-sessions.jsonl, 0600) was written by the runner
             # BEFORE we report the id: `--resume <id>` is only honoured for sessions this
-            # policy started, and it re-checks the root + mode against today's rules.
+            # policy started, and it re-checks them against today's rules.
             print(f"\n### SESSION\n{result.session_id}")
-        if result.changed_paths:
-            print("\n### CODEX-WROTE (review this diff)\n" + "\n".join(result.changed_paths))
         return EX_OK
-    if result.error_kind == "seat_refused_midrun":
-        label = result.seat.label if result.seat is not None else "?"
-        print(f"\n### SEAT-REFUSED-MIDRUN {label} — review the worktree")
-        if result.changed_paths:
-            print("\n".join(result.changed_paths))
     return _run_error_exit(result)
 
 
 def cmd_run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-statements
     """``run`` — the versioned machine entry point external consumers call.
 
-    Deliberately NOT ``delegate``: no patch/write contract, no repo map, no journal,
+    Deliberately NOT ``delegate``: no patch contract, no repo map, no journal,
     read-only and ephemeral by default. It is the thinnest possible wrapper around
     :func:`run_with_fallback`, so ``codex-review.py`` and other drivers get the seat
     order, the run-time fallback and the typed errors without re-implementing any of
@@ -9076,7 +8937,7 @@ def cmd_run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return
         return _run_cli_report(refused, args, model, shown_effort)
     try:
         codex_bin = codex_launch.resolve_codex()
-        workdir = codex_launch.resolve_workdir(args.cwd, write=False)
+        workdir = codex_launch.resolve_workdir(args.cwd)
     except codex_launch.CodexMissing as exc:
         return _run_cli_report(
             _failed(RunResult(), "no_codex", str(exc)), args, model, shown_effort
@@ -9111,7 +8972,6 @@ def cmd_run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return
         result = run_with_fallback(
             prompt=prompt,
             build_cmd=build_cmd,
-            write=False,
             workdir=workdir,
             total_timeout=wall_timeout,
             idle_timeout=_idle_timeout_for(getattr(args, "idle_timeout", None), wall_timeout),
@@ -9134,7 +8994,7 @@ def cmd_run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return
             persistent=persist,
             max_attempts=max(0, int(getattr(args, "max_attempts", 0) or 0)),
             headroom=bool(getattr(args, "headroom", False)),
-            min_remaining_pct=_min_remaining_pct(args, write=False),
+            min_remaining_pct=_min_remaining_pct(args),
             on_attempt=(
                 None
                 if as_json
@@ -9327,31 +9187,6 @@ def _run_exit_code(result: RunResult) -> int:
     return _KIND_EXIT.get(result.error_kind, EX_CODEX_FAIL)
 
 
-def _git_status(cwd: codex_launch.Workdir | str | None) -> list[str] | None:
-    """``git status --porcelain`` lines for *cwd*, or ``None`` when UNKNOWN.
-
-    Tri-state on purpose: ``[]`` means "read it, the worktree is clean" and ``None``
-    means "could not read it" (git missing, not a repo, timeout, non-zero exit). The
-    old version collapsed both to ``[]``, so a failed probe before a write run and a
-    failed probe after it compared EQUAL — "nothing changed" — and a seat that had
-    already started editing could be silently retried on another account.
-    """
-    try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=(os.fspath(cwd) if cwd else None),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return [ln for ln in proc.stdout.splitlines() if ln.strip()]
-
-
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
@@ -9368,7 +9203,7 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
             "  codex-in-claude.py get-model --for debate\n"
             "  codex-in-claude.py sync-skills --check      # is /codex… help in sync?\n"
             "  codex-in-claude.py headroom --json          # optional-offload quota gate\n"
-            "  codex-in-claude.py delegate --write -C . 'add retry to fetch()'\n"
+            "  codex-in-claude.py delegate -C . 'add retry to fetch()'\n"
             "  codex-in-claude order private de default    # seat order (+ clears the pin)\n"
             "  codex-in-claude policy fill                 # rank by weekly reset, not order\n"
             "  codex-in-claude rota set default -s 2026-09-14 alice bob   # share a seat weekly\n"
@@ -9475,8 +9310,8 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         "-w",
         "--write",
         action="store_true",
-        help="let Codex edit files (the hardened-rw permission profile; refused when the "
-        "active CODEX_HOME config.toml does not define one)",
+        help="refused (exit 2): Codex no longer edits files; without this flag a round "
+        "returns a patch for the caller to apply",
     )
     p_del.add_argument(
         "-S",
@@ -9541,7 +9376,7 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         metavar="SESSION",
         help="resume a previous round's codex session (UUID from the ### SESSION line, "
         "or 'last') — keeps its discovered context; permissions/cwd inherit from that "
-        "session, so only ccc-launched sessions with a matching read/write mode are allowed",
+        "session, so only ccc-launched sessions without write access are allowed",
     )
     p_del.add_argument(
         "-M",
@@ -9600,9 +9435,7 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         type=float,
         default=None,
         metavar="PCT",
-        help="skip a seat with less than PCT%% left on any live window (default: 0 for a "
-        "read-only run, the learned single-round cost for --write; 0 disables the floor "
-        "AND lets a write run start on a seat with no weekly reading)",
+        help="skip a seat with less than PCT%% left on any live window (default: 0, no floor)",
     )
     p_del.set_defaults(func=cmd_delegate)
 
@@ -9774,9 +9607,7 @@ def build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-state
         type=float,
         default=None,
         metavar="PCT",
-        help="skip a seat with less than PCT%% left on any live window (default: 0 for a "
-        "read-only run, the learned single-round cost for --write; 0 disables the floor "
-        "AND lets a write run start on a seat with no weekly reading)",
+        help="skip a seat with less than PCT%% left on any live window (default: 0, no floor)",
     )
     p_run.add_argument(
         "-j",

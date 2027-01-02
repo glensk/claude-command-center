@@ -156,12 +156,7 @@ class SeatFixture:
         self.control.write_text(json.dumps(table), encoding="utf-8")
 
     def reorder(self, *labels: str) -> None:
-        """Rewrite ``codex_seat_order`` (and drop the config memo) for this fixture.
-
-        Write tests need ``de`` to lead: it is the only seat whose ``config.toml``
-        declares ``hardened-rw``, so a write run on any other seat is refused before
-        codex is ever launched.
-        """
+        """Rewrite ``codex_seat_order`` (and drop the config memo) for this fixture."""
         from command_center import config as _config
 
         path = self.ccc_home / "command-center" / "config.toml"
@@ -177,11 +172,7 @@ class SeatFixture:
     def measure(self, *labels: str, used_pct: float = 20.0, week_offset: int = 5 * 86400) -> None:
         """Leave a fresh 5h + weekly reading in each named seat's rollouts (all = every seat).
 
-        A seat with no weekly window is UNMEASURED, and since the fill policy landed a
-        WRITE run refuses to start on one (plan D5) — a seat that might refuse mid-edit
-        leaves a worktree to review. Tests about write behaviour therefore need seats
-        that are measurably healthy; tests about ROUTING deliberately leave them
-        unmeasured, which is the fixture's default.
+        A seat with no weekly window is UNMEASURED, which is the fixture's default.
         """
         now = int(time.time())
         for label in labels or tuple(self.seats):
@@ -267,7 +258,7 @@ def make_three_seats(tmp_path: Path, order: list[str] | None = None) -> SeatFixt
     """Build the three-seat account under *tmp_path* (no monkeypatching).
 
     Each seat gets a DIFFERENT ``config.toml`` on purpose: only ``de`` declares
-    ``hardened-rw`` (so a write run on another seat is refused before launch), and the
+    ``hardened-rw`` (an old config: no run may pick it up), and the
     three declare different MCP servers — which is what proves the runner rebuilds the
     argv per seat instead of reusing the first seat's flags.
     """

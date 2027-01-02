@@ -342,7 +342,7 @@ def test_automated_enforce_delegate_and_in_process_runner_refuse(
     """`delegate` and a direct `run_with_fallback` caller are refused the same way."""
     monkeypatch.setenv("AI_AUTOMATED", "enforce")
     assert cic.cmd_delegate(_delegate_ns(three_seats)) == cic.EX_SKIPPED
-    result = cic.run_with_fallback(prompt="x", purpose="tp-vet", write=False)
+    result = cic.run_with_fallback(prompt="x", purpose="tp-vet")
     assert not result.ok and result.error_kind == "automated_skipped"
     assert three_seats.calls() == []
     assert [r["purpose"] for r in codex_ledger.read_runs()] == ["delegate", "tp-vet"]
@@ -451,9 +451,7 @@ def test_seat_pin_respects_refusal(
 def _resume_blocked(kind: str, seats: SeatFixture, capsys: pytest.CaptureFixture[str]) -> None:
     reason = _blocked_by(kind, seats)
     session = "019ff5b3-7bea-7c80-ad5e-21cc5b7c64bd"
-    codex_launch.record_launch(
-        session, str(seats.workdir), write=False, codex_home=seats.seats["private"]
-    )
+    codex_launch.record_launch(session, str(seats.workdir), codex_home=seats.seats["private"])
     rc = cic.cmd_delegate(_delegate_ns(seats, resume=session))
     out = capsys.readouterr()
     assert rc != cic.EX_OK

@@ -7,7 +7,7 @@ than on Anthropic tokens. This is entirely optional and requires the `codex` CLI
 ## From a Claude Code session
 
 ```commands
-/codex-implement-task-and-claude-review [--write] [--no-takeover] [model] <task>
+/codex-implement-task-and-claude-review [--no-takeover] [model] <task>
 ```
 
 It runs a bounded loop: an optional read-only **scout** round (plan) → Codex implements and
@@ -25,12 +25,12 @@ Two design points worth keeping:
 - **Event-driven hand-off.** Each Codex round runs in the background and the harness
   re-invokes Claude the instant it finishes — no fixed wait, no polling.
 
-Modes:
+What comes back:
 
-- **Default (patch)** keeps Codex read-only: it returns a `git apply`-able diff that Claude
-  applies and verifies — your global Codex read-only lockout is untouched.
-- **`--write`** lets Codex edit files directly (`workspace-write`, that call only) and run
-  the tests itself; Claude reviews the resulting git diff.
+- Codex runs read-only: it returns a `git apply`-able diff that Claude applies and verifies —
+  your global Codex read-only lockout is untouched.
+- Codex never edits files. A writing mode (`--write`) existed and was removed: the flag is
+  refused with exit 2, and so is resuming a session that was started with it.
 
 ## The model / effort manager: `codex-in-claude.py`
 
@@ -57,7 +57,7 @@ codex-in-claude.py debate-seat -c <seat> -p human -F [-s <seat>]          # a FO
 codex-in-claude.py debate-seat --last [-r category/repo] [-j]              # newest debate verdict log row; asks no seat
 codex-in-claude.py debate-seat --record <state> [-r category/repo] [-R <reason>]  # append a kind=codex-review row; asks no seat
 codex-in-claude.py unused [-w N] [-j]                        # per seat and closed week: weekly allowance that expired unused
-codex-in-claude.py delegate [--write] [--scout] -C <repo> "<task>"  # one round; prints model first
+codex-in-claude.py delegate [--scout] -C <repo> "<task>"  # one round; prints model first
 codex-in-claude.py home                                      # which CODEX_HOME (account) Codex bills now
 codex-in-claude.py home -j                                   # machine-readable: {home, source, label, email, until, order, candidates, pin_active}
 codex-in-claude.py home ~/.codex-private -u 2026-09-07       # pin ALL Codex use to the 2nd login until that date (inclusive)
@@ -179,7 +179,7 @@ about equally urgent, so inside a cohort they are filled *equally* rather than o
 
 Cohorts are ordered earliest-reset-first. Deliberately absent: any projection of a reset
 that has already passed (it proves nothing about usage since), any `subscription_ends`
-term (advisory only) and any `risky` demotion — the write floor below is the safety valve.
+term (advisory only) and any `risky` demotion — a refusal hops to the next seat.
 
 A seat with **no fresh weekly reading is UNMEASURED** and ranks last, with one exception:
 one unmeasured seat per ranking is promoted to a single read-only **probe**, at most once
@@ -417,11 +417,7 @@ same wording. **Zero
 eligible seats start no process at all** and report `all_seats_unavailable` with the
 earliest reset — a refusal we can predict is not worth a round trip.
 
-**Write mode and resume.** With `--write`, a refusal hops only when codex demonstrably
-did nothing: no `item.completed` other than `agent_message`/`reasoning`, and a `git
-status` that is readable and unchanged. Otherwise the round is journalled and reported as
-`### SEAT-REFUSED-MIDRUN <seat> — review the worktree` (exit 6); a worktree state that
-could not be read counts as "changed". `--resume <id>` searches every seat's journal and
+**Resume.** `--resume <id>` searches every seat's journal and
 BINDS to the home that recorded the session — a resume never hops, because there is
 nothing to resume on another seat.
 
@@ -708,7 +704,7 @@ could have answered, and why not the others.
 codex-in-claude run -j -C <repo> -m gpt-5.6-sol -e low -t 300 -p debate 'reply OK'
 some-tool | codex-in-claude run -j -C <repo> -n 2 -      # prompt on stdin
 codex-in-claude run -H -C <repo> 'reply OK'             # only seats outside their reserve
-codex-in-claude delegate -w -F 15 -C <repo> 'fix it'    # write: need 15% left on every window
+codex-in-claude delegate -F 15 -C <repo> 'fix it'       # need 15% left on every window
 codex-in-claude run -E -C <repo> 'reply OK'             # force --ephemeral (leaves no measurement)
 ```
 
@@ -726,7 +722,7 @@ then `seat:` then the reply; `-j` prints ONE JSON object:
 
 Exit codes match `delegate`: 0 ok, 2 usage, 3 unknown model (also `model_unavailable`:
 the server does not serve the slug to this seat), 4 no codex, 5 timeout/stall, 6 codex
-failed / refused mid-run, 8 no eligible seat (or `-n` budget spent), 9 network dead /
+failed, 8 no eligible seat (or `-n` budget spent), 9 network dead /
 machine slept (killed after codex stopped making progress), 10 `model_capacity` (the
 server says the model is at capacity / overloaded — transient, retry later), 11
 `codex_usage` (codex rejected its own argv or config), 12 `codex_crashed` (a signal or a
@@ -734,7 +730,7 @@ panic). `run --help` prints the same table. On failure `error` is `{"kind", "mes
 "earliest_reset", "cause", "run_dir"}` with `kind` one of `disabled`,
 `all_seats_unavailable`, `attempts_exhausted`, `codex_failed`, `model_capacity`,
 `model_unavailable`, `codex_usage`, `codex_crashed`, `timeout`, `stalled`, `network`,
-`slept`, `startup_timeout`, `seat_refused_midrun`, `no_codex`. `cause` is ONE scrubbed
+`slept`, `startup_timeout`, `no_codex`. `cause` is ONE scrubbed
 line (at most 400 chars) saying why the last attempt failed — the server's `turn.failed`
 message, else its last `error` event, else the last stderr lines, else what the exit
 status says; never empty once codex ran. `message` is single-line too. Every attempt in
@@ -756,16 +752,9 @@ after, inside hard budgets (20 s aggregate, 15 s per fetch, and no post-attempt 
 without 15 s of the call's budget left) and best-effort throughout. `run -E/--ephemeral`
 forces the old behaviour back.
 
-**Write runs hold a floor.** A write round that dies half-way leaves a worktree to review
-(`### SEAT-REFUSED-MIDRUN`), so `delegate --write` refuses to START on a seat that is one
-round from empty: an UNMEASURED seat is skipped (`skipped:unmeasured` — the floor cannot be
-checked on it; `-F 0` waives the floor and that skip together, which is how a fresh install
-with no usage data anywhere still starts its first write run), and so is any seat
-with less than `-F/--min-remaining` percent left on a live window (default: the learned P95
-cost of one round once ten debate samples exist, else 10 %; `-F 0` disables it). Write runs
-also never promote a probe — an unmeasured seat is a read-only experiment. A `--resume`
-binds to exactly one seat, so it gets NO floor and no headroom filter: there is no second
-seat to move to, and the documented trade-off is a possible `SEAT-REFUSED-MIDRUN` review.
+**A floor is opt-in.** `-F/--min-remaining PCT` skips a seat with less than that percentage
+left on a live window; the default is no floor. A `--resume` binds to exactly one seat, so it
+gets no floor and no headroom filter: there is no second seat to move to.
 
 ### The run log — one directory per attempt (`codex-in-claude runlog`)
 
@@ -985,15 +974,15 @@ whose `before` reading predates one of its own window resets (tp#227).
 
 Configuration lives in `~/.config/codex-in-claude/config.json` (override with
 `$CODEX_IN_CLAUDE_CONFIG`). Resolution is per-command → `default` → the latest Codex model;
-the effort is a single global key. Keep the engine **read-only by default** — `--write` is
-the only path that overrides Codex's global read-only lockout, per call.
+the effort is a single global key. The engine is **read-only**: no
+path overrides Codex's global read-only lockout.
 
 ## As a future job
 
 The same selector powers **future jobs**. A draft created with `-j codex` (a `git apply`
-patch Claude verifies) or `-j codex-write` (Codex edits directly) launches straight into
-`/codex-implement-task-and-claude-review` when you start it — so a parked task gets done by
-Codex and verified by Claude:
+patch Claude verifies) launches straight into `/codex-implement-task-and-claude-review` when
+you start it — so a parked task gets done by Codex and verified by Claude. An old draft of
+type `codex-write` starts the same way; that type can no longer be chosen:
 
 ```commands
 ccc new-job -a "add retry with backoff to the fetch client" -c work/api-gateway -j codex

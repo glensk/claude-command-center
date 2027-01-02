@@ -130,7 +130,6 @@ def test_capacity_is_still_not_a_seat_refusal() -> None:
         ("codex_usage", cic.EX_CODEX_USAGE),
         ("codex_crashed", cic.EX_CODEX_CRASH),
         ("codex_failed", cic.EX_CODEX_FAIL),
-        ("seat_refused_midrun", cic.EX_CODEX_FAIL),
         ("timeout", cic.EX_TIMEOUT),
         ("network", cic.EX_NETWORK),
         ("all_seats_unavailable", cic.EX_QUOTA),

@@ -21,14 +21,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import time
 from pathlib import Path
 
 import pytest
 from conftest import SeatFixture
 from fillstub import _DAY, _HOUR, _live, _run_ns
-from runnerstub import _delegate_ns
+from runnerstub import _run_fallback
 
 from command_center import codex_in_claude as cic
 from command_center import config, quota, usage
@@ -510,17 +509,9 @@ def test_headroom_mode_skips_a_seat_inside_its_reserve(three_seats: SeatFixture)
     # Pin `private` so it really is candidate 1: the fill ranking would otherwise put
     # the two near-empty seats first, and the filter under test would never fire.
     cic.save_config({"codex_home": str(three_seats.seats["private"]), "codex_home_until": None})
-    result = cic.run_with_fallback(
-        prompt="hi",
-        build_cmd=lambda cand, out, perm, mcp: _fake_cmd(cand, out, perm, mcp, three_seats),
-        write=False,
-        workdir=str(three_seats.workdir),
-        total_timeout=60,
-        idle_timeout=0,
-        purpose="test",
-        model="gpt-5.6-sol",
-        effort="low",
-        heartbeat_meta={},
+    result = _run_fallback(
+        three_seats,
+        lambda cand, out, perm, mcp: _fake_cmd(cand, out, perm, mcp, three_seats),
         headroom=True,
     )
     assert result.ok is True
@@ -552,48 +543,6 @@ def _fake_cmd(
         "--skip-git-repo-check",
         "-",
     ]
-
-
-def test_a_write_run_skips_unmeasured_seats_and_seats_below_the_floor(
-    three_seats: SeatFixture,
-) -> None:
-    now = int(time.time())
-    subprocess.run(["git", "init", "-q"], cwd=three_seats.workdir, check=True)
-    three_seats.reorder("private", "de")  # only `de` declares hardened-rw
-    _live(three_seats.seats["private"], five=1.0, week=97.0, now=now)  # measured, nearly full
-    _live(three_seats.seats["de"], five=1.0, week=1.0, now=now)
-    three_seats.scenarios(de={"scenario": "ok", "reply": "de wrote"})
-    assert cic.cmd_delegate(_delegate_ns(three_seats, write=True, min_remaining=10.0)) == cic.EX_OK
-    outcomes = {call: None for call in three_seats.call_homes()}
-    assert list(outcomes) == ["de"]  # private was below the floor, default unmeasured
-
-
-def test_a_write_run_refuses_a_seat_with_no_weekly_reading(three_seats: SeatFixture) -> None:
-    """`skipped:unmeasured`: a seat that may refuse mid-edit costs a worktree review.
-
-    The skip exists so the write floor can be checked; `-F 0` (no floor) therefore
-    waives it too — otherwise a fresh install with no usage data anywhere could never
-    start a write run.
-    """
-    subprocess.run(["git", "init", "-q"], cwd=three_seats.workdir, check=True)
-    three_seats.reorder("de", "private", "default")
-    assert cic.cmd_delegate(_delegate_ns(three_seats, write=True)) == cic.EX_QUOTA
-    assert three_seats.calls() == []
-    three_seats.scenarios(de={"scenario": "ok", "reply": "de wrote"})
-    assert cic.cmd_delegate(_delegate_ns(three_seats, write=True, min_remaining=0.0)) == cic.EX_OK
-    assert three_seats.call_homes() == ["de"]
-
-
-def test_min_remaining_zero_disables_the_write_floor(three_seats: SeatFixture) -> None:
-    now = int(time.time())
-    subprocess.run(["git", "init", "-q"], cwd=three_seats.workdir, check=True)
-    three_seats.reorder("de", "private", "default")
-    _live(three_seats.seats["de"], five=1.0, week=99.0, now=now)  # inside every floor
-    three_seats.scenarios(de={"scenario": "ok", "reply": "de wrote"})
-    assert cic.cmd_delegate(_delegate_ns(three_seats, write=True)) == cic.EX_QUOTA
-    assert three_seats.calls() == []
-    assert cic.cmd_delegate(_delegate_ns(three_seats, write=True, min_remaining=0.0)) == cic.EX_OK
-    assert three_seats.call_homes() == ["de"]
 
 
 def test_a_newer_live_reading_beats_an_old_exhausted_rollout(three_seats: SeatFixture) -> None:

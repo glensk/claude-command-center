@@ -2137,7 +2137,7 @@ def _fill_ranking(  # pylint: disable=too-many-locals
 
     Deliberately absent: any projection of a PASSED reset (a reset that has gone by
     proves nothing about usage since), any ``subscription_ends`` term (advisory only),
-    and any ``risky`` demotion — the write floor in the runner is the safety valve.
+    and any ``risky`` demotion — the runner hops off a refusal.
     """
     position = {id(row): index for index, row in enumerate(eligible)}
 
@@ -2240,9 +2240,8 @@ def rank_codex_seats(  # pylint: disable=too-many-arguments,too-many-positional-
     so the whole function is PURE when a caller injects them — which is what makes the
     ranking testable without a filesystem.
 
-    *probe* is False for write runs: promoting an unmeasured seat is a read-only
-    experiment, and a write round on a seat that may refuse mid-edit is exactly the
-    ``SEAT-REFUSED-MIDRUN`` review the runner exists to avoid.
+    *probe* is False for a resume: it is bound to one seat, so promoting another
+    (unmeasured) one would be meaningless.
     """
     policy = config.codex_seat_policy() if policy is None else policy
     now = int(time.time()) if now is None else int(now)

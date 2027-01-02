@@ -353,17 +353,17 @@ or spawn codex argv. External consumers (`codex-review.py`, sdsc-automations' ch
 fallback and the typed errors for free. Three invariants:
 
 1. **Never emit `-s`/`--sandbox`.** Codex ≥ 0.150 uses NAMED permission profiles
-   (`-c default_permissions="hardened-ro"` / `…="hardened-rw"`); the legacy flag overrides the
+   (`-c default_permissions="hardened-ro"`, for every run); the legacy flag overrides the
    profile and drops its deny rules (credential stores, workspace `.env`/`*.pem`, no network).
-   A write round is emitted ONLY when the active `$CODEX_HOME/config.toml` really declares
-   `[permissions.hardened-rw]` — else refuse (exit 2), never degrade to `workspace-write`.
+   No run may write: `refuse_writing` is the one check (`--write`, and the resume of a session
+   that was started with it, exit 2); never add a second profile or a writing argv back.
 2. **`-C` is always explicit and validated** by `resolve_workdir`: `$HOME` and any ancestor of
    `$HOME` are refused; an IMPLICIT cwd is accepted only inside a git work tree; an EXPLICIT
    non-git dir is accepted and is the only case that adds `--skip-git-repo-check`.
 3. **`--resume` goes through the journal** `$CODEX_HOME/ccc-sessions.jsonl` (0600, one line per
-   launch). `codex exec resume` inherits the old session's permissions and root while `--write`
-   is recomputed from the new CLI, so a resume is honoured only when the session is journalled
-   on this seat, the mode matches, and the recorded root still passes `resolve_workdir`.
+   launch). `codex exec resume` inherits the old session's permissions and root, so a resume is
+   honoured only when the session is journalled, no line says it was started with write access,
+   and the recorded root still passes `resolve_workdir`.
 
 Refusals raise `CodexLaunchError` → exit 2 at the CLI boundary (`CodexMissing` → exit 4). Tests:
 `tests/test_codex_launch.py`. The profile TOML lives in the user's `config.toml`, documented in
@@ -377,7 +377,7 @@ Four more the runner owns (tests: `tests/test_codex_runner.py`, `tests/test_code
    quota rows + cooldown state before EVERY attempt; a run-time refusal (`quota` /
    `entitlement` / `auth`, classified only from the `--json` `error`/`turn.failed` events, never
    from item text or the prompt) records a block and hops to the next seat. A task failure, a
-   timeout, a stall and a write-mode refusal that already touched the worktree do NOT hop.
+   timeout and a stall do NOT hop.
    Zero eligible seats ⇒ **no process at all** and `error.kind = all_seats_unavailable`.
    *Which* seat leads is `codex_seat_policy` (`quota.rank_codex_seats`, pure and injectable):
    `fill` (the default) spends the seat whose WEEKLY allowance resets soonest — seats resetting
@@ -401,9 +401,8 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
    machine (ephemeral runs leave no rollout); `ccc quota` shows each seat's `last_run` and
    `ai logs` (ai.py) merges the lines. See [docs/codex.md](docs/codex.md) §§ "Seat
    policy", "Sharing a seat on a weekly rota" and "The run ledger".
-5. **Per-seat argv, always rebuilt.** `permission_args(write, codex_home=cand.home)` and
-   `mcp_disable_args(cand.home)` are recomputed for each attempt with a fresh `-o` file — the
-   first seat's profile or MCP flags must never leak onto the second.
+5. **Per-seat argv, always rebuilt.** `mcp_disable_args(cand.home)` is recomputed for each attempt with a
+   fresh `-o` file — the first seat's MCP flags must never leak onto the second.
 6. **The prompt travels on stdin** (argv ends with `-`): a repo map plus a revision round
    exceeds `ARG_MAX`, and an argv prompt is readable by every `ps` on the machine.
 7. **The process GROUP is swept on every exit**, leader alive or not, and the heartbeat carries

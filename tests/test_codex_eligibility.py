@@ -341,7 +341,7 @@ def test_refusal_canary_launches_for_read_only_run(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """End to end: one read-only call launches the canary; write runs and resumes never do."""
+    """End to end: one read-only call launches the canary; a resume never does."""
     now = int(time.time())
     _hold_others("de", "default")
     _write_ledger(_attempt("refused:model", now - 13 * _HOUR))
@@ -361,14 +361,6 @@ def test_refusal_canary_launches_for_read_only_run(
     assert debate["state"] in ("allowed", "unknown")
     assert any(call.get("canary") and call.get("probe") is False for call in seen)
     assert not quota.read_refusal_canaries()  # the verdict itself claims nothing
-
-    # A write run is never offered it: nothing launches anywhere.
-    seen.clear()
-    three_seats.reset_log()
-    assert cic.cmd_delegate(_delegate_ns(three_seats, write=True)) != cic.EX_OK
-    assert three_seats.calls() == []
-    assert seen and not any(call.get("canary") for call in seen)
-    capsys.readouterr()
 
     # The read-only run (a pinned debate round: `run -S`) takes the canary; the seat
     # refuses the model again, and that refusal is logged as `refused:model`.
@@ -398,7 +390,7 @@ def test_refusal_canary_launches_for_read_only_run(
     # it claims no canary (the resume's own refusal gate is tp#2672 B2).
     session = "019ff5b3-7bea-7c80-ad5e-21cc5b7c64bd"
     codex_launch.record_launch(
-        session, str(three_seats.workdir), write=False, codex_home=three_seats.seats["private"]
+        session, str(three_seats.workdir), codex_home=three_seats.seats["private"]
     )
     seen.clear()
     cic.cmd_delegate(_delegate_ns(three_seats, resume=session))

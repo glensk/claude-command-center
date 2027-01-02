@@ -70,9 +70,9 @@ from .models import (
     AIM_SET_BY_USER,
     BUSY_RAW_STATUSES,
     EFFORT_LEVELS,
-    JOB_TYPES,
     NEW_JOB_DEFAULT_LLM,
     NEW_JOB_LLM_CHOICES,
+    NEW_JOB_TYPES,
     Session,
     Status,
     Subgoal,
@@ -9157,9 +9157,9 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
     p_newjob.add_argument(
         "-j",
         "--job-type",
-        choices=JOB_TYPES,
+        choices=NEW_JOB_TYPES,
         default="claude",
-        help="launch type: claude (normal), codex (delegate patch), codex-write (codex edits)",
+        help="launch type: claude (normal), codex (Codex returns a patch, Claude verifies)",
     )
     p_newjob.add_argument(
         "-O",
@@ -9187,7 +9187,7 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "--no-codex",
         action="store_true",
         help="ban every Codex integration in the launched session (CCC_NO_CODEX=1); "
-        "refused together with -j codex / -j codex-write",
+        "refused together with -j codex",
     )
     p_newjob.add_argument(
         "-L",
@@ -9358,7 +9358,9 @@ def build_parser(only: str | None = None) -> argparse.ArgumentParser:
         "-d", "--depends-on", default=None, help="job this one waits for (UUID or prefix)"
     )
     p_editjob.add_argument("-s", "--start-date", default=None, help="FIXED start date YYYY-MM-DD")
-    p_editjob.add_argument("-j", "--job-type", choices=JOB_TYPES, default=None, help="launch type")
+    p_editjob.add_argument(
+        "-j", "--job-type", choices=NEW_JOB_TYPES, default=None, help="launch type"
+    )
     p_editjob.add_argument(
         "-O", "--overseer", choices=NEW_JOB_LLM_CHOICES, default=None, help="session model"
     )

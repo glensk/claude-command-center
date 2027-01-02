@@ -166,7 +166,6 @@ def test_runner_disabled_is_logged(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     result = cic.run_with_fallback(
         prompt="p",
         build_cmd=lambda *_a, **_kw: [],
-        write=False,
         workdir=str(tmp_path),
         total_timeout=10,
         idle_timeout=10,

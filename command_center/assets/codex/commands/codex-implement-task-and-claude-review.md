@@ -1,11 +1,11 @@
 ---
 description: Delegate a task to OpenAI Codex (Codex implements; Claude only reviews/verifies) in a bounded 3-round loop — saves Anthropic tokens. Prints the Codex model first.
-argument-hint: "[--write] [--no-takeover] [model] <task>"
+argument-hint: "[--no-takeover] [model] <task>"
 allowed-tools: Bash, Read, Edit, Grep, Glob
 ---
 
 Delegate the implementation of a task to **OpenAI Codex** and oversee it yourself. Codex
-does the work; you skim, verify by running tests, give concrete feedback on failure, and
+reads the repo and returns a diff; you apply it, verify by running tests, give concrete feedback on failure, and
 take over only if Codex still fails after 3 rounds. This **saves Anthropic tokens** — the
 heavy generation runs on the Codex (ChatGPT) subscription, not on this session.
 
@@ -14,8 +14,6 @@ Arguments: $ARGUMENTS
 Do this:
 
 1. **Parse `$ARGUMENTS`** for optional leading flags, in any order:
-   - `--write` → Codex edits files directly (`workspace-write`, this call only; the global
-     read-only lockout stays). Without it, Codex stays read-only and returns a patch you apply.
    - `--no-takeover` → if Codex fails after 3 rounds, report the failures instead of
      implementing it yourself.
    - an optional **model slug or short name** (e.g. `gpt-5.5`, `sol`, `astra`) — if present, it
@@ -24,7 +22,7 @@ Do this:
 
 2. **Run the `codex-implement-task-and-claude-review` skill** with that task, in the current repo
    (or the repo the task names). The skill drives the loop: (optional read-only scout) → Codex
-   implements + self-checks → you verify by running the project's checks → feedback on failure →
+   returns a diff + self-check → you apply it and verify by running the project's checks → feedback on failure →
    revise; takeover after round 3 (unless `--no-takeover`).
    **Do NOT read the codebase to "build the task" first** — Codex does the discovery itself (it
    runs `-C <repo>` and reads the repo). Reading it yourself just duplicates Codex's work and

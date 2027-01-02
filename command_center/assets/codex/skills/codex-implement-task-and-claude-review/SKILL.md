@@ -54,10 +54,11 @@ high` hint on stderr.)
 | Round 2+ (feedback or post-kill retry)           | `-R <session>` + `-f` — never restart discovery from zero  |
 | Repo map noisy/missing for this task             | `-P <file>` to inject a curated map, or `-M` for none      |
 
-## Modes (from the command's flags)
+## What Codex returns
 
-- **patch** (default) — Codex is read-only; returns `### SELF-CHECK` + a git-apply-able `### DIFF`. You apply + verify.
-- **`--write`** (preferred for real code tasks) — Codex edits files directly (`workspace-write`, that call only; the global read-only lockout is untouched) and **runs the tests itself**, so your verify leans on "did its checks pass" rather than reading.
+Codex reads only. It returns `### SELF-CHECK` and a git-apply-able `### DIFF`; you apply the
+diff and run the tests. `$REPO` is the checkout or worktree where the change is wanted: Codex
+reads it there, uncommitted edits included, and the diff goes in there.
 
 ## Step 0 — NO preamble: the engine announces and gates programmatically
 
@@ -97,7 +98,7 @@ For `round` = 1, 2, 3:
 1. **Delegate one round — in the BACKGROUND, unbounded by default:**
 
    ```bash
-   codex-in-claude delegate -t 0 -C "$REPO" -r <round> [--write] [-f "<feedback>"] [-R <session>] "$TASK"
+   codex-in-claude delegate -t 0 -C "$REPO" -r <round> [-f "<feedback>"] [-R <session>] "$TASK"
    ```
 
    Prefer **`-t 0`** (no wall limit): the ground assumption is that Codex finishes — it's just
@@ -107,7 +108,7 @@ For `round` = 1, 2, 3:
    (`run_in_background: true`). **Do not sleep, poll, or guess a wait time** — a backgrounded
    task runs across turns and the harness **re-invokes you the moment Codex exits** (that IS
    the "hand back when done" signal). When re-invoked, read its captured output (the `model:`
-   line + `### SELF-CHECK`, `### SESSION`, and `### DIFF`/edits).
+   line + `### SELF-CHECK`, `### SESSION` and `### DIFF`).
 
    **Checking on a long run (infrequently, cheaply):** `codex-in-claude runs` prints one line
    per in-flight delegate — elapsed, idle seconds, output volume, last output line — from a
@@ -130,10 +131,12 @@ For `round` = 1, 2, 3:
    skipped it (didn't launch); the reset time is already in the engine's error line — relay
    it and resume after reset, do NOT retry in a loop.
 
-2. **Verify — run the checks FIRST (this is codebase-blind):** run the project's tests + lint +
-   build and read the exit codes. You do **not** need to understand the code to do this.
-   - patch mode: write the `### DIFF` to a temp file, `git -C "$REPO" apply --check` then `git apply`, then run the checks.
-   - write mode: just run the checks (Codex already applied + self-tested).
+2. **Apply, then verify — run the checks FIRST (this is codebase-blind):**
+   - Write the `### DIFF` to a temp file, then `git -C "$REPO" apply --check <file>` and
+     `git -C "$REPO" apply <file>`. Edits already in `$REPO` stay: never stash, reset or check
+     out to make a diff fit. If `--check` fails, nothing is applied; its error is the feedback.
+   - Run the project's tests + lint + build yourself and read the exit codes. You do **not**
+     need to understand the code to do this.
    - **pass** (green AND it satisfies the acceptance criteria) → **report `✅ done`** + a 2-line summary. **STOP.**
    - **fail** → step 3.
    - Only **read code** (the minimal slice — Codex's diff + the failing test output, not the
@@ -142,6 +145,7 @@ For `round` = 1, 2, 3:
      writing feedback.
 
 3. **Feedback** — write *concrete* feedback citing the failing check/output (not "it's wrong").
+   Say whether the last diff is applied in `$REPO`; if it is, ask for a diff on top of it.
    `round < 3` → loop with `-f`. `round == 3` → **takeover**.
 
 ## Fan-out across many repos/tasks — usage-tapered, ≤3 concurrent
@@ -174,7 +178,7 @@ diff and ask how to proceed.
 
 - **Codex does the discovery AND the implementation; you only state intent and verify.** Don't
   pre-read the repo, and don't re-implement before round 3 — both defeat the token-saving purpose.
-- In `--write` mode, review **only Codex's** changes (the helper prints a `### CODEX-WROTE` file list).
+- Review **only Codex's** diff, not other edits in `$REPO`.
 - Never `git commit`/push from inside the loop (the helper sets `AI_NO_AUTOCOMMIT=1`); the normal
   end-of-turn workflow commits.
 - Model/effort: `codex-in-claude pick` (interactive), or
