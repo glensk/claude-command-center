@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import attempts
 from .screenread import ScreenCell, ScreenRead
 
 if TYPE_CHECKING:
@@ -1001,6 +1002,11 @@ def resume_in_new_tab_outcome(
         pinned = pinned_backend(backend)
         if not pinned.available:
             return LaunchOutcome("", reason=pinned.reason)
+    mine, attempt = attempts.take(session_id, attempts.RESUME, config_dir)
+    if not mine:  # never a second tab on one conversation while the first may be there
+        why = f"{attempts.text(attempt)}; look for its tab first, or run `ccc resume {session_id}`"
+        print(f"not resuming {session_id}: {why}", file=sys.stderr)
+        return LaunchOutcome("", reason=why)
     ensure_trusted(config_dir, cwd)  # the tab's claude must not park on the trust dialog
     stdin_file = _write_prompt_file(prompt) if prompt is not None else ""
     input_id = _ledger_resume_prompt(session_id, config_dir, cwd, prompt)
@@ -1011,7 +1017,14 @@ def resume_in_new_tab_outcome(
         )
     else:
         command = launch_argv.claude_command(target, argv, cwd=cwd, stdin_file=stdin_file)
-        landed = _open_tab(command, tmux_fallback=False, backend=mode, env=surface_env())
+        landed = _open_tab(
+            command,
+            tmux_fallback=False,
+            backend=mode,
+            env=surface_env(),
+            request_id=attempt.request,
+        )
+    _asked(attempt, landed)
     if not landed and stdin_file:
         Path(stdin_file).unlink(missing_ok=True)
     if not landed and input_id:
@@ -1272,15 +1285,39 @@ def start_job_launch(
     resolved = pinned_backend(backend) if backend else resolve_backend(allow_tmux=not tab_only)
     if not resolved.available:  # only reachable without tmux: never a silent tmux landing
         return LaunchOutcome("", reason=resolved.reason)
-    if resolved.name == LAUNCHER_TMUX:
-        return _tmux_outcome(_tmux_window(command))
-    return _open_tab(
-        command,
-        tmux_fallback=not tab_only,
-        tab_timeout=timeout,
-        backend=resolved.name,
-        env=surface_env(),
+    row, successor = _job_row(session_id)
+    mine, attempt = attempts.take(
+        session_id, attempts.OPEN, str(getattr(row, "config_dir", "") or ""), again=successor
     )
+    if not mine:  # no second tab: the first may be there and about to start the job
+        why = attempts.text(attempt)
+        print(f"job {session_id}: {why}; no second tab", file=sys.stderr)
+        rung = LAUNCHER_ITERM_APPLESCRIPT if resolved.name == BACKEND_ITERM else resolved.name
+        return LaunchOutcome(rung, uncertain=True, reason=why, request_id=attempt.request)
+    if resolved.name == LAUNCHER_TMUX:
+        return _asked(attempt, _tmux_outcome(_tmux_window(command)))
+    return _asked(
+        attempt,
+        _open_tab(
+            command,
+            tmux_fallback=not tab_only,
+            tab_timeout=timeout,
+            backend=resolved.name,
+            env=surface_env(),
+            request_id=attempt.request,
+        ),
+    )
+
+
+def _job_row(session_id: str) -> tuple[Any, bool]:
+    """The row of a job, and whether it is the target of a handoff: then the handoff's own
+    record decides about a second tab, and the claim lets only one of them start it."""
+    from .store import Store  # pylint: disable=import-outside-toplevel  # startup cost
+
+    with Store() as store:
+        return store.get(session_id), any(
+            t.target_session == session_id for t in store.transfers_of(session_id)
+        )
 
 
 def probe_launch() -> tuple[str, str]:
@@ -1579,20 +1616,38 @@ def _tmux_outcome(landing: object) -> str:
     return LaunchOutcome(LAUNCHER_TMUX, tmux=landing if isinstance(landing, TmuxLanding) else None)
 
 
+def _asked(attempt: attempts.Attempt, landed: str) -> str:
+    """Write down what became of the tab *attempt* asked for; *landed* again."""
+    step = attempts.DONE if landed else attempts.REFUSED
+    if landed and launch_uncertain(landed):
+        step = attempts.UNCERTAIN
+    attempts.step(
+        attempt,
+        step,
+        launch_reason(landed) or str(landed),
+        terminal=str(getattr(landed, "terminal_id", "") or ""),
+    )
+    return landed
+
+
 def launch_reason(launcher: str) -> str:
     """Why *launcher* (an empty outcome) tried nothing — ``""`` when it carries no reason."""
     return str(getattr(launcher, "reason", "") or "")
 
 
 def _term_open_rung(
-    command: str, *, timeout: float | None, cwd: str, env: Sequence[str]
+    command: str, *, timeout: float | None, cwd: str, env: Sequence[str], request_id: str = ""
 ) -> tuple[str, str]:
     """The ``term-open`` rung of :func:`_open_tab`: ``(outcome, "")`` when the launcher
     created the tab or may have (flagged :func:`launch_uncertain`), else ``("", reason)``."""
     from . import termopen  # pylint: disable=import-outside-toplevel
 
     opened = termopen.open_tab(
-        command, timeout=launch_timeout() if timeout is None else timeout, cwd=cwd, env=env
+        command,
+        timeout=launch_timeout() if timeout is None else timeout,
+        cwd=cwd,
+        env=env,
+        request_id=request_id,
     )
     if opened.outcome == termopen.REFUSED:
         return "", f"term-open refused the tab: {_one_line(opened.detail)[:160]}"
@@ -1616,6 +1671,7 @@ def _open_tab(  # pylint: disable=too-many-arguments,too-many-return-statements 
     backend: str | None = None,
     cwd: str = "",
     env: Sequence[str] = (),
+    request_id: str = "",
 ) -> str:
     """Run *command* in a new terminal tab; return the rung that landed it (or ``""``).
 
@@ -1644,7 +1700,9 @@ def _open_tab(  # pylint: disable=too-many-arguments,too-many-return-statements 
     refused = ""
     name = backend or resolve_backend(allow_tmux=False).name
     if name == LAUNCHER_TERM_OPEN:
-        landed, refused = _term_open_rung(command, timeout=timeout, cwd=cwd, env=env)
+        landed, refused = _term_open_rung(
+            command, timeout=timeout, cwd=cwd, env=env, request_id=request_id
+        )
         if landed:
             return landed
     elif name == LAUNCHER_GHOSTTY:

@@ -2480,6 +2480,12 @@ def cmd_switch_account(args: argparse.Namespace) -> int:  # pylint: disable=too-
             file=sys.stderr,
         )
         return 1
+    from . import attempts
+
+    waiting = attempts.in_the_way(session_id)
+    if waiting is not None:
+        print(f"error: {session_id}: {attempts.text(waiting)} — refusing", file=sys.stderr)
+        return 1
     transcript = adapter.transcript_path(cwd, session_id, current)
     if gate_continue and _usage_limit_halt(adapter, session_id, cwd, current, transcript):
         # The turn DIED on this account's usage limit: its work is unfinished, so the
@@ -2954,7 +2960,26 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         reasons = _work_in_flight(session_id, pid, cwd, source)
         if reasons:
             return fail("background work appeared during the wait: " + "; ".join(reasons))
-    # (7) Terminate, and wait for the process to be gone.
+    # (7) Terminate, and wait for the process to be gone. On file first: once the process is
+    # gone nothing else says that a change is under way.
+    from . import attempts
+
+    mine, change = attempts.take(
+        session_id,
+        attempts.CHANGE,
+        target,
+        first=attempts.ENDING,
+        process=f"{pid}:{started}" if started else "",
+        terminal=iterm or pane,
+    )
+    if not mine:
+        return fail(attempts.text(change))
+
+    def not_typed(reason: str) -> int:
+        """A failure after the signal and before the first key: `resume-job` may go on."""
+        attempts.step(change, attempts.REFUSED, reason)
+        return fail(reason)
+
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
@@ -2970,13 +2995,13 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     if not _wait_until(
         lambda: terminal.tty_ready_for_input(tty, terminal.ps_table()), _SWITCH_READY_WAIT_SEC
     ):
-        return fail(f"{tty} did not return to a POSIX shell prompt")
+        return not_typed(f"{tty} did not return to a POSIX shell prompt")
     time.sleep(0.5)  # prompt hooks / precmd settle
     # (9) Re-check the target after the exit: the resume must still resolve to the very
     # transcript this process just finished writing.
     invalid = target_still_valid()
     if invalid:
-        return fail(invalid)
+        return not_typed(invalid)
     # (10) Deliver into the same pane/tab. No new-tab fallback: a silent tab elsewhere
     # would contradict what the user asked for. The prompt rides as claude's positional
     # first prompt: its input-ledger row (tp#2170 P9) is written first; none without one.
@@ -3000,6 +3025,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     attempt_id = seat_fence.new_attempt_id()
     with Store() as store:
         store.admit_seat_move(session_id, attempt_id)
+    attempts.step(change, attempts.TYPING)
     dispatched_at = time.time()  # a relaunched process started before this is not ours
     if pane:
         rung = "tmux"
@@ -3014,11 +3040,12 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         outcome = termopen.DriveResult(termopen.DELIVERED if typed else termopen.REFUSED)
     if outcome.outcome == termopen.REFUSED:
         input_ledger.mark_failed(Store, input_id, input_ledger.REASON_NOT_TYPED)
-        return fail(f"could not type into the {rung} session")
+        return not_typed(f"could not type into the {rung} session")
     if outcome.outcome != termopen.DELIVERED:
         # Part of the line may sit at the prompt or already run: never retype it, and the
         # ledger row stays pending (the prompt may yet reach the transcript).
         detail = f": {outcome.detail}" if outcome.detail else ""
+        attempts.step(change, attempts.UNCERTAIN, f"typed {outcome.outcome}{detail}")
         log(f"the relaunch reached the {rung} tab {outcome.outcome}{detail} — not retyped")
         _notify_switch(
             f"{session_id[:8]}: the relaunch may be half-typed in the {rung} tab "
@@ -3041,11 +3068,13 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     )
     if verdict.kind == landing.COMPOSER:
         _settle_seat_move(session_id, attempt_id)
+        attempts.step(change, attempts.DONE)
         log(f"landed under {label!r} via {rung}")
         return 0
     source_label = accounts.account_label(source)
     where = f"the {rung} tab on {tty}"
     if verdict.kind == landing.PICKER:
+        attempts.step(change, attempts.REFUSED, "parked on the account picker")  # the fence holds
         log("parked on the account picker")
         log(_fence_picker_seat(session_id, attempt_id, verdict, source, target))
         _notify_switch(
@@ -3054,6 +3083,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         )
         return 1
     _settle_seat_move(session_id, attempt_id)
+    attempts.step(change, attempts.UNCERTAIN, f"landing unconfirmed ({verdict.detail})")
     log(f"landing unconfirmed ({verdict.detail})")
     _notify_switch(
         f"{session_id[:8]}: landing unconfirmed in {where} ({verdict.detail}). "
@@ -4581,7 +4611,21 @@ def _start_job_trust_refusal(
     )
 
 
-def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many-return-statements,too-many-statements
+def cmd_start_job(args: argparse.Namespace) -> int:
+    """Launch a saved future job in this terminal (:func:`_start_job`).
+
+    When it does not start, the tab that was asked for it is settled: it may be asked for
+    again (:mod:`.attempts`).
+    """
+    code = _start_job(args)
+    if code and has_terminal():
+        from . import attempts
+
+        attempts.job_settled(args.session_id, attempts.REFUSED, f"start-job ended with exit {code}")
+    return code
+
+
+def _start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many-return-statements,too-many-statements
     args: argparse.Namespace,
 ) -> int:
     """Launch a saved future job: clear its draft flag, then exec ``claude --session-id``.
@@ -4907,6 +4951,15 @@ def cmd_start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many
                 file=sys.stderr,
             )
             return 1
+        from . import attempts, terminal
+
+        began = terminal.pid_start(os.getpid())
+        attempts.job_settled(
+            args.session_id,
+            attempts.DONE,
+            "claimed by start-job",
+            process=f"{os.getpid()}:{began}" if began else "",
+        )
         if had_file:  # (c) file leaves the live scan with a terminal status
             futuresync.archive_file(store, cfg, session, "launched")
     # Explicit effort (both paths): the launched session's effort must not silently depend
@@ -6862,6 +6915,15 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
                     f"the seat fence of {sid} changed meanwhile — check `ccc ls` and retry",
                 )
         source, cross = target, False
+    from . import attempts
+
+    waiting = attempts.in_the_way(sid)
+    if waiting is not None:
+        raise BridgeError(
+            "uncertain",
+            f"{sid}: {attempts.text(waiting)} — look for its tab first; to go on by hand, "
+            f"run `ccc resume {sid}` in a tab",
+        )
     launched = ""
     attempt_id = ""
     if cross:  # a newer move clears any fence; the landing settles this attempt

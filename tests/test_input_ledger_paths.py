@@ -126,7 +126,7 @@ SITES: dict[Key, tuple[int, str]] = {
     # P5/P7/P8: callers of the _exec_in(stdin_prompt=…) choke point.
     ("cli", "cmd_fire_attached", "_exec_in"): (1, "attached_resume"),
     ("cli", "cmd_fire_await", "_exec_in"): (1, "await_resume"),
-    ("cli", "cmd_start_job", "_exec_in"): (1, "start_job"),
+    ("cli", "_start_job", "_exec_in"): (1, "start_job"),
     ("cli", "cmd_resume", "_exec_in"): (
         1,
         "exempt: `ccc resume` execs claude --resume <id> with no stdin prompt",
@@ -144,7 +144,7 @@ SITES: dict[Key, tuple[int, str]] = {
         1,
         "exempt: argv without a prompt; the prompt travels on stdin via the ledgered _exec_in",
     ),
-    ("cli", "cmd_start_job", "claude_argv"): (
+    ("cli", "_start_job", "claude_argv"): (
         1,
         "exempt: argv without a prompt; the prompt travels on stdin via the ledgered _exec_in",
     ),
