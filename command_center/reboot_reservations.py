@@ -1,34 +1,42 @@
 #!/usr/bin/env python3
 """tp's reboot reservation, reserved and released by ccc (tp#3247 B5i).
 
-``tp handoff -S OLD -t NEW -R TRANSFER [-g GEN] -j`` (tp#3247 B5e) keeps a parked source's
-tp holdings for the fixed target of its deferred continue-session transfer, however late
-that target accepts; ``-x`` releases it. tp keeps ONE reservation per source and a second
-reserve silently replaces the first. This module is the only ccc code that runs either call:
+``tp handoff -S OLD -t NEW -R TRANSFER [-g GEN] -j`` moves every ticket a parked source holds
+to the fixed target of its deferred continue-session transfer, which may still have to start:
+tp leaves those claims alone for :data:`SPARE_HOURS`; ``-x`` takes back what that transfer
+moved. This module is the only ccc code that runs either call:
 
 * **Intent first.** Before any tp call the transfer store records an intent row
   (``reboot_reservations``: source, target, transfer, generation, reserve state, release
   state, next cleanup attempt). That row — never a transfer's ``park_generation``, which an
   ordinary ``start -L -K`` sets too — marks a managed reservation.
-* **Confirmation.** A reserve counts only on exit 0 and a JSON reply whose ``kind``,
-  ``from``, ``to``, ``transfer`` and ``generation`` match and whose ``expires`` lies in the
-  future; the row then records ``reserved`` with tp's ``at``/``expires``, else
-  ``reserve_error``. On a Mac without any tp database (:mod:`tp_database`) the source holds
-  nothing in tp: the row records ``no_database``, which protects as well (asked again after
-  :data:`NO_DATABASE_DAYS`), and a release has nothing to do (``none``). A missing tp, a
-  timeout, another exit, bad JSON or an expired reply leave the protection unconfirmed.
+* **Confirmation.** tp's reply names only the tickets it moved (none when a call is
+  repeated), so ccc proves the outcome by reading it back (``tp held``, ``tp log``), all under
+  one source lock: the source holds nothing any more; for every ticket the target holds, the
+  last change of its holder in tp's log is the handover source -> target of THIS transfer; and
+  every ticket the source held before the call, or an earlier call moved (the row's
+  ``tickets``), is among them, was closed, or was taken by somebody's own command. A ticket
+  that tp itself gave up is lost: not confirmed. tp does not keep the generation; the row
+  binds it to the transfer. ``reserved`` then records the oldest handover and its end
+  (``at`` + :data:`SPARE_HOURS`), else ``reserve_error``. On a Mac without any tp database
+  (:mod:`tp_database`) the source holds nothing in tp: the row records ``no_database``, which
+  protects as well (asked again after :data:`NO_DATABASE_DAYS`), and a release has nothing to
+  do (``none``). A missing tp, a timeout, another exit, bad JSON or an unreadable state leave
+  the protection unconfirmed.
 * **Serialized per source.** Every tp reservation write of one source runs under an
   ``flock`` (``<app home>/reboot-reservations/<source>.lock``) whose descriptor the tp
   child inherits, so the lock is held until the child exits — also when the ccc parent is
   interrupted. A local ``continue-session abort`` never takes it.
-* **Bounded.** Each call runs with closed stdin and a timeout within the caller's budget
-  (:data:`TP_TIMEOUT_SEC` at most).
+* **Bounded.** Each call runs with closed stdin and a timeout of :data:`TP_TIMEOUT_SEC` at
+  most; all calls of one attempt share the caller's budget.
 * **Release queue.** The ``failed`` CAS of a transfer enqueues its release in the same
   transaction (``transfer_store.enqueue_reservation_release``); a terminal recovery outcome
   enqueues the release of a reservation whose transfer can no longer accept; an accepted
   transfer's reservation is tp's own (``consumed``). :meth:`Reservations.drain` works the
-  queue, bounded per pass: ``released``/``none`` complete a row, exit 1 "belongs to another
-  transfer" completes it with the owner kept, anything else is retried later.
+  queue, bounded per pass: a release completes a row (``released``, or ``none`` when nothing
+  had to come back) only when tp's log shows no ticket still on its way to the target;
+  anything else is retried later. A second transfer of the same source is not confirmed
+  while the first still keeps its tickets.
 """
 
 from __future__ import annotations
@@ -60,10 +68,10 @@ from typing import TYPE_CHECKING, Any
 
 from . import tp_database
 from .transfer_store import (
-    REL_FOREIGN,
     REL_NONE,
     REL_PENDING,
     REL_RELEASED,
+    RELEASE_DONE,
     RES_ERROR,
     RES_NO_DATABASE,
     RES_PROTECTED,
@@ -76,9 +84,16 @@ if TYPE_CHECKING:
 
 #: Seconds one tp call may take at most (the caller's budget may cut it shorter).
 TP_TIMEOUT_SEC = 30.0
+#: Seconds one reserve or release may take: it is several tp calls.
+ATTEMPT_SEC = 60.0
+#: Hours tp leaves a moved claim alone until the target has started (tp's SPEC 3.4; the
+#: contract test holds tp to it, no tp command prints it).
+SPARE_HOURS = 24
+#: Log rows read per ticket: the last change of its holder is among them.
+LOG_ROWS = 200
 #: Below this many seconds of budget no tp call starts (it is left unconfirmed).
 MIN_BUDGET_SEC = 1.0
-#: Days a ``no_database`` answer counts (as long as tp keeps a real reservation).
+#: Days a ``no_database`` answer counts.
 NO_DATABASE_DAYS = 7
 #: Releases one drain pass tries at most.
 DRAIN_LIMIT = 20
@@ -88,10 +103,6 @@ RELEASE_BACKOFF_SEC = (60, 300, 900, 3600)
 ROLE_CLEAN = "clean"
 ROLE_SALVAGE = "salvage"
 ROLE_LEGACY = "legacy"
-
-#: tp's refusal of ``-x`` for a reservation of another transfer (``tp.py``'s
-#: ``_handoff_reserve``): exit 1, the reservation kept.
-_FOREIGN_RE = re.compile(r"reboot reservation belongs to transfer (\S+), not")
 
 #: ``(argv after "tp", timeout seconds, the lock fd the child inherits) -> (code, out, err)``;
 #: raises ``OSError`` (tp missing) or ``subprocess.SubprocessError`` (timeout).
@@ -178,35 +189,124 @@ def _tail(text: str) -> str:
     return (lines[-1] if lines else "")[:200]
 
 
-def confirm_problem(  # pylint: disable=too-many-arguments,too-many-return-statements
-    doc: dict[str, Any] | None,
-    *,
-    source: str,
-    target: str,
-    transfer: str,
-    generation: str,
-    now: datetime,
-) -> str:
-    """Why tp's reserve reply does NOT confirm the reservation (``""`` = it does)."""
-    if doc is None:
-        return "no JSON reply"
-    res = doc.get("reservation")
-    if doc.get("ok") is not True or not isinstance(res, dict):
-        return "reply without a reservation"
-    if doc.get("dry_run"):
-        return "a dry-run reply"
-    want = {"kind": "reboot", "from": source, "to": target, "transfer": transfer}
-    for key, value in want.items():
-        if res.get(key) != value:
-            return f"reply {key} {res.get(key)!r} != {value!r}"
-    if str(res.get("generation") or "") != generation:
-        return f"reply generation {res.get('generation')!r} != {generation!r}"
-    expires = _instant(res.get("expires"))
-    if expires is None:
-        return "reply without a readable expiry"
-    if expires <= now:
-        return f"reservation expired at {res.get('expires')}"
-    return ""
+class _NoProof(Exception):
+    """tp did not answer, or its state does not prove what was asked for; the text says why."""
+
+
+class _NoDatabase(Exception):
+    """This Mac has no tp database (:func:`tp_database.missing`)."""
+
+
+def _names(doc: dict[str, Any]) -> set[str]:
+    """The tickets a ``tp handoff`` reply says it moved."""
+    rows = doc.get("results")
+    if doc.get("ok") is not True or not isinstance(rows, list):
+        raise _NoProof("the reply does not say which tickets moved")
+    names = {str(r.get("name") or "") if isinstance(r, dict) else "" for r in rows}
+    if "" in names or any(r.get("ok") is not True for r in rows):
+        raise _NoProof("the reply names a ticket that was not moved")
+    return names
+
+
+def _say(names: set[str]) -> str:
+    return ", ".join(f"tp#{n}" for n in sorted(names))
+
+
+@dataclass(frozen=True)
+class Move:
+    """One transfer's way between two sessions, as tp's log writes it."""
+
+    source: str
+    target: str
+    transfer: str
+
+    def sent_at(self, rows: list[dict[str, Any]]) -> datetime | None:
+        """When this transfer moved the ticket to the target, if that is still the last word
+        on its holder and the target has not started (tp then drops the transfer); *rows*:
+        its log, newest first."""
+        for row in rows:
+            diff = row["diff"]
+            if "holder" in diff:
+                sent = [self.source, self.target]
+                if (row.get("verb"), diff["holder"]) != ("handoff", sent):
+                    return None
+                return _instant(row.get("at")) if diff.get("transfer") == self.transfer else None
+            if "status" in diff or "transfer" in diff:
+                return None
+        return None
+
+    def came_back(self, rows: list[dict[str, Any]]) -> bool:
+        """This transfer's take-back is newer than its last handover."""
+        for row in rows:
+            diff = row["diff"]
+            if row.get("verb") == "handoff" and "holder" in diff:
+                if diff.get("back") == self.transfer:
+                    return True
+                if diff.get("transfer") == self.transfer:
+                    return False
+        return False
+
+
+def _let_go(rows: list[dict[str, Any]]) -> bool:
+    """The ticket was closed, or a session's own command took it or gave it back; False =
+    tp ended the claim itself, or nothing says what became of it."""
+    for row in rows:
+        diff = row["diff"]
+        if "status" in diff:
+            return True
+        if "holder" in diff:
+            return row.get("verb") in ("claim", "release")
+    return False
+
+
+@dataclass
+class _Tp:
+    """tp's commands for one attempt, under the source lock and one budget."""
+
+    runner: Runner
+    lock_fd: int
+    until: float  # monotonic
+
+    def ask(self, *argv: str) -> dict[str, Any]:
+        """The JSON reply of ``tp <argv> -j``; raises :class:`_NoProof`/:class:`_NoDatabase`."""
+        timeout = min(TP_TIMEOUT_SEC, self.until - time.monotonic())
+        if timeout < MIN_BUDGET_SEC:
+            raise _NoProof("no time left in the budget")
+        try:
+            code, out, err = self.runner([*argv, "-j"], timeout, self.lock_fd)
+        except subprocess.TimeoutExpired as exc:
+            raise _NoProof(f"tp timed out after {timeout:.0f}s") from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise _NoProof(f"{type(exc).__name__}: {exc}"[:200]) from exc
+        if tp_database.missing(code, out, err):
+            raise _NoDatabase
+        if code != 0:
+            raise _NoProof(f"tp exit {code}: {_tail(err) or _tail(out)}")
+        doc = _last_json(out)
+        if doc is None:
+            raise _NoProof("no JSON reply")
+        return doc
+
+    def held(self, *sessions: str) -> dict[str, set[str]]:
+        """The tickets and steps each of *sessions* holds."""
+        doc = self.ask("held", "-S", ",".join(sessions))
+        try:
+            got = {
+                str(one["session"]): {str(item["name"]) for item in one["items"]}
+                for one in doc["items"]
+            }
+            return {sid: got[sid] for sid in sessions}
+        except (KeyError, TypeError) as exc:
+            raise _NoProof("unreadable reply of tp held") from exc
+
+    def log(self, name: str) -> list[dict[str, Any]]:
+        """What was done to ticket *name*, newest first."""
+        rows = self.ask("log", name, "-n", str(LOG_ROWS)).get("items")
+        if not isinstance(rows, list) or not all(
+            isinstance(r, dict) and isinstance(r.get("diff"), dict) for r in rows
+        ):
+            raise _NoProof("unreadable reply of tp log")
+        return rows
 
 
 class _ReleaseDue(Exception):
@@ -218,7 +318,7 @@ class Outcome:
     """One reserve or release attempt."""
 
     ok: bool
-    #: reserved | no_database | reserve_error | released | none | foreign | pending | skipped
+    #: reserved | no_database | reserve_error | released | none | pending | skipped
     state: str
     at: str = ""
     expires: str = ""
@@ -286,27 +386,17 @@ class Reservations:
         }
 
     # -- tp ----------------------------------------------------------------- #
-    def _call(
-        self,
-        source: str,
-        argv: list[str],
-        budget: float,
-        recheck: Callable[[], None] | None = None,
-    ) -> tuple[int, str, str] | str:
-        """``(code, out, err)`` or the error text (never raises, except what *recheck*
-        raises: it runs under the source lock right before tp)."""
-        timeout = min(TP_TIMEOUT_SEC, budget)
-        if timeout < MIN_BUDGET_SEC:
-            return "no time left in the budget"
+    @contextmanager
+    def _tp(self, source: str, budget: float) -> Iterator[_Tp]:
+        """tp under *source*'s lock, for at most *budget* seconds in all."""
+        if budget < MIN_BUDGET_SEC:
+            raise _NoProof("no time left in the budget")
+        until = time.monotonic() + budget
         try:
-            with source_lock(source, timeout) as fd:
-                if recheck is not None:
-                    recheck()
-                return (self.runner or spawn_tp)(argv, timeout, fd)
-        except subprocess.TimeoutExpired:
-            return f"tp timed out after {timeout:.0f}s"
-        except (OSError, subprocess.SubprocessError, TimeoutError) as exc:
-            return f"{type(exc).__name__}: {exc}"[:200]
+            with source_lock(source, min(TP_TIMEOUT_SEC, budget)) as fd:
+                yield _Tp(self.runner or spawn_tp, fd, until)
+        except OSError as exc:  # a busy lock included (``TimeoutError``)
+            raise _NoProof(f"{type(exc).__name__}: {exc}"[:200]) from exc
 
     # -- reserve ------------------------------------------------------------ #
     def reserve(  # pylint: disable=too-many-arguments,too-many-return-statements
@@ -317,55 +407,97 @@ class Reservations:
         target: str,
         generation: str,
         role: str,
-        budget: float = TP_TIMEOUT_SEC,
+        budget: float = ATTEMPT_SEC,
         late: bool = False,
     ) -> Outcome:
-        """Record the intent, then ``tp handoff -R``; the outcome is stored on the intent."""
+        """Record the intent, then ``tp handoff -R`` and the proof that it holds (a repeated
+        call proves it anew); the outcome is stored on the intent. *late*: the source is gone,
+        and tickets tp gave up after :data:`SPARE_HOURS` no longer count."""
+        started = time.monotonic()
         with self.store() as store:
             intent = store.record_reservation_intent(
                 transfer, source, target, generation, role, self._ms()
             )
+            others = store.source_reservations(source)
         if intent.release_state:
             return Outcome(False, "skipped", error=f"release {intent.release_state}")
         if not target:
             return self._unconfirmed(transfer, "the transfer has no fixed target")
-        argv = ["handoff", "-S", source, "-t", target, "-R", transfer, "-g", generation, "-j"]
-
-        def recheck() -> None:
-            # tp#3247 B6c: a release enqueued or answered since the read above (it ran
-            # under this same source lock) wins: publishing now would outlive it.
-            again = self.get(transfer)
-            if again is not None and again.release_state:
-                raise _ReleaseDue(again.release_state)
-
+        kept = (intent.source_session, intent.target_session, intent.generation)
+        if kept != (source, target, generation):
+            return self._unconfirmed(transfer, "the intent names another source, target or park")
+        for other in others:  # an overdue release first: its tickets belong to this transfer
+            if other.transfer_id != transfer and other.release_state == REL_PENDING:
+                self.release(other.transfer_id, budget=budget - (time.monotonic() - started))
         try:
-            got = self._call(source, argv, budget, recheck)
-        except _ReleaseDue as due:
-            return Outcome(False, "skipped", error=f"release {due}")
-        if isinstance(got, str):
-            return self._unconfirmed(transfer, got)
-        code, out, err = got
-        if tp_database.missing(code, out, err):
-            at = self.now().isoformat()
-            expires = (self.now() + timedelta(days=NO_DATABASE_DAYS)).isoformat()
-            return self._protected(transfer, RES_NO_DATABASE, at, expires, late)
-        if code != 0:
-            return self._unconfirmed(transfer, f"tp exit {code}: {_tail(err) or _tail(out)}")
-        doc = _last_json(out)
-        problem = confirm_problem(
-            doc,
-            source=source,
-            target=target,
-            transfer=transfer,
-            generation=generation,
-            now=self.now(),
+            with self._tp(source, budget - (time.monotonic() - started)) as tp:
+                # tp#3247 B6c: a release enqueued or answered since the read above (it ran
+                # under this same source lock) wins: publishing now would outlive it.
+                again = self.get(transfer)
+                if again is not None and again.release_state:
+                    return Outcome(False, "skipped", error=f"release {again.release_state}")
+                at, error = self._hand_over(tp, again or intent, late)
+        except _NoDatabase:
+            at = self.now()
+            expires = at + timedelta(days=NO_DATABASE_DAYS)
+            return self._protected(
+                transfer, RES_NO_DATABASE, at.isoformat(), expires.isoformat(), late
+            )
+        except _NoProof as exc:
+            return self._unconfirmed(transfer, str(exc))
+        expires = at + timedelta(hours=SPARE_HOURS)
+        done = self._protected(transfer, RES_RESERVED, at.isoformat(), expires.isoformat(), late)
+        done.error = error
+        return done
+
+    def _hand_over(self, tp: _Tp, intent: RebootReservation, late: bool) -> tuple[datetime, str]:
+        """``tp handoff -R`` and its proof: the time of the oldest handover, and the tickets
+        tp had given up before (*late* only); :class:`_NoProof` says what is missing."""
+        move = Move(intent.source_session, intent.target_session, intent.transfer_id)
+        self._other_transfers(tp, intent)
+        known = set(intent.tickets.split())
+        expected = known | tp.held(move.source)[move.source]
+        self._remember(intent.transfer_id, expected)  # before the call: its reply may be lost
+        reply = tp.ask(
+            *("handoff", "-S", move.source, "-t", move.target),
+            *("-R", move.transfer, "-g", intent.generation),
         )
-        if problem:
-            return self._unconfirmed(transfer, problem)
-        assert doc is not None
-        res = doc["reservation"]
-        at, expires = str(res.get("at") or ""), str(res.get("expires") or "")
-        return self._protected(transfer, RES_RESERVED, at, expires, late)
+        expected |= _names(reply)
+        held = tp.held(move.source, move.target)
+        if held[move.source]:
+            raise _NoProof(f"the source still holds {_say(held[move.source])}")
+        sent = {name: move.sent_at(tp.log(name)) for name in held[move.target]}
+        moved = {name: at for name, at in sent.items() if at is not None}
+        lost = {n for n in expected - moved.keys() if not _let_go(tp.log(n))}
+        over = _instant(intent.expires)
+        capped = late and intent.state == RES_RESERVED and over is not None and over <= self.now()
+        if lost and not (capped and lost <= known and not lost & held[move.target]):
+            raise _NoProof(f"{_say(lost)} did not go to the successor with this transfer")
+        at = min(moved.values(), default=self.now())
+        if at + timedelta(hours=SPARE_HOURS) <= self.now():
+            raise _NoProof(f"reservation expired: {_say(set(moved))} moved at {at.isoformat()}")
+        self._remember(intent.transfer_id, set(moved))
+        return at, f"given up by tp before: {_say(lost)}" if lost else ""
+
+    def _other_transfers(self, tp: _Tp, intent: RebootReservation) -> None:
+        """Refuse while another unreleased transfer of the same source keeps tickets: tp
+        moves nothing then, and its empty reply would look like a source without tickets."""
+        with self.store() as store:
+            rows = store.source_reservations(intent.source_session)
+        for row in rows:
+            if row.transfer_id == intent.transfer_id or row.release_state in RELEASE_DONE:
+                continue
+            if not row.target_session or not row.tickets:
+                continue
+            move = Move(row.source_session, row.target_session, row.transfer_id)
+            names = tp.held(move.target)[move.target]
+            kept = {n for n in names if move.sent_at(tp.log(n)) is not None}
+            if kept:
+                raise _NoProof(f"transfer {row.transfer_id} still keeps {_say(kept)}")
+
+    def _remember(self, transfer: str, tickets: set[str]) -> None:
+        with self.store() as store:
+            store.set_reservation_tickets(transfer, " ".join(sorted(tickets)), self._ms())
 
     def _protected(self, transfer: str, state: str, at: str, expires: str, late: bool) -> Outcome:
         with self.store() as store:
@@ -385,48 +517,43 @@ class Reservations:
         with self.store() as store:
             return store.enqueue_terminal_release(transfer_id, transfer_state, self._ms())
 
-    def release(  # pylint: disable=too-many-return-statements  # one per tp answer
-        self, transfer_id: str, *, budget: float = TP_TIMEOUT_SEC
-    ) -> Outcome:
+    def release(self, transfer_id: str, *, budget: float = ATTEMPT_SEC) -> Outcome:
         """One ``tp handoff -R … -x`` attempt of a PENDING release; the row records it."""
         intent = self.get(transfer_id)
         if intent is None:
             return Outcome(True, REL_NONE, error="no managed reservation")
         if intent.release_state != REL_PENDING:
             return Outcome(bool(intent.release_state), intent.release_state or "not_due")
-        source, target = intent.source_session, intent.target_session
-        if not target:  # reserve never called tp without a target: nothing to release
-            with self.store() as store:
-                store.set_reservation_release(transfer_id, REL_NONE, self._ms())
-            return Outcome(True, REL_NONE)
-        argv = ["handoff", "-S", source, "-t", target, "-R", transfer_id, "-x", "-j"]
-        got = self._call(source, argv, budget)
-        if isinstance(got, str):
-            return self._retry(intent, got)
-        code, out, err = got
-        if tp_database.missing(code, out, err):
-            with self.store() as store:
-                store.set_reservation_release(transfer_id, REL_NONE, self._ms())
-            return Outcome(True, REL_NONE)
-        doc = _last_json(out)
-        if code == 0 and doc is not None and doc.get("released") in (REL_RELEASED, REL_NONE):
-            what = str(doc["released"])
-            with self.store() as store:
-                store.set_reservation_release(transfer_id, what, self._ms())
-            return Outcome(True, what)
-        foreign = _FOREIGN_RE.search(err or "") if code == 1 else None
-        if foreign:
-            owner = foreign.group(1)
-            self.log.append(
-                f"reboot reservation of {source[:8]}: tp keeps it for transfer {owner}, "
-                f"not {transfer_id}"
+        what = REL_NONE
+        if intent.target_session:  # without one, reserve never called tp
+            try:
+                with self._tp(intent.source_session, budget) as tp:
+                    what = self._take_back(tp, intent)
+            except _NoDatabase:
+                pass
+            except _NoProof as exc:
+                return self._retry(intent, str(exc))
+        with self.store() as store:
+            store.set_reservation_release(transfer_id, what, self._ms())
+        return Outcome(True, what)
+
+    def _take_back(self, tp: _Tp, intent: RebootReservation) -> str:
+        """``tp handoff -x`` and its proof: ``released``, or ``none`` when nothing had to come
+        back (never moved, closed, taken by a command, or its target has started)."""
+        move = Move(intent.source_session, intent.target_session, intent.transfer_id)
+        back = _names(
+            tp.ask(
+                *("handoff", "-S", move.source, "-t", move.target, "-R", move.transfer),
+                "-x",
             )
-            with self.store() as store:
-                store.set_reservation_release(
-                    transfer_id, REL_FOREIGN, self._ms(), owner=owner, error=_tail(err)
-                )
-            return Outcome(True, REL_FOREIGN, owner=owner)
-        return self._retry(intent, f"tp exit {code}: {_tail(err) or _tail(out)}")
+        )
+        known = back | set(intent.tickets.split()) | tp.held(move.target)[move.target]
+        logs = {name: tp.log(name) for name in known}
+        stuck = {name for name, rows in logs.items() if move.sent_at(rows) is not None}
+        stuck |= {name for name in back if not move.came_back(logs[name])}
+        if stuck:
+            raise _NoProof(f"{_say(stuck)} not taken back")
+        return REL_RELEASED if any(move.came_back(r) for r in logs.values()) else REL_NONE
 
     def _retry(self, intent: RebootReservation, why: str) -> Outcome:
         step = RELEASE_BACKOFF_SEC[min(intent.attempts, len(RELEASE_BACKOFF_SEC) - 1)]

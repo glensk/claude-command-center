@@ -1030,6 +1030,7 @@ class Store(  # pylint: disable=too-many-public-methods
         self._ensure_table_columns("await_sources", self._ADDED_AWAIT_SOURCE_COLUMNS)
         self._ensure_table_columns("await_groups", self._ADDED_AWAIT_GROUP_COLUMNS)
         self._ensure_table_columns("transfers", self._ADDED_TRANSFER_COLUMNS)
+        self._ensure_table_columns("reboot_reservations", {"tickets": "TEXT NOT NULL DEFAULT ''"})
         self._ensure_table_columns("deliveries", ADDED_DELIVERY_COLUMNS)  # voice bridge
         self._ensure_table_columns("events", ADDED_EVENT_COLUMNS)
         self._ensure_table_columns("inputs", ADDED_INPUT_COLUMNS)  # input ledger

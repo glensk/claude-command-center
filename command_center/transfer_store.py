@@ -218,6 +218,7 @@ CREATE TABLE IF NOT EXISTS reboot_reservations (
     state          TEXT    NOT NULL DEFAULT 'intent',
     reserved_at    TEXT    NOT NULL DEFAULT '',
     expires        TEXT    NOT NULL DEFAULT '',
+    tickets        TEXT    NOT NULL DEFAULT '',
     error          TEXT    NOT NULL DEFAULT '',
     late           INTEGER NOT NULL DEFAULT 0,
     release_state  TEXT    NOT NULL DEFAULT '',
@@ -363,6 +364,7 @@ class RebootReservation:  # pylint: disable=too-many-instance-attributes  # one 
     state: str = RES_INTENT
     reserved_at: str = ""
     expires: str = ""
+    tickets: str = ""  # names, space-separated: about to move, then proven to have moved
     error: str = ""
     late: bool = False
     release_state: str = ""
@@ -610,15 +612,21 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
     ) -> RebootReservation:
         """The intent for *transfer_id*'s reboot reservation, durable BEFORE any tp call.
 
-        Idempotent (an existing row is kept). In the same transaction: a transfer that is
-        already ``failed`` gets its release enqueued at once (a reserve racing an abort is
-        released, never leaked); an ``accepted``/``finalized`` one is ``consumed``."""
+        Idempotent (an existing row is kept, a target it lacked is filled in). In the same
+        transaction: a transfer that is already ``failed`` gets its release enqueued at once
+        (a reserve racing an abort is released, never leaked); an ``accepted``/``finalized``
+        one is ``consumed``."""
         with immediate(self.conn):
             self.conn.execute(
                 "INSERT OR IGNORE INTO reboot_reservations (transfer_id, source_session, "
                 "target_session, generation, role, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (transfer_id, source_session, target_session, generation, role, now, now),
+            )
+            self.conn.execute(
+                "UPDATE reboot_reservations SET target_session = ? "
+                "WHERE transfer_id = ? AND target_session = ''",
+                (target_session, transfer_id),
             )
             row = self.conn.execute(
                 "SELECT state FROM transfers WHERE transfer_id = ?", (transfer_id,)
@@ -643,6 +651,25 @@ class TransferStoreMixin:  # pylint: disable=too-many-public-methods  # one tabl
             "SELECT * FROM reboot_reservations WHERE transfer_id = ?", (transfer_id,)
         ).fetchone()
         return _row_to_reservation(row) if row is not None else None
+
+    @_locked_retried(writes=False)
+    def source_reservations(self, source_session: str) -> list[RebootReservation]:
+        """Every reservation intent of *source_session*, oldest first."""
+        rows = self.conn.execute(
+            "SELECT * FROM reboot_reservations WHERE source_session = ? "
+            "ORDER BY created_at, transfer_id",
+            (source_session,),
+        ).fetchall()
+        return [_row_to_reservation(row) for row in rows]
+
+    @_locked_retried(writes=True)
+    def set_reservation_tickets(self, transfer_id: str, tickets: str, now: int) -> None:
+        """The tp tickets *transfer_id* is about to move, then those it is proven to hold."""
+        self.conn.execute(
+            "UPDATE reboot_reservations SET tickets = ?, updated_at = ? WHERE transfer_id = ?",
+            (tickets, now, transfer_id),
+        )
+        self.conn.commit()
 
     @_locked_retried(writes=True)
     def set_reservation_result(  # pylint: disable=too-many-arguments

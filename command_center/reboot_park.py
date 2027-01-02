@@ -1573,14 +1573,15 @@ class Parker:
         self.save()
         return True
 
-    def _protect(self, entry: dict[str, Any]) -> bool:
-        """The clean transfer's reservation confirmed (reserving it when it is not)."""
+    def _protect(self, entry: dict[str, Any], *, again: bool = False) -> bool:
+        """The clean transfer's reservation confirmed (reserving it when it is not). *again*:
+        ask tp in any case; the source may have claimed another ticket since."""
         tid = str(entry.get("transfer_id") or "")
         if not tid:
             return False
         res = self.deps.reservations
         have = res.confirmed(tid)
-        if have is not None:
+        if have is not None and not again:
             if (entry.get("reservation") or {}).get("state") != have.state:
                 entry["reservation"] = {
                     "transfer": tid,
@@ -1620,7 +1621,7 @@ class Parker:
 
     def _protect_salvage(self, entry: dict[str, Any]) -> None:
         """The salvage transfer's reservation — only once the clean one's release is
-        confirmed (tp keeps ONE per source; a second reserve would overwrite it)."""
+        confirmed (until then tp keeps the source's tickets for the clean one)."""
         stid = str(entry.get("salvage_transfer") or "")
         if not stid:
             return
@@ -1634,15 +1635,6 @@ class Parker:
             if intent.release_state in ("", "pending"):
                 res.release(clean, budget=self._budget())
                 intent = res.get(clean) or intent
-            owner = intent.release_owner
-            if intent.release_state == "foreign" and owner != stid:
-                self._salvage_missing(
-                    entry,
-                    "owner_kept",
-                    f"tp keeps {entry['session_id'][:8]}'s reservation "
-                    f"for transfer {owner}; never overwritten",
-                )
-                return
             if intent.release_state not in ("released", "none", "foreign"):
                 why = intent.release_error or "not confirmed yet"
                 self._salvage_missing(entry, "pending", f"clean release pending: {why}")
@@ -2276,12 +2268,14 @@ class Parker:
         if self.degraded:
             self.note(entry, f"{ITERM_UNRESPONSIVE}: no SIGTERM")
             return
-        if not self._ack_protected(entry):
-            # A pre-wiring acknowledgment (or a lapsed confirmation): protection first.
-            if not self._protect(entry):
-                why = (entry.get("reservation") or {}).get("error") or "not confirmed"
-                self.note(entry, f"reservation_unconfirmed: {why}"[:300])
-                return
+        # tp moves what the source holds at the call, not what it claims later: once more,
+        # right before the end (also for a pre-wiring acknowledgment or a lapsed one).
+        proven = self._ack_protected(entry)
+        if not self._protect(entry, again=True):
+            why = (entry.get("reservation") or {}).get("error") or "not confirmed"
+            self.note(entry, f"reservation_unconfirmed: {why}"[:300])
+            return
+        if not proven:
             have = self.deps.reservations.confirmed(tid)
             ack["reservation_transfer"] = tid
             ack["reservation_expires"] = have.expires if have is not None else ""

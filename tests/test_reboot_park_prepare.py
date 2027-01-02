@@ -36,11 +36,12 @@ def test_prepare_intent_confirmed_reserve_acknowledgment_then_sigterm(machine: M
     assert result["counts"] == {rp.ST_PANE_CLOSED: 1}
     entry = machine.entry()
     tid = entry["transfer_id"]
-    assert machine.tp.reserves() == [
-        ["handoff", "-S", SID, "-t", f"target-{tid}", "-R", tid, "-g", GEN, "-j"]
-    ]
+    assert (
+        machine.tp.reserves()
+        == [["handoff", "-S", SID, "-t", f"target-{tid}", "-R", tid, "-g", GEN, "-j"]] * 2
+    )  # after the transfer, and once more right before the SIGTERM
     (reserves, intent) = seen[0]
-    assert reserves == 1 and intent.state == "reserved" and intent.role == "clean"
+    assert reserves == 2 and intent.state == "reserved" and intent.role == "clean"
     assert intent.source_session == SID and intent.generation == GEN
     assert entry["reservation"]["state"] == "reserved"
     assert entry["reservation"]["expires"] == intent.expires
@@ -83,7 +84,7 @@ def test_lost_reserve_reply_after_the_write_is_confirmed_by_the_retry(machine: M
     machine.tp.lose_reply = 1
     machine.park()
     entry = machine.entry()
-    assert len(machine.tp.reserves()) == 2  # the lost one, then the retry
+    assert len(machine.tp.reserves()) == 3  # the lost one, the retry, before the SIGTERM
     assert entry["state"] == rp.ST_PANE_CLOSED and len(machine.killed) == 1
     assert _intent(entry["transfer_id"]).state == "reserved"
     assert entry["reservation"]["at"] == machine.tp.slots[SID]["at"]
@@ -143,7 +144,7 @@ def test_crash_after_a_protected_sigterm_finishes_clean(machine: Machine) -> Non
     machine.park()
     entry = machine.entry()
     assert entry["state"] == rp.ST_PANE_CLOSED and entry["exit_receipt"]["pid"] == PID
-    assert len(machine.killed) == 1 and len(machine.tp.reserves()) == 1
+    assert len(machine.killed) == 1 and len(machine.tp.reserves()) == 2
 
 
 def test_gone_source_without_protection_is_not_a_clean_park(
@@ -223,23 +224,23 @@ def test_clean_to_salvage_ordering_during_a_release_outage(machine: Machine) -> 
     assert _intent(clean).release_state == "pending" and _intent(clean).attempts == 1
 
 
-def test_another_owner_reported_by_tp_is_never_overwritten(machine: Machine) -> None:
-    machine.in_flight = ["a background task"]
+def test_a_ticket_claimed_after_the_reserve_goes_along_before_the_close(machine: Machine) -> None:
+    """tp moves what the source holds at the call; a later claim stayed with the dead source."""
     real_run = machine.tp.run
+    given: list[str] = []
 
     def run(argv: list[str], timeout: float, lock_fd: int) -> tuple[int, str, str]:
-        if "-x" in argv:  # meanwhile tp holds another transfer's reservation
-            machine.tp.slots[SID] = {**machine.tp.slots[SID], "transfer": "t-other"}
-        return real_run(argv, timeout, lock_fd)
+        got = real_run(argv, timeout, lock_fd)
+        if argv[0] == "log" and not given:  # the first proof's last call
+            given.append(machine.tp.give(SID))
+        return got
 
     deps = machine.deps()
     deps.reservations = dataclasses.replace(deps.reservations, runner=run)
-    rp.park(deps, generation=GEN, deadline_min=1)
+    rp.park(deps, generation=GEN)
     entry = machine.entry()
-    assert entry["salvage_reservation"]["state"] == "owner_kept"
-    assert machine.tp.slots[SID]["transfer"] == "t-other"
-    intent = _intent(entry["transfer_id"])
-    assert intent.release_state == "foreign" and intent.release_owner == "t-other"
+    assert entry["state"] == rp.ST_PANE_CLOSED and len(machine.killed) == 1
+    assert machine.tp.tickets[given[0]] == entry["target_session"]
 
 
 def test_failed_salvage_reserve_is_retried_once_tp_recovers(machine: Machine) -> None:

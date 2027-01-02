@@ -156,17 +156,16 @@ def test_consumed_reservation_returns_none_on_release(machine: Machine) -> None:
     _park_reserved(machine, SID_A, "t-aaaa")
     machine.behaviour["t-aaaa"] = "claim"
     rr.resume(machine.deps())
-    machine.tp.accept(SID_A)  # tp consumed it; ccc's transfer then failed anyway
+    machine.tp.accept(SID_A)  # the successor ran; ccc's transfer then failed anyway
     machine.transfers["t-aaaa"].update(state="failed", failure="no first turn")
     rr.resume(machine.deps())
     assert _states(path)[SID_A] == rr.RS_INCIDENT
     assert len(machine.tp.releases()) == 1 and _intent("t-aaaa").release_state == "none"
 
 
-def test_accepted_with_a_ledger_write_error_keeps_the_reservation(machine: Machine) -> None:
+def test_an_accepted_reservation_is_never_released(machine: Machine) -> None:
     path = _manifest(machine.root, [_clean(machine, SID_A)])
     _park_reserved(machine, SID_A, "t-aaaa")
-    machine.tp.accept(SID_A, ledger_error=True)  # tp keeps it for its ledger retry
     rr.resume(machine.deps())
     rr.resume(machine.deps())  # a later run drains: nothing of an accepted one
     assert _states(path)[SID_A] == rr.RS_ACCEPTED

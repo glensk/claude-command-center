@@ -894,21 +894,26 @@ per-source lock, inherited by the tp child, serializes the writes.
   preparation key). Recovery reserves, recorded `late`, for a pre-wiring, legacy or salvage
   transfer before authorization or launch (also before the proven-unclaimed launch retry).
   A salvage's reserve waits (`pending`) until the clean transfer's release is confirmed
-  (`released`/`none`) or no clean intent existed — tp keeps one reservation per source and
-  a second reserve would overwrite it.
-- **Confirmation.** Only exit 0 with a JSON reply whose kind, source, target, transfer and
-  generation match and whose `expires` lies in the future counts (`reserved` with tp's `at`
-  and `expires`); anything else is `reserve_error`. `close_intent` and both SIGTERM
-  branches (also an already-gone pid) require a matching, unexpired confirmation.
+  (`released`/`none`) or no clean intent existed: until then tp keeps the source's tickets
+  for the clean one. Right before the SIGTERM the reserve is repeated, because tp moves what
+  the source holds at the call, not what it claims later.
+- **Confirmation.** tp moves the tickets at once and its reply names only those it moved, so
+  ccc reads the state back with `tp held` and `tp log`: the source holds nothing any more, and
+  every ticket it held (written to the intent row before the call) went to the target with
+  this transfer, was closed, or was taken by somebody's own command. The intent row binds the
+  transfer to its generation, which tp does not keep. Only that counts (`reserved`, with the
+  time of the oldest handover); anything else is `reserve_error`. `close_intent` and both
+  SIGTERM branches (also an already-gone pid) require a matching, unexpired confirmation.
 - **Late or missing protection.** Unconfirmed, the source keeps running in
   `transfer_deferred` and turns `hard` at the deadline (salvage), never closed as clean. A
   salvage left without a reservation is flagged `reservation_missing`, counted degraded and
   named in the notification; a recovery entry still without protection meets the two-hour
-  incident. A reported different owner is kept, never overwritten.
-- **Seven-day cap.** tp ends a reservation nobody removed after seven days. An offered
-  handoff keeps it until its successor accepts, the handoff is given up, or that cap; after
-  the cap the start line still works, but tp may have released the items to another session.
-  The start line text names the date.
+  incident. While another transfer of the same source still keeps tickets, a second one is
+  not confirmed.
+- **24-hour cap.** tp keeps moved tickets for a successor that has not started for 24 hours.
+  An offered handoff keeps them until its successor accepts, the handoff is given up, or that
+  cap; after the cap the start line still works, but tp may have released the items to another
+  session. The start line text names the date.
 - **Release points.** The `failed` transition of a transfer enqueues its release in the same
   transaction (manual or daemon abort, a revoked clean transfer, a failed launch); the
   terminal outcomes `incident`, `live_found`, `left_running` and `blocked` enqueue every
@@ -919,7 +924,7 @@ per-source lock, inherited by the tp child, serializes the writes.
 - **Cleanup after the hold release.** The release queue is drained, bounded per pass, by
   every non-dry `reboot-resume` run and every real `update-window` tick — also after the
   manifest is `done` and the hold released, with no open manifest. `released`/`none`
-  complete a row; "belongs to another transfer" completes it with the owner kept; anything
+  complete a row, once tp's log shows no ticket still on its way to the successor; anything
   else is retried with back-off. The drain never holds up an outcome, `done` or the hold
   release.
 
@@ -3348,7 +3353,7 @@ sweep puts it back later). Running the typed line twice starts one session.
 start it, `abort` it, or the old session is reopened and completes its next turn (its Stop
 hook gives the handoff up, and the `ccc await` groups and the tp reservation go back to
 it). Opening the old session, a prompt alone or an interrupted turn ends nothing. tp keeps
-its reservation of the old session's items for at most 7 days.
+the old session's items for the new one for at most 24 hours.
 
 **Launch truth and late launches (tp#2449).** Whether the successor started is decided by the
 store, not by the launcher: `claim_draft` (its tab's `start-job` took the draft; it now requires
