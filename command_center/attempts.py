@@ -103,12 +103,12 @@ def _path(session: str) -> Path | None:
 
 
 @contextlib.contextmanager
-def _locked(session: str) -> Iterator[None]:
+def _locked(session: str, wait: float | None = None) -> Iterator[None]:
     place = folder()
     place.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(place / f"{session}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
-        end = time.monotonic() + LOCK_WAIT_SEC
+        end = time.monotonic() + (LOCK_WAIT_SEC if wait is None else wait)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -227,17 +227,19 @@ def _settled(attempt: Attempt, proof: Callable[[Attempt], bool]) -> str:
     return ""
 
 
-def _sweep() -> None:
-    """Take away what has been settled for a week."""
+def _sweep(mine: str) -> None:
+    """Take away what has been settled for a week, each under the lock of its session: a
+    new one may be written right now. The caller holds the lock of *mine*."""
     old = time.time() - KEEP_MS / 1000
     for path in folder().glob("*.json"):
         try:
-            if path.stat().st_mtime >= old:
+            if path.stem == mine or path.stat().st_mtime >= old:
                 continue
-            held = read(path.stem)
-            if held is not None and not held.open:
-                path.unlink()
-        except OSError:
+            with _locked(path.stem, 0.0):
+                held = read(path.stem)
+                if held is not None and not held.open and path.stat().st_mtime < old:
+                    path.unlink()
+        except (_Busy, OSError):
             continue
 
 
@@ -274,7 +276,7 @@ def take(  # pylint: disable=too-many-arguments
                 if not now:
                     return False, held
             _write(mine)
-            _sweep()
+            _sweep(session)
     except _Busy:
         return again, mine if again else _unreadable(session, "another start is asked for now")
     except OSError:
@@ -304,13 +306,16 @@ def step(  # pylint: disable=too-many-arguments
     process: str = "",
     terminal: str = "",
 ) -> bool:
-    """Write the next step of *attempt*, if it is still the one on file and open."""
+    """Write the next step of *attempt*, if it is still the one on file and open. Only a
+    claim that is given back makes ``done`` to ``refused``."""
     if _path(attempt.session) is None:
         return False
     try:
         with _locked(attempt.session):
             held = read(attempt.session)
-            if held is None or held.request != attempt.request or not held.open or not held.kind:
+            if held is None or held.request != attempt.request or not held.kind:
+                return False
+            if not held.open and (held.step, new) != (DONE, REFUSED):
                 return False
             _write(
                 replace(
@@ -327,10 +332,13 @@ def step(  # pylint: disable=too-many-arguments
     return True
 
 
-def job_settled(session: str, new: str, detail: str = "", *, process: str = "") -> None:
-    """The start of the job itself settles the attempt that asked for its tab."""
+def job_settled(
+    session: str, new: str, detail: str = "", *, process: str = "", given_back: bool = False
+) -> None:
+    """The start of the job itself settles the attempt that asked for its tab; *given_back*:
+    it takes its own claim back, so what it had settled as ``done`` is refused."""
     held = read(session)
-    if held is not None and held.open and held.kind == OPEN:
+    if held is not None and held.kind == OPEN and (held.open or given_back):
         step(held, new, detail, process=process)
 
 

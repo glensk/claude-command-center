@@ -5095,6 +5095,9 @@ def _start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many-re
             store.update_fields(args.session_id, draft=True)
             if had_file:
                 futuresync.unarchive_file(store, cfg, session)
+        attempts.job_settled(
+            args.session_id, attempts.REFUSED, "claude did not start", given_back=True
+        )
         print(f"error: could not launch job {args.session_id}: {exc}", file=sys.stderr)
         return 1
     return 0  # unreachable on success (execvp replaced the process); keeps the type checker happy

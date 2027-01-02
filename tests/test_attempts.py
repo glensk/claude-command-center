@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -93,10 +94,28 @@ def test_a_settled_step_stays_and_a_busy_lock_keeps_away(monkeypatch: pytest.Mon
     assert not attempts.step(first, attempts.UNCERTAIN)
     held = attempts.read(SID)
     assert held is not None and (held.step, held.process) == ("done", "9:x")
+    attempts.job_settled(SID, attempts.REFUSED)
+    assert (attempts.read(SID) or first).step == "done"
+    attempts.job_settled(SID, attempts.REFUSED, given_back=True)
+    assert (attempts.read(SID) or first).step == "refused"
+    assert not attempts.step(first, attempts.DONE)
     monkeypatch.setattr(attempts, "LOCK_WAIT_SEC", 0.0)
     with open(attempts.folder() / f"{SID}.lock", "w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         assert _take()[0] is False
+
+
+@pytest.mark.usefixtures("up")
+def test_the_clean_up_leaves_what_is_written_right_now() -> None:
+    """Regression: an old settled receipt was deleted while a new one took its place."""
+    _, first = _take()
+    attempts.step(first, attempts.DONE)
+    path = attempts.folder() / f"{SID}.json"
+    os.utime(path, (1, 1))
+    with open(path.with_suffix(".lock"), "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert attempts.take("other", attempts.RESUME)[0] and path.exists()
+    assert attempts.take("third", attempts.RESUME)[0] and not path.exists()
 
 
 def test_a_folder_that_cannot_be_written_stops_no_start(monkeypatch: pytest.MonkeyPatch) -> None:
