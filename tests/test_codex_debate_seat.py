@@ -473,7 +473,8 @@ def test_unknown_current_is_kept_over_a_fresh_seat(pair: SeatFixture) -> None:
         None,
     )
     assert verdict["reason"] == (
-        "seat private unmeasured (no fresh five-hour reading); kept in codex order"
+        "seat private unmeasured (no fresh five-hour reading: "
+        "1h old, limit 10m); kept in codex order"
     )
     assert verdict["seats"][0]["state"] == "unknown"  # the per-seat state is kept
     assert _roles(verdict) == {"private": "current"}
@@ -509,7 +510,8 @@ def test_failover_may_land_on_an_unmeasured_seat(pair: SeatFixture) -> None:
         None,
     )
     assert verdict["reason"].endswith(
-        "failover to de unmeasured (no fresh five-hour reading); tried in codex order"
+        "failover to de unmeasured (no fresh five-hour reading: "
+        "1h old, limit 10m); tried in codex order"
     )
     assert _entry(verdict, "de")["state"] == "unknown"
 

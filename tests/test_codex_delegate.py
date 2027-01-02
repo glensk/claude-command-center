@@ -310,6 +310,15 @@ def test_headroom_reset_within_ten_minutes_counts_as_fresh(
     decision = cic.codex_headroom(now=_HEADROOM_NOW)
     assert decision["state"] == "allowed"
     assert decision["windows"][0]["reset_fresh"] is True
+    # A weekly window seven hours after its reading: refused, and the reason says how old.
+    snapshot = usage.Usage(
+        captured_at=_HEADROOM_NOW - 7 * 3600,
+        five_hour=None,
+        seven_day=usage.Window(used_percentage=5.0, resets_at=_HEADROOM_NOW + 86400),
+    )
+    decision = cic.codex_headroom(now=_HEADROOM_NOW)
+    assert decision["state"] == "unknown"
+    assert decision["reason"].endswith("older than 6h (7h)")
 
 
 @pytest.mark.parametrize(

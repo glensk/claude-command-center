@@ -1305,6 +1305,21 @@ def _parse_wham_windowless(data: object, now: int) -> tuple[Usage, list[dict[str
     return snap, others
 
 
+# Why each home's newest live Codex fetch of THIS process gave no reading (see
+# :func:`codex_fetch_failure`); a home whose last fetch succeeded, or never ran, is absent.
+_CODEX_FETCH_FAILURES: dict[str, str] = {}
+_WHAM_TIMED_OUT = -1  # the ``http_status`` of a call that ran out of time
+
+
+def codex_fetch_failure(home: Path) -> str:
+    """Why this process's last :func:`fetch_codex_usage` of *home* failed, or ``""``.
+
+    In memory only: the one reader is the seat verdict, which runs its own refresh. A
+    fetch still running (abandoned at the refresh deadline) reads as not finished.
+    """
+    return _CODEX_FETCH_FAILURES.get(str(home), "")
+
+
 def _get_wham_usage_body(
     token: str, account_id: str, timeout: float = _WHAM_TIMEOUT_SEC
 ) -> tuple[str | None, int]:
@@ -1312,7 +1327,7 @@ def _get_wham_usage_body(
 
     ``status`` is the HTTP code on an HTTP error (401/403 = the token needs refreshing,
     which is what triggers the ``codex app-server`` fallback), ``200`` on success and
-    ``0`` for a transport-level failure.
+    ``0`` for a transport-level failure, :data:`_WHAM_TIMED_OUT` when the time ran out.
 
     *timeout* is capped by a caller fetching inside a budget (the runner's pre-selection
     refresh, plan D6 / debate O13): a best-effort measurement must never eat the run's
@@ -1337,8 +1352,10 @@ def _get_wham_usage_body(
             return resp.read().decode("utf-8"), 200
     except urllib.error.HTTPError as err:
         return None, int(err.code)
-    except (urllib.error.URLError, OSError, ValueError):
-        return None, 0
+    except (urllib.error.URLError, OSError, ValueError) as err:
+        # A connect timeout arrives wrapped in URLError, a read timeout bare.
+        timed_out = isinstance(getattr(err, "reason", err), TimeoutError)
+        return None, _WHAM_TIMED_OUT if timed_out else 0
 
 
 def _appserver_usage(limits: object, now: int) -> Usage | None:
@@ -1556,12 +1573,31 @@ def fetch_codex_usage(
     ~20 s subprocess launched under a 5 s budget cannot finish and only steals the
     caller's remaining time. A caller that passes NO timeout is not on a budget, so it
     keeps the fallback (this is the out-of-band refresh path, unchanged).
+
+    The cause of a ``None`` is kept for :func:`codex_fetch_failure`.
     """
     home = config.codex_home() if home is None else home
+    _CODEX_FETCH_FAILURES[str(home)] = "not finished in time"
+    try:
+        snap, failure = _fetch_codex_usage(home, now, timeout)
+    except Exception as exc:
+        _CODEX_FETCH_FAILURES[str(home)] = type(exc).__name__
+        raise
+    if snap is None:
+        _CODEX_FETCH_FAILURES[str(home)] = failure
+    else:
+        _CODEX_FETCH_FAILURES.pop(str(home), None)
+    return snap
+
+
+def _fetch_codex_usage(
+    home: Path, now: int | None, timeout: float | None
+) -> tuple[Usage | None, str]:
+    """:func:`fetch_codex_usage`'s work as ``(reading, why there is none)``."""
     now = int(time.time()) if now is None else now
     tokens = _codex_auth_tokens(home)
     if tokens is None:
-        return None
+        return None, "no ChatGPT login"
     budget = _WHAM_TIMEOUT_SEC if timeout is None else float(timeout)
     body, status = _get_wham_usage_body(*tokens, timeout=budget)
     snap: Usage | None = None
@@ -1569,20 +1605,21 @@ def fetch_codex_usage(
         try:
             data = json.loads(body)
         except (json.JSONDecodeError, ValueError):
-            return None
+            return None, "unreadable answer"
         snap = _parse_wham_usage(data, now)
         if snap is None:
             windowless = _parse_wham_windowless(data, now)
             if windowless is None:
-                return None
+                return None, "unreadable answer"
             _write_codex_usage(home, windowless[0], now, other_windows=windowless[1])
-            return windowless[0]
+            return windowless[0], ""
     elif status in (401, 403) and (timeout is None or budget >= _APPSERVER_TIMEOUT_SEC):
         snap = _fetch_codex_usage_appserver(home, now)
     if snap is None:
-        return None
+        failure = {_WHAM_TIMED_OUT: "timed out", 0: "network error"}
+        return None, failure.get(status, f"HTTP {status}")
     _write_codex_usage(home, snap, now)
-    return snap
+    return snap, ""
 
 
 def _read_codex_live_data(home: Path) -> dict | None:

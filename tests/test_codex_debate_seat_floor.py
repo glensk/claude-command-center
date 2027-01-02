@@ -6,6 +6,9 @@ import argparse
 import json
 import threading
 import time
+import urllib.error
+import urllib.request
+from email.message import Message
 from pathlib import Path
 from typing import Any
 
@@ -269,7 +272,8 @@ def test_stale_seat_ahead_of_a_measured_one_wins(weekly: SeatFixture) -> None:
         None,
     )
     assert verdict["reason"] == (
-        "seat private unmeasured (no fresh five-hour reading); tried in codex order"
+        "seat private unmeasured (no fresh five-hour reading: "
+        "1h old, limit 10m); tried in codex order"
     )
     assert _entry(verdict, "private")["state"] == "unknown"
     assert _entry(verdict, "de")["state"] == "allowed"
@@ -682,6 +686,73 @@ def test_refresh_returns_at_the_deadline_and_the_seat_stays_unknown(
     _assert_unmeasured_first(verdict)
     assert verdict["seats"][0]["state"] == "unknown"
     assert [seat["seat"] for seat in verdict["seats"]] == [cand.label for cand in cands]
+
+
+@pytest.mark.parametrize(
+    ("age", "five_in", "answer", "why"),
+    [
+        (_HOUR, 4 * _HOUR, TimeoutError(), "1h old, limit 10m, live fetch failed: timed out"),
+        (
+            _HOUR,
+            4 * _HOUR,
+            urllib.error.URLError(TimeoutError()),
+            "1h old, limit 10m, live fetch failed: timed out",
+        ),
+        (
+            _HOUR,
+            4 * _HOUR,
+            urllib.error.URLError("refused"),
+            "1h old, limit 10m, live fetch failed: network error",
+        ),
+        (
+            60,
+            -300,
+            urllib.error.HTTPError("https://x", 503, "", Message(), None),
+            "window reset 5m ago, not read since, live fetch failed: HTTP 503",
+        ),
+        (
+            _HOUR,
+            4 * _HOUR,
+            None,  # never answers within the refresh budget
+            "1h old, limit 10m, live fetch failed: not finished in time",
+        ),
+    ],
+)
+def test_unmeasured_seat_names_its_cause(  # pylint: disable=too-many-arguments
+    three_seats: SeatFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    age: int,
+    five_in: int,
+    answer: Exception | None,
+    why: str,
+) -> None:
+    """The seat verdict said only "no fresh reading": not how old, nor why the fetch failed."""
+    now = int(time.time())
+    for home in three_seats.seats.values():
+        _week(home, 5.0, 10.0, now=now, age=age, five_resets_in=five_in)
+    _opt_in(three_seats)
+    monkeypatch.setattr(usage, "_codex_auth_tokens", lambda _home: ("token", "account"))
+    release = threading.Event()
+
+    def _urlopen(*_a: object, **_k: object) -> None:
+        if answer is not None:
+            raise answer
+        release.wait(30)
+        raise TimeoutError
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    if answer is None:
+        monkeypatch.setattr(cic, "_DEBATE_REFRESH_BUDGET_SEC", _SHRUNK_BUDGET)
+    created = _thread_spy(monkeypatch)
+    try:
+        verdict = cic.debate_seat_verdict(tier="default", now=now)
+    finally:
+        release.set()
+        for worker in created:
+            worker.join(5)
+    assert f"unmeasured (no fresh five-hour reading: {why});" in verdict["reason"]
+    assert {seat["reading_gap"] for seat in verdict["seats"]} == {why}
 
 
 def test_refresh_fetches_run_in_parallel(

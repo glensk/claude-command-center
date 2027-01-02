@@ -4096,7 +4096,8 @@ def seat_headroom(row: quota.ProviderQuota, now: int) -> dict[str, Any]:
     elif not fresh:
         state, reason = "unknown", _windowless_reason(row) or "no usage snapshot"
     elif now - row.captured_at > _HEADROOM_STALE_AFTER_SECONDS:
-        state, reason = "unknown", "newest usage snapshot is older than 6h"
+        age = quota._compact_duration(now - row.captured_at)  # noqa: SLF001  # pylint: disable=protected-access
+        state, reason = "unknown", f"newest usage snapshot is older than 6h ({age})"
     elif any(win["verdict"] == "reserve" for win in fresh):
         state, reason = "reserve", "at least one live window is inside its reserve"
     else:
@@ -4777,6 +4778,30 @@ def _debate_fresh_five(
     return win
 
 
+def _reading_gap(
+    row: quota.ProviderQuota, home: Path, now: int, stale_after: int, window: str = "five_hour"
+) -> str:
+    """Why *row* has no FRESH *window* reading: absent, reset since, or too old (its age).
+
+    Followed by why the live fetch of this same process did not replace it, when it
+    failed (:func:`usage.codex_fetch_failure`).
+    """
+    from . import quota, usage  # pylint: disable=import-outside-toplevel
+
+    span = quota._compact_duration  # noqa: SLF001  # pylint: disable=protected-access
+    win = row.windows.get(window)
+    if win is None:
+        gap = "none on file"
+    elif win.resets_at <= now:
+        gap = f"window reset {span(now - win.resets_at)} ago, not read since"
+    else:
+        measured = int(win.evidence_at or row.captured_at or 0)
+        age = f"{span(now - measured)} old" if measured else "of unknown age"
+        gap = f"{age}, limit {span(stale_after)}"
+    failure = usage.codex_fetch_failure(home)
+    return f"{gap}, live fetch failed: {failure}" if failure else gap
+
+
 def _debate_refresh(
     candidates: list[SeatCandidate],
     stale_after: int,
@@ -4921,6 +4946,7 @@ def _debate_seat_entry(  # pylint: disable=too-many-arguments,too-many-locals
     from . import quota  # pylint: disable=import-outside-toplevel  # cycle: quota needs the pin
 
     five = _debate_fresh_five(row, now, stale_after)
+    gap = "" if five is not None else _reading_gap(row, cand.home, now, stale_after)
     week = _debate_known_week(row, now)
     used = five.used_pct if five is not None else None
     resets = five.resets_at if five is not None else None
@@ -4948,7 +4974,7 @@ def _debate_seat_entry(  # pylint: disable=too-many-arguments,too-many-locals
         limit = {"both": "5h and weekly", "five_hour": "5h", "seven_day": "weekly"}[window]
         reason = f"{five_text}; {week_text} → capped by {limit}"
     elif five is None:
-        state, reason = "unknown", f"no fresh five-hour reading; {week_text}"
+        state, reason = "unknown", f"no fresh five-hour reading ({gap}); {week_text}"
     else:
         state, reason = "allowed", f"{five_text}; {week_text} → allowed"
     return {
@@ -4967,8 +4993,15 @@ def _debate_seat_entry(  # pylint: disable=too-many-arguments,too-many-locals
         "five_hour_reserve_percent": five_reserve,
         "weekly_resets_at": week.resets_at if week is not None else None,
         "window": window,
+        "reading_gap": gap,  # why there is no fresh five-hour reading, "" when there is one
         "reason": reason,
     }
+
+
+def _debate_unmeasured(entry: dict[str, Any]) -> str:
+    """An ``unknown`` entry's half sentence, naming why it has no fresh reading."""
+    gap = entry.get("reading_gap")
+    return f"unmeasured (no fresh five-hour reading{f': {gap}' if gap else ''})"
 
 
 def _debate_five_text(
@@ -5074,7 +5107,7 @@ def _debate_pick(seats: list[dict[str, Any]], tier: str) -> dict[str, Any]:
     winner = next((seat for seat in seats if _debate_tryable(seat)), None)
     if winner is not None:
         reason = (
-            f"seat {winner['seat']} unmeasured (no fresh five-hour reading); tried in codex order"
+            f"seat {winner['seat']} {_debate_unmeasured(winner)}; tried in codex order"
             if winner["state"] == "unknown"
             else f"seat {winner['seat']} {winner['reason']}"
         )
@@ -5785,7 +5818,7 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
     if not cur_excluded and _debate_tryable(cur):
         # tp#2494: an unmeasured pin is kept (tried), like a measured one below the point.
         kept = (
-            f"seat {current} unmeasured (no fresh five-hour reading); kept in codex order"
+            f"seat {current} {_debate_unmeasured(cur)}; kept in codex order"
             if cur["state"] == "unknown"
             else f"seat {current} {cur['reason']}"
         )
@@ -5835,7 +5868,7 @@ def debate_continue_verdict(  # pylint: disable=too-many-locals,too-many-return-
         target = next((e for e in others if e["role"] == "candidate" and _debate_tryable(e)), None)
         if target is not None:
             why = (
-                "unmeasured (no fresh five-hour reading); tried in codex order"
+                f"{_debate_unmeasured(target)}; tried in codex order"
                 if target["state"] == "unknown"
                 else target["reason"]
             )
@@ -5898,8 +5931,9 @@ class _ScopeFit:
     resets_at: int | None = None
 
 
-def _scope_fit(  # pylint: disable=too-many-arguments
+def _scope_fit(  # pylint: disable=too-many-arguments,too-many-locals
     row: quota.ProviderQuota,
+    home: Path,
     estimate: dict[str, float | None],
     *,
     now: int,
@@ -5923,7 +5957,10 @@ def _scope_fit(  # pylint: disable=too-many-arguments
         missing = " and ".join(
             name for name, win in (("five-hour", five), ("weekly", week)) if win is None
         )
-        return _ScopeFit("stale_reading", f"no fresh {missing} reading")
+        gap = _reading_gap(
+            row, home, now, stale_after, "five_hour" if five is None else "seven_day"
+        )
+        return _ScopeFit("stale_reading", f"no fresh {missing} reading ({gap})")
     cost5 = float(estimate.get("five_hour") or 0.0)
     cost7 = float(estimate.get("seven_day") or 0.0)
     week_left = 100.0 - week.used_pct
@@ -6084,9 +6121,10 @@ def debate_scope_verdict(  # pylint: disable=too-many-locals,too-many-return-sta
         candidates = _select()
     routed = {cand.label: cand for cand in candidates}
 
-    def _fit(row: quota.ProviderQuota) -> _ScopeFit:
+    def _fit(row: quota.ProviderQuota, home: Path) -> _ScopeFit:
         return _scope_fit(
             row,
+            home,
             estimate,
             now=now_ts,
             stale_after=stale_after,
@@ -6107,7 +6145,7 @@ def debate_scope_verdict(  # pylint: disable=too-many-locals,too-many-return-sta
         cap_name="pause point",
     )
     cur["role"] = "excluded" if current in excluded else "current"
-    cur_fit = _fit(cur_row)
+    cur_fit = _fit(cur_row, cur_cand.home)
     if current in excluded:
         cur_fit = _ScopeFit("excluded", f"{current} excluded by the caller")
     elif current not in routed and cur_fit.refusal != "seat_blocked":
@@ -6136,7 +6174,7 @@ def debate_scope_verdict(  # pylint: disable=too-many-locals,too-many-return-sta
                 weekly_floor=floor,
             )
             entry["role"] = "excluded" if cand.label in excluded else "candidate"
-            fit = _fit(row)
+            fit = _fit(row, cand.home)
             if cand.label in excluded:
                 fit = _ScopeFit("excluded", f"{cand.label} excluded by the caller")
             elif entry["state"] != "allowed" and not fit.refusal:
@@ -7631,12 +7669,7 @@ def _pre_selection_refresh(candidates: list[SeatCandidate], budget: float) -> No
     the network is a regression. A module-level function so tests can monkeypatch the
     whole step.
     """
-    from . import config  # pylint: disable=import-outside-toplevel
-
-    try:
-        stale_after = int(config.load_config().codex_usage_refresh_sec)
-    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        stale_after = 600
+    stale_after = _debate_stale_after()  # the one rule: when a reading is read again
     now = int(time.time())
 
     def _stale(cand: SeatCandidate) -> bool:

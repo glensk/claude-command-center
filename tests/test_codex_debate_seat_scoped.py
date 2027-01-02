@@ -131,11 +131,11 @@ def test_scoped_stale_reading_is_a_typed_refusal(
     _week(scoped.seats["private"], 20.0, 20.0, now=now, age=2 * _DAY)
     code, verdict = _run_cli(capsys, "-c", "private", "-S", "part")
     assert (code, verdict["state"], verdict["refusal"]) == (1, "part_refused", "stale_reading")
-    assert "no fresh five-hour and weekly reading" in verdict["reason"]
+    assert "no fresh five-hour and weekly reading (" in verdict["reason"]
     _week(scoped.seats["private"], 20.0, None, now=now)
     _code, verdict = _run_cli(capsys, "-c", "private", "-S", "part")
     assert verdict["refusal"] == "stale_reading"
-    assert "no fresh weekly reading" in verdict["reason"]
+    assert "no fresh weekly reading (none on file)" in verdict["reason"]
 
 
 def test_scoped_failover_to_a_seat_that_passes_start_limits_and_admits(

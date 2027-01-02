@@ -485,8 +485,11 @@ Seats without a fresh five-hour reading (younger than `codex_usage_refresh_sec`,
 own reset) get one live fetch; still none → the seat's own entry is `unknown`, but it is
 still TRIED in codex order (tp#2494; `codex-review.py` relies on this verdict, tp#2515): when it is
 the first tryable seat, the verdict is `allowed` (exit 0) with `used_percent: null` and
-the reason `seat X unmeasured (no fresh five-hour reading); tried in codex order`; the
-text form prints `5h unmeasured`. A seat that is `capped` (five-hour or weekly — a known
+the reason `seat X unmeasured (no fresh five-hour reading: <why>); tried in codex order`; the
+text form prints `5h unmeasured`. `<why>` (JSON `seats[].reading_gap`) is `47m old, limit
+10m`, `window reset 5m ago, not read since` or `none on file`, plus `live fetch failed:
+<timed out | not finished in time | network error | HTTP n | no ChatGPT login | unreadable
+answer>` when the fetch did not replace it; a scoped `stale_reading` names the same. A seat that is `capped` (five-hour or weekly — a known
 weekly reading below the floor caps even an unmeasured seat) or `blocked` is never
 tried, and an inherited `$CODEX_HOME` follows the same rule. A reading from a window that
 has reset is never read as 0 %. Only the evaluator's own failures stay a top-level
