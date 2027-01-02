@@ -3551,9 +3551,10 @@ backstop is "the next pass", not a guarantee.
   `auto_switch_max_per_day` (which counts successes only).
 
 The relaunch itself is the ordinary `switch-account <label> -N` path, so every guard it
-already had applies — plus three re-checks immediately before the SIGTERM (the claim is
-still ours, no background work appeared, the session still sits on the SAME halt), because
-the wait for the Stop chain can be minutes long and automatic mode never passes `--force`.
+already had applies — including the second look for background work right before the
+SIGTERM, which every switch without `--force` takes — plus two re-checks of its own (the
+claim is still ours, the session still sits on the SAME halt), because the wait for the Stop
+chain can be minutes long and automatic mode never passes `--force`.
 Every outcome, including every refusal, is one `limit-switch` line in `events.log`.
 
 While a failover owns a session, the reset-based watcher below stands down — in its planner

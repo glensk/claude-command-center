@@ -915,6 +915,13 @@ def test_active_subagents_counter_floors_at_zero_and_resets(tmp_path: Path) -> N
     store.bump_subagents("s1", 3)
     store.reset_subagents("s1")
     assert store.active_subagents("s1") == 0
+    # The conditional reset holds back when the count OR the start stamp moved on.
+    store.update_fields("s1", active_subagents=2, subagent_started_at=7)
+    assert not store.reset_judged_subagents("s1", 1, 7)
+    assert not store.reset_judged_subagents("s1", 2, 6)
+    assert store.active_subagents("s1") == 2
+    assert store.reset_judged_subagents("s1", 2, 7)
+    assert store.active_subagents("s1") == 0
     # An untracked session has no counter and vetoes nothing.
     assert store.bump_subagents("nosuch", 1) == 0
     assert store.active_subagents("nosuch") == 0

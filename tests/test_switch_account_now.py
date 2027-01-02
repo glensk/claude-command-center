@@ -34,7 +34,8 @@ from switchstub import (
     _transcript,
 )
 
-from command_center import accounts, cli, config, landing, terminal
+from command_center import accounts, cli, config, inflight, landing, terminal
+from command_center.adapters import claude as claude_adapter
 from command_center.mem_token import TYPED_SNIPPET
 from command_center.models import LiveSession
 from command_center.snapshot import PsRow
@@ -193,6 +194,12 @@ def test_switch_now_refuses_when_another_live_process_owns_the_session(
     assert env.notes and "9999" in env.notes[0]
 
 
+def _real_background_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo ``_prepare_now``'s stub of the check; the session has no child process."""
+    monkeypatch.setattr(cli, "_background_work", inflight.background_work)
+    monkeypatch.setattr(claude_adapter, "_children_map", lambda: {})
+
+
 def test_switch_now_vetoes_background_work_unless_the_arm_was_forced(
     tmp_path: Path, two_accounts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -204,6 +211,66 @@ def test_switch_now_vetoes_background_work_unless_the_arm_was_forced(
     env.args.force = True
     assert cli.cmd_switch_now(env.args) == 0
     assert env.kill.signals == [(PID, signal.SIGTERM)]
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("appears", ["counted", "uncounted", "unreadable"])
+def test_switch_now_asks_for_background_work_again_right_before_the_signal(  # pylint: disable=too-many-positional-arguments
+    tmp_path: Path,
+    two_accounts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    appears: str,
+    force: bool,
+) -> None:
+    """Regression: only an automatic switch looked again after the hook wait, so an agent
+    started meanwhile died with a typed one. *uncounted*: the first look has nothing to see
+    (counter 0, no child, launch record not written yet)."""
+    env = _prepare_now(tmp_path, monkeypatch, two_accounts)
+    _real_background_check(monkeypatch)
+    env.args.force = force
+    transcript = _transcript(two_accounts[0], env.args.cwd)
+
+    def wait(*_args: object, **_kwargs: object) -> tuple[str, list[str]]:
+        if appears == "counted":
+            with Store() as store:
+                store.ensure(SID, cwd=env.args.cwd)
+                store.bump_subagents(SID, 1)
+        elif appears == "uncounted":
+            launch = {"toolUseResult": {"status": "async_launched", "agentId": "a1"}}
+            _jsonl(transcript, [{"type": "user"}, launch])
+        else:
+            transcript.write_text("not json\n{}\n", encoding="utf-8")
+        return terminal.DRAIN_DRAINED, []
+
+    monkeypatch.setattr(cli, "_wait_for_stop_drain", wait)
+    assert cli.cmd_switch_now(env.args) == (0 if force else 1)
+    assert env.kill.signals == ([(PID, signal.SIGTERM)] if force else [])
+    if not force:
+        assert "background work" in env.notes[0] and "Resume by hand" in env.notes[0]
+
+
+def test_switch_now_keeps_a_start_counted_between_judging_and_reset(
+    tmp_path: Path, two_accounts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: clearing a stale counter wiped an agent counted after the judgement."""
+    env = _prepare_now(tmp_path, monkeypatch, two_accounts)
+    _real_background_check(monkeypatch)
+    with Store() as store:
+        store.ensure(SID, cwd=env.args.cwd)
+        store.update_fields(SID, active_subagents=1, subagent_started_at=1)
+    judge = cli._counter_split
+
+    def judge_then_start(*args: Any) -> tuple[int, int]:
+        verdict = judge(*args)
+        with Store() as other:
+            other.bump_subagents(SID, 1)
+        return verdict
+
+    monkeypatch.setattr(cli, "_counter_split", judge_then_start)
+    assert cli.cmd_switch_now(env.args) == 1
+    assert not env.kill.signals
+    with Store() as store:
+        assert store.active_subagents(SID) == 2
 
 
 @pytest.mark.parametrize("drift", ["email", "trust", "transcript"])

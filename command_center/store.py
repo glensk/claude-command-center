@@ -2387,6 +2387,20 @@ class Store(  # pylint: disable=too-many-public-methods
         )
         self.conn.commit()
 
+    def reset_judged_subagents(self, session_id: str, count: int, started_at: int | None) -> bool:
+        """Zero the counter only while it still holds what was judged; ``True`` iff it did.
+
+        *count* and *started_at* are the values the caller found stale. A subagent counted
+        since then changed both, and its count must survive.
+        """
+        cur = self.conn.execute(
+            "UPDATE sessions SET active_subagents = 0, updated_at = ? "
+            "WHERE session_id = ? AND active_subagents = ? AND subagent_started_at IS ?",
+            (now_ms(), session_id, count, started_at),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def upsert_from_live(self, live: LiveSession) -> None:
         """Reconcile a live registry entry, preserving user-authored fields.
 

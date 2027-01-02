@@ -2181,22 +2181,27 @@ def _notify_switch(message: str) -> None:
 
 
 def _clear_stale_subagents(
-    store: Store, session_id: str, transcript: Any, in_process: int
-) -> int | None:
-    """Reset a counter whose excess is older than the grace window; return the start stamp.
+    store: Store, session_id: str, transcript: Any
+) -> tuple[int, int | None]:
+    """Reset a counter whose excess is older than the grace window; return count and start stamp.
 
-    The SubagentStart time is returned for the caller's ``background_work`` call. A stale
-    excess (an agent stopped without a SubagentStop) is cleared with a one-line note.
+    Both are returned for the caller's ``background_work`` call. A stale excess (an agent
+    stopped without a SubagentStop) is cleared with a one-line note, but only while the row
+    still holds the judged values: otherwise an agent was counted meanwhile, and the values
+    are read anew so that the caller sees it.
     """
+    count = store.active_subagents(session_id)
     started = store.subagent_started_at(session_id)
-    _fresh, stale = _counter_split(transcript, in_process, started)
-    if stale:
-        store.reset_subagents(session_id)
-        print(
-            f"note: stale subagent counter ({stale}) cleared — no launch record pending",
-            file=sys.stderr,
-        )
-    return started
+    _fresh, stale = _counter_split(transcript, count, started)
+    if not stale:
+        return count, started
+    if not store.reset_judged_subagents(session_id, count, started):
+        return store.active_subagents(session_id), store.subagent_started_at(session_id)
+    print(
+        f"note: stale subagent counter ({stale}) cleared — no launch record pending",
+        file=sys.stderr,
+    )
+    return count, started
 
 
 def _usage_limit_halt(
@@ -2415,8 +2420,7 @@ def cmd_switch_account(args: argparse.Namespace) -> int:  # pylint: disable=too-
 
     own = terminal.pid_ancestry(os.getpid(), terminal.ps_table()) if inside else frozenset()
     with Store() as store:
-        in_process = store.active_subagents(session_id)
-        sub_started = _clear_stale_subagents(store, session_id, transcript, in_process)
+        in_process, sub_started = _clear_stale_subagents(store, session_id, transcript)
     timers: list[str] = []
     reasons = _background_work(
         adapter,
@@ -2762,6 +2766,20 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
             return "the source and target transcript paths are not the same file"
         return ""
 
+    def work_in_flight() -> list[str]:
+        """Why the bound process must not be killed now ([] = nothing in flight)."""
+        adapter = _adapter()
+        transcript_now = adapter.transcript_path(cwd, session_id, source)
+        with Store() as store:
+            in_process, sub_started = _clear_stale_subagents(store, session_id, transcript_now)
+        return _background_work(
+            adapter,
+            pid,
+            transcript_now,
+            active_subagents=in_process,
+            subagent_started_at=sub_started,
+        )
+
     iterm = (getattr(args, "iterm", "") or "").strip()
     pane = (getattr(args, "tmux_pane", "") or "").strip()
     hint = int(getattr(args, "pid", 0) or 0)
@@ -2803,18 +2821,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     # (4) Background work would die unreported — unless the user forced past it at arm
     # time (then nothing that appeared since is vetoed either: the arm was the decision).
     if not force:
-        adapter = _adapter()
-        transcript_now = adapter.transcript_path(cwd, session_id, source)
-        with Store() as store:
-            in_process = store.active_subagents(session_id)
-            sub_started = _clear_stale_subagents(store, session_id, transcript_now, in_process)
-        reasons = _background_work(
-            adapter,
-            pid,
-            transcript_now,
-            active_subagents=in_process,
-            subagent_started_at=sub_started,
-        )
+        reasons = work_in_flight()
         if reasons:
             return fail("background work is in flight: " + "; ".join(reasons))
     # (5) The target must still be what it was armed as (identity, trust, one transcript).
@@ -2865,17 +2872,12 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
         return fail(invalid)
     # (6c) AUTOMATIC switches only: the decision was taken by a worker, not a human, and the
     # wait above can be minutes long. Nothing may be killed on a stale decision (Codex O6),
-    # so re-verify the three things that can have changed since: the failover claim is still
-    # ours, no background work appeared, and the session is still sitting on THE SAME halt —
-    # a new turn (the user typed something, an auto-retry succeeded) means the limit is no
-    # longer what this process is recovering from.
+    # so re-verify that the failover claim is still ours and that the session is still
+    # sitting on THE SAME halt — a new turn (the user typed something, an auto-retry
+    # succeeded) means the limit is no longer what this process is recovering from.
     if auto:
         halt_id = (getattr(args, "halt_id", "") or "").strip()
-        adapter = _adapter()
-        transcript_now = adapter.transcript_path(cwd, session_id, source)
         with Store() as store:
-            in_process = store.active_subagents(session_id)
-            sub_started = _clear_stale_subagents(store, session_id, transcript_now, in_process)
             owned = (
                 store.limit_switch_owns(session_id, halt_id, ("claimed", "dispatched"))
                 if halt_id
@@ -2883,20 +2885,17 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
             )
         if not owned:
             return fail("the failover claim is no longer ours (another worker took over)")
-        reasons = _background_work(
-            adapter,
-            pid,
-            transcript_now,
-            active_subagents=in_process,
-            subagent_started_at=sub_started,
-        )
-        if reasons:
-            return fail("background work appeared during the wait: " + "; ".join(reasons))
-        record = adapter.halt_record(cwd, session_id, source)
+        record = _adapter().halt_record(cwd, session_id, source)
         if record is None:
             return fail("the session is no longer halted — nothing to recover")
         if halt_id and str(record.get("uuid") or "") != halt_id:
             return fail("a different halt is now current — re-deciding rather than killing")
+    # (6d) EVERY switch that was not forced, last before the signal: an agent or a background
+    # command started during the wait would die with the process.
+    if auto or not force:
+        reasons = work_in_flight()
+        if reasons:
+            return fail("background work appeared during the wait: " + "; ".join(reasons))
     # (7) Terminate, and wait for the process to be gone.
     try:
         os.kill(pid, signal.SIGTERM)
