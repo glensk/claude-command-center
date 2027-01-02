@@ -5821,6 +5821,15 @@ user-aims -j -s
 
 To switch it off, valid from the next call: empty the list, or create the file `off` beside it.
 
+## Comparing the answers of `ccc quota`
+
+A second program can look at the answers of `ccc quota` after they are out, to compare them with
+its own. Off by default; `quota_compare_program` in config.toml is its full path. After each
+`-j`, `-b`, `-p ID` and `-p ID -j`, `ccc` starts `PROGRAM quota -A` with one JSON object on its
+input (`version`, `now`, `words`, `out`, `code`) and does not wait for it. The caller gets the same
+answer and exit code whatever the program does. `ccc config set quota_compare_program ""` ends it,
+from the next question on.
+
 ## Layout
 
 ```text

@@ -5913,7 +5913,7 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
     """
     import time
 
-    from . import quota, usage
+    from . import quota, quota_compare, usage
 
     now = int(time.time())
 
@@ -6049,20 +6049,22 @@ def cmd_quota(  # pylint: disable=too-many-branches,too-many-return-statements
         if not args.json:
             reason = f" — {match['reason']}" if match.get("reason") else ""
             full = f" ({note})" if (note := _quota_seat_full_note(match)) else ""
-            print(f"{quota.display_id(match['id'])}: {match['state']}{full}{reason}")
+            text = f"{quota.display_id(match['id'])}: {match['state']}{full}{reason}"
         else:
-            print(json.dumps(match, indent=2))
-        return {
+            text = json.dumps(match, indent=2)
+        print(text)
+        code = {
             quota.AVAILABLE: quota.EXIT_AVAILABLE,
             quota.BLOCKED: quota.EXIT_BLOCKED,
         }.get(match["state"], quota.EXIT_UNKNOWN)
+        quota_compare.after_answer(args, now, text, code)
+        return code
 
-    if args.best:
-        print(snap["best_claude_account"].removeprefix("claude:"))
-        return 0
-
-    if args.json:
-        print(json.dumps(snap, indent=2))
+    if args.best or args.json:
+        best = snap["best_claude_account"].removeprefix("claude:")
+        text = best if args.best else json.dumps(snap, indent=2)
+        print(text)
+        quota_compare.after_answer(args, now, text, 0)
         return 0
 
     # Width from the widest NAME actually printed: the seat aliases (`claude-work
