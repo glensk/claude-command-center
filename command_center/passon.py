@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pass single reading calls of ``ccc`` on to another program, by a list. Off by default.
+"""Pass single calls of ``ccc`` on to another program, by a list. Off by default.
 
 Two settings in config.toml: ``pass_on_program`` (the full path of a program that takes the
 same arguments) and ``pass_on_list`` (the full path of a text file). Each line of that file is
@@ -7,20 +7,24 @@ one form: a command and its options, without values; ``#`` starts a comment line
 
     lineage -j -s
     user-aims -j
+    set-aim --session TEXT
 
 ``entrypoint.main`` asks :func:`run` before anything else. A call fits a form when it has
 exactly these options, in any order, each spelled as on the list; an option more, one less, a
-short option with its value attached, an abbreviation or a free word does not fit. The program
-then takes the place of this process: same arguments, process number, output and unread input.
+short option with its value attached, an abbreviation or a free word does not fit. A word in
+capitals stands for one free word that does not begin with ``-``. The program then takes the
+place of this process: same arguments, process number, output and unread input.
 
 This ``ccc`` answers itself when a setting or the list is empty or missing, no form fits, a
 file ``off`` lies beside the list, or the program is missing or cannot be started. The program
 gets ``CCC_NO_FORWARD=1``; a ``ccc`` that sees it passes nothing on, so a program that hands
 the call back never gets it again. Once started, the program owns the call: if it is killed,
-nobody else answers.
+nobody else answers. A call that writes therefore never runs twice, provided the program hands
+it back only before its first write.
 
-Only what reads may be listed: :data:`READING` names the commands and options. Any other line
-is refused and passes nothing on. Run this file to see what it makes of the list.
+What may be listed: any options of a command in :data:`READING`, and the whole forms in
+:data:`WRITING`. Any other line is refused and passes nothing on. Run this file to see what it
+makes of the list.
 """
 
 from __future__ import annotations
@@ -43,8 +47,8 @@ PROGRAM_KEY = "pass_on_program"
 LIST_KEY = "pass_on_list"
 STOP_ENV = "CCC_NO_FORWARD"
 
-#: What may be listed. ``=`` after an option: it takes a value; ``=*``: it may come repeatedly.
-#: Never here: what picks an account, uses the network, writes, starts or hands over.
+#: The commands that only read. ``=`` after an option: it takes a value; ``=*``: it may come
+#: repeatedly. Never here: what picks an account, uses the network, writes, starts or hands over.
 READING = {
     "aim": "--session= --format=",
     "headless": "-m= --min-age= -j --json",
@@ -57,6 +61,29 @@ READING = {
     "sessions": "-j --json",
     "show": "-s= --session= -t --transcript -j --json",
     "user-aims": "-d= --days= -s=* --session=* -j --json",
+}
+
+#: The commands that write, each with its whole forms, separated by ``|``. In brackets: may be
+#: left out; in capitals: a free word. The program must hand a call back before its first write
+#: or not at all. Never here: what picks an account, uses the network, starts a job or hands over.
+WRITING = {
+    "mark-done": "[--session] [-c] [-q]|[--session] [--close] [-q]"
+    "|-u [--session] [-q]|--undo [--session] [-q]",
+    "name": "-j -s [NAME]|-s NAME",
+    "set-aim": "[--session] TEXT",
+    "set-aim-eta": "-s ETA|--session ETA|-s -g|--session -g",
+    "tab-symbol": "-k -T|-i|-P|-p [PATH]|-D -T [-C]|-W -T [-C]",
+}
+
+#: The options of :data:`WRITING` with a value; after ``=`` the only values that fit, if named.
+VALUES = {
+    "--session": "=",
+    "-C": "=",
+    "-D": "=on|off",
+    "-T": "=",
+    "-W": "=on|off",
+    "-i": "=",
+    "-s": "=",
 }
 
 
@@ -84,8 +111,15 @@ def setting(text: str, key: str) -> str:
 def form(line: str) -> tuple[str, dict[str, str]]:
     """``(command, {option: kind})`` of one list line; ValueError says why it is refused."""
     verb, *names = line.split()
+    if verb in WRITING:
+        for whole in WRITING[verb].split("|"):
+            parts = whole.split()
+            must = {part for part in parts if part[0] != "["}
+            if must <= set(names) <= {part.strip("[]") for part in parts}:
+                return verb, {name: VALUES.get(name, "") for name in names}
+        raise ValueError(f"not a whole form of {verb}, which writes")
     if verb not in READING:
-        raise ValueError(f"{verb} is no command that only reads")
+        raise ValueError(f"{verb} is no command that may be passed on")
     kinds = {}
     for option in READING[verb].split():
         name, equals, more = option.partition("=")
@@ -103,21 +137,28 @@ def fits(wanted: tuple[str, dict[str, str]], args: list[str]) -> bool:
     verb, kinds = wanted
     if args[0] != verb:
         return False
+    words = [name for name in kinds if name[0] != "-"]
     seen = set()
     rest = iter(args[1:])
     for arg in rest:
+        if arg[:1] != "-":
+            if not arg or not words:
+                return False
+            seen.add(words.pop())
+            continue
         name, equals, value = arg.partition("=") if arg.startswith("--") else (arg, "", "")
         kind = kinds.get(name)
         if kind is None or (name in seen and kind != "=*"):
             return False
         seen.add(name)
+        if equals and (not kind or verb in WRITING):
+            return False
         if not kind:
-            if equals:
-                return False
             continue
         if not equals:
             value = next(rest, "")
-        if not value or value.startswith("-"):
+        allowed = kind[1:].split("|") if "|" in kind else [value]
+        if not value or value.startswith("-") or value not in allowed:
             return False
     return seen == set(kinds)
 
@@ -127,7 +168,7 @@ def run(args: list[str], text: str) -> None:
 
     *text* is config.toml. Nothing was read from the input or printed when this returns.
     """
-    if not args or args[0] not in READING:
+    if not args or (args[0] not in READING and args[0] not in WRITING):
         return
     program, listed = setting(text, PROGRAM_KEY), setting(text, LIST_KEY)
     if not os.path.isabs(program) or not os.path.isabs(listed) or _off(listed):

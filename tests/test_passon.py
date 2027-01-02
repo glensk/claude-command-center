@@ -1,4 +1,4 @@
-"""Listed reading calls go to another program; every fault and every other call stays here."""
+"""Listed calls go to another program; every fault and every other call stays here."""
 
 from __future__ import annotations
 
@@ -124,6 +124,23 @@ def test_every_fault_leaves_the_answer_here(ccc: _Setup, fault: str) -> None:
         ("sessions -j", "sessions -j word", False),
         ("sessions -j", "sessions -j --", False),
         ("sessions -j", "headless -j", False),
+        ("mark-done", "mark-done", True),
+        ("mark-done --close -q", "mark-done -q --close", True),
+        ("mark-done -u -q --session", "mark-done -u -q --session ID", True),
+        ("name -j -s NAME", "name -j -s ID NAME", True),
+        ("set-aim-eta -s ETA", "set-aim-eta -s ID 3h", True),
+        ("tab-symbol -D -T -C", "tab-symbol -D on -T /dev/tty1 -C green", True),
+        ("tab-symbol -p PATH", "tab-symbol -p /a", True),
+        ("mark-done -c", "mark-done -c --force", False),
+        ("mark-done -c", "mark-done -c word", False),
+        ("mark-done --session", "mark-done --session=ID", False),
+        ("mark-done --session", "mark-done -s ID", False),
+        ("name -j -s", "name -j -s ID NAME", False),
+        ("name -j -s NAME", "name -j -s ID", False),
+        ("name -s NAME", "name -s ID NAME WORD", False),
+        ("set-aim-eta -s ETA", "set-aim-eta -s ID --clear", False),
+        ("tab-symbol -D -T", "tab-symbol -D maybe -T /dev/tty1", False),
+        ("tab-symbol -k -T", "tab-symbol -k", False),
     ],
 )
 def test_a_call_fits_only_its_exact_form(line: str, call: str, fit: bool) -> None:
@@ -134,12 +151,46 @@ def test_a_call_fits_only_its_exact_form(line: str, call: str, fit: bool) -> Non
 @pytest.mark.parametrize(
     "line",
     """job-account -j|quota -j -n|quota -F|quota --refresh|hook pre-tool-use|resume|sessions -h
-    |inspect -j -s|lineage -j -s ID|claude-usage""".split("|"),
+    |inspect -j -s|lineage -j -s ID|claude-usage|config|config set|set-aim|set-aim --first TEXT
+    |set-aim WORD|set-aim-eta --clear|name -R -s|name -s|mark-done -c -u|mark-done -s
+    |tab-symbol --sync|tab-symbol -D|tab-symbol -D -W -T""".split("|"),
 )
-def test_a_form_that_does_more_than_read_is_refused(line: str) -> None:
-    """A list line that hands choosing an account, the network or a write to the program."""
+def test_a_form_outside_both_tables_is_refused(line: str) -> None:
+    """A list line that hands choosing an account, the network or an unknown write over."""
     with pytest.raises(ValueError):
         passon.form(line)
+
+
+def test_a_writing_call_runs_once_whatever_becomes_of_it(ccc: _Setup) -> None:
+    """A write done twice: by the program that was killed after it, then by this one."""
+    ccc.list.write_text("set-aim --session TEXT\n")
+    wrote = ccc.list.with_name("wrote")
+    ccc.program.write_text(f'#!/bin/sh\nprintf "%s\\n" "$#" "$@" >>"{wrote}"\nkill -9 $$\n')
+    text = "two words, $HOME\nand -f --first"
+    assert ccc.call("set-aim", "--session", "ID", text) == (-9, "")
+    assert wrote.read_text() == f"4\nset-aim\n--session\nID\n{text}\n"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        ("set-aim", "-f", "text"),
+        ("set-aim", "text", "--first"),
+        ("set-aim", "--first"),
+        ("set-aim", "-text"),
+        ("set-aim", "--", "-text"),
+        ("set-aim", ""),
+        ("set-aim", "two", "words"),
+        ("mark-done", "-c", "-x"),
+        ("mark-done", "--clos"),
+        ("config", "get", "launcher"),
+        ("config", "set", "launcher", "x"),
+    ],
+)
+def test_a_writing_call_outside_the_table_stays_here(ccc: _Setup, call: tuple[str, ...]) -> None:
+    """A call that this ccc alone understands, or ought to refuse, writes in the other program."""
+    ccc.list.write_text("set-aim TEXT\nmark-done\nmark-done -c\nconfig\nconfig TEXT\n")
+    assert ccc.call(*call) == (7, " ".join(["old", *call, str(len(_BIG))]))
 
 
 def test_the_check_names_each_refused_line(

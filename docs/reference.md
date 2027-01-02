@@ -5811,9 +5811,9 @@ jq -rs 'group_by([.v, .e, .o, .k, .by])[]
      .[0].k, .[0].by] | @tsv' ~/.claude/command-center/calls/*.jsonl | sort -rn
 ```
 
-## Passing reading calls on
+## Passing calls on
 
-Another program can answer single reading calls in place of `ccc`. Off by default; two keys in
+Another program can answer single calls in place of `ccc`. Off by default; two keys in
 config.toml, both full paths (`~` is allowed):
 
 ```toml
@@ -5837,11 +5837,18 @@ user-aims -j -s
 - `ccc` answers itself when a key or the list is empty, a file `off` lies in the folder of the
   list, or the program is missing, damaged or not executable. A program that starts and is then
   killed gives no answer.
+- In the forms that write, a word in capitals is a free word (`set-aim --session TEXT`,
+  `name -j -s NAME`, `set-aim-eta -s ETA`, `tab-symbol -p PATH`). A word that begins with `-`, a
+  `--session=ID` or anything but `on` and `off` after `-D` and `-W` does not fit. A writing call
+  runs once: `ccc` never repeats what a started program did, and the program may hand a call
+  back only before its first write.
 - The program gets `CCC_NO_FORWARD=1`, and a `ccc` that sees it passes nothing on. So it can
   hand a call back by starting `ccc` again, before it has read input or printed anything.
-- Only what reads may be listed (`passon.READING`). A line with any other command or option (one
-  that picks an account, uses the network, writes, starts or hands over) is refused and passes
-  nothing on. `command_center/passon.py` prints what is passed on and what is refused (exit 1).
+- Two tables in the code say what may be listed: the options of commands that only read
+  (`passon.READING`), and whole forms of `mark-done`, `name`, `set-aim`, `set-aim-eta` and
+  `tab-symbol`, which write (`passon.WRITING`). Any other line (one that picks an account, uses
+  the network, starts a job or hands over, any `config`) is refused and passes nothing on.
+  `command_center/passon.py` prints what is passed on and what is refused (exit 1).
 
 To switch it off, valid from the next call: empty the list, or create the file `off` beside it.
 
@@ -5858,7 +5865,7 @@ from the next question on.
 
 ```text
 command_center/
-  passon.py        passes listed reading calls on to another program; off by default
+  passon.py        passes listed calls on to another program; off by default
   callcount.py     one line per start of ccc: names, caller, cost; never a value
   config.py        paths + user tunables (~/.claude/command-center/config.toml)
   models.py        dataclasses, Status enum, pure formatters

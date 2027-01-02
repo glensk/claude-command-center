@@ -512,7 +512,7 @@ DEFAULTS: dict[str, object] = {
     # The command a held delivery names to start a cold session by hand; {session} is its id.
     # "" = `ccc resume {session}`.
     "cold_gate_start_line": "",
-    # Reading calls that another program answers (passon.py): its full path and that of the
+    # Calls that another program answers (passon.py): its full path and that of the
     # list with one form per line. "" or an empty list = ccc answers everything itself.
     "pass_on_program": "",
     "pass_on_list": "",
