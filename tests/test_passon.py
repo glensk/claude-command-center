@@ -68,13 +68,19 @@ def test_a_listed_call_is_passed_on_whole_and_never_in_a_circle(ccc: _Setup) -> 
     """Arguments, exit code or a part of the input lost; a call handed back for ever."""
     ccc.list.write_text("# forms\njobs -j\n")
     assert ccc.call("jobs", "-j") == (5, f"new jobs -j 1 {len(_BIG)}")
-    ccc.program.write_text(_BACK)
+    # Under another name: macOS may still be checking the program just started, and its
+    # checking service can crash when that file is changed.
+    back, config = ccc.program.with_name("back"), ccc.app / "config.toml"
+    back.write_text(_BACK)
+    back.chmod(0o755)
+    config.write_text(config.read_text().replace(str(ccc.program), str(back)))
     assert ccc.call("jobs", "-j") == (7, f"old jobs -j {len(_BIG)}")
 
 
 @pytest.mark.parametrize(
     "fault",
-    "empty no-list off missing not-executable no-format cut binary unset folder refused".split(),
+    """empty no-list off missing not-executable no-format zeros no-interpreter binary unset folder
+    refused""".split(),
 )
 def test_every_fault_leaves_the_answer_here(ccc: _Setup, fault: str) -> None:
     """A switched-off list or a broken program that fails a call instead of leaving it here."""
@@ -91,8 +97,10 @@ def test_every_fault_leaves_the_answer_here(ccc: _Setup, fault: str) -> None:
         ccc.program.chmod(0o644)
     elif fault == "no-format":
         ccc.program.write_text("no program")
-    elif fault == "cut":  # the first bytes of a real program
-        ccc.program.write_bytes(Path("/bin/ls").read_bytes()[:10])
+    elif fault == "zeros":  # not a real program cut short: macOS's checking service can crash on it
+        ccc.program.write_bytes(bytes(9000))
+    elif fault == "no-interpreter":
+        ccc.program.write_text("#!/made-up/nowhere\n")
     elif fault == "binary":
         ccc.list.write_bytes(b"jobs -j\n\xff\xfe\n")
     elif fault == "unset":
