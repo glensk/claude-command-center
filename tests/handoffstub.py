@@ -227,12 +227,14 @@ def _events(tmp_path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
-def _assert_refused_and_restored(world: World, token: str, tmp_path: Path, text: str) -> None:
+def _assert_refused_and_restored(
+    world: World, token: str, tmp_path: Path, text: str, *, notes: int = 0
+) -> None:
     assert not world.killed and not world.closed
     row = _row()
     assert row.close_token == token and row.close_requested_at > 0  # pending again
     assert text in _events(tmp_path)
-    assert not world.notes  # a routine refusal never notifies
+    assert len(world.notes) == notes  # a routine refusal never notifies
 
 
 # --- debt before the signal (tp#1595 B2) -------------------------------------------------

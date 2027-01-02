@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import signal
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,7 @@ from handoffstub import (
     _seed,
 )
 
-from command_center import cli, handoff_close, terminal
+from command_center import cli, config, handoff_close, terminal
 from command_center.models import now_ms
 from command_center.snapshot import PsRow
 from command_center.store import Store
@@ -110,7 +111,7 @@ def test_relay_drain_skips_a_bash_tool_shell_but_not_a_stop_hook(
         _assert_refused_and_restored(world, token, tmp_path, "running: run-stop-hook.sh — NOT")
         return
     assert handoff_close.run(_args()) == 1  # no Stop hook, but work the source still runs
-    _assert_refused_and_restored(world, token, tmp_path, "work is still in flight")
+    _assert_refused_and_restored(world, token, tmp_path, "work is still in flight", notes=1)
     assert (
         "DEBUG drain skipped Bash-tool shells: 5000 tail -f /home/me/.claude/hooks/x.log"
         in _events(tmp_path)
@@ -143,8 +144,30 @@ def test_a_source_with_running_work_is_not_closed(
 
     monkeypatch.setattr(handoff_close, "_revalidate", then_work)
     assert handoff_close.run(_args()) == 1
-    _assert_refused_and_restored(world, token, tmp_path, "work is still in flight")
+    _assert_refused_and_restored(world, token, tmp_path, "work is still in flight", notes=1)
     assert _row().close_bound == ""
+
+
+def test_a_tab_left_open_by_running_work_is_notified_once_per_handover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only ``events.log`` said that a handed-over tab stayed open. The sweep tries again
+    for as long as the work runs, and that must not notify each time; an old marker goes."""
+    world = _install(tmp_path, monkeypatch)
+    token = _seed()
+    monkeypatch.setattr(handoff_close, "_work_left", lambda *_a: "work is still in flight: 1 agent")
+    old = config.app_home() / "handoff_close_noticed" / "told-last-year"
+    old.parent.mkdir(parents=True)
+    old.touch()
+    os.utime(old, (1, 1))
+    for _ in range(2):
+        assert handoff_close.run(_args()) == 1
+        _assert_refused_and_restored(world, token, tmp_path, "work is still in flight", notes=1)
+    assert world.notes == [
+        f"{SRC[:8]}: handoff {TID}: work is still in flight: 1 agent — "
+        "it closes by itself once that work has ended, or close the tab yourself"
+    ]
+    assert [marker.name for marker in old.parent.iterdir()] == [TID]
 
 
 def test_a_stale_subagent_counter_does_not_keep_the_source_open(

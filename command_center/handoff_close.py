@@ -24,7 +24,8 @@ process is provably and stably idle. Token-scoped and process-bound:
    before the SIGTERM, then write the ``handoff:`` debt onto the still in-flight token
    (:meth:`Store.bind_close_debt`, a holder CAS) — a failed write refuses unsignalled, and
    a closer killed after the signal leaves the debt, never the old binding.
-   Last of all the background check (:func:`_work_left`): work still in flight refuses.
+   Last of all the background check (:func:`_work_left`): work still in flight refuses,
+   with one desktop notification per handover (:func:`_first_work_notice`).
 
 A refusal before the signal sends nothing, hands its own token back
 (:meth:`Store.restore_close`, no TTL: pending again), writes an ``events.log`` line and
@@ -109,6 +110,9 @@ DEBT_PREFIX = "handoff:"
 #: tp#3469 B3: a Ghostty close not confirmed by a re-query this many times (or, for an exited
 #: source's leftover, a failed query) retires the token with :data:`MANUAL_CLOSE`.
 GHOSTTY_MAX_ATTEMPTS = 3
+#: How long :func:`_first_work_notice` remembers a handover it has notified about.
+WORK_NOTICE_KEEP_SEC = 30 * 86400
+WORK_LEFT_ADVICE = "it closes by itself once that work has ended, or close the tab yourself"
 #: The events lines of an exited source whose terminal is not (or no longer) closed by ccc.
 ALREADY_CLOSED = "source gone, terminal already closed"
 MANUAL_CLOSE = "source gone, terminal unknown: close by hand if open"
@@ -695,6 +699,31 @@ def _work_left(adapter: ClaudeAdapter, session_id: str, bound: Bound) -> str:
     return "work is still in flight: " + "; ".join(reasons) if reasons else ""
 
 
+def _first_work_notice(transfer_id: str) -> bool:
+    """Is this handover's "work still runs" notification still to be sent? ``True`` once.
+
+    Every retry of the daemon sweep is a new process, so a marker file named by the transfer
+    remembers it: created exclusively, so of two closers one wins. Markers older than
+    :data:`WORK_NOTICE_KEEP_SEC` are removed here. ``False`` when it cannot be written: a
+    missing notification (the ``events.log`` line stays) beats one on every retry.
+    """
+    if not transfer_id or Path(transfer_id).name != transfer_id:
+        return False
+    folder = config.app_home() / "handoff_close_noticed"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / transfer_id).touch(exist_ok=False)
+    except OSError:  # there already, or not writable
+        return False
+    for old in folder.iterdir():
+        try:
+            if time.time() - old.stat().st_mtime > WORK_NOTICE_KEEP_SEC:
+                old.unlink()
+        except OSError:  # another closer tidied it
+            continue
+    return True
+
+
 def _bind_debt(claim: Claim, debt: Debt) -> None:
     """Record *debt* on the in-flight token BEFORE the signal; :class:`Refused` when not.
 
@@ -788,13 +817,21 @@ def _retire(claim: Claim) -> bool:
         return False
 
 
-def _refuse(claim: Claim | None, sid: str, tid: str, reason: str, *, keep: str = "") -> int:
-    """Log a refusal; with a *claim*, hand its token back first (bound to *keep*)."""
+def _refuse(  # pylint: disable=too-many-arguments
+    claim: Claim | None, sid: str, tid: str, reason: str, *, keep: str = "", advice: str = ""
+) -> int:
+    """Log a refusal; with a *claim*, hand its token back first (bound to *keep*).
+
+    With an *advice* it is a desktop notification as well, if the token went back pending."""
     from . import cli
 
     restored = _restore(claim, keep) if claim is not None else False
     return cli._close_now_abort(  # pylint: disable=protected-access
-        sid, f"handoff {tid}: {reason}", claim.armed_at if restored and claim else 0, notify=False
+        sid,
+        f"handoff {tid}: {reason}",
+        claim.armed_at if restored and claim else 0,
+        advice=advice,
+        notify=bool(advice) and restored,
     )
 
 
@@ -1368,7 +1405,8 @@ def close_source(
         return _break_refused(claim, debt, exc)  # nothing was signalled
     work = _work_left(adapter, sid, bound)
     if work:
-        return _refuse(claim, sid, claim.transfer_id, work, keep=claim.bound)
+        advice = WORK_LEFT_ADVICE if _first_work_notice(claim.transfer_id) else ""
+        return _refuse(claim, sid, claim.transfer_id, work, keep=claim.bound, advice=advice)
     try:
         signalled = cli._sigterm(bound.pid)  # pylint: disable=protected-access
         closed, why, attempted = False, unbound, False

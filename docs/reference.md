@@ -3402,7 +3402,9 @@ refuses arming on the source of a finalized handoff. The closer claims the sourc
 token, binds ONE live process (PID + start time), requires 10 s of stable idle, drains the
 Stop chain, revalidates, looks once more for background work (what `start` drains on; an
 uncertain answer counts as work), sends SIGTERM and closes the terminal; a refusal hands the
-token back. A capped transfer is finalized as metadata only: the source is never closed. The
+token back. The first refusal of a handover because work still runs is a desktop notification
+too; its retries are only logged. A capped transfer is finalized as metadata only: the source
+is never closed. The
 `ccc daemon` pass runs a handoff repair sweep EVERY pass, independent of reaping: it
 finalizes stranded `accepted` transfers and retries pending close tokens of finalized
 transfers (one closer spawn per source per 10 min); a kept `handoff:` close debt (signal
