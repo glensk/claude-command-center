@@ -47,6 +47,7 @@ from .bridge_target import (
     tab_for,
     tab_lock,
 )
+from .may_go_on import may_go_on, other_ways
 
 if TYPE_CHECKING:
     from .bridge_target import BridgeDeps
@@ -279,6 +280,10 @@ def run_answer(deps: BridgeDeps, session_id: str, raw: Any) -> dict[str, Any]:
                 strict=True,
             )
         )
+        seen = may_go_on(session_id, target.live.config_dir, path)
+        if not seen.go:  # an answer makes the session go on: never a large cold one
+            ways = other_ways(session_id, target.live.config_dir)
+            raise BridgeError(seen.says, f"session {session_id[:8]}, {seen.words()}\n{ways}")
         guard_user_active(deps, tab)
         anchor = cb.Anchor.take(path)
         deadline_start = deps.monotonic()

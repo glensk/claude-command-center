@@ -443,7 +443,7 @@ def _stub_cold_gate(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPa
         return
     from command_center import cold_gate
 
-    monkeypatch.setattr(cold_gate, "ask", lambda *_a: cold_gate.Answer(cold_gate.START))
+    monkeypatch.setattr(cold_gate, "ask", lambda *_a, **_k: cold_gate.Answer(cold_gate.START))
 
 
 @pytest.fixture(autouse=True)

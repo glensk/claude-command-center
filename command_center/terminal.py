@@ -1320,6 +1320,16 @@ def _job_row(session_id: str) -> tuple[Any, bool]:
         )
 
 
+def ask_in_new_tab(command: str) -> bool:
+    """Run *command*, which asks a person something, in a new tab that goes when it is done.
+    It starts no session by itself, so it leaves no receipt (:mod:`.attempts`)."""
+    command = f"{command} && exit"
+    mode = _launcher_mode()
+    if mode == LAUNCHER_TMUX:
+        return bool(_tmux_window(command))
+    return bool(_open_tab(command, tmux_fallback=False, backend=mode, env=surface_env()))
+
+
 def probe_launch() -> tuple[str, str]:
     """``ccc terminal-probe``: run the open-job ladder with a harmless marker command.
 

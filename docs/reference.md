@@ -1985,6 +1985,15 @@ kinds of delivery are held.** A script that only runs `exit 0` turns the check o
 session by hand; `{session}` stands for the session id. `""` (the default) names
 `ccc resume {session}`.
 
+**The same question before a session goes on.** `resume-job`, `start-job` of a job that has
+already run, `resume` without a terminal, `answer` and the automatic change of account at a
+limit ask it too, for the account the session would go on with, but only when its last answer
+had more than 100,000 tokens (or no readable figure). Anything but a yes is refused with the
+code `cold`, `unmeasured` or `no-answer` and the lines to type instead. On a terminal one key
+(`y`, within 60 s) goes on all the same; `resume-job` started without a terminal, as by a link,
+opens a tab that asks. At a limit a cold session goes on in a new one when `cc-relay.py` lies
+beside the gate script, else a notification names the lines. A new job is never asked about.
+
 **The prompt** is a fixed framing (the event is untrusted data from an outside party;
 re-check the source before acting) followed by your template with `{event}` =
 `{"source","sender","time","snippet","event_id"}` on one line — controls, bidi and
@@ -4518,7 +4527,7 @@ ccc quota -C 15                 # record the OpenCode Zen balance you read in th
 ccc quota -P                    # ask the OpenCode free tier for one reply (its only meter)
 ccc quota -p muse               # the Muse Code row: muse's own est. cost against muse_budget_usd
 ccc quota -n work -j -F rec.json  # relay successor account pick, frozen in rec.json (0600)
-ccc quota -n work -A private    # explicit override, recorded as decision=override
+ccc quota -n work -A private    # a named account: kept unless it is full and another has room
 ```
 
 On a terminal the report prints **one line per row**: every table row, API-credit row and
@@ -4546,6 +4555,11 @@ relay_switch_windows = ["seven_day"]  # gate windows: "seven_day" and/or "five_h
 By default only the weekly window counts, so a full five-hour window never moves a relay
 (an invalid value makes the pick exit 2, naming the key). A stale figure below the
 threshold, missing, malformed or unknown evidence, or both accounts full, means stay.
+
+`-A LABEL` names the account (`asked` in the document, decision `override`). It yields to
+another one only when it is proven full and the other one is proven to have room (decision
+`switch`). `start-job` and `resume-job` apply the same rule once more right before the start,
+to the account a job names; a stored handoff is held instead, never moved.
 
 A label in `claude_accounts_disabled` never hosts a successor: it is never a switch
 target, `-A` naming it exits 2, and a disabled base is left for the first enabled account

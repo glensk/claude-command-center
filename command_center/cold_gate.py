@@ -73,7 +73,7 @@ def script_path() -> Path:
     return config.claude_home() / "hooks" / "cold-gate.py"
 
 
-def ask(session_id: str, config_dir: str = "") -> Answer:
+def ask(session_id: str, config_dir: str = "", *, timeout: float = TIMEOUT_SEC) -> Answer:
     """Ask the gate about *session_id*; *config_dir* is the account it would run on (``""``
     = unknown, the script finds it). Never raises."""
     script = script_path()
@@ -90,11 +90,11 @@ def ask(session_id: str, config_dir: str = "") -> Answer:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=TIMEOUT_SEC,
+            timeout=timeout,
             check=False,
         ).returncode
     except subprocess.TimeoutExpired:
-        return Answer(NO_ANSWER, f"no answer within {TIMEOUT_SEC:g} s")
+        return Answer(NO_ANSWER, f"no answer within {timeout:g} s")
     except OSError as exc:
         return Answer(NO_ANSWER, f"cannot run the script ({type(exc).__name__})")
     known = _BY_EXIT.get(code)

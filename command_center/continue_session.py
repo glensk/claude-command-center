@@ -3646,8 +3646,24 @@ def _launch_hold(store: Store, transfer: Any) -> str:
     target = store.get(transfer.target_session)
     if target is not None and not target.draft:
         return ""
+    return _held(store, transfer)
+
+
+def _held(store: Store, transfer: Any) -> str:
+    """Why nobody but the user starts the successor of *transfer* now (``""`` = go on): the
+    cold gate about its source, or the account it was planned for is full by now."""
+    from . import quota
+
     answer = source_may_start(transfer)
-    return "" if answer.start else held_launch_text(store, transfer, answer)
+    if not answer.start:
+        return held_launch_text(store, transfer, answer)
+    other = quota.instead_of_full(transfer.target_label)
+    if not other:
+        return ""
+    return (
+        f"held: account {transfer.target_label} is full by now and {other} has room; a handoff "
+        f"is not moved, hand over anew\n{start_line_text(store, transfer)}"
+    )
 
 
 def successor_hold(store: Store, target_session: str) -> str:
@@ -3656,8 +3672,7 @@ def successor_hold(store: Store, target_session: str) -> str:
     to ask about, so it is held too."""
     for transfer in store.transfers_of(target_session):
         if transfer.target_session == target_session:
-            answer = source_may_start(transfer)
-            return "" if answer.start else held_launch_text(store, transfer, answer)
+            return _held(store, transfer)
     return f"held: job {target_session} belongs to no handoff, so --gate has nobody to ask about"
 
 

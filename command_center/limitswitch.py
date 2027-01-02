@@ -46,12 +46,18 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - see _direct
     _direct_run(__file__)
 
 
+# pylint: disable=wrong-import-position,ungrouped-imports  # the direct-run shim comes first
+import contextlib
+import os
+import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import accounts, config, quota
+from . import accounts, attempts, config, may_go_on, notify, quota
 from .adapters.claude import ClaudeAdapter, _assistant_text
 from .models import now_ms
 from .session_continue import parse_limit_message
@@ -78,6 +84,19 @@ BACKOFF_FAILED_MS = 10 * 60 * 1000  # the relauncher itself failed
 # How long a limit-switch claim keeps `resume.py` off the same session: the reset watcher
 # must not reap the tab a relaunch is about to reuse (Codex O2).
 RESUME_HOLD_MS = CLAIM_TTL_MS
+
+#: How long the program that opens a new session may take, within the claim's life.
+RELAY_SEC = 480
+#: What says "inside that session": the program for a new one is started from outside it.
+_SESSION_ENV = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_PID",
+    "CLAUDE_CONFIG_DIR",
+    "CCC_INTERNAL",
+)
 
 
 @dataclass(frozen=True)
@@ -239,20 +258,22 @@ def decide(  # pylint: disable=too-many-return-statements
     candidates = _authorized_targets(source_label, cfg)
     if not candidates:
         return Decision(False, f"no authorized target account for {source_label!r}")
-    ranked: list[tuple[float, str, str]] = []
+    judged = quota.judge_accounts([label for label, _ in candidates], now)
+    ranked: list[tuple[bool, float, str, str]] = []
     for label, target_dir in candidates:
         available, urgency = _quota_rank(label, model, now)
         if not available:
             continue
-        ranked.append((urgency, label, target_dir))
+        ranked.append((not judged[label][0], urgency, label, target_dir))
     if not ranked:
         return Decision(
             False,
             "every authorized account is rate-limited too",
             backoff_ms=BACKOFF_NO_TARGET_MS,
         )
-    ranked.sort(key=lambda row: row[0], reverse=True)
-    _, label, target_dir = ranked[0]
+    # One over the threshold comes last: taken only when no other has anything left.
+    ranked.sort(key=lambda row: row[:2], reverse=True)
+    _, _, label, target_dir = ranked[0]
     return Decision(
         True, f"{source_label} is rate-limited; {label} still has quota", label, target_dir
     )
@@ -426,6 +447,14 @@ def _run(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
         store.set_limit_switch_state(
             session_id, "claimed", reason=decision.reason, target=decision.target_config_dir
         )
+    transcript = transcript_path or adapter.transcript_path(cwd, session_id, source)
+    seen = (
+        may_go_on.may_go_on(session_id, decision.target_config_dir, transcript)
+        if transcript is not None
+        else may_go_on.Seen(may_go_on.NO_ANSWER, why="its transcript was not found")
+    )
+    if not seen.go:
+        return _new_session(session_id, decision, seen)
     ok, detail = _dispatch(session_id, decision, obs)
     with Store() as store:
         if ok:
@@ -445,6 +474,76 @@ def _run(  # pylint: disable=too-many-locals,too-many-return-statements,too-many
                 retry_not_before=now_ms() + BACKOFF_BUSY_MS,
             )
     return ok, detail
+
+
+def _relay(session_id: str, label: str) -> tuple[str, str]:
+    """Hand the work to a NEW session on *label*: ``(state, words)``, asked for ONCE.
+
+    Like a person who types the line in another shell: none of the variables of the session
+    it may be started from. ``dispatched`` = it is there, ``refused`` = nothing was started,
+    ``claimed`` = nobody can tell, so nobody asks again."""
+    script = may_go_on.relay_script()
+    if script is None:
+        return "refused", "no program to hand it to a new session is installed"
+    env = {k: v for k, v in os.environ.items() if k not in _SESSION_ENV}
+    argv = [sys.executable, str(script), "-R", session_id, "-t", label]
+    with tempfile.TemporaryFile() as said:  # no pipe: the new session may keep it open
+        try:
+            code = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=said,
+                stderr=subprocess.STDOUT,
+                env=env,
+                timeout=RELAY_SEC,
+                check=False,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            return "claimed", f"no answer within {RELAY_SEC} s"
+        except OSError as exc:
+            return "refused", f"cannot run {script.name} ({type(exc).__name__})"
+        said.seek(0)
+        words = " ".join(said.read(20_000).decode("utf-8", "replace").split())[-300:]
+    with Store() as store:
+        row = store.get(session_id)
+    if code == 0 or (row is not None and row.handed_off_to):
+        return "dispatched", words
+    return ("refused" if code in (2, 4) else "claimed"), f"exit {code}: {words}"
+
+
+def _new_session(session_id: str, decision: Decision, seen: may_go_on.Seen) -> tuple[bool, str]:
+    """The limit of a session that may not go on: a cold one goes on in a new session, of
+    the others only a notice tells. One attempt for each limit."""
+    label = decision.target_label
+    why = f"session {session_id[:8]}, {seen.words()}"
+    waiting = attempts.in_the_way(session_id)
+    if seen.says != may_go_on.COLD:
+        state, words = "refused", "not moved"
+    elif waiting is not None:
+        state, words = "claimed", attempts.text(waiting)
+    else:
+        state, words = _relay(session_id, label)
+    detail = f"new session on {label}: {words} ({why})"
+    with Store() as store:
+        store.set_limit_switch_state(
+            session_id,
+            state,
+            reason=detail,
+            count_success=state == "dispatched",
+            day=_today(),
+            now=now_ms(),
+        )
+    if state == "dispatched":
+        return True, detail
+    sure = "" if state == "refused" else " A new session may still come: look for its tab first."
+    ways = may_go_on.other_ways(session_id, decision.target_config_dir)
+    with contextlib.suppress(Exception):
+        notify.notify(
+            "ccc: session at its limit",
+            f"{why}. {words}.{sure}\n{ways}",
+            config.load_config().notify,
+        )
+    return False, detail
 
 
 def _dispatch(session_id: str, decision: Decision, obs: HaltObservation) -> tuple[bool, str]:
@@ -476,7 +575,6 @@ def _dispatch(session_id: str, decision: Decision, obs: HaltObservation) -> tupl
     # `cmd_switch_account` reports WHY it refuses on stderr, and this worker is detached
     # with its streams sent to /dev/null — so capture them and keep the reason. Without it
     # the log says only "refused", which is precisely the question the log exists to answer.
-    import contextlib  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
     import io  # noqa: PLC0415  # pylint: disable=import-outside-toplevel
 
     captured = io.StringIO()

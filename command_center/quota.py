@@ -3273,7 +3273,7 @@ def _leave_disabled(
     return base, STAY, f"{gone}; no enabled account"
 
 
-def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
+def pick_account(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
     base: str,
     rows: dict[str, ProviderQuota],
     *,
@@ -3326,6 +3326,12 @@ def pick_account(  # pylint: disable=too-many-arguments,too-many-locals
     if override:
         account, decision = override, OVERRIDE
         reason = f"explicit -A {override} (base {base})"
+        doc["asked"] = override
+        # A program named it: full there and room elsewhere, and it yields.
+        roomy = next((lbl for lbl in enabled if _has_room(evidence[lbl], thr)), "")
+        if full[override] and roomy:
+            account, decision = roomy, SWITCH
+            reason = f"{override} was asked for and is full; {roomy} at {_pct(evidence[roomy])}"
     elif base in off:
         account, decision, reason = _leave_disabled(base, enabled, evidence, full, thr)
     elif not full[base]:
@@ -3389,6 +3395,19 @@ def judge_accounts(labels: Iterable[str], now: int) -> dict[str, tuple[bool, boo
         label: (_source_full(ev, threshold), _has_room(ev, threshold))
         for label, ev in evidence.items()
     }
+
+
+def instead_of_full(label: str, now: int | None = None) -> str:
+    """The enabled account to take instead of *label*: ``""`` unless *label* is proven full
+    and another one is proven to have room (the pick's own rule, cache only)."""
+    labels = list(config.claude_config_dirs())
+    if label not in labels or len(labels) < 2:
+        return ""
+    judged = judge_accounts(labels, int(time.time()) if now is None else now)
+    if not judged[label][0]:
+        return ""
+    off = config.claude_disabled_accounts()
+    return next((lbl for lbl in labels if lbl != label and lbl not in off and judged[lbl][1]), "")
 
 
 def read_frozen_pick(path: Path) -> dict[str, Any] | None:

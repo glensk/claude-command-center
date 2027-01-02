@@ -2954,6 +2954,15 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
             return fail("the session is no longer halted — nothing to recover")
         if halt_id and str(record.get("uuid") or "") != halt_id:
             return fail("a different halt is now current — re-deciding rather than killing")
+        from . import may_go_on
+
+        found = livestatus.project_transcript(
+            Path(target).expanduser() / "projects", cwd, session_id
+        )
+        if found is not None:
+            seen = may_go_on.may_go_on(session_id, target, found)
+            if not seen.go:
+                return fail(f"{seen.says}: {seen.words()}")
     # (6d) EVERY switch that was not forced, last before the signal: an agent or a background
     # command started during the wait would die with the process.
     if auto or not force:
@@ -3390,8 +3399,16 @@ def cmd_resume(args: argparse.Namespace) -> int:  # pylint: disable=too-many-ret
     # TTY the resumed session would run headless for a single turn and exit instead of
     # opening for the user. Hand it to a real tab; refuse if none can be opened.
     if not has_terminal():
-        from . import terminal
+        from . import may_go_on, terminal
 
+        # Whoever has no terminal is a program: it never wakes a large cold session.
+        stored = session.cwd if session else ""
+        found = None if profile else _adapter().transcript_path(stored, args.session_id, config_dir)
+        seen = may_go_on.may_go_on(args.session_id, config_dir, found) if found else None
+        if seen is not None and not seen.go:
+            ways = may_go_on.other_ways(args.session_id, config_dir)
+            print(f"error: {seen.says}: {seen.words()}\n{ways}", file=sys.stderr)
+            return 1
         if terminal.resume_in_new_tab(
             cwd, args.session_id, config_dir, no_codex=no_codex, launch_profile=profile
         ):
@@ -4930,6 +4947,47 @@ def _start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many-re
             if held:
                 print(held, file=sys.stderr)
                 return continue_session.EXIT_HELD
+        # (0f) The account and the warmth, as late as possible too. The account of a handoff's
+        # successor was planned with it and stays; a launch profile bills another route.
+        moved = ""
+        if not handoff_successor and not profile:
+            from . import may_go_on
+
+            def cannot_move(other: str) -> str:
+                if resume and not accounts.transcripts_are_one_file(
+                    _job_transcript(session.cwd, cwd, args.session_id, config_dir),
+                    args.session_id,
+                    config_dir or str(accounts.default_config_dir()),
+                    other,
+                ):
+                    return "the other account does not see its transcript"
+                if _start_job_trust_refusal(args.session_id, other, cwd, cwd, mode=trust_mode):
+                    return "its folder is not trusted there"
+                return _wrong_login(other)
+
+            ruling = may_go_on.rule(
+                args.session_id,
+                may_go_on.START_JOB,
+                config_dir or str(accounts.default_config_dir()),
+                transcript=_job_transcript(session.cwd, cwd, args.session_id, config_dir)
+                if resume
+                else None,
+                cannot_move=cannot_move,
+                attended=trust_mode == "manual",
+            )
+            if ruling.refusal:
+                if trust_mode == "auto":
+                    store.update_fields(args.session_id, fire_at=0)  # disarm, keep the draft
+                print(f"error: {ruling.code}: {ruling.refusal}", file=sys.stderr)
+                if trust_mode != "manual":  # nobody looks at this tab
+                    _notify_switch(f"job {args.session_id[:8]} not started: {ruling.refusal}")
+                return 1
+            if ruling.note:
+                print(ruling.note, file=sys.stderr)
+            if not accounts.same_config_dir(
+                ruling.config_dir, config_dir or str(accounts.default_config_dir())
+            ):
+                moved = config_dir = ruling.config_dir
         # (b) promote ATOMICALLY: with several possible launchers (the park waiter, a
         # daemon dispatch tab, a manual start-job) exactly one may pass this line.
         # os.getpid(): _exec_in replaces THIS process with claude, so this pid is the
@@ -4951,6 +5009,8 @@ def _start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many-re
                 file=sys.stderr,
             )
             return 1
+        if moved:
+            store.update_fields(args.session_id, config_dir=moved)
         from . import attempts, terminal
 
         began = terminal.pid_start(os.getpid())
@@ -5038,6 +5098,27 @@ def _start_job(  # pylint: disable=too-many-locals,too-many-branches,too-many-re
         print(f"error: could not launch job {args.session_id}: {exc}", file=sys.stderr)
         return 1
     return 0  # unreachable on success (execvp replaced the process); keeps the type checker happy
+
+
+def _wrong_login(config_dir: str) -> str:
+    """Why the account at *config_dir* is not logged in as the one it is pinned to, or ``""``."""
+    from . import accounts
+
+    label = accounts.account_label(config_dir)
+    expected = config.claude_account_email_map().get(label)
+    if expected and accounts.account_email(config_dir) != expected:
+        return f"{label} is not logged in as {expected}"
+    return ""
+
+
+def _job_transcript(stored: str, cwd: str, session_id: str, config_dir: str) -> Any:
+    """The transcript that made the start of a job a resume (``_cwd_transcript_exists``)."""
+    from pathlib import Path
+
+    base = Path(config_dir).expanduser() if config_dir else config.claude_home()
+    return livestatus.project_transcript(
+        base / "projects", stored or "", session_id
+    ) or livestatus.project_transcript(base / "projects", cwd or "", session_id)
 
 
 def _cwd_transcript_exists(cwd: str, session_id: str, config_dir: str = "") -> bool:
@@ -5978,7 +6059,8 @@ def _quota_pick(args: argparse.Namespace, now: int) -> int:
         override = quota.resolve_account(args.account, labels) if args.account else ""
         doc = quota.read_frozen_pick(freeze) if freeze is not None else None
         if doc is not None:
-            if doc["base"] != base or (override and doc["account"] != override):
+            asked = (doc["account"], doc.get("asked"))
+            if doc["base"] != base or (override and override not in asked):
                 raise quota.PickError(
                     f"frozen pick {freeze} names base {doc['base']} → {doc['account']}, "
                     f"not this request (base {base}{f', -A {override}' if override else ''})"
@@ -6892,6 +6974,34 @@ def _resume_job(  # pylint: disable=too-many-locals,too-many-branches
             f"no recorded conversation for {sid} — it never had a turn (or its transcript "
             "was deleted), so it cannot be resumed.",
         )
+    if not accounts.session_launch_profile(session):
+        from . import may_go_on
+
+        def cannot_move(other: str) -> str:
+            if recovery is not None:
+                return "its last move there ended at the choice of accounts"
+            if not accounts.transcripts_are_one_file(transcript, sid, source or target, other):
+                return "the other account does not see its transcript"
+            if not accounts.is_trusted(other, exec_cwd, ancestors=True):
+                return "its folder is not trusted there"
+            return _wrong_login(other)
+
+        named = target or source or str(accounts.default_config_dir())
+        ruling = may_go_on.rule(
+            sid, may_go_on.RESUME_JOB, named, transcript=transcript, cannot_move=cannot_move
+        )
+        if ruling.refusal:
+            plain = not label and prompt is None and not getattr(args, "json", False)
+            if plain and not has_terminal() and not os.environ.get("CLAUDECODE"):
+                # A click on a link: nobody saw the question, so a tab asks it.
+                if terminal.ask_in_new_tab(f"ccc resume-job {sid}"):
+                    raise BridgeError(ruling.code, f"{ruling.refusal}\na tab asks now")
+            raise BridgeError(ruling.code, ruling.refusal)
+        if ruling.note:
+            print(ruling.note, file=sys.stderr)
+        if not accounts.same_config_dir(ruling.config_dir, named):
+            target = ruling.config_dir
+            label = accounts.account_label(target)
     cross = bool(label) and not (source and accounts.same_config_dir(source, target))
     if cross:
         shared = [target, source] if source else [target]

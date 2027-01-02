@@ -235,6 +235,8 @@ SITES: dict[Key, tuple[int, str]] = {
         1,
         "exempt: shell line `ccc fire-await <group> <token>`; the prompt is ledgered at P7",
     ),
+    ("terminal", "ask_in_new_tab", "_tmux_window"): (1, "exempt: a question to a person"),
+    ("terminal", "ask_in_new_tab", "_open_tab"): (1, "exempt: a question to a person"),
     ("terminal", "probe_launch", "_tmux_window"): (
         1,
         "exempt: `ccc terminal-probe` prints a marker; no Claude session",

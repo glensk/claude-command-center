@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from bridgestub import SID, World, answer, ask, question, run_cli, user
 
-from command_center import bridge_answer
+from command_center import bridge_answer, may_go_on
 from command_center.adapters import claude_bridge as cb
 from command_center.adapters.claude_agents import AgentEntry
 from command_center.bridge_json import BridgeError
@@ -230,6 +230,20 @@ def test_no_pending_picker_is_decision_changed(
     payload = {"decision_id": did, "answers": [{"question_index": 0, "option_indices": [0]}]}
     code, env, _err = _answer(world, monkeypatch, capsys, payload)
     assert code == 1 and env is not None and env["error"]["code"] == "decision_changed"
+
+
+def test_a_large_cold_session_gets_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression: an answer from elsewhere read a large cold session again at full price."""
+    world = _world(tmp_path, [COLOUR])
+    cold = may_go_on.Seen(may_go_on.COLD, 150_000)
+    monkeypatch.setattr(bridge_answer, "may_go_on", lambda *_a: cold)
+    picked = [{"question_index": 0, "option_indices": [1]}]
+    payload = {"decision_id": _decision_id(world), "answers": picked}
+    code, env, _err = _answer(world, monkeypatch, capsys, payload)
+    assert code == 1 and env is not None and env["error"]["code"] == "cold"
+    assert f"ccc resume {SID}" in env["error"]["message"] and not world.keys
 
 
 def test_not_waiting_is_refused(

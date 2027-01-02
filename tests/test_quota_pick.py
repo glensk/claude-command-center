@@ -301,7 +301,7 @@ def test_quota_pick_refreshes_each_account_once(
 def test_quota_pick_explicit_override_wins_and_is_logged(
     meter: _Usage, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    meter.set("work", 10.0, 10.0)
+    meter.set("work", 99.0, 99.0)  # no account with room to yield to
     meter.set("private", 99.0, 99.0)
     code, out = _pick(capsys, account="private")
     assert code == 1  # honoured, but the caller learns the chosen account is full
