@@ -100,6 +100,41 @@ def test_drain_clears_a_stale_subagent_counter(
         assert store.active_subagents(SID) == 0
 
 
+@pytest.mark.parametrize("verb", ["drain", "state"])
+def test_a_start_counted_between_judging_and_reset_survives(  # pylint: disable=too-many-positional-arguments
+    fixture_session: _Adapter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    verb: str,
+) -> None:
+    """Regression: clearing a stale counter wiped an agent counted after the judgement, and
+    the session then read as clear."""
+    clean = tmp_path / "clean.jsonl"
+    clean.write_text('{"type": "user", "message": {"content": "hi"}}\n', encoding="utf-8")
+    fixture_session.transcript = clean
+    monkeypatch.setattr(claude_adapter, "_children_map", dict)
+    with Store() as store:
+        store.update_fields(SID, active_subagents=1, subagent_started_at=1)
+    judge = inflight.counter_split
+    starts = [1]
+
+    def judge_then_start(*args: Any) -> tuple[int, int]:
+        verdict = judge(*args)
+        if starts:
+            with Store() as other:
+                other.bump_subagents(SID, starts.pop())
+        return verdict
+
+    monkeypatch.setattr(inflight, "counter_split", judge_then_start)
+    wait = ["-t", "0"] if verb == "drain" else []
+    cli.main(["continue-session", verb, "-s", SID, "-j", *wait])
+    data = json.loads(capsys.readouterr().out)
+    assert (data if verb == "drain" else data["inflight"])["clear"] is False
+    with Store() as store:
+        assert store.active_subagents(SID) == 2
+
+
 def test_unreadable_transcript_never_drains(
     fixture_session: _Adapter,
     monkeypatch: pytest.MonkeyPatch,

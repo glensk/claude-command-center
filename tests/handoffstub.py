@@ -12,6 +12,7 @@ import transcriptstub
 from transcriptstub import TranscriptWorld
 
 from command_center import cli, handoff_close, terminal
+from command_center.adapters import claude as claude_adapter
 from command_center.models import LiveSession, now_ms
 from command_center.snapshot import PsRow
 from command_center.store import Store
@@ -78,6 +79,13 @@ class World(TranscriptWorld):  # pylint: disable=too-many-instance-attributes
     ghostty_close_times_out: bool = False
     #: Per-pid start stamps (``pid_start``) ahead of ``starts`` / START.
     pid_starts: dict[int, str] = field(default_factory=dict)
+
+    def children(self) -> dict[int, list[tuple[int, str]]]:
+        """The process tree of ``table``, as the adapter's scan gives it."""
+        out: dict[int, list[tuple[int, str]]] = {}
+        for pid, row in self.table.items():
+            out.setdefault(row.ppid, []).append((pid, row.command))
+        return out
 
 
 def _barrier(enabled: bool) -> None:
@@ -183,6 +191,7 @@ def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, barrier: bool =
 
     monkeypatch.setattr(cli.ClaudeAdapter, "discover_raw", _discover_raw)
     monkeypatch.setattr(cli.ClaudeAdapter, "transcript_path", lambda *_a, **_k: transcript)
+    monkeypatch.setattr(claude_adapter, "_children_map", world.children)
     monkeypatch.setattr(cli.os, "kill", _kill)
     monkeypatch.setattr(cli, "_DRAIN_POLL_SEC", 0.0)
     monkeypatch.setattr(cli, "_notify_close_now", world.notes.append)

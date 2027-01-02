@@ -24,6 +24,7 @@ process is provably and stably idle. Token-scoped and process-bound:
    before the SIGTERM, then write the ``handoff:`` debt onto the still in-flight token
    (:meth:`Store.bind_close_debt`, a holder CAS) — a failed write refuses unsignalled, and
    a closer killed after the signal leaves the debt, never the old binding.
+   Last of all the background check (:func:`_work_left`): work still in flight refuses.
 
 A refusal before the signal sends nothing, hands its own token back
 (:meth:`Store.restore_close`, no TTL: pending again), writes an ``events.log`` line and
@@ -606,9 +607,10 @@ def _drain(bound: Bound, cfg: config.Config, sid: str = "", *, relay: bool = Tru
     Every caller runs it only after the stable-idle proof. A *relay* close (the handoff
     worker — the default) skips Claude Code Bash-tool shells and their subtrees
     (``skip_bash_tool_shells``): an older background shell whose argv mentions ``hooks/``
-    is no Stop hook and does not protect a relayed source. The skipped shells are named on
-    a ``DEBUG`` events line of *sid*; a refusal lists only counted processes. ``ccc close``
-    (:mod:`command_center.bridge_close`) passes ``relay=False`` and keeps counting them.
+    is no Stop hook; whether it is work is :func:`_work_left`'s question. The
+    skipped shells are named on a ``DEBUG`` events line of *sid*; a refusal lists only
+    counted processes. ``ccc close`` (:mod:`command_center.bridge_close`) passes
+    ``relay=False`` and keeps counting them.
     """
     from . import cli, hooks, terminal
 
@@ -675,6 +677,22 @@ def _revalidate(
         raise Refused("the close token changed hands", "close_in_flight")
     if observe(adapter, claim.session_id, bound, patient=patient) != stamp:
         raise Refused("source transcript changed before the signal", "stale_evidence")
+
+
+def _work_left(adapter: ClaudeAdapter, session_id: str, bound: Bound) -> str:
+    """Why background work would die with the bound source ("" = none): the in-flight
+    inventory its handoff drained on. An uncertain answer is a reason too, except the missing
+    transcript of an orphan (:func:`observe` proved that it never got a prompt)."""
+    from . import continue_session, inflight
+
+    src = continue_session.Source(
+        session_id, pid=bound.pid, transcript=bound.transcript, outside=True
+    )
+    with Store() as store:
+        reasons = continue_session.peek_inventory(adapter, store, src).reasons
+    if bound.orphan and bound.transcript is None:
+        reasons = [reason for reason in reasons if reason != inflight.REASON_NO_TRANSCRIPT]
+    return "work is still in flight: " + "; ".join(reasons) if reasons else ""
 
 
 def _bind_debt(claim: Claim, debt: Debt) -> None:
@@ -1348,6 +1366,9 @@ def close_source(
         _guard_planned_break(claim, bound, stamp)
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return _break_refused(claim, debt, exc)  # nothing was signalled
+    work = _work_left(adapter, sid, bound)
+    if work:
+        return _refuse(claim, sid, claim.transfer_id, work, keep=claim.bound)
     try:
         signalled = cli._sigterm(bound.pid)  # pylint: disable=protected-access
         closed, why, attempted = False, unbound, False

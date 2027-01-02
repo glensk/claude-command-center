@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import json
+import signal
 from pathlib import Path
 
 import pytest
+import transcriptstub
 from handoffstub import _barrier
 
 from command_center import cli
+from command_center.adapters import claude as claude_adapter
 from command_center.models import CloseClaim
 from command_center.store import Store
 
@@ -17,6 +21,16 @@ _CLOSE_PID = 4321
 
 
 _CLOSE_START = "Tue Sep  2 23:00:00 2026"
+
+
+@pytest.fixture(autouse=True, name="transcript")
+def _idle_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The session's transcript after one finished turn; its claude has no child process."""
+    path = tmp_path / "s1.jsonl"
+    path.write_text(json.dumps(transcriptstub.reply("s1", "a1", "done")) + "\n", encoding="utf-8")
+    monkeypatch.setattr(cli.ClaudeAdapter, "transcript_path", lambda *_a, **_k: path)
+    monkeypatch.setattr(claude_adapter, "_children_map", lambda: {})
+    return path
 
 
 def _no_settle(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -55,8 +69,6 @@ def test_close_now_sigterms_the_bound_pid_once_the_chain_is_drained(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The proven-drained path: SIGTERM the --pid the hook bound, then close its tab."""
-    import signal
-
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
     _barrier(True)
     _no_settle(monkeypatch)
@@ -257,6 +269,89 @@ def test_close_now_transient_refusal_restores_the_arm_bound_to_the_process(
     assert notes and "re-armed until" in notes[0] and "NEXT turn" in notes[0]
     log = (tmp_path / "command-center" / "events.log").read_text(encoding="utf-8")
     assert "NOT closed (re-armed)" in log
+
+
+def _add(transcript: Path, *records: dict[str, object]) -> None:
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.writelines(json.dumps(record) + "\n" for record in records)
+
+
+_AGENT_LAUNCH: dict[str, object] = {
+    "toolUseResult": {"status": "async_launched", "agentId": "agent1"}
+}
+
+
+@pytest.mark.parametrize("appears", ["counted", "launched", "unreadable", "check_fails"])
+def test_close_now_leaves_a_session_with_running_work_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transcript: Path, appears: str
+) -> None:
+    """Regression: an agent inside the session died with a close after the turn. Work that
+    shows up during the Stop wait, or an uncertain answer, hands the arm back instead."""
+    notes = _setup_close(tmp_path, monkeypatch)
+    killed, closed = _no_tab_effects(monkeypatch)
+
+    def wait(*_a: object, **_k: object) -> tuple[str, list[str]]:
+        if appears == "counted":
+            with Store() as store:
+                store.bump_subagents("s1", 1)
+        elif appears == "launched":
+            _add(transcript, _AGENT_LAUNCH)
+        elif appears == "unreadable":
+            transcript.write_text("not json\n{}\n", encoding="utf-8")
+        else:
+            monkeypatch.setattr(Store, "active_subagents", lambda *_a: 1 // 0)
+        return "drained", []
+
+    monkeypatch.setattr(cli, "_wait_for_stop_drain", wait)
+    claim = _claimed_arm()
+    assert cli.cmd_close_now(_close_args(claim)) == 1
+    assert not killed and not closed
+    assert _arm_row() == (claim.armed_at, claim.token, _CLOSE_BOUND)
+    assert "background work" in notes[0] and "re-armed until" in notes[0]
+
+
+def test_close_now_closes_over_finished_work_and_mere_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transcript: Path
+) -> None:
+    """A session that closes itself is not held open by reported-back work, by the counter
+    of an agent that stopped unreported long ago, or by its own timer and doorbells."""
+    _setup_close(tmp_path, monkeypatch)
+    killed, closed = _no_tab_effects(monkeypatch)
+    monkeypatch.setattr("command_center.staffrole.adopted_role", lambda _sid: "dev-1")
+    waits = {
+        "timer": "/home/me/.claude/hooks/cc-keepwarm.sh 3300",
+        "wake": "tp wake-wait -S s1",
+        "staff": "staff wait -a dev-1",
+    }
+    done = "<task-notification><task-id>{}</task-id><status>completed</status></task-notification>"
+    _add(transcript, _AGENT_LAUNCH, {"toolUseResult": {"backgroundTaskId": "bash1"}})
+    for task in ("agent1", "bash1"):
+        _add(transcript, transcriptstub.prompt("s1", f"n-{task}", done.format(task)))
+    for task, command in waits.items():
+        use = {"type": "tool_use", "id": f"t-{task}", "name": "Bash", "input": {"command": command}}
+        result = {"type": "tool_result", "tool_use_id": f"t-{task}"}
+        _add(
+            transcript,
+            {"type": "assistant", "message": {"content": [use]}},
+            {
+                "type": "user",
+                "message": {"content": [result]},
+                "toolUseResult": {"backgroundTaskId": task},
+            },
+        )
+    shells = [
+        (
+            6000 + index,
+            f"/bin/zsh -c source /x/shell-snapshots/snapshot-1.sh && eval '{command}' < /dev/null",
+        )
+        for index, command in enumerate(waits.values())
+    ]
+    monkeypatch.setattr(claude_adapter, "_children_map", lambda: {_CLOSE_PID: shells})
+    claim = _claimed_arm()
+    with Store() as store:
+        store.update_fields("s1", active_subagents=1, subagent_started_at=1)
+    assert cli.cmd_close_now(_close_args(claim)) == 0
+    assert killed == [(_CLOSE_PID, signal.SIGTERM)] and closed == ["w0t1p0:FRESH"]
 
 
 def _holder_row() -> tuple[int, str]:
@@ -683,8 +778,6 @@ def test_close_now_drains_past_claude_codes_hardened_git_call(
     Its argv disables every git hook by name, so the `hook` over-match counted it. Now the
     real waiter sees two clean scans and closes; a real hook beside it still refuses, named.
     """
-    import signal
-
     from command_center import config, snapshot, terminal
     from command_center.snapshot import PsRow
 
@@ -724,8 +817,6 @@ def test_close_now_sigterms_a_fresh_live_pid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Barrier OFF (the escape hatch): a fresh, matching, alive Claude PID is SIGTERM'd."""
-    import signal
-
     from command_center.models import LiveSession
 
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))

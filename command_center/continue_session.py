@@ -185,13 +185,16 @@ def _own_ancestry() -> frozenset[int]:
     return frozenset(chain)
 
 
-def _clear_stale_counter(store: Store, session_id: str, stale: int) -> None:
-    """Reset a stale SubagentStart/SubagentStop counter and say so (stderr: JSON stays clean)."""
-    store.reset_subagents(session_id)
+def _clear_stale_counter(store: Store, session_id: str, inv: Inventory) -> bool:
+    """Reset the stale SubagentStart/SubagentStop counter *inv* judged and say so (stderr:
+    JSON stays clean). ``False``: the counter moved since, so nothing was reset."""
+    if not store.reset_judged_subagents(session_id, *inv.judged_counter):
+        return False
     print(
-        f"note: stale subagent counter ({stale}) cleared — no launch record pending",
+        f"note: stale subagent counter ({inv.stale_counter}) cleared — no launch record pending",
         file=sys.stderr,
     )
+    return True
 
 
 def peek_inventory(adapter: ClaudeAdapter, store: Store, src: Source) -> Inventory:
@@ -211,10 +214,11 @@ def peek_inventory(adapter: ClaudeAdapter, store: Store, src: Source) -> Invento
 
 
 def inventory(adapter: ClaudeAdapter, store: Store, src: Source) -> Inventory:
-    """The in-flight inventory of *src* (store counter included; a stale one is reset)."""
+    """The in-flight inventory of *src* (store counter included; a stale one is reset, one
+    that moved since the verdict is judged anew)."""
     inv = peek_inventory(adapter, store, src)
-    if inv.stale_counter:
-        _clear_stale_counter(store, src.session_id, inv.stale_counter)
+    if inv.stale_counter and not _clear_stale_counter(store, src.session_id, inv):
+        return peek_inventory(adapter, store, src)
     return inv
 
 
@@ -347,7 +351,7 @@ def _drain_source(
         ignore=src.ignore,
         active_subagents=lambda: store.active_subagents(src.session_id),
         subagent_started_at=lambda: store.subagent_started_at(src.session_id),
-        on_stale_counter=lambda n: _clear_stale_counter(store, src.session_id, n),
+        on_stale_counter=lambda inv: _clear_stale_counter(store, src.session_id, inv),
         disposable_shell=inflight.own_wake_wait(src.session_id),
         ended_agents=src.outside,
     )

@@ -133,6 +133,8 @@ class Inventory:
     # Counter excess older than the grace window: ignored for the verdict, and the caller
     # resets the store counter (not part of ``to_dict``).
     stale_counter: int = 0
+    # The store counter and start stamp the verdict was made on: a reset clears only these.
+    judged_counter: tuple[int, int | None] = (0, None)
     # :func:`drain`: the processes its last readable process-table walk saw running (process
     # reasons + unknown processes); kept across polls whose ``ps`` failed (not in ``to_dict``).
     seen_running: list[str] = field(default_factory=list)
@@ -855,7 +857,12 @@ def _inventory(  # pylint: disable=too-many-arguments
         now_ms=now_ms,
         disposable_shell=disposable_shell,
     )
-    return Inventory(items=items, reasons=reasons, stale_counter=stale)
+    return Inventory(
+        items=items,
+        reasons=reasons,
+        stale_counter=stale,
+        judged_counter=(active_subagents, subagent_started_at),
+    )
 
 
 def drain(  # pylint: disable=too-many-arguments
@@ -868,7 +875,7 @@ def drain(  # pylint: disable=too-many-arguments
     ignore: frozenset[int] = frozenset(),
     active_subagents: Callable[[], int] | None = None,
     subagent_started_at: Callable[[], int | None] | None = None,
-    on_stale_counter: Callable[[int], None] | None = None,
+    on_stale_counter: Callable[[Inventory], bool] | None = None,
     disposable_shell: Callable[[str], bool] | None = None,
     ended_agents: bool = False,
 ) -> tuple[bool, Inventory]:
@@ -876,7 +883,8 @@ def drain(  # pylint: disable=too-many-arguments
 
     *poll* below 3 s gains nothing: the adapter caches the process table for 3 s.
     *active_subagents* and *subagent_started_at* are re-read on every poll (the store
-    counter moves); *on_stale_counter* is called with the stale excess when one is found.
+    counter moves); *on_stale_counter* gets each inventory with a stale excess. ``False`` from
+    it: the counter moved after the verdict, so the inventory is taken again at once.
     The returned inventory's ``seen_running`` holds what the last poll with a readable
     process table saw running (a poll whose ``ps`` failed and saw nothing keeps it).
     *disposable_shell* goes to every poll (:func:`inventory`; ``continue-session`` passes
@@ -897,8 +905,8 @@ def drain(  # pylint: disable=too-many-arguments
             disposable_shell=disposable_shell,
             ended_agents=ended_agents,
         )
-        if inv.stale_counter and on_stale_counter is not None:
-            on_stale_counter(inv.stale_counter)
+        if inv.stale_counter and on_stale_counter is not None and not on_stale_counter(inv):
+            continue
         observed = [r for r in inv.reasons if r in PROCESS_REASONS] + inv.unknown_processes()
         if observed or REASON_PS_UNREADABLE not in inv.reasons:
             seen = observed

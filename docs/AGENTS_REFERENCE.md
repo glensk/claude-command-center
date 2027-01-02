@@ -595,7 +595,10 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   proof) and a manually `--force`d `switch-now` pass `drain_state(skip_bash_tool_shells=True)`: a descendant POSITIVELY identified as a Claude
   Code Bash-tool shell (`adapters.claude.is_bash_tool_shell`: the `shell-snapshots/snapshot-`
   signature AND the `<shell> -c source …` shape) is left out with its whole subtree, so a
-  long-lived background shell whose argv mentions `hooks/` no longer blocks a relay close.
+  long-lived background shell whose argv mentions `hooks/` is no Stop hook and never
+  reads as one. Whether it is work is asked separately, last before the signal
+  (`handoff_close._work_left`: `start`'s own in-flight inventory; such a shell, an agent or an
+  uncertain answer keeps the source open and hands the token back).
   No age cap (elapsed time is never proof); a real Stop-hook sibling still counts, an
   unreadable `ps` still refuses, the refusal names only counted processes and an
   `events.log` `DEBUG` line names the skipped shells (switch-now: their pids only, never the

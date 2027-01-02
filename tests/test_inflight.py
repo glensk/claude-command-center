@@ -330,6 +330,11 @@ def test_drain_reports_a_stale_counter_once_and_clears(
     monkeypatch.setattr(claude_adapter, "_children_map", dict)
     monkeypatch.setattr(inflight.time, "time", lambda: NOW_MS / 1000)
     seen: list[int] = []
+
+    def reset(found: inflight.Inventory) -> bool:
+        seen.append(found.stale_counter)
+        return True
+
     ok, inv = inflight.drain(
         claude_adapter.ClaudeAdapter(),
         0,
@@ -338,7 +343,7 @@ def test_drain_reports_a_stale_counter_once_and_clears(
         poll=0,
         active_subagents=lambda: 1,
         subagent_started_at=lambda: NOW_MS - 300_000,
-        on_stale_counter=seen.append,
+        on_stale_counter=reset,
     )
     assert ok and inv.clear and seen == [1]
 

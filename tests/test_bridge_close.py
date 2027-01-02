@@ -174,6 +174,37 @@ def test_background_shell_in_flight(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     nothing_signalled(world)
 
 
+def test_an_agent_counted_after_the_first_look_is_not_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: a start counted after the last probe, its launch record still unwritten,
+    passed the revalidation (which reads the transcript only) and died with the tab."""
+    world, deps = install(tmp_path, monkeypatch)
+    bind = bridge_close._close_debt
+
+    def bind_then_start(*args: Any) -> Any:
+        with Store() as store:
+            store.bump_subagents(SID, 1)
+        return bind(*args)
+
+    monkeypatch.setattr(bridge_close, "_close_debt", bind_then_start)
+    with pytest.raises(BridgeError) as err:
+        bridge_close.run_close(deps, SID, done=True)
+    assert err.value.code == "subagents"
+    nothing_signalled(world)
+    assert not stored_row().done
+
+
+def test_a_stale_subagent_counter_does_not_keep_the_tab_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, deps = install(tmp_path, monkeypatch)
+    with Store() as store:
+        store.update_fields(SID, active_subagents=1, subagent_started_at=1)
+    bridge_close.run_close(deps, SID)
+    assert world.killed == [(PID, signal.SIGTERM)]
+
+
 def test_picker_pending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world, deps = install(tmp_path, monkeypatch)
     world.append(make_prompt("u2", "pick"))

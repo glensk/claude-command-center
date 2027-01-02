@@ -126,7 +126,7 @@ def test_staff_close_other_agent_is_staff_bound(
         f"staff wait --agent {AGENT}",
     ],
 )
-def test_staff_close_doorbell_only_passes_both_probes(
+def test_staff_close_doorbell_only_passes_every_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     world, deps = install(tmp_path, monkeypatch)
@@ -141,7 +141,7 @@ def test_staff_close_doorbell_only_passes_both_probes(
     monkeypatch.setattr(bridge_close, "_probe", _counting)
     data = bridge_close.run_close(deps, SID, AGENT)
     assert data["result"] == "closed"
-    assert probes == ["", ""]  # the idle gate's and _close_live's probe, both clear
+    assert probes == ["", "", ""]  # the idle gate's and _close_live's two, all clear
     assert world.killed == [(PID, signal.SIGTERM)]
 
 

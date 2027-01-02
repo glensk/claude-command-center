@@ -21,7 +21,8 @@ refuses with a machine-readable ``reason`` and NOTHING is signalled:
    Stop-chain drain (``cli._wait_for_stop_drain``, bounded by :data:`DRAIN_WAIT_SEC`:
    ``stop_chain``) → the probe again → inside the per-tab send lock
    :func:`~handoff_close._revalidate` (token, fresh pid identity, transcript:
-   ``identity_changed`` / ``stale_evidence``) → the close debt is bound → SIGTERM.
+   ``identity_changed`` / ``stale_evidence``) → the probe a last time → the close debt is
+   bound → SIGTERM.
 
 Then the terminal closes. The backend is selected ONCE before the signal (the shared close
 discipline, tp#3397): the hosting tmux pane (``terminal: tmux``); else a Ghostty source
@@ -56,7 +57,7 @@ only the originally bound id), never signalling again. A session already gone an
 
 ``ccc close -s ID -A A`` (``--staff-agent``, tp#1790) closes a staff-bound session: only
 when ``staffrole.adopted_role(ID) == A`` (else ``staff_bound``; decide's applier asked
-llm-staff that A has no task first — ccc never calls ``staff``). Both in-flight probes
+llm-staff that A has no task first — ccc never calls ``staff``). The in-flight probes
 then treat A's doorbell shell (``staff wait -a A`` / ``staff watch -a A``,
 :func:`inflight.staff_doorbell`) as disposable, like a keep-warm timer; another agent's
 doorbell or any other shell still refuses ``background_shell``. Inside the tab lock, next
@@ -185,6 +186,18 @@ def _probe(  # pylint: disable=too-many-arguments
     return (
         "subagents" if agents or any("subagent" in r for r in inv.reasons) else "background_shell"
     )
+
+
+def _refuse_work(
+    adapter: ClaudeAdapter, deps: BridgeDeps, sid: str, bound: hc.Bound, staff_agent: str
+) -> None:
+    """:func:`_probe` of the bound process; :class:`handoff_close.Refused` unless clear."""
+    exempt = _disposable(staff_agent)
+    with deps.store() as store:
+        work = _probe(adapter, store, sid, bound.pid, bound.transcript, disposable_shell=exempt)
+    if work:
+        raise hc.Refused(f"{work.replace('_', ' ')} still in flight", work)
+    hc.check_deadline()  # a slow look must not end in a signal the caller no longer waits for
 
 
 def _disposable(staff_agent: str) -> Callable[[str], bool] | None:
@@ -536,18 +549,14 @@ def _close_live(  # pylint: disable=too-many-locals,too-many-arguments
         stamp = hc.await_stable(adapter, sid, bound)
         if cfg.stop_barrier_enabled:
             hc._drain(bound, _bound_cfg(cfg), sid, relay=False)
-        with deps.store() as store:
-            work = _probe(
-                adapter, store, sid, bound.pid, path, disposable_shell=_disposable(staff_agent)
-            )
-        if work:
-            raise hc.Refused(f"{work.replace('_', ' ')} still in flight", work)
+        _refuse_work(adapter, deps, sid, bound, staff_agent)
         debt, key, unbound = _close_debt(deps, sid, row, bound.pid, start)
         lock = tab_lock(deps, key) if key else nullcontext()
         with lock:
             hc._revalidate(adapter, claim, bound, stamp, patient=False)  # no retry under the lock
             _recheck_tty(bound.pid, debt.tty)
             _check_binding(sid, staff_agent)
+            _refuse_work(adapter, deps, sid, bound, staff_agent)
             if done:
                 _mark_done(deps, sid)
             hc._bind_debt(claim, debt)

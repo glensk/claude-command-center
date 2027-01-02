@@ -92,7 +92,7 @@ def test_keep_warm_child_only_still_closes(tmp_path: Path, monkeypatch: pytest.M
 def test_relay_drain_skips_a_bash_tool_shell_but_not_a_stop_hook(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_hook: bool
 ) -> None:
-    """Regression: a long-lived Bash-tool shell mentioning `hooks/` blocked the relay close."""
+    """A Bash-tool shell mentioning `hooks/` is no Stop hook: the drain leaves it out."""
     world = _install(tmp_path, monkeypatch)
     world.table[5000] = PsRow(
         PID,
@@ -109,12 +109,53 @@ def test_relay_drain_skips_a_bash_tool_shell_but_not_a_stop_hook(
         assert handoff_close.run(_args()) == 1
         _assert_refused_and_restored(world, token, tmp_path, "running: run-stop-hook.sh — NOT")
         return
-    assert handoff_close.run(_args()) == 0
-    assert world.killed == [(PID, signal.SIGTERM)]
+    assert handoff_close.run(_args()) == 1  # no Stop hook, but work the source still runs
+    _assert_refused_and_restored(world, token, tmp_path, "work is still in flight")
     assert (
         "DEBUG drain skipped Bash-tool shells: 5000 tail -f /home/me/.claude/hooks/x.log"
         in _events(tmp_path)
     )
+
+
+@pytest.mark.parametrize("appears", ["counted", "launched", "shell", "unreadable"])
+def test_a_source_with_running_work_is_not_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, appears: str
+) -> None:
+    """Regression: the closer never looked for background work, so an agent still running in
+    a handed-off source died with its tab. An uncertain answer keeps it open too."""
+    world = _install(tmp_path, monkeypatch)
+    token = _seed()
+    revalidate = handoff_close._revalidate
+
+    def then_work(*args: Any, **kwargs: Any) -> None:
+        revalidate(*args, **kwargs)
+        if appears == "counted":
+            with Store() as store:
+                store.bump_subagents(SRC, 1)
+        elif appears == "launched":
+            launch = {"status": "async_launched", "agentId": "agent1"}
+            world.append({"toolUseResult": launch})
+        elif appears == "shell":
+            shell = "/bin/zsh -c source /x/shell-snapshots/snapshot-1.sh && eval 'make' < /dev/null"
+            world.table[5000] = PsRow(PID, TTY, "S", shell)
+        else:
+            world.transcript.write_text("not json\n{}\n", encoding="utf-8")
+
+    monkeypatch.setattr(handoff_close, "_revalidate", then_work)
+    assert handoff_close.run(_args()) == 1
+    _assert_refused_and_restored(world, token, tmp_path, "work is still in flight")
+    assert _row().close_bound == ""
+
+
+def test_a_stale_subagent_counter_does_not_keep_the_source_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _install(tmp_path, monkeypatch)
+    _seed()
+    with Store() as store:
+        store.update_fields(SRC, active_subagents=1, subagent_started_at=1)
+    assert handoff_close.run(_args()) == 0
+    assert world.killed == [(PID, signal.SIGTERM)]
 
 
 @pytest.mark.parametrize("status", ["busy", "waiting", "brand-new-status"])

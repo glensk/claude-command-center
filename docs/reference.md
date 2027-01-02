@@ -198,8 +198,13 @@ cannot be ordered after a foreign auto-commit: it polls the process tree instead
 clean scans `stop_barrier_settle_sec` apart, bounded by `stop_barrier_wait_sec`) and is
 **fail-closed** — a timeout with hooks still running, an unreadable `ps`, an unresolvable
 pid or a pid whose identity changed leaves the process and the tab ALIVE, with an
-`events.log` line, a notification and exit 1. A *transient* refusal (hooks still running,
-`ps` unreadable) hands the claimed arm back (`Store.restore_close`): bound to the arm's
+`events.log` line, a notification and exit 1. Right before the signal it looks for background
+work as `switch-account` does (running agents, background commands that have not reported
+back, an unreadable transcript); finished work, a subagent counter older than two minutes, a
+keep-warm timer and the session's own `tp wake-wait` / `staff wait` doorbell do not count.
+With `stop_barrier_enabled = false` it does not look. A *transient* refusal (hooks still
+running, background work in flight, `ps` unreadable) hands the claimed arm
+back (`Store.restore_close`): bound to the arm's
 token and to the verified `pid:start` of that Claude process, with its ORIGINAL stamp, so
 the same process's next Stop retries with every check — within the 10-minute TTL, never
 extended. The notification then says "re-armed until HH:MM; it closes after your NEXT turn
@@ -3383,8 +3388,9 @@ participant: whichever of `accept` / `start` finalizes first wins, the other is 
 then on the source row refuses every new prompt (the `UserPromptSubmit` hook), and `ccc await`
 refuses arming on the source of a finalized handoff. The closer claims the source's close
 token, binds ONE live process (PID + start time), requires 10 s of stable idle, drains the
-Stop chain, revalidates, sends SIGTERM and closes the terminal; a refusal hands the token
-back. A capped transfer is finalized as metadata only: the source is never closed. The
+Stop chain, revalidates, looks once more for background work (what `start` drains on; an
+uncertain answer counts as work), sends SIGTERM and closes the terminal; a refusal hands the
+token back. A capped transfer is finalized as metadata only: the source is never closed. The
 `ccc daemon` pass runs a handoff repair sweep EVERY pass, independent of reaping: it
 finalizes stranded `accepted` transfers and retries pending close tokens of finalized
 transfers (one closer spawn per source per 10 min); a kept `handoff:` close debt (signal
@@ -5480,7 +5486,8 @@ refusal, handed back pending; otherwise a fresh arm is retired on a refusal), th
 bound (pid + start time), proven stably idle with an unchanged transcript
 (`stale_evidence`), its Stop chain drained (≤ 15 s: `stop_chain`), the probe repeated and,
 inside the tab's send lock, everything revalidated on a fresh snapshot (`identity_changed`,
-`stale_evidence`) right before the close debt is bound and the SIGTERM goes out.
+`stale_evidence`) and the probe taken a last time right before the close
+debt is bound and the SIGTERM goes out.
 `unobservable` = `ps`, the registry or the transcript could not be read, or the close ran
 past its 75 s budget (tp#1868: one deadline for the whole close, under decide's 90 s; every
 `ps` read inside it is capped at the time left, a probe re-reads an empty table or retries a
@@ -5513,7 +5520,7 @@ in-session path (it arms a close for after the next turn).
 A staff-bound session (`staffrole.adopted_role`) closes only with `-A AGENT` naming the agent
 it is bound to (tp#1790; the caller, decide's applier, has asked the staff tool that the agent
 has no task — ccc never runs `staff`). Another agent or no binding refuses `staff_bound`.
-Both in-flight probes then treat that agent's doorbell (`staff wait -a AGENT` / `staff watch
+The in-flight probes then treat that agent's doorbell (`staff wait -a AGENT` / `staff watch
 -a AGENT`, anchored on the command word, no chained command) as disposable, like a keep-warm
 timer; another agent's doorbell or any other shell still refuses `background_shell`. Inside
 the tab lock, next to the revalidation, the binding is read again: a re-adopt in the window

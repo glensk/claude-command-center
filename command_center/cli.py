@@ -124,7 +124,8 @@ CLOSE_PS_UNREADABLE = "ps_unreadable"
 CLOSE_PID_GONE = "pid_gone"
 CLOSE_PID_REPLACED = "pid_replaced"
 CLOSE_NO_PID = "no_pid"
-_CLOSE_RETRYABLE = frozenset({CLOSE_HOOKS_RUNNING, CLOSE_PS_UNREADABLE})
+CLOSE_WORK_IN_FLIGHT = "work_in_flight"
+_CLOSE_RETRYABLE = frozenset({CLOSE_HOOKS_RUNNING, CLOSE_PS_UNREADABLE, CLOSE_WORK_IN_FLIGHT})
 # `ccc switch-now`: how long to wait for the SIGTERM'd Claude to actually exit before
 # typing the relaunch into its tab (typing earlier would feed Claude's composer), and the
 # poll interval. A process still alive at the deadline aborts the relaunch (logged).
@@ -1584,7 +1585,8 @@ def _close_now_reap(  # pylint: disable=too-many-return-statements
     answers ``handoff`` and signals nothing: its token is the handoff worker's. The terminal
     targets (and a Ghostty binding) are resolved next, and the identity re-check runs on a
     FRESH snapshot after them, immediately before the SIGTERM, so a pid recycled during the
-    wait or the Ghostty lookup is never signalled.
+    wait or the Ghostty lookup is never signalled. Last comes the background check
+    (:func:`_close_now_work`): an agent or a command would die with the process.
     """
     import time
 
@@ -1631,8 +1633,31 @@ def _close_now_reap(  # pylint: disable=too-many-return-statements
     reason, cause = _close_now_recheck(pid, first.start, reap.tty)
     if reason:
         return _Reap(reason, cause, bound)
+    reason = _close_now_work(session_id, pid, row)
+    if reason:
+        return _Reap(reason, CLOSE_WORK_IN_FLIGHT, bound)
     reap.reaped = _sigterm(pid)
     return reap
+
+
+def _close_now_work(session_id: str, pid: int, row: Session | None) -> str:
+    """Why background work would die with an ordinary close ("" = none; a check that fails
+    is a reason). The session's own doorbells only wait, so they never hold it open."""
+    from . import inflight, staffrole
+
+    wake = inflight.own_wake_wait(session_id)
+    staff = inflight.staff_doorbell(staffrole.adopted_role(session_id) or "")
+    try:
+        reasons = _work_in_flight(
+            session_id,
+            pid,
+            (row.cwd if row else "") or "",
+            (row.config_dir if row else "") or None,
+            disposable_shell=lambda command: wake(command) or staff(command),
+        )
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        reasons = [f"the check failed ({type(exc).__name__})"]
+    return "background work is in flight: " + "; ".join(reasons) if reasons else ""
 
 
 def _own_identity() -> tuple[str, bool]:
@@ -1769,9 +1794,10 @@ def cmd_close_now(args: argparse.Namespace) -> int:
 
     Spawned detached by the ``release-locks`` Stop hook once a ``mark-done --close`` request
     is claimed. The arm is not strictly one-shot: a TRANSIENT refusal (hooks still running,
-    ``ps`` unreadable) hands it back via :meth:`Store.restore_close`, bound to the verified
-    ``"pid:start"`` and to the arm's ``--token``, so the SAME process's next Stop retries
-    with every check below — within the original TTL, never extended. Every other refusal
+    background work in flight, ``ps`` unreadable) hands it back via
+    :meth:`Store.restore_close`, bound to the verified ``"pid:start"`` and to the arm's
+    ``--token``, so the SAME process's next Stop retries with every check below — within the
+    original TTL, never extended. Every other refusal
     (no pid, pid gone or replaced) and every success retires it (:func:`_close_now_settle_arm`)
     — except that a refusal never retires a handed-off source's handoff token: it goes back
     pending for the daemon sweep's handoff closer (tp#1595).
@@ -2202,6 +2228,29 @@ def _clear_stale_subagents(
         file=sys.stderr,
     )
     return count, started
+
+
+def _work_in_flight(
+    session_id: str,
+    pid: int,
+    cwd: str,
+    config_dir: str | None,
+    *,
+    disposable_shell: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Why the live process *pid* must not be killed now ([] = nothing in flight)."""
+    adapter = _adapter()
+    transcript = adapter.transcript_path(cwd, session_id, config_dir)
+    with Store() as store:
+        in_process, sub_started = _clear_stale_subagents(store, session_id, transcript)
+    return _background_work(
+        adapter,
+        pid,
+        transcript,
+        active_subagents=in_process,
+        subagent_started_at=sub_started,
+        disposable_shell=disposable_shell,
+    )
 
 
 def _usage_limit_halt(
@@ -2766,20 +2815,6 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
             return "the source and target transcript paths are not the same file"
         return ""
 
-    def work_in_flight() -> list[str]:
-        """Why the bound process must not be killed now ([] = nothing in flight)."""
-        adapter = _adapter()
-        transcript_now = adapter.transcript_path(cwd, session_id, source)
-        with Store() as store:
-            in_process, sub_started = _clear_stale_subagents(store, session_id, transcript_now)
-        return _background_work(
-            adapter,
-            pid,
-            transcript_now,
-            active_subagents=in_process,
-            subagent_started_at=sub_started,
-        )
-
     iterm = (getattr(args, "iterm", "") or "").strip()
     pane = (getattr(args, "tmux_pane", "") or "").strip()
     hint = int(getattr(args, "pid", 0) or 0)
@@ -2821,7 +2856,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     # (4) Background work would die unreported — unless the user forced past it at arm
     # time (then nothing that appeared since is vetoed either: the arm was the decision).
     if not force:
-        reasons = work_in_flight()
+        reasons = _work_in_flight(session_id, pid, cwd, source)
         if reasons:
             return fail("background work is in flight: " + "; ".join(reasons))
     # (5) The target must still be what it was armed as (identity, trust, one transcript).
@@ -2893,7 +2928,7 @@ def cmd_switch_now(args: argparse.Namespace) -> int:  # pylint: disable=too-many
     # (6d) EVERY switch that was not forced, last before the signal: an agent or a background
     # command started during the wait would die with the process.
     if auto or not force:
-        reasons = work_in_flight()
+        reasons = _work_in_flight(session_id, pid, cwd, source)
         if reasons:
             return fail("background work appeared during the wait: " + "; ".join(reasons))
     # (7) Terminate, and wait for the process to be gone.
