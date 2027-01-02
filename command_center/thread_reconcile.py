@@ -174,7 +174,7 @@ def _orphans(store: Store, shared: SharedStore, now: int, skip: set[str]) -> lis
 
 def plan(store: Store, shared: SharedStore, now: int) -> Report:
     """The read-only report: epoch, quarantine, recovery preview and orphans."""
-    from . import continue_session  # pylint: disable=import-outside-toplevel
+    from . import continue_session, relay_leftovers  # pylint: disable=import-outside-toplevel
 
     epoch, pinned = shared.store_epoch(), shared.pinned_epoch()
     status = "unpinned" if pinned is None else ("ok" if pinned == epoch else "stale")
@@ -188,6 +188,9 @@ def plan(store: Store, shared: SharedStore, now: int) -> Report:
             line = continue_session.preview_op(store, op, now)
             if line:
                 rep.recover.append(line)
+    rep.recover += relay_leftovers.sweep(
+        store, shared, now, continue_session.RECOVER_GRACE_MS, dry_run=True
+    )
     rep.recover += continue_session.preview_published(store, shared, now)
     rep.orphans = _orphans(store, shared, now, skip)
     return rep

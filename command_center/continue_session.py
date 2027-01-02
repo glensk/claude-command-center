@@ -5155,7 +5155,10 @@ def _recover_relay(store: Store, shared: Any, op: Any, now: int, grace_ms: int) 
 
     join = store.thread_join_op(op.op_id)
     if join is None:
-        return None
+        if store.thread_join_for(op.target_session) is None:
+            return None
+        shared.settle(op.op_id, "cancelled", now)  # its target asked again under a new op
+        return f"op {op.op_id}: replaced by a newer one, reservation cancelled"
     if join.state == CANCELLED:
         shared.settle(op.op_id, "cancelled", now)
         return f"op {op.op_id}: relay cancelled, reservation cancelled"
@@ -5225,13 +5228,15 @@ def recover_shared_ops(
 
     Pending ops: a ``continue`` op whose transfer failed is cancelled, one whose transfer
     state.db accepted is published, a ``committing`` one (its checks and hooks settled) is
-    published and its accept finished; a relay op follows its ``thread_joins`` row; a
+    published and its accept finished; a relay whose job is gone or can never start is given
+    back (:mod:`relay_leftovers`), any other relay op follows its ``thread_joins`` row; a
     ``/clear`` join is finished. Accepted ops whose state.db step a crash skipped are
     finished (step 4) with no further prompt. Ops younger than *grace_ms* are left to the
     live caller. What it did, one line per op (also logged). Off: ``[]``, no file opened.
     """
     import sqlite3
 
+    from . import relay_leftovers
     from .models import now_ms
 
     if not _shared_on():
@@ -5243,6 +5248,7 @@ def recover_shared_ops(
         if shared is None:
             return []
         with shared:
+            lines += relay_leftovers.sweep(store, shared, at, grace_ms)
             for op in shared.pending_ops():
                 line = _recover_op(store, shared, op, at, grace_ms)
                 if line:
@@ -5281,7 +5287,9 @@ def preview_op(  # pylint: disable=too-many-return-statements  # one exit per br
     if op.join_kind in ("park_start", "staff_accept"):
         join = store.thread_join_op(op.op_id)
         if join is None:
-            return None
+            if store.thread_join_for(op.target_session) is None:
+                return None
+            return f"op {op.op_id}: replaced by a newer one, would cancel the reservation"
         if join.state == CANCELLED:
             return f"op {op.op_id}: relay cancelled, would cancel the reservation"
         if join.state == JOIN_ACCEPTED or committing:

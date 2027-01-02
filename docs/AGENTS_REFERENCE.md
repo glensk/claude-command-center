@@ -424,6 +424,12 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   (`ended_agents.ended_agent_shells`, tp#3937): `_inventory` adds its pid to *ignore*, so the
   veto and the listing skip the same process. Every doubt must keep the veto, and the shell is
   always named (`KIND_ORPHAN`: stderr note + facts warning), never signalled.
+- **A relay reservation lives as long as its draft can start** (`new-job -F`,
+  `thread_joins`): every write that removes a draft goes through `Store.delete_many` or
+  `Store.update_fields`, which cancel it in the same commit, judged by the row
+  (`release_deleted`, `release_unstartable`), never by what the caller read. A claimed job
+  keeps it while its process runs. Never archive or delete a draft with SQL of your own;
+  `relay_leftovers.sweep` only repairs, and every doubt there keeps the reservation.
 - **The successor is NEW**: a draft with a fresh UUID launched through `start-job`
   (`--session-id`), never `--resume`; `-n` writes nothing (not even the trust flag).
 - **A planned-break transfer proves the person is away, three times** (tp#3656,

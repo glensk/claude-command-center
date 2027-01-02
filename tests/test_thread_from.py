@@ -11,14 +11,28 @@ from __future__ import annotations
 # pylint: disable=redefined-outer-name  # pytest fixtures
 import argparse
 import json
+import os
 import sqlite3
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
+from test_shared_store import SHARED_DDL
 
-from command_center import cli, hooks
+from command_center import (
+    cli,
+    config,
+    continue_session,
+    futuresync,
+    hooks,
+    relay_leftovers,
+    terminal,
+)
+from command_center import store as store_module
 from command_center.models import Status
+from command_center.snapshot import PsRow
 from command_center.store import Store
 from command_center.thread_join_store import ACCEPTED, CANCELLED, RESERVED
 
@@ -425,3 +439,153 @@ def test_a_reserved_staff_join_inherits_no_badge(
     assert _state(new) == RESERVED
     with Store() as store:
         assert inherits(store, new) == []
+
+
+# --------------------------------------------------------------------------- #
+# a job that will never start gives its reservation back
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def shared(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A shared file beside *home*'s store, where a second succession would be refused; the
+    process table shows one process that has nothing to do with any job."""
+    path = tmp_path / "shared.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(SHARED_DDL)
+    conn.close()
+    cfg = config.Config(shared_store_path=str(path), vault_root=str(tmp_path / "vault"))
+    monkeypatch.setattr(config, "load_config", lambda: cfg)
+    _processes(monkeypatch, "claude")
+    assert home.is_dir()
+    return path
+
+
+def _processes(monkeypatch: pytest.MonkeyPatch, *commands: str) -> None:
+    """The process table: one row for each command line; none = it could not be read."""
+    rows = {pid: PsRow(1, "ttys001", "S", cmd) for pid, cmd in enumerate(commands, 100)}
+    monkeypatch.setattr(terminal, "ps_table", lambda: rows)
+
+
+def _ask(path: Path, sql: str) -> list[Any]:
+    conn = sqlite3.connect(path)
+    try:
+        return [row[0] for row in conn.execute(sql)]
+    finally:
+        conn.close()
+
+
+def _pending(path: Path) -> list[Any]:
+    """The targets of the successions that still hold their source."""
+    return _ask(
+        path,
+        "SELECT target_session FROM ccc_thread_successions "
+        "WHERE state IN ('reserved', 'committing')",
+    )
+
+
+def _thread(path: Path, sid: str) -> list[Any]:
+    """*sid*'s thread; its own id = it started as a fork."""
+    return _ask(path, f"SELECT thread_id FROM ccc_sessions WHERE session_id = '{sid}'")
+
+
+def _recover(grace_ms: int = 0) -> list[str]:
+    with Store() as store:
+        return continue_session.recover_shared_ops(
+            store, now=store_module.now_ms() + 1, grace_ms=grace_ms
+        )
+
+
+def _file_gone(sid: str) -> None:
+    """The draft's file was deleted in the folder, longer ago than the grace time."""
+    with Store() as store:
+        store.update_fields(sid, future_file="future/gone.md", future_missing_since=1)
+        ctx = cast("futuresync._Context", SimpleNamespace(scanned_uuids={}))
+        futuresync._db_side(store, config.load_config(), ctx, futuresync.SyncReport())
+
+
+@pytest.mark.parametrize("how", ["rm", "rm-closed", "delete-job", "mark-done", "done-job", "file"])
+def test_a_removed_draft_gives_its_reservation_back(
+    home: Path, shared: Path, capsys: pytest.CaptureFixture[str], how: str
+) -> None:
+    """Regression: it stayed reserved, and the next successor of that session was a fork.
+    ``rm-closed``: launched, and its tab was closed before the session began."""
+    src = _source(home)
+    gone = str(_register(home, capsys, "-F", src)["session_id"])
+    if how == "file":
+        _file_gone(gone)
+    elif how == "rm-closed":
+        with Store() as store:
+            assert store.claim_draft(gone, pid=2**31 - 1)
+        assert _verb("rm", gone) == 0
+    else:
+        assert _verb(how, *(["--session"] if how == "mark-done" else []), gone) == 0
+    new = str(_register(home, capsys, "-F", src)["session_id"])
+    _start(new)
+    assert _thread(shared, new) == [src]
+    assert _state(gone) == CANCELLED and not _pending(shared)
+
+
+def test_removing_a_draft_while_it_starts_has_two_clean_orders(
+    home: Path, shared: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claimed first: the successor keeps its reservation, also through the recovery step,
+    and joins. Removed first: nothing can claim it."""
+    src = _source(home)
+    sid = str(_register(home, capsys, "-F", src)["session_id"])
+    with Store() as store:
+        assert store.claim_draft(sid, pid=os.getpid())
+        store.update_fields(sid, archived=True)  # a caller that read the row before the claim
+    assert _verb("rm", sid) == 0
+    for command in (f"claude --session-id {sid}", f"ccc start-job {sid[:4]}", None):
+        _processes(monkeypatch, *([command] if command else []))
+        assert not _recover() and _pending(shared) == [sid]
+    hooks.handle_session_start({"session_id": sid, "cwd": "/repo", "source": "startup"})
+    assert _state(sid) == ACCEPTED and _thread(shared, sid) == [src]
+
+    late = str(_register(home, capsys, "-F", sid)["session_id"])
+    assert _verb("rm", late) == 0
+    with Store() as store:
+        assert not store.claim_draft(late, pid=100)
+    assert _state(late) == CANCELLED and not _pending(shared)
+
+
+def test_recovery_gives_back_what_can_never_start_and_nothing_else(
+    home: Path, shared: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows an older ccc left (written past the store), and a job whose tab was closed
+    before its session began; a waiting draft and a job at a dialog keep theirs."""
+    jobs = [str(_register(home, capsys, "-F", _source(home))["session_id"]) for _ in range(5)]
+    deleted, archived, closed, waiting, dialog = jobs
+    monkeypatch.setattr(store_module, "pid_alive", lambda pid: pid == 100)
+    with Store() as store:
+        store.conn.execute("DELETE FROM sessions WHERE session_id = ?", (deleted,))
+        store.conn.execute("UPDATE sessions SET archived = 1 WHERE session_id = ?", (archived,))
+        store.conn.commit()
+        assert store.claim_draft(closed, pid=99) and store.claim_draft(dialog, pid=100)
+    assert not _recover(grace_ms=60_000)  # too young to judge
+    with Store() as store:
+        opened = continue_session._open_shared(store)
+        assert opened is not None
+        with opened:
+            now = store_module.now_ms() + 1
+            said = relay_leftovers.sweep(store, opened, now, 0, dry_run=True)
+    assert len(said) == 3 and len(_pending(shared)) == 5  # the report writes nothing
+    assert len(_recover()) == 3
+    assert sorted(_pending(shared)) == sorted([waiting, dialog])
+    assert not _recover()
+    assert [_state(sid) for sid in jobs] == [CANCELLED] * 3 + [RESERVED] * 2
+
+
+@pytest.mark.parametrize("taken", [False, True])
+def test_a_restored_draft_asks_for_the_thread_again(
+    home: Path, shared: Path, capsys: pytest.CaptureFixture[str], taken: bool
+) -> None:
+    """It gave its reservation back, then starts after all: it continues the thread unless
+    another successor has it, and never stays without a thread."""
+    src = _source(home)
+    sid = str(_register(home, capsys, "-F", src)["session_id"])
+    assert _verb("delete-job", sid) == 0
+    if taken:
+        _start(str(_register(home, capsys, "-F", src)["session_id"]))
+    assert _verb("restore-job", sid) == 0
+    _start(sid)
+    assert _thread(shared, sid) == [sid if taken else src] and not _pending(shared)

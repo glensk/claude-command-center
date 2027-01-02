@@ -565,8 +565,16 @@ def _join_thread_relay(store: Store, sid: str, source: object) -> None:
     try:
         join = store.thread_join_for(sid)
         if join is not None:
-            from .thread_join_store import JOIN_START, join_thread  # lazy: relay successor
+            from .thread_join_store import (  # lazy: relay successor
+                CANCELLED,
+                JOIN_START,
+                join_thread,
+            )
 
+            if join.state == CANCELLED and join.join_kind == JOIN_START:
+                # Given back with its draft, yet it starts (the draft was restored): it
+                # asks again; whoever took over meanwhile keeps the thread.
+                join = store.reopen_thread_join(join)
             join_thread(store, join, now_ms())
             # tp#2372 F3b: a `start` join publishes the successor in the shared store
             # (idempotent: an accepted op is a no-op, a crash before it is healed here).

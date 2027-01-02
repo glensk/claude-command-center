@@ -36,7 +36,7 @@ from typing import Any
 from . import aimtext, automated, changestamp, config, repo_resolver
 from .aimprov import HandAim, stamp_row
 from .aimscore import score_aim_lexical
-from .await_store import AWAIT_SCHEMA, AwaitStoreMixin
+from .await_store import AWAIT_SCHEMA, AwaitStoreMixin, immediate
 from .badge_inherit import (
     BADGE_INHERIT_SCHEMA,
     INHERIT_APPLIED,
@@ -1432,28 +1432,40 @@ class Store(  # pylint: disable=too-many-public-methods
         bypassing the SessionEnd rule in :meth:`release_unprotected_file_locks`. That is
         deliberate — deleting a session row is an explicit operator action, not the
         automatic end of a turn.
+
+        An unstarted draft's relay reservation is given back in the same commit
+        (``thread_join_store``); a job whose process runs keeps it.
         """
-        self.conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-        self.conn.execute("DELETE FROM transcript_scan WHERE session_id = ?", (session_id,))
-        self.conn.execute("DELETE FROM mirror_vouch WHERE session_id = ?", (session_id,))
-        self.conn.execute("DELETE FROM seat_fences WHERE session_id = ?", (session_id,))
-        self.conn.commit()
+        self.delete_many([session_id])
 
     def delete_many(self, session_ids: Iterable[str]) -> int:
         """Remove several sessions (sub-goals, scans, vouches); return the count deleted.
 
         Carries the same ``ON DELETE CASCADE`` exception as :meth:`delete`: the sessions'
-        PROTECTED file locks go with them, bypassing the Stop-time lease.
+        PROTECTED file locks go with them, bypassing the Stop-time lease. Relay
+        reservations are given back as there.
         """
         ids = [(sid,) for sid in session_ids]
         if not ids:
             return 0
-        self.conn.executemany("DELETE FROM sessions WHERE session_id = ?", ids)
-        self.conn.executemany("DELETE FROM transcript_scan WHERE session_id = ?", ids)
-        self.conn.executemany("DELETE FROM mirror_vouch WHERE session_id = ?", ids)
-        self.conn.executemany("DELETE FROM seat_fences WHERE session_id = ?", ids)
-        self.conn.commit()
+        with immediate(self.conn):  # the lock first: a claim is before or after, never between
+            released = [op for (sid,) in ids for op in self.release_deleted(sid, now_ms())]
+            self.conn.executemany("DELETE FROM sessions WHERE session_id = ?", ids)
+            self.conn.executemany("DELETE FROM transcript_scan WHERE session_id = ?", ids)
+            self.conn.executemany("DELETE FROM mirror_vouch WHERE session_id = ?", ids)
+            self.conn.executemany("DELETE FROM seat_fences WHERE session_id = ?", ids)
+        self._release_shared(released)
         return len(ids)
+
+    def _release_shared(self, op_ids: list[str]) -> None:
+        """Cancel *op_ids* in the shared store too, after the commit that gave them back. It
+        is another file, never raises and is off without ``shared_store_path``; what does
+        not get through is repeated by the recovery step."""
+        if op_ids:
+            from . import shared_lifecycle  # pylint: disable=import-outside-toplevel
+
+            for op_id in op_ids:
+                shared_lifecycle.relay_cancel(self, op_id)
 
     def prunable_sessions(
         self,
@@ -1794,9 +1806,17 @@ class Store(  # pylint: disable=too-many-public-methods
         return cur.rowcount == 1
 
     def update_fields(self, session_id: str, **fields: Any) -> None:
-        """Update an explicit whitelist of columns on one session."""
-        if self._write_fields(session_id, fields):
-            self.conn.commit()
+        """Update an explicit whitelist of columns on one session.
+
+        A draft that is archived or marked done unstarted by it gives its relay
+        reservation back in the same commit (``thread_join_store``)."""
+        if not self._write_fields(session_id, fields):
+            return
+        released: list[str] = []
+        if fields.get("archived") or fields.get("done"):
+            released = self.release_unstartable(session_id, now_ms())
+        self.conn.commit()
+        self._release_shared(released)
 
     def _write_fields(self, session_id: str, fields: Mapping[str, Any]) -> bool:
         """:meth:`update_fields` without the commit; ``False`` when no column is on the list."""

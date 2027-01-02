@@ -2668,6 +2668,18 @@ binding too: the same key with a different relay exits 2, a re-run returns the s
   already, 1 it is accepted: the successor is current, nothing is undone; 2 no such op for
   NEW; `-n` reports the state and changes nothing).
 
+A draft that is removed before it starts gives its reservation back in the same commit, and
+then in the shared file: `ccc rm`, `delete-job`, `mark-done` and `done-job`, a job file deleted
+in the folder past its grace time, a prune. The row decides: a job that `start-job` claimed a
+moment earlier keeps its reservation while its process runs, and a draft removed first can no
+longer be claimed. The recovery step of the full pass (`ccc thread-reconcile -r` shows what it
+would do) also gives back what was left behind, 30 s after the registration at the earliest:
+the draft is archived or marked done unstarted, its row is gone and no process names the job,
+or its process ended before the session began and left no transcript. Any doubt (an unreadable
+process table, no recorded pid) keeps the reservation. A `-G start` job that starts after all
+(`restore-job`, `unlaunch`) asks again under a new op token and continues the thread unless
+another successor has it by then.
+
 The source side (`handed_off_to`) is written only while empty and the source's `status` is
 never changed, unlike `continue-session`'s lineage: a draining staff source is not marked
 handed off and a second relay from the same source keeps the first successor. A staff
