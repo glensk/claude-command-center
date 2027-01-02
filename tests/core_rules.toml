@@ -3,6 +3,7 @@
 
 # module.name in command_center/; helpers and constants that hold a part of the rule too
 [functions]
+# the two hooks at each edit of a file
 "hooks.dispatch" = { print = "dcf4493c1941aead", commit = "df39a8f" }
 "hooks._is_headless" = { print = "e0b60e01711c1b89", commit = "df39a8f" }
 "hooks._session_id" = { print = "bdcfcd440c1f104d", commit = "df39a8f" }
@@ -35,6 +36,58 @@
 "config.app_home" = { print = "b900ec9ddcbf489c", commit = "df39a8f" }
 "config.config_path" = { print = "385c467ff508b39f", commit = "df39a8f" }
 "config.db_path" = { print = "c6dab7e24e6d1112", commit = "df39a8f" }
+# who followed whom, and the aims on the way: `lineage -s -j`
+"bridge_lineage.MAX_HOPS" = { print = "405778b07dcd7ff1", commit = "dfc716c" }
+"bridge_lineage.VIA" = { print = "d0cce2360f6bdaf8", commit = "dfc716c" }
+"bridge_lineage._INTO" = { print = "1c2e266af627f09e", commit = "dfc716c" }
+"bridge_lineage._hop_at" = { print = "fcd5fc5c1ecc36e7", commit = "dfc716c" }
+"bridge_lineage._transfer_into" = { print = "deb8dd6a2c301257", commit = "dfc716c" }
+"bridge_lineage.predecessor" = { print = "900320d64170cdcb", commit = "dfc716c" }
+"bridge_lineage.lineage" = { print = "80c452db57b13e01", commit = "dfc716c" }
+"bridge_lineage.run_lineage" = { print = "b7768c731464f845", commit = "dfc716c" }
+"thread.AIM_MAX" = { print = "91f137a0f6a8dbfe", commit = "dfc716c" }
+"thread.USER_AIM_MAX" = { print = "1b401e1e755a47b4", commit = "dfc716c" }
+"thread.MAX_HOPS" = { print = "405778b07dcd7ff1", commit = "dfc716c" }
+"thread.MAX_ENTRIES" = { print = "2a3b0663d1838182", commit = "dfc716c" }
+"thread._STATE_RANK" = { print = "c247485e72a12c61", commit = "dfc716c" }
+"thread._session_rows" = { print = "64fa9ae624f0c60f", commit = "dfc716c" }
+"thread._transfer_parents" = { print = "3d5e257a3526200e", commit = "dfc716c" }
+"thread.shared_thread_ids" = { print = "a40202b8033fc0d9", commit = "dfc716c" }
+"thread._walk" = { print = "fb6a28f24023ba51", commit = "dfc716c" }
+"thread._history" = { print = "c49d68bb26183952", commit = "dfc716c" }
+"thread._session_entries" = { print = "befc49dc3a0ca320", commit = "dfc716c" }
+"thread.carry_entries" = { print = "2862bcbcb545b4a3", commit = "dfc716c" }
+"thread.entry_json" = { print = "2f71637bb9d47527", commit = "dfc716c" }
+"thread.thread_aims" = { print = "5dc7d3d669448caa", commit = "dfc716c" }
+"shared_store.configured_path" = { print = "619a655cfec6391a", commit = "dfc716c" }
+"shared_store.read_thread_ids" = { print = "24108ea252d7b65d", commit = "dfc716c" }
+# the aim a person has set: `user-aims -s -j` and `-d -j`, `lineage` too
+"bridge_aims.DAYS_MAX" = { print = "1215c1e4fee5db36", commit = "dfc716c" }
+"bridge_aims.SESSIONS_MAX" = { print = "40ea51acc6119e05", commit = "dfc716c" }
+"bridge_aims._DAY_MS" = { print = "3a2c62ffcf1550bf", commit = "dfc716c" }
+"bridge_aims._session_rows" = { print = "812c4de44c7b553c", commit = "dfc716c" }
+"bridge_aims._unknown" = { print = "09687ca71373d906", commit = "dfc716c" }
+"bridge_aims.user_aims" = { print = "321db7b309187639", commit = "dfc716c" }
+"thread._source" = { print = "1c5e8e83ec03a4af", commit = "dfc716c" }
+"thread._hand_aim" = { print = "840bd9e034f4954e", commit = "dfc716c" }
+"thread.hand_set_aims" = { print = "9ab41c57266b9390", commit = "dfc716c" }
+"thread.first_line" = { print = "6888243f4eb56656", commit = "dfc716c" }
+"aimprov.TIER_USER" = { print = "928cac9c521a64b3", commit = "dfc716c" }
+"aimprov.TIER_UNSTAMPED" = { print = "48998641b860bcf9", commit = "dfc716c" }
+"aimprov._USER_STAMPS" = { print = "180642224e4ae768", commit = "dfc716c" }
+"aimprov.hand_set_aim" = { print = "2afafd40ba59da82", commit = "dfc716c" }
+"models.AIM_SET_BY_USER" = { print = "81df51d1128ab7ef", commit = "dfc716c" }
+"models.AIM_SET_BY_LAUNCH" = { print = "660b61997973c690", commit = "dfc716c" }
+"models.AIM_SET_BY_RELAY" = { print = "07d8082178257587", commit = "dfc716c" }
+# the line of JSON that both print
+"bridge_json.SCHEMA_VERSION" = { print = "93d2bb116ed830bb", commit = "dfc716c" }
+"bridge_json.iso" = { print = "1959389e0977b262", commit = "dfc716c" }
+"bridge_json.envelope" = { print = "c6260e5692dc633d", commit = "dfc716c" }
+"bridge_json.emit" = { print = "094816deb99d7e12", commit = "dfc716c" }
+# `aim --session --format plain`
+"entrypoint._read_session" = { print = "4eb10c371402e9f0", commit = "dfc716c" }
+"entrypoint.aim_output" = { print = "828fdce8bed53136", commit = "dfc716c" }
+"bars.aim_line" = { print = "8456e72489f1853b", commit = "dfc716c" }
 
 # the two tables, how the store is opened, the lock settings with their defaults
 [store]
