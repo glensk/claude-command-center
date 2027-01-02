@@ -202,7 +202,9 @@ pid or a pid whose identity changed leaves the process and the tab ALIVE, with a
 work as `switch-account` does (running agents, background commands that have not reported
 back, an unreadable transcript); finished work, a subagent counter older than two minutes, a
 keep-warm timer and the session's own `tp wake-wait` / `staff wait` doorbell do not count.
-With `stop_barrier_enabled = false` it does not look. A *transient* refusal (hooks still
+With `stop_barrier_enabled = false` it does not look. Last of all it asks for its close
+request once more: withdrawn (`mark-done --undo`, or un-done in the TUI) or replaced since
+then, it signals nothing and only logs. A *transient* refusal (hooks still
 running, background work in flight, `ps` unreadable) hands the claimed arm
 back (`Store.restore_close`): bound to the arm's
 token and to the verified `pid:start` of that Claude process, with its ORIGINAL stamp, so

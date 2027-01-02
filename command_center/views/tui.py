@@ -4220,12 +4220,10 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         was_live = live is not None and live.alive
         prev_done, prev_status, prev_done_at = session.done, session.status, session.done_at
         new = not session.done
-        store.update_fields(
-            sid,
-            done=new,
-            status=Status.DONE.value if new else Status.IDLE.value,
-            done_at=now_ms() if new else 0,
-        )
+        if new:
+            store.update_fields(sid, done=True, status=Status.DONE.value, done_at=now_ms())
+        else:
+            store.mark_not_done(sid)  # drops a pending close too, like `mark-done --undo`
         draft_archived = new and session.draft
         # A future-job draft can't be "done"-graded: archive its mirror file and drop it
         # out of the FUTURE list (archived), matching cmd_mark_done / futuresync semantics.
@@ -4254,6 +4252,8 @@ class CommandCenterApp(App[None]):  # pylint: disable=too-many-instance-attribut
         ) -> str | None:
             if sid is None or (st := self.store) is None or (sess := st.get(sid)) is None:
                 return "Can't undo — session no longer exists."
+            if not prev_done:
+                st.mark_not_done(sid)
             st.update_fields(sid, done=prev_done, status=prev_status, done_at=prev_done_at)
             if draft_archived:
                 from .. import futuresync  # pylint: disable=import-outside-toplevel

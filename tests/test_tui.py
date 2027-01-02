@@ -376,6 +376,33 @@ def test_mark_done_parked_no_dialog(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("way", ["action_mark_done", "action_undo"])
+def test_reopening_a_done_session_drops_its_pending_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """Regression: the done key and the undo key left an armed close on the row, so the
+    reopened session closed after its next turn (``mark-done --undo`` drops it)."""
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    sid = _seed(tmp_path)
+
+    async def scenario() -> None:
+        async with running_app() as (app, pilot):
+            app._current = sid
+            app.action_mark_done()
+            await pilot.pause()
+            with Store(tmp_path / "command-center" / "state.db") as store:
+                assert store.arm_close(sid, 1)
+            app._current = sid  # the refresh may have moved on from the finished row
+            getattr(app, way)()
+            await pilot.pause()
+
+    asyncio.run(scenario())
+
+    session = _stored(tmp_path, sid)
+    assert (session.done, session.done_at) == (False, 0)
+    assert (session.close_token, session.close_requested_at) == ("", 0)
+
+
 def test_close_live_closes_tab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """'c' on a LIVE session SIGTERMs it, parks it, AND closes its iTerm pane/tab."""
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))

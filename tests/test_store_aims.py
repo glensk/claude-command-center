@@ -489,6 +489,8 @@ def test_retry_locked_wraps_only_store_methods() -> None:
         "record_reservation_intent",
         "set_reservation_release",
         "set_reservation_result",
+        "set_reservation_tickets",
+        "source_reservations",
         "transfer_by_key",
         "transfers_of",
         "transition_transfer",
@@ -523,7 +525,7 @@ def test_an_aim_of_another_program_never_falls_into_set_aim(
         assert [row.aim_prev, row.aim] == history
 
 
-@pytest.mark.parametrize("writer", ["set_aim", "set_first_aim"])
+@pytest.mark.parametrize("writer", ["set_aim", "set_first_aim", "rewrite_aim_text"])
 def test_a_fault_between_row_and_history_leaves_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
 ) -> None:
@@ -550,7 +552,7 @@ def test_a_fault_between_row_and_history_leaves_nothing(
         def fault(*_args: object, **_kwargs: object) -> None:
             raise sqlite3.OperationalError("disk I/O error")
 
-        step = {"set_aim": "_insert_aim_history", "set_first_aim": "count_aim_history"}[writer]
+        step = "count_aim_history" if writer == "set_first_aim" else "_insert_aim_history"
         monkeypatch.setattr(store, step, fault)
         with pytest.raises(sqlite3.OperationalError):
             getattr(store, writer)("s1", "after")

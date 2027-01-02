@@ -6,6 +6,7 @@ import argparse
 import json
 import signal
 from pathlib import Path
+from typing import Any
 
 import pytest
 import transcriptstub
@@ -308,6 +309,39 @@ def test_close_now_leaves_a_session_with_running_work_open(
     assert not killed and not closed
     assert _arm_row() == (claim.armed_at, claim.token, _CLOSE_BOUND)
     assert "background work" in notes[0] and "re-armed until" in notes[0]
+
+
+@pytest.mark.parametrize("barrier, last_step", [(True, "_work"), (False, "_targets")])
+@pytest.mark.parametrize("armed_again", [False, True])
+def test_close_now_leaves_a_session_reopened_before_the_signal_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    barrier: bool,
+    last_step: str,
+    armed_again: bool,
+) -> None:
+    """Regression: a closer under way never looked at its token again, so a session reopened
+    in those seconds was closed all the same. A new close request stays for its own turn."""
+    notes = _setup_close(tmp_path, monkeypatch)
+    _barrier(barrier)
+    _stub_wait(monkeypatch, "drained")
+    monkeypatch.setattr(cli, "_live_session_pid", lambda _sid: _CLOSE_PID)
+    killed, closed = _no_tab_effects(monkeypatch)
+    claim = _claimed_arm()
+    step = getattr(cli, f"_close_now{last_step}")
+    fresh: list[str] = []
+
+    def then_undo(*args: Any, **kwargs: Any) -> Any:
+        answer = step(*args, **kwargs)
+        with Store() as store:
+            store.mark_not_done("s1")
+            fresh.append(store.arm_close("s1", claim.armed_at) if armed_again else "")
+        return answer
+
+    monkeypatch.setattr(cli, f"_close_now{last_step}", then_undo)
+    assert cli.cmd_close_now(_close_args(claim)) == 1
+    assert not killed and not closed and not notes
+    assert _arm_row() == (claim.armed_at if armed_again else 0, fresh[0], "")
 
 
 def test_close_now_closes_over_finished_work_and_mere_waits(

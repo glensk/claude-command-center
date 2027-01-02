@@ -1408,6 +1408,10 @@ def close_source(
         advice = WORK_LEFT_ADVICE if _first_work_notice(claim.transfer_id) else ""
         return _refuse(claim, sid, claim.transfer_id, work, keep=claim.bound, advice=advice)
     try:
+        _bind_debt(claim, debt)  # once more, last: an undo since then took the token
+    except Refused as exc:
+        return _refuse(claim, sid, claim.transfer_id, str(exc), keep=claim.bound)
+    try:
         signalled = cli._sigterm(bound.pid)  # pylint: disable=protected-access
         closed, why, attempted = False, unbound, False
         if signalled:

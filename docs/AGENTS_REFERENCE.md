@@ -604,7 +604,9 @@ seats, not allowlists: eligibility is live per (seat, model) (plan `free` fundin
   long-lived background shell whose argv mentions `hooks/` is no Stop hook and never
   reads as one. Whether it is work is asked separately, last before the signal
   (`handoff_close._work_left`: `start`'s own in-flight inventory; such a shell, an agent or an
-  uncertain answer keeps the source open and hands the token back).
+  uncertain answer keeps the source open and hands the token back). Only the token is asked
+  for after that, by the same holder CAS that wrote the debt (`close-now`:
+  `cli._close_now_withdrawn`): gone or another one, nothing is signalled.
   No age cap (elapsed time is never proof); a real Stop-hook sibling still counts, an
   unreadable `ps` still refuses, the refusal names only counted processes and an
   `events.log` `DEBUG` line names the skipped shells (switch-now: their pids only, never the

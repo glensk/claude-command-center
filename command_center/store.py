@@ -3006,42 +3006,42 @@ class Store(  # pylint: disable=too-many-public-methods
         :meth:`set_aim`. The new row inherits the stamp of the row it rewrites (the newest
         row holding the current AIM; the words are still that author's, tp#1991); *set_by*
         only when that row has none. Empty *text* or a session without an AIM is refused
-        (``False``).
+        (``False``). Read, row and history are ONE transaction, as in :meth:`set_aim`.
         """
-        current = self.get(session_id)
-        new = (text or "").strip()
-        if current is None or not current.aim or not new or new == current.aim:
-            return False
-        self.update_fields(session_id, aim=new)
-        has_history = self.conn.execute(
-            "SELECT 1 FROM aim_history WHERE session_id = ? LIMIT 1", (session_id,)
-        ).fetchone()
-        if has_history is None:
-            seeded_at = current.aim_changed_at or current.created_at or 0
-            self._insert_aim_history(  # the seed: author unknown, predates history
+        with self._immediate():
+            current = self.get(session_id)
+            new = (text or "").strip()
+            if current is None or not current.aim or not new or new == current.aim:
+                return False
+            self._write_fields(session_id, {"aim": new})
+            has_history = self.conn.execute(
+                "SELECT 1 FROM aim_history WHERE session_id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            if has_history is None:
+                seeded_at = current.aim_changed_at or current.created_at or 0
+                self._insert_aim_history(  # the seed: author unknown, predates history
+                    session_id,
+                    current.aim,
+                    current.aim_score,
+                    seeded_at,
+                    current.short_aim,
+                    set_by=None,
+                )
+            rewritten = self.conn.execute(
+                "SELECT set_by FROM aim_history WHERE session_id = ? AND aim = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (session_id, current.aim),
+            ).fetchone()
+            inherited = rewritten["set_by"] if rewritten is not None else None
+            self._insert_aim_history(
                 session_id,
-                current.aim,
-                current.aim_score,
-                seeded_at,
-                current.short_aim,
-                set_by=None,
+                new,
+                score_aim_lexical(new),
+                now_ms(),
+                short_aim=current.short_aim,
+                set_by=inherited or set_by,
             )
-        rewritten = self.conn.execute(
-            "SELECT set_by FROM aim_history WHERE session_id = ? AND aim = ? "
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (session_id, current.aim),
-        ).fetchone()
-        inherited = rewritten["set_by"] if rewritten is not None else None
-        self._insert_aim_history(
-            session_id,
-            new,
-            score_aim_lexical(new),
-            now_ms(),
-            short_aim=current.short_aim,
-            set_by=inherited or set_by,
-        )
-        self.conn.commit()
-        return True
+            return True
 
     def set_first_aim(
         self, session_id: str, aim: str, set_by: str | None = AIM_SET_BY_USER

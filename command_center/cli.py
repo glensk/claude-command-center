@@ -125,6 +125,7 @@ CLOSE_PID_GONE = "pid_gone"
 CLOSE_PID_REPLACED = "pid_replaced"
 CLOSE_NO_PID = "no_pid"
 CLOSE_WORK_IN_FLIGHT = "work_in_flight"
+CLOSE_WITHDRAWN = "withdrawn"
 _CLOSE_RETRYABLE = frozenset({CLOSE_HOOKS_RUNNING, CLOSE_PS_UNREADABLE, CLOSE_WORK_IN_FLIGHT})
 # `ccc switch-now`: how long to wait for the SIGTERM'd Claude to actually exit before
 # typing the relaunch into its tab (typing earlier would feed Claude's composer), and the
@@ -1584,7 +1585,8 @@ def _close_now_reap(  # pylint: disable=too-many-return-statements
     targets (and a Ghostty binding) are resolved next, and the identity re-check runs on a
     FRESH snapshot after them, immediately before the SIGTERM, so a pid recycled during the
     wait or the Ghostty lookup is never signalled. Last comes the background check
-    (:func:`_close_now_work`): an agent or a command would die with the process.
+    (:func:`_close_now_work`): an agent or a command would die with the process. The very
+    last step asks for the token once more (:func:`_close_now_withdrawn`).
     """
     import time
 
@@ -1634,8 +1636,24 @@ def _close_now_reap(  # pylint: disable=too-many-return-statements
     reason = _close_now_work(session_id, pid, row)
     if reason:
         return _Reap(reason, CLOSE_WORK_IN_FLIGHT, bound)
+    reason = _close_now_withdrawn(session_id, args)
+    if reason:
+        return _Reap(reason, CLOSE_WITHDRAWN, bound)
     reap.reaped = _sigterm(pid)
     return reap
+
+
+def _close_now_withdrawn(session_id: str, args: argparse.Namespace | None) -> str:
+    """Why the claimed close no longer holds ("" = it does): the row's token is gone (the
+    session was reopened) or another one. A legacy argv without ``--token`` is not asked."""
+    token = str(getattr(args, "token", "") or "")
+    if not token:
+        return ""
+    with Store() as store:
+        row = store.get(session_id)
+    if row is not None and row.close_token == token:
+        return ""
+    return "the close request was withdrawn or replaced before the signal"
 
 
 def _close_now_work(session_id: str, pid: int, row: Session | None) -> str:
@@ -1869,7 +1887,9 @@ def cmd_close_now(args: argparse.Namespace) -> int:
         return _close_now_worker(session_id, args, cfg, holder)
     if reap.reason:
         rearmed_until = _close_now_settle_arm(session_id, args, reap.cause, reap.verified, holder)
-        return _close_now_abort(session_id, reap.reason, rearmed_until)
+        return _close_now_abort(
+            session_id, reap.reason, rearmed_until, notify=reap.cause != CLOSE_WITHDRAWN
+        )
     _close_now_settle_arm(session_id, args, "", "", holder)  # closing: the arm is spent
     report: dict[str, str] = {}
     _closed, terminal_note = _close_now_terminal(session_id, pid, reap, report=report)
@@ -1887,7 +1907,8 @@ def _close_now_blind_reap(session_id: str, pid: int, args: argparse.Namespace) -
     answers ``handoff`` unsignalled, and the terminal backend (a Ghostty binding included)
     is selected before the SIGTERM. A Ghostty selection — the one that needs the pid's
     incarnation to prove its exit — re-checks that incarnation and tty immediately before
-    the signal (:func:`_close_now_recheck`); any other keeps the blind signal."""
+    the signal (:func:`_close_now_recheck`); any other keeps the blind signal. Either way
+    the token is asked for once more, last (:func:`_close_now_withdrawn`)."""
     from . import terminal
 
     if _close_now_handed_off(session_id):
@@ -1901,6 +1922,10 @@ def _close_now_blind_reap(session_id: str, pid: int, args: argparse.Namespace) -
             reason, cause = _close_now_recheck(pid, reap.start, reap.tty)
             if reason:
                 return _Reap(reason, cause)
+    reason = _close_now_withdrawn(session_id, args)
+    if reason:
+        return _Reap(reason, CLOSE_WITHDRAWN)
+    if pid > 0:
         reap.reaped = _sigterm(pid)
     return reap
 

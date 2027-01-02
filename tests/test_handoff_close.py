@@ -118,6 +118,28 @@ def test_relay_drain_skips_a_bash_tool_shell_but_not_a_stop_hook(
     )
 
 
+@pytest.mark.parametrize("armed_again", [False, True])
+def test_a_source_reopened_right_before_the_signal_is_not_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, armed_again: bool
+) -> None:
+    """Regression: the last look at the token came before the look for background work, so an
+    undo during that look did not stop the closer."""
+    world = _install(tmp_path, monkeypatch)
+    _seed()
+    fresh: list[str] = []
+
+    def undo(*_args: object) -> str:
+        with Store() as store:
+            store.mark_not_done(SRC)
+            fresh.append(store.arm_close(SRC, now_ms()) if armed_again else "")
+        return ""
+
+    monkeypatch.setattr(handoff_close, "_work_left", undo)
+    assert handoff_close.run(_args()) == 1
+    assert not world.killed and not world.closed and not world.notes
+    assert (_row().close_token, _row().close_bound) == (fresh[0], "")
+
+
 @pytest.mark.parametrize("appears", ["counted", "launched", "shell", "unreadable"])
 def test_a_source_with_running_work_is_not_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, appears: str
